@@ -77,7 +77,7 @@ Mercury `.mryx` is accepted by the shared IO loader (first stored structure by d
 zero-based structure; negative indices count from the end. This flag applies only
 to MRYX. CIF/POSCAR/XYZ/ExtXYZ output uses existing writers. Imported sites are
 **not symmetry-expanded**, and occupancy/bond/disorder semantics are not decoded;
-see [Mercury import limitations](mryx.md). `--resolve-disorder` is rejected for MRYX.
+see [Mercury import limitations](mryx.md). `--resolve-disorder` is rejected for MRYX, ExtXYZ, and POSCAR/CONTCAR.
 
 ### `mck operate` — Generate modified structures
 
@@ -120,27 +120,34 @@ recognized molecular units alongside cell and disorder details. Use
 `mck analyze summary --json` for the stable, generic structure facts consumed
 by scripts.
 
-When the loaded model still includes alternate refined sites, `mck io info`
-labels the current-model count as `Total sites (including disorder)` and
-prints the occupancy sum. That count is not an ordered-atom total. A warning
-gives the exact command to inspect an ordered replica:
+When the loaded model still has partial occupancies or unresolved disorder
+metadata, `mck io info` labels the current-model count as
+`Total sites (including disorder, unit cell)` and prints
+`Occupancy sum (unit cell)`. Those counts are symmetry-expanded unit-cell
+totals, not an ordered-atom total and not the raw `_atom_site` ASU loop
+length. A warning explains this and, for CIF input, gives a copy-pasteable
+command to inspect an ordered replica:
 
 ```bash
 mck io info --resolve-disorder structure.cif
 ```
 
-After `--resolve-disorder`, the summary reports `Total atoms (ordered)` and,
-when the source CIF can be scanned, `Source refined sites`. Fully ordered
-structures keep the `Total atoms` label and do not warn.
+`--resolve-disorder` is only applied when the input format implements
+disorder resolution (CIF). ExtXYZ, POSCAR/CONTCAR, and MRYX reject the flag
+instead of ignoring it. The summary reports `Total atoms (ordered unit cell)`
+only when resolution was actually applied and the loaded model has no
+remaining unresolved disorder. When the source CIF can be scanned, it also
+prints `Source refined sites (unit cell)`. Fully ordered structures keep the
+`Total atoms` label and do not warn.
 
 ## Common Patterns
 
 ### Disorder Resolution
 
 ```bash
-# View disorder information. If the structure is disordered and
-# --resolve-disorder was not passed, the site count includes alternate
-# refined sites and a warning shows this command:
+# View disorder information. If the loaded model still has partial
+# occupancies or unresolved disorder metadata, the site count is the
+# symmetry-expanded unit-cell site total and a warning shows this command:
 mck io info structure.cif
 mck io info --resolve-disorder structure.cif
 

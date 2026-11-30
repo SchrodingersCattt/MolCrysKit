@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -200,37 +201,25 @@ def _loaded_site_count(crystal) -> int:
     return sum(len(molecule) for molecule in crystal.molecules)
 
 
-def _loaded_occupancy_stats(crystal) -> tuple[int, float, list[str], list[int]]:
-    """Return partial-site count, occupancy sum, assemblies, and groups."""
-    from ..constants.config import KEY_ASSEMBLY, KEY_DISORDER_GROUP, KEY_OCCUPANCY
+def _partial_occupancy_count(occupancies) -> int:
+    from ..constants.config import PARTIAL_OCCUPANCY_TOLERANCE
 
-    n_partial = 0
-    occupancy_sum = 0.0
-    assemblies: set[str] = set()
-    groups: set[int] = set()
-    for molecule in crystal.molecules:
-        occupancy = molecule.arrays.get(KEY_OCCUPANCY)
-        if occupancy is None:
-            occupancy_sum += float(len(molecule))
-        else:
-            occupancy_sum += float(occupancy.sum())
-            n_partial += int((occupancy < 1.0 - 1e-6).sum())
-        assembly = molecule.arrays.get(KEY_ASSEMBLY)
-        if assembly is not None:
-            assemblies.update(
-                str(item) for item in assembly if item and str(item) != "."
-            )
-        group = molecule.arrays.get(KEY_DISORDER_GROUP)
-        if group is not None:
-            groups.update(int(item) for item in group if int(item) != 0)
-    return n_partial, occupancy_sum, sorted(assemblies), sorted(groups)
+    return sum(1 for occ in occupancies if occ < 1.0 - PARTIAL_OCCUPANCY_TOLERANCE)
+
+
+def _assembly_labels(assemblies) -> list[str]:
+    return sorted({str(item) for item in assemblies if item and str(item) != "."})
+
+
+def _nonzero_groups(groups) -> list[int]:
+    return sorted({int(item) for item in groups if int(item) != 0})
 
 
 def _source_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int], int]:
-    n_partial = sum(1 for occ in dinfo.occupancies if occ < 1.0)
+    n_partial = _partial_occupancy_count(dinfo.occupancies)
     occupancy_sum = float(sum(dinfo.occupancies))
-    assemblies = sorted({a for a in dinfo.assemblies if a and a != "."})
-    groups = sorted({g for g in dinfo.disorder_groups if g != 0})
+    assemblies = _assembly_labels(dinfo.assemblies)
+    groups = _nonzero_groups(dinfo.disorder_groups)
     special = (
         sum(1 for order in dinfo.site_symmetry_order if order > 1)
         if dinfo.site_symmetry_order
@@ -239,42 +228,67 @@ def _source_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int], int
     return n_partial, occupancy_sum, assemblies, groups, special
 
 
-def _has_disorder(
-    n_partial: int,
-    assemblies: list[str],
-    groups: list[int],
-) -> bool:
-    return bool(n_partial or assemblies or groups)
+def _loaded_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int]]:
+    n_partial = _partial_occupancy_count(dinfo.occupancies)
+    occupancy_sum = float(sum(dinfo.occupancies))
+    assemblies = _assembly_labels(dinfo.assemblies)
+    groups = _nonzero_groups(dinfo.disorder_groups)
+    return n_partial, occupancy_sum, assemblies, groups
 
 
 def _atom_count_lines(
     *,
     loaded_sites: int,
-    has_disorder: bool,
-    resolve_disorder: bool,
+    remaining_disorder: bool,
+    resolution_applied: bool,
     source_site_count: int | None,
     occupancy_sum: float | None,
 ) -> list[str]:
-    if has_disorder and resolve_disorder:
-        lines = [f"  Total atoms (ordered): {loaded_sites}"]
+    # Labels follow the loaded model's actual state, not the CLI flag.
+    if resolution_applied and not remaining_disorder:
+        lines = [f"  Total atoms (ordered unit cell): {loaded_sites}"]
         if source_site_count is not None:
-            lines.append(f"  Source refined sites: {source_site_count}")
+            lines.append(f"  Source refined sites (unit cell): {source_site_count}")
         return lines
-    if has_disorder:
-        lines = [f"  Total sites (including disorder): {loaded_sites}"]
+    if remaining_disorder:
+        lines = [f"  Total sites (including disorder, unit cell): {loaded_sites}"]
         if occupancy_sum is not None:
-            lines.append(f"  Occupancy sum: {_format_occupancy_sum(occupancy_sum)}")
+            lines.append(
+                f"  Occupancy sum (unit cell): {_format_occupancy_sum(occupancy_sum)}"
+            )
         return lines
     return [f"  Total atoms: {loaded_sites}"]
 
 
+# Conservative token that is safe unquoted in POSIX shells and Windows cmd.
+_SAFE_CLI_PATH = re.compile(r"^[A-Za-z0-9_./:\-]+$")
+
+
+def _quote_cli_path(path: Path | str) -> str:
+    """Quote a path so the warning command is copy-pasteable on POSIX and Windows."""
+    text = str(path)
+    if _SAFE_CLI_PATH.fullmatch(text):
+        return text
+    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def _supports_disorder_resolution(path: Path) -> bool:
+    return path.suffix.lower() == ".cif"
+
+
 def _unresolved_disorder_warning(path: Path) -> list[str]:
-    return [
-        "Warning: The reported site count includes alternate disorder sites "
-        "and is not the ordered atom count. To inspect an ordered replica, "
-        "re-run with --resolve-disorder, for example:",
-        f"  mck io info --resolve-disorder {path}",
+    lines = [
+        "Warning: The current model contains partial occupancies "
+        "or unresolved disorder metadata. The reported site "
+        "count should not be interpreted as an ordered atom count.",
     ]
+    if _supports_disorder_resolution(path):
+        lines.append(
+            "To inspect an ordered replica, re-run with --resolve-disorder, "
+            "for example:"
+        )
+        lines.append(f"  mck io info --resolve-disorder {_quote_cli_path(path)}")
+    return lines
 
 
 @click.command()
@@ -310,6 +324,8 @@ def info(
     groups: list[int] = []
     special = 0
 
+    from molcrys_kit.io.cif import DisorderInfo
+
     if input.suffix.lower() == ".cif":
         # CIF: use scan_cif_disorder for rich source-file metadata
         from molcrys_kit.io.cif import scan_cif_disorder
@@ -325,22 +341,26 @@ def info(
             n_partial, occupancy_sum, assemblies, groups, special = (
                 _source_disorder_stats(dinfo)
             )
-            source_has_disorder = _has_disorder(n_partial, assemblies, groups)
+            source_has_disorder = dinfo.has_disorder
 
+    loaded_info = DisorderInfo.from_crystal(crystal)
     loaded_partial, loaded_occupancy_sum, loaded_assemblies, loaded_groups = (
-        _loaded_occupancy_stats(crystal)
+        _loaded_disorder_stats(loaded_info)
     )
-    loaded_has_disorder = _has_disorder(
-        loaded_partial, loaded_assemblies, loaded_groups
-    )
-    has_disorder = source_has_disorder or loaded_has_disorder
+    loaded_has_disorder = loaded_info.has_disorder
+    # The --resolve-disorder flag is a request, not proof of success.
+    # Resolution was applied only when the loaded crystal carries
+    # disorder_provenance. Retained group/occupancy labels after a
+    # successful resolve are source metadata, not remaining disorder.
+    resolution_applied = crystal.disorder_provenance is not None
+    remaining_disorder = loaded_has_disorder and not resolution_applied
     if occupancy_sum is None:
         occupancy_sum = loaded_occupancy_sum
 
     count_lines = _atom_count_lines(
         loaded_sites=_loaded_site_count(crystal),
-        has_disorder=has_disorder,
-        resolve_disorder=resolve_disorder,
+        remaining_disorder=remaining_disorder,
+        resolution_applied=resolution_applied,
         source_site_count=source_site_count,
         occupancy_sum=occupancy_sum,
     )
@@ -384,7 +404,7 @@ def info(
         else:
             click.echo("  Disorder: none detected")
 
-    if has_disorder and not resolve_disorder:
+    if remaining_disorder:
         for line in _unresolved_disorder_warning(input):
             click.echo(line)
 

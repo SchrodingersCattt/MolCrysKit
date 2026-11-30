@@ -96,11 +96,20 @@ def load_crystal(
                 raise click.ClickException(str(exc)) from exc
             raise
     if suffix in {".vasp", ".poscar"} or name in {"poscar", "contcar"}:
+        if resolve_disorder:
+            raise click.UsageError(
+                "POSCAR/CONTCAR disorder resolution is not supported."
+            )
         require_ase("POSCAR input")
         from molcrys_kit.io import read_poscar
 
         return read_poscar(str(file_path), bond_scale=bond_scale)
     if suffix == ".extxyz":
+        if resolve_disorder:
+            raise click.UsageError(
+                "ExtXYZ disorder resolution is not supported; "
+                "raw occupancy and disorder metadata are retained."
+            )
         require_ase("ExtXYZ input")
         from molcrys_kit.io import read_extxyz
 
