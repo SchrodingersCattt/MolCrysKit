@@ -139,32 +139,36 @@ def test_cell_residual_is_reported_next_to_the_positional_residual():
     assert residuals.cell_strain_residual == pytest.approx(expected, abs=1e-15)
 
 
-def test_cell_residual_gate_decides_the_status_from_the_achieved_lattice():
-    """Whatever the chart returns, the gate must follow the achieved residual.
+def test_sheared_target_cell_is_fitted_and_accepted():
+    """A mixed stretch/shear target inside the chart is representable.
 
-    This keeps the contract independent of *how* well the strain chart inverts a
-    given lattice: a fit whose achieved lattice is inside the relative
-    tolerance is ``REPRESENTABLE``, and one that is outside is reported as a
-    residual mismatch, never as a cell match.
+    Before ``CellChart.strain_from_lattice`` returned the engineering-shear
+    coordinates halved, so this fit reported a relative lattice mismatch of
+    ~1e-2; the chart inverse is exact now and the endpoint contract accepts the
+    cell with a cell residual at the numerical level.
     """
     model = slab_model()
-    strain = np.array([0.0, 0.0, 0.0, 0.017, 0.0, 0.0])
+    strain = np.array([0.012, -0.006, 0.0, 0.017, -0.009, 0.004])
     _, target = strained_target(model, strain)
 
     result = fit_state(model, target)
 
+    assert result.status is FitStatus.REPRESENTABLE
+    assert result.accepted is True
+    assert result.residuals.max_atom_A <= model.tolerances.fit_position_A
+    assert result.residuals.cell_strain_residual <= CELL_STRAIN_REL_TOL
     achieved = current_lattice(model, result.state)
+    assert np.allclose(achieved, np.asarray(target.lattice, dtype=float), atol=1e-12)
+    assert np.allclose(
+        result.state.values[model.layout.slice_for("cell")], strain, atol=1e-12
+    )
+    # The reported value is exactly the relative Frobenius mismatch of the
+    # achieved lattice, recomputed independently here.
     computed = float(
         np.linalg.norm(achieved - np.asarray(target.lattice, dtype=float))
         / np.linalg.norm(model.view.lattice)
     )
     assert result.residuals.cell_strain_residual == pytest.approx(computed, rel=1e-9)
-    if computed <= CELL_STRAIN_REL_TOL:
-        assert result.status is FitStatus.REPRESENTABLE
-    else:
-        assert result.status is FitStatus.RESIDUAL_EXCEEDS_TOLERANCE
-        assert result.accepted is False
-        assert "lattice" in result.reason
 
 
 # ── typed refusals instead of silently ignoring the lattice ──────────
