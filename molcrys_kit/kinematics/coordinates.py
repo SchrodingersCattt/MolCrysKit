@@ -123,7 +123,12 @@ def interpolate_rotation(
 
 
 def _strain_generators() -> np.ndarray:
-    """Return the six symmetric strain generators in the reference basis."""
+    """Return the six symmetric strain generators in the reference basis.
+
+    Components ``0..2`` are the stretch generators ``E_aa = e_a e_a^T`` and
+    components ``3..5`` the engineering-shear generators
+    ``E_ab = (e_a e_b^T + e_b e_a^T) / 2`` in the order ``(01, 02, 12)``.
+    """
     generators = np.zeros((6, 3, 3), dtype=float)
     axes = np.eye(3)
     index = 0
@@ -141,6 +146,9 @@ def _strain_generators() -> np.ndarray:
 
 STRAIN_GENERATORS = _strain_generators()
 
+#: Component order of the off-diagonal (engineering-shear) strain components.
+_SHEAR_COMPONENTS = ((0, 1), (0, 2), (1, 2))
+
 
 @dataclass(frozen=True, eq=False)
 class CellChart:
@@ -151,6 +159,15 @@ class CellChart:
     ``GL+(3)`` deformations without a rotation component, so the global
     cell-rotation gauge is removed by construction and basis correspondence is
     the declared reference lattice.
+
+    Parameterisation of the six coordinates: the first three are **stretch**
+    components (the diagonal of the symmetric logarithm) and the last three are
+    **engineering shear** components, i.e. ``s_ab`` is the sum of the two
+    symmetric off-diagonal entries ``S_ab + S_ba`` of that logarithm, matching
+    the ``(e_a e_b^T + e_b e_a^T) / 2`` generator which contributes ``s_ab / 2``
+    to each off-diagonal entry of ``A(s)``. With that convention
+    :meth:`strain_tensor` and :meth:`strain_from_lattice` are exact inverse maps
+    on the symmetric part of the logarithm.
     """
 
     reference_lattice: np.ndarray
@@ -175,7 +192,12 @@ class CellChart:
         return 6
 
     def strain_tensor(self, strain: np.ndarray) -> np.ndarray:
-        """Return ``A(s) = sum_a s_a E_a``."""
+        """Return ``A(s) = sum_a s_a E_a``.
+
+        The stretch components land on the diagonal and an engineering shear
+        component ``s_ab`` lands as ``s_ab / 2`` on both off-diagonal entries, so
+        ``A(s)`` is symmetric with ``A(s)_ab = s_ab / 2``.
+        """
         values = np.asarray(strain, dtype=float)
         if values.shape != (6,):
             raise ValueError("strain must have shape (6,)")
@@ -191,11 +213,23 @@ class CellChart:
         return expm(tensor) @ self.reference_lattice
 
     def strain_from_lattice(self, lattice: np.ndarray) -> np.ndarray:
-        """Best-fit strain chart coordinates for a supplied lattice.
+        """Exact chart coordinates of a supplied lattice (symmetric-log branch).
 
         The deformation is ``F = lattice @ inv(reference)`` and the strain is
-        the symmetric part of ``logm(F)``. A deformation with a non-negligible
-        rotational component is outside this chart's gauge and is refused.
+        the symmetric part ``S`` of ``logm(F)``; a deformation with a
+        non-negligible rotational component is outside this chart's gauge and is
+        refused. The three stretch components read the diagonal of ``S`` and the
+        three engineering-shear components read ``S_ab + S_ba`` - the
+        engineering-shear convention of :class:`CellChart`, not a scaling of the
+        chart. Reading the off-diagonal entry once would return half the
+        declared coordinate (the generator is the *symmetric* basis, so it
+        contributes half of ``s_ab`` to each off-diagonal entry) and
+        ``lattice(strain_from_lattice(L))`` would not be ``L``.
+
+        Together with :meth:`strain_tensor` this is an exact inverse on the
+        symmetric-log branch: ``lattice(strain_from_lattice(L)) == L`` for every
+        ``L`` whose deformation has no rotational component. Magnitude
+        (``max_strain``) is the caller's contract, not this method's.
         """
         from scipy.linalg import logm
 
@@ -215,7 +249,14 @@ class CellChart:
                 "Lattice differs from the reference by a rotation; the strain "
                 "chart does not represent cell rotations"
             )
-        return np.einsum("aij,ij->a", STRAIN_GENERATORS, symmetric)
+        strain = np.empty(6, dtype=float)
+        strain[:3] = np.diag(symmetric)
+        for index, (row, column) in enumerate(_SHEAR_COMPONENTS, start=3):
+            # Engineering shear: the symmetric generator contributes half of the
+            # declared component to each off-diagonal entry, so the inverse adds
+            # both entries instead of reading one.
+            strain[index] = symmetric[row, column] + symmetric[column, row]
+        return strain
 
     def jvp(self, strain: np.ndarray, strain_step: np.ndarray) -> np.ndarray:
         """Directional derivative ``dL/ds . ds`` as a ``(3, 3)`` row matrix."""
