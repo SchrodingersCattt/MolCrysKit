@@ -50,7 +50,7 @@ class FitStatus(str, Enum):
     APPROXIMATE = "approximate"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class FitResiduals:
     """Residual report of one fitted state against one target."""
 
@@ -75,7 +75,7 @@ class FitResiduals:
         )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class FitResult:
     """One fitted endpoint under a declared policy."""
 

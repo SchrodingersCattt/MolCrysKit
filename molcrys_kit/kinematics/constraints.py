@@ -39,7 +39,7 @@ class ConstraintKind(str, Enum):
     DIAGNOSTIC = "diagnostic"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class ConstraintResidual:
     """Evaluated residual set of one constraint at one state."""
 

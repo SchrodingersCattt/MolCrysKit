@@ -57,7 +57,7 @@ class JointKind(str, Enum):
     PRISMATIC = "prismatic"
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class JointSpec:
     """One oriented joint between a parent and a child body.
 
@@ -99,7 +99,7 @@ class JointSpec:
             raise KinematicModelError(f"joint {self.joint_id!r} has empty bounds")
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class LocalModeSpec:
     """One declared local deformation block on a body.
 
@@ -130,7 +130,7 @@ class LocalModeSpec:
         object.__setattr__(self, "basis", basis)
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class BodySpec:
     """One rigid or flexible body with a disjoint atom-id ownership set.
 

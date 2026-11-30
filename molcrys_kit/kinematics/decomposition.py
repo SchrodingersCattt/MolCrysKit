@@ -39,7 +39,7 @@ from .errors import DecompositionError, UnsupportedStructureError
 from .model import BodySpec, JointSpec, LocalModeSpec
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class ComponentView:
     """One finite molecular component of the reference structure."""
 
@@ -72,7 +72,7 @@ class ComponentView:
             ) from None
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class StructureView:
     """Normalised read-only view of a molecule, crystal or ASE structure.
 

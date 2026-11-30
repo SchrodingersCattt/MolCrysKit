@@ -142,7 +142,7 @@ def _strain_generators() -> np.ndarray:
 STRAIN_GENERATORS = _strain_generators()
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, eq=False)
 class CellChart:
     """Bounded positive-determinant strain chart around a reference lattice.
 
@@ -378,6 +378,16 @@ class KinematicState:
             raise ValueError("KinematicState.values must be finite")
         values.setflags(write=False)
         object.__setattr__(self, "values", values)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, KinematicState):
+            return NotImplemented
+        return self.values.shape == other.values.shape and bool(
+            np.array_equal(self.values, other.values)
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.values.shape, self.values.tobytes()))
 
     def __len__(self) -> int:
         return int(self.values.size)
