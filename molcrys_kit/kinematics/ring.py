@@ -14,8 +14,10 @@ from typing import Any, Sequence
 import numpy as np
 
 from ..constants.config import (
+    KINEMATICS_CONSTRAINT_ANGLE_TOL_RAD,
     KINEMATICS_CONSTRAINT_POSITION_TOL_A,
     KINEMATICS_POSITION_TOL_A,
+    KINEMATICS_STEREO_COSINE_TOL,
 )
 from .constraints import ConstraintKind, DistanceConstraint
 from .decomposition import (
@@ -24,11 +26,14 @@ from .decomposition import (
     DecompositionResult,
     _component_graph,
     _reject_non_finite,
+    _typed_bond_lookup,
+    _typed_is_single,
     structure_view,
 )
 from .errors import KinematicError, UnsupportedStructureError
 from .forward import tangent_slices
 from .model import BodySpec, EndpointPolicy, JointSpec, KinematicModel
+from .joint_constraints import FixedJointConstraint
 from .observable_constraints import ObservableConstraint
 
 
@@ -50,9 +55,12 @@ class RingPolicy:
     angle_policy: str = "compliant"
     angle_weight: float = 1.0
     attachment_policy: str = "transport"
+    untyped_attachment_policy: str = "fixed"
     preserve_stereochemistry: bool = True
     stereo_centers: Sequence[str | int] = ()
     bond_tolerance_A: float = KINEMATICS_CONSTRAINT_POSITION_TOL_A
+    bond_weight: float = 1.0
+    bond_targets_A: Sequence[float] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "atom_ids", tuple(self.atom_ids))
@@ -69,13 +77,23 @@ class RingPolicy:
             raise UnsupportedStructureError(
                 "only transported substituent attachments are implemented"
             )
+        if self.untyped_attachment_policy not in {"fixed", "allow"}:
+            raise KinematicError("untyped_attachment_policy must be fixed or allow")
         if not np.isfinite(self.angle_weight) or self.angle_weight < 0:
             raise KinematicError("ring angle_weight must be finite and non-negative")
+        if not np.isfinite(self.bond_weight) or self.bond_weight <= 0:
+            raise KinematicError("ring bond_weight must be finite and positive")
         if not np.isfinite(self.bond_tolerance_A) or self.bond_tolerance_A <= 0:
             raise KinematicError("ring bond tolerance must be finite and positive")
         if self.bond_policy != "fixed" and self.bond_bounds_A is None:
             raise KinematicError(
                 "scheduled and bounded bonds require explicit bond_bounds_A"
+            )
+        if self.bond_policy == "fixed" and self.bond_bounds_A is not None:
+            raise KinematicError("fixed bonds do not accept bond_bounds_A")
+        if self.bond_policy != "bounded" and self.bond_targets_A is not None:
+            raise KinematicError(
+                "bond_targets_A on RingPolicy applies only to bounded bonds"
             )
 
 
@@ -101,7 +119,12 @@ class RingModel:
         if include_root:
             keys.append(f"root:{self.body_id}")
         if include_joints:
-            keys.extend(f"joint:{joint.joint_id}" for joint in self.model.joints)
+            fixed = set(self.model.provenance.get("fixed_joint_ids", ()))
+            keys.extend(
+                f"joint:{joint.joint_id}"
+                for joint in self.model.joints
+                if joint.joint_id not in fixed
+            )
         return tuple(
             index
             for key in keys
@@ -145,6 +168,9 @@ def _angles(points: np.ndarray) -> np.ndarray:
 def _marked_stereocenters(view: Any) -> tuple[str, ...]:
     marked = []
     unknown = {"", ".", "?", "none", "nan", "unknown", "unspecified", "0"}
+    entities = list(
+        getattr(getattr(view.structure, "chemistry", None), "components", ()) or ()
+    )
     for component in view.components:
         arrays = getattr(component.source, "arrays", {})
         labels = next(
@@ -161,6 +187,20 @@ def _marked_stereocenters(view: Any) -> tuple[str, ...]:
                 for atom_id, label in zip(component.atom_ids, labels)
                 if str(label).strip().lower() not in unknown
             )
+        entity = getattr(component.source, "chemical_entity", None)
+        if entity is not None and not any(entity is existing for existing in entities):
+            entities.append(entity)
+    for entity in entities:
+        for atom in getattr(entity, "atoms", ()) or ():
+            label = getattr(atom, "stereochemistry", None)
+            if str(label).strip().lower() in unknown:
+                continue
+            atom_id = str(getattr(atom, "atom_id", ""))
+            if atom_id not in view.index_of:
+                raise KinematicError(
+                    f"typed stereocenter {atom_id!r} is not in the model"
+                )
+            marked.append(atom_id)
     return tuple(marked)
 
 
@@ -177,10 +217,23 @@ def build_ring_model(
 
     from .attachments import ThreeAtomAttachmentFrame
     from .body_geometry import CartesianGeometry
-    from .observables import CremerPopleObservable, GeometrySnapshot, SignedVolume
+    from .observables import (
+        AtomDistance,
+        BondAngle,
+        CremerPopleObservable,
+        DihedralAngle,
+        GeometrySnapshot,
+        SignedVolume,
+    )
+    from .tasks import ObservableTarget
+    from .transformed_observable import CosineObservable
 
     if not isinstance(policy, RingPolicy):
         raise KinematicError("policy must be a RingPolicy")
+    if reference_state is not None:
+        raise UnsupportedStructureError(
+            "custom reference_state is not supported for ring models"
+        )
     if decomposition is not None and decomposition != DecompositionPolicy():
         raise UnsupportedStructureError(
             "the ring builder does not yet apply non-default decomposition overrides"
@@ -242,6 +295,9 @@ def build_ring_model(
     )
     bodies = [ring_body]
     joints = []
+    fixed_joints = []
+    warnings = []
+    typed_bonds = _typed_bond_lookup(view)
     for branch_index, (nodes, link) in enumerate(branches):
         local = sorted(nodes)
         atom_ids = tuple(component.atom_ids[index] for index in local)
@@ -291,6 +347,18 @@ def build_ring_model(
                     rationale="transport the branch with the ring frame",
                 )
             )
+            bond_type = _typed_is_single(typed_bonds.get(frozenset((pivot, anchor))))
+            if (
+                bond_type is False
+                or len(atom_ids) == 1
+                or (bond_type is None and policy.untyped_attachment_policy == "fixed")
+            ):
+                fixed_joints.append(joint_id)
+            if bond_type is None:
+                warnings.append(
+                    f"ring attachment {pivot}-{anchor} has unknown bond order; "
+                    f"torsion is {'fixed' if joint_id in fixed_joints else 'allowed by policy'}"
+                )
     for other in view.components:
         if other.index == component.index:
             continue
@@ -341,6 +409,14 @@ def build_ring_model(
                 **kwargs,
             )
         )
+    invariants.extend(
+        FixedJointConstraint(
+            joint_id,
+            tolerance=KINEMATICS_CONSTRAINT_ANGLE_TOL_RAD,
+            name=f"fixed_{joint_id}",
+        )
+        for joint_id in fixed_joints
+    )
     centers = set(_ids(view, policy.stereo_centers))
     if policy.preserve_stereochemistry:
         centers.update(_marked_stereocenters(view))
@@ -380,7 +456,111 @@ def build_ring_model(
                 name=f"stereo_{center}",
             )
         )
+    guarded_bonds = []
+    if policy.preserve_stereochemistry:
+        unknown = {"", ".", "?", "NONE", "NAN", "UNKNOWN", "UNSPECIFIED"}
+        for bond in typed_bonds.values():
+            label = str(getattr(bond, "stereochemistry", None)).strip().upper()
+            if label in unknown:
+                continue
+            if label not in {"E", "Z", "CIS", "TRANS"}:
+                raise UnsupportedStructureError(
+                    f"bond stereochemistry encoding {label!r} is unsupported"
+                )
+            first, second = str(bond.atom1_id), str(bond.atom2_id)
+            if first not in view.index_of or second not in view.index_of:
+                raise KinematicError(
+                    "typed stereochemical bond refers to an unknown atom"
+                )
+            owner = view.component_of_atom(first)
+            if view.component_of_atom(second).index != owner.index:
+                raise UnsupportedStructureError(
+                    "stereochemical bond spans different components"
+                )
+            owner_graph = _component_graph(
+                view, owner, require_finite=True, allow_image_shifts=True
+            )
+            left, right = owner.local_index(first), owner.local_index(second)
+            left_neighbors = sorted(
+                i for i in owner_graph.neighbors(left) if i != right
+            )
+            right_neighbors = sorted(
+                i for i in owner_graph.neighbors(right) if i != left
+            )
+            guard = None
+            for a in left_neighbors:
+                for d in right_neighbors:
+                    if a == d:
+                        continue
+                    observable = CosineObservable(
+                        DihedralAngle(
+                            owner.atom_ids[a], first, second, owner.atom_ids[d]
+                        )
+                    )
+                    try:
+                        value = float(observable.value(snapshot)[0])
+                    except KinematicError:
+                        continue
+                    if abs(value) > KINEMATICS_STEREO_COSINE_TOL:
+                        sign = float(np.sign(value))
+                        guard = ObservableConstraint(
+                            observable,
+                            target=np.array([sign * KINEMATICS_STEREO_COSINE_TOL]),
+                            tolerance=0.0,
+                            units=("dimensionless",),
+                            kind=ConstraintKind.INEQUALITY,
+                            signs=np.array([sign]),
+                            name=f"bond_stereo_{first}_{second}",
+                        )
+                        break
+                if guard is not None:
+                    break
+            if guard is None:
+                raise UnsupportedStructureError(
+                    f"bond stereochemistry on {first}-{second} has no nondegenerate explicit neighbors"
+                )
+            invariants.append(guard)
+            guarded_bonds.append((first, second, label))
     mode = geometry.as_mode(ring_body.body_id, "ring_shape")
+    angles = _angles(positions)
+    default_objectives: list[Any] = []
+    if policy.angle_policy == "compliant" and policy.angle_weight > 0.0:
+        default_objectives.extend(
+            ObservableTarget(
+                BondAngle(
+                    ring_ids[i - 1], ring_ids[i], ring_ids[(i + 1) % len(ring_ids)]
+                ),
+                [angles[i]],
+                mode="soft",
+                weight=policy.angle_weight,
+                name=f"ring_angle_{i}",
+            )
+            for i in range(len(ring_ids))
+        )
+    if policy.bond_policy == "bounded":
+        targets = (
+            lengths
+            if policy.bond_targets_A is None
+            else np.asarray(policy.bond_targets_A, dtype=float)
+        )
+        if np.asarray(targets).shape != lengths.shape or not np.isfinite(targets).all():
+            raise KinematicError(
+                "bond_targets_A must have one finite value per ring bond"
+            )
+        for index, target in enumerate(targets):
+            if not bounds[index][0] <= target <= bounds[index][1]:
+                raise KinematicError("bond target lies outside its declared bounds")
+            default_objectives.append(
+                ObservableTarget(
+                    AtomDistance(
+                        ring_ids[index], ring_ids[(index + 1) % len(ring_ids)]
+                    ),
+                    [target],
+                    mode="soft",
+                    weight=policy.bond_weight,
+                    name=f"ring_stretch_{index}",
+                )
+            )
     cell_chart = None
     if cell is not None and cell.enabled:
         if not view.is_periodic or view.lattice is None:
@@ -399,13 +579,17 @@ def build_ring_model(
             "ring_atoms": ring_ids,
             "ring_bond_policy": policy.bond_policy,
             "ring_stereo_centers": tuple(sorted(centers)),
+            "ring_bond_stereochemistry": tuple(guarded_bonds),
+            "fixed_joint_ids": tuple(fixed_joints),
         },
+        warnings=tuple(warnings),
     )
     model = KinematicModel.from_decomposition(
         view,
         result,
         endpoint_policy=EndpointPolicy.BOUNDED_FLEXIBILITY,
         invariants=tuple(invariants),
+        default_objectives=tuple(default_objectives),
         reference_state=reference_state,
     )
     return RingModel(
@@ -415,6 +599,6 @@ def build_ring_model(
         ring_body.body_id,
         mode.mode_id,
         lengths.copy(),
-        _angles(positions),
+        angles,
         CremerPopleObservable(ring_ids),
     )

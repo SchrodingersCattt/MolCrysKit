@@ -7,6 +7,7 @@ from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
 
+from ._observable_derivatives import residual_jvp
 from .constraints import ConstraintKind
 from .errors import ConstraintError
 from .forward import current_lattice, jvp, tangent_size, tangent_slices
@@ -102,6 +103,7 @@ class ObservableConstraint:
         if not callable(derivative):
             return None
         snapshot = self._geometry(model, state)
+        observed = np.asarray(self.observable.value(snapshot), dtype=float).reshape(-1)
         size = tangent_size(model)
         columns = []
         for index in range(size):
@@ -125,6 +127,8 @@ class ObservableConstraint:
             ).reshape(-1)
             if self.kind is ConstraintKind.INEQUALITY:
                 value = np.asarray(self.signs) * value
+            else:
+                value = residual_jvp(self.observable, observed, self.target, value)
             columns.append(value)
         return np.column_stack(columns) if columns else np.zeros((self.target.size, 0))
 

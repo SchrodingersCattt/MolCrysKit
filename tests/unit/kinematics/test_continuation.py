@@ -7,7 +7,7 @@ import pytest
 from ase import Atoms
 
 from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
-from molcrys_kit.kinematics import KinematicModel, tangent_slices
+from molcrys_kit.kinematics import FixedAtomsConstraint, KinematicModel, tangent_slices
 from molcrys_kit.kinematics.continuation import (
     ContinuationPath,
     plan_kinematic_continuation,
@@ -18,7 +18,11 @@ from molcrys_kit.kinematics.errors import KinematicError
 from molcrys_kit.kinematics.schedules import ObservableSchedule
 from molcrys_kit.kinematics.solver import IKProblem, solve_kinematic_ik
 from molcrys_kit.kinematics.tasks import ObservableTarget
-from molcrys_kit.operations.kinematic_path import resample_kinematic_path
+from molcrys_kit.operations.kinematic_path import (
+    optimize_kinematic_path,
+    resample_kinematic_path,
+)
+from molcrys_kit.structures.crystal import MolecularCrystal
 
 
 def position_problem(*, frozen=False):
@@ -70,6 +74,24 @@ def test_resampling_corrects_new_nodes_and_can_request_exact_image_count():
     assert preserved.provenance["stored_frame_count"] == 7
 
 
+def test_explicit_image_count_and_progress_must_agree():
+    problem, schedule = position_problem()
+    with pytest.raises(KinematicError, match="must match"):
+        plan_kinematic_continuation(
+            problem, schedule, n_images=5, progress=[0.0, 0.5, 1.0]
+        )
+    path = plan_kinematic_continuation(problem, schedule, progress=[0.0, 0.5, 1.0]).path
+    assert path is not None and path.n_frames == 3
+    with pytest.raises(KinematicError, match="must match"):
+        resample_continuation(
+            path, n_images=7, progress=[0.0, 1.0], preserve_knots=False
+        )
+    with pytest.raises(KinematicError, match="must match"):
+        resample_kinematic_path(
+            path, n_images=7, schedule=[0.0, 1.0], preserve_knots=False
+        )
+
+
 def test_independent_validation_does_not_trust_cached_solver_reports():
     problem, schedule = position_problem()
     path = plan_kinematic_continuation(problem, schedule, n_images=3).path
@@ -82,6 +104,34 @@ def test_independent_validation_does_not_trust_cached_solver_reports():
         resample_continuation(corrupted, n_images=3)
 
 
+def test_validator_rechecks_every_hard_task_not_only_the_scheduled_one():
+    crystal = MolecularCrystal(
+        np.diag([20.0] * 3),
+        [Atoms("C", positions=[[0, 0, 0]]), Atoms("C", positions=[[5, 0, 0]])],
+    )
+    model = KinematicModel.from_structure(crystal)
+    first = AtomPosition(model.atom_ids[0])
+    second = AtomPosition(model.atom_ids[1])
+    tasks = (
+        ObservableTarget(first, [0, 0, 0], mode="hard"),
+        ObservableTarget(second, [5, 0, 0], mode="hard", name="held_b"),
+    )
+    problem = IKProblem(model, model.reference_state(), tasks=tasks, active_dofs=())
+    schedule = ObservableSchedule(first, [0, 0, 0], [0, 0, 0])
+    path = plan_kinematic_continuation(problem, schedule, n_images=3).path
+    assert path is not None
+    values = path.states[1].as_array()
+    block = model.layout.slice_for(f"root:{model.layout.roots[1].body_id}")
+    values[block.start + 4] += 0.05
+    corrupted = replace(
+        path, states=(path.states[0], model.state_from_array(values), path.states[2])
+    )
+    report = validate_kinematic_path(corrupted)
+    assert not report.accepted
+    assert not report.check("scheduled_targets").passed
+    assert "held_b" in report.check("scheduled_targets").detail
+
+
 def test_unreachable_scheduled_target_returns_a_typed_incomplete_result():
     problem, schedule = position_problem(frozen=True)
     result = plan_kinematic_continuation(problem, schedule, n_images=3)
@@ -90,6 +140,53 @@ def test_unreachable_scheduled_target_returns_a_typed_incomplete_result():
     assert result.failed_index == 1
     assert len(result.reports) == 2
     assert result.reports[-1].status.value in {"target_not_reached", "budget_exhausted"}
+
+
+@pytest.mark.parametrize("mode", ["soft", "diagnostic"])
+def test_continuation_never_labels_a_nonhard_schedule_as_achieved(mode):
+    problem, schedule = position_problem(frozen=True)
+    problem = replace(problem, tasks=(replace(problem.tasks[0], mode=mode),))
+    with pytest.raises(KinematicError, match="must be hard"):
+        plan_kinematic_continuation(problem, schedule, n_images=3)
+
+
+def test_validator_rejects_a_forged_nonhard_schedule():
+    problem, schedule = position_problem()
+    path = plan_kinematic_continuation(problem, schedule, n_images=3).path
+    assert path is not None
+    forged = replace(
+        path,
+        problem=replace(problem, tasks=(replace(problem.tasks[0], mode="diagnostic"),)),
+    )
+    report = validate_kinematic_path(forged)
+    assert not report.accepted
+    assert not report.check("scheduled_targets").passed
+
+
+def test_optimizer_refuses_to_drop_a_continuation_schedule():
+    problem, schedule = position_problem()
+    path = plan_kinematic_continuation(problem, schedule, n_images=3).path
+    assert path is not None
+    with pytest.raises(KinematicError, match="cannot enforce.*target schedule"):
+        optimize_kinematic_path(path)
+
+
+def test_problem_snapshots_caller_lists_and_cached_nodes_recheck_model_invariants():
+    problem, schedule = position_problem()
+    extra = []
+    problem = replace(problem, constraints=extra)
+    path = plan_kinematic_continuation(problem, schedule, n_images=3).path
+    assert path is not None
+    anchor = FixedAtomsConstraint(atom_ids=(problem.model.atom_ids[0],), tolerance=1e-6)
+    extra.append(anchor)
+    assert path.problem.constraints == ()
+    assert np.allclose(
+        problem.model.forward(path.evaluate(1.0))[0], schedule.value(1.0)
+    )
+    problem.model.invariants = (anchor,)
+    with pytest.raises(KinematicError, match="violates a hard constraint"):
+        path.evaluate(1.0)
+    assert not validate_kinematic_path(path).accepted
 
 
 def test_soft_objective_totals_include_all_tasks_with_the_same_name():

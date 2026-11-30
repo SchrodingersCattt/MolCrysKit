@@ -81,6 +81,7 @@ _HARD_CHECK_NAMES = (
     "continuity",
     "constraint_satisfaction",
     "scheduled_targets",
+    "severe_overlap",
     "periodic_contact",
     "endpoints",
     "endpoint_cell",
@@ -982,6 +983,18 @@ def _check_scheduled_targets(
     problem = getattr(path, "problem", None)
     selected = getattr(path, "task_index", None)
     if schedule is None or problem is None or selected is None:
+        if (getattr(model, "provenance", {}) or {}).get(
+            "ring_bond_policy"
+        ) == "scheduled":
+            return PathCheck(
+                "scheduled_targets",
+                CHECK_KIND_HARD,
+                False,
+                float("nan"),
+                "observable units",
+                None,
+                detail="scheduled ring requires explicit per-bond target tasks",
+            )
         return PathCheck(
             "scheduled_targets",
             CHECK_KIND_DIAGNOSTIC,
@@ -993,62 +1006,228 @@ def _check_scheduled_targets(
         )
     from ..kinematics.observables import GeometrySnapshot
 
-    task = tuple(problem.tasks)[selected]
-    hard = task.mode == "hard"
-    kind = CHECK_KIND_HARD if hard else CHECK_KIND_DIAGNOSTIC
+    try:
+        tasks = tuple(problem.tasks)
+        if (
+            isinstance(selected, bool)
+            or not isinstance(selected, (int, np.integer))
+            or selected < 0
+        ):
+            raise IndexError("invalid scheduled task index")
+        task = tasks[selected]
+    except (IndexError, TypeError, AttributeError):
+        return PathCheck(
+            "scheduled_targets",
+            CHECK_KIND_HARD,
+            False,
+            float("nan"),
+            "observable units",
+            None,
+            detail="scheduled task selection is invalid",
+        )
+    if task.observable is not schedule.observable:
+        return PathCheck(
+            "scheduled_targets",
+            CHECK_KIND_HARD,
+            False,
+            float("nan"),
+            "observable units",
+            None,
+            detail="scheduled observable differs from its task",
+        )
+    if task.mode != "hard":
+        return PathCheck(
+            "scheduled_targets",
+            CHECK_KIND_HARD,
+            False,
+            float("nan"),
+            "observable units",
+            None,
+            detail="the scheduled continuation task is not hard",
+        )
+    if problem.model is not model:
+        return PathCheck(
+            "scheduled_targets",
+            CHECK_KIND_HARD,
+            False,
+            float("nan"),
+            "observable units",
+            None,
+            detail="scheduled problem and path use different models",
+        )
+    from ..kinematics._task_contracts import missing_scheduled_bond_tasks
+
+    try:
+        missing = missing_scheduled_bond_tasks(model, tasks)
+    except (ValueError, TypeError) as exc:
+        return PathCheck(
+            "scheduled_targets",
+            CHECK_KIND_HARD,
+            False,
+            float("nan"),
+            "observable units",
+            None,
+            detail=str(exc),
+        )
+    if missing:
+        return PathCheck(
+            "scheduled_targets",
+            CHECK_KIND_HARD,
+            False,
+            float("nan"),
+            "observable units",
+            None,
+            detail=f"scheduled ring is missing hard bond tasks: {missing}",
+        )
     worst = -float("inf")
     worst_value = 0.0
     worst_tolerance = 0.0
     worst_index = None
+    unit = "observable units"
     failures = []
     for index, (state, progress) in enumerate(zip(states, lambdas)):
         try:
             geometry = GeometrySnapshot.from_state(model, state)
-            value = np.asarray(
-                schedule.observable.value(geometry), dtype=float
-            ).reshape(-1)
-            target = np.asarray(schedule.value(float(progress)), dtype=float).reshape(
-                -1
-            )
-            residual = np.abs(
-                np.asarray(
-                    schedule.observable.residual(value, target), dtype=float
-                ).reshape(-1)
-            )
-            tolerance = np.broadcast_to(
-                np.asarray(task.tolerance, dtype=float).reshape(-1), residual.shape
-            )
-            if not np.isfinite(residual).all() or not np.isfinite(tolerance).all():
-                raise ValueError("non-finite residual or tolerance")
-            excess = residual - tolerance
-            component = int(np.argmax(excess))
-            if excess[component] > worst:
-                worst = float(excess[component])
-                worst_value = float(residual[component])
-                worst_tolerance = float(tolerance[component])
-                worst_index = index
-            if np.any(excess > 0.0):
-                failures.append(f"sample {index} exceeds its task tolerance")
         except Exception as exc:  # noqa: BLE001 - validation must report failures
-            failures.append(f"sample {index} could not be checked: {exc}")
-    units = getattr(schedule.observable, "units", ("observable units",))
-    unit = (
-        str(units[0])
-        if units and all(item == units[0] for item in units)
-        else "observable units"
-    )
+            failures.append(f"sample {index} geometry could not be checked: {exc}")
+            continue
+        for task_index, item in enumerate(tasks):
+            if item.mode != "hard":
+                continue
+            label = item.name or type(item.observable).__name__
+            try:
+                value = np.asarray(
+                    item.observable.value(geometry), dtype=float
+                ).reshape(-1)
+                target = np.asarray(
+                    schedule.value(float(progress))
+                    if task_index == selected
+                    else item.target,
+                    dtype=float,
+                ).reshape(-1)
+                residual = np.abs(
+                    np.asarray(
+                        item.observable.residual(value, target), dtype=float
+                    ).reshape(-1)
+                )
+                tolerance = np.broadcast_to(
+                    np.asarray(item.tolerance, dtype=float).reshape(-1), residual.shape
+                )
+                if (
+                    not np.isfinite(residual).all()
+                    or not np.isfinite(tolerance).all()
+                    or np.any(tolerance < 0)
+                ):
+                    raise ValueError("non-finite residual or invalid tolerance")
+                excess = residual - tolerance
+                component = int(np.argmax(excess))
+                if excess[component] > worst:
+                    worst = float(excess[component])
+                    worst_value = float(residual[component])
+                    worst_tolerance = float(tolerance[component])
+                    worst_index = index
+                    units = tuple(getattr(item.observable, "units", ()))
+                    unit = (
+                        str(units[component])
+                        if len(units) == residual.size
+                        else "observable units"
+                    )
+                if np.any(excess > 0.0):
+                    failures.append(
+                        f"sample {index}: hard task {label} exceeds its tolerance"
+                    )
+            except Exception as exc:  # noqa: BLE001 - validation must report failures
+                failures.append(
+                    f"sample {index}: hard task {label} could not be checked: {exc}"
+                )
     detail = (
         "; ".join(failures[:3])
         if failures
-        else f"scheduled target re-evaluated at {len(states)} samples"
+        else f"all hard tasks re-evaluated at {len(states)} samples"
     )
     return PathCheck(
         "scheduled_targets",
-        kind,
-        not failures if hard else True,
+        CHECK_KIND_HARD,
+        not failures,
         worst_value,
         unit,
-        worst_tolerance if hard else None,
+        worst_tolerance,
+        worst_index,
+        detail,
+    )
+
+
+def _check_severe_overlap(
+    model: "KinematicModel",
+    states: Sequence[KinematicState],
+    positions: Sequence[np.ndarray | None],
+) -> PathCheck:
+    """Check all atom/image pairs against the shared hard-clash radii rule."""
+    from ase import Atoms
+
+    from ..constants.config import SANITY_CHECK_CONFIG
+    from ..kinematics._contact_geometry import nearest_allowed_image
+    from .sanity_check import _atom_radii
+
+    radii = _atom_radii(Atoms(symbols=list(model.view.symbols)))
+    scale = float(SANITY_CHECK_CONFIG["hard_clash_scale"])
+    tolerance = float(SANITY_CHECK_CONFIG["hard_clash_tolerance"])
+    periodic = bool(np.any(periodic_mask(model.pbc)))
+    worst_margin = float("inf")
+    worst_distance = float("inf")
+    worst_limit = 0.0
+    worst_index = None
+    worst_pair = None
+    failures = []
+    for index, array in enumerate(positions):
+        if array is None or not np.isfinite(array).all():
+            failures.append(f"sample {index}: positions unavailable or non-finite")
+            continue
+        try:
+            lattice = current_lattice(model, states[index])
+            if periodic and lattice is None:
+                raise ValueError("periodic lattice unavailable")
+            for first in range(len(radii)):
+                for second in range(first if periodic else first + 1, len(radii)):
+                    nearest = nearest_allowed_image(
+                        array[first] - array[second],
+                        lattice,
+                        model.pbc,
+                        exclude_zero=first == second,
+                    )
+                    if nearest is None:
+                        continue
+                    distance, offset = nearest
+                    limit = max(0.0, scale * (radii[first] + radii[second]) - tolerance)
+                    margin = distance - limit
+                    if margin < worst_margin:
+                        worst_margin, worst_distance, worst_limit = (
+                            margin,
+                            distance,
+                            limit,
+                        )
+                        worst_index, worst_pair = index, (first, second, offset)
+        except Exception as exc:  # noqa: BLE001 - failed validation is reported
+            failures.append(f"sample {index}: overlap check failed: {exc}")
+    passed = not failures and worst_margin >= 0.0
+    if worst_pair is not None:
+        first, second, offset = worst_pair
+        detail = (
+            f"closest hard-clash margin for {model.atom_ids[first]}-{model.atom_ids[second]} "
+            f"image {offset}: {worst_distance:.3e} A (minimum {worst_limit:.3e} A); "
+            "all pairs checked, including graph-excluded pairs"
+        )
+    else:
+        detail = "no atom/image pair requires a hard-clash check"
+    if failures:
+        detail = "; ".join([*failures[:3], detail])
+    return PathCheck(
+        "severe_overlap",
+        CHECK_KIND_HARD,
+        passed,
+        worst_distance,
+        "A",
+        worst_limit,
         worst_index,
         detail,
     )
@@ -1644,6 +1823,7 @@ def validate_kinematic_path(
         "scheduled_targets": lambda: _check_scheduled_targets(
             path, model, states, lambdas
         ),
+        "severe_overlap": lambda: _check_severe_overlap(model, states, positions),
         "periodic_contact": lambda: _check_periodic_contact(
             model, states, positions, threshold, exclusion, screen_source
         ),
@@ -1677,13 +1857,11 @@ def validate_kinematic_path(
     scheduled = getattr(path, "schedule", None)
     problem = getattr(path, "problem", None)
     selected = getattr(path, "task_index", None)
-    if (
-        scheduled is None
-        or problem is None
-        or selected is None
-        or tuple(problem.tasks)[selected].mode != "hard"
-    ):
-        required.discard("scheduled_targets")
+    if scheduled is None or problem is None or selected is None:
+        if (getattr(model, "provenance", {}) or {}).get(
+            "ring_bond_policy"
+        ) != "scheduled":
+            required.discard("scheduled_targets")
     if not getattr(model, "pair_targets", None):
         required.discard("endpoints")
     if not getattr(model, "pair_lattices", None) and not getattr(

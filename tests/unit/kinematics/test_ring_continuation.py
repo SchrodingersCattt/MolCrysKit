@@ -7,7 +7,7 @@ from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
 from molcrys_kit.kinematics.constraints import constraint_residuals
 from molcrys_kit.kinematics.composite_observable import CompositeObservable
 from molcrys_kit.kinematics.continuation import plan_kinematic_continuation
-from molcrys_kit.kinematics.observables import AtomDistance, BondAngle, GeometrySnapshot
+from molcrys_kit.kinematics.observables import AtomDistance, GeometrySnapshot
 from molcrys_kit.kinematics.ring import RingPolicy, build_ring_model
 from molcrys_kit.kinematics.schedules import CompositeSchedule, ObservableSchedule
 from molcrys_kit.kinematics.solver import IKProblem
@@ -27,23 +27,10 @@ def chair_problem():
     state = ring.model.reference_state()
     cp = ring.observable.value(GeometrySnapshot.from_state(ring.model, state))
     hard = ObservableTarget(ring.observable, cp, tolerance=1e-6, mode="hard")
-    objectives = tuple(
-        ObservableTarget(
-            BondAngle(
-                ring.atom_ids[i - 1], ring.atom_ids[i], ring.atom_ids[(i + 1) % n]
-            ),
-            [ring.angles_rad[i]],
-            mode="soft",
-            weight=1.0,
-            name=f"angle_{i}",
-        )
-        for i in range(n)
-    )
     problem = IKProblem(
         ring.model,
         state,
         tasks=(hard,),
-        objectives=objectives,
         active_dofs=ring.active_dofs(),
         max_iterations=400,
     )

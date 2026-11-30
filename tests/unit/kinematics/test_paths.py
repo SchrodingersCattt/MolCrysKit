@@ -165,11 +165,18 @@ def test_explicit_schedule_is_honoured():
         model.reference_state(),
         state_with(model, joint_block(model), 0.5),
         schedule=schedule,
-        n_images=3,
     )
     assert np.array_equal(path.lambdas, np.asarray(schedule))
     assert path.n_frames == len(schedule)
     assert path.provenance["schedule"] == "explicit"
+    with pytest.raises(KinematicError, match="must match"):
+        interpolate_kinematic(
+            model, model.reference_state(), path.stop, schedule=schedule, n_images=3
+        )
+    with pytest.raises(KinematicError, match="must match"):
+        resample_kinematic_path(
+            path, n_images=7, schedule=[0.0, 1.0], preserve_knots=False
+        )
     assert path.provenance["n_images"] == len(schedule)
 
 

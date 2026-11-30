@@ -47,6 +47,8 @@ def _task_index(
             raise KinematicError(
                 "scheduled observable does not match the selected task"
             )
+        if tasks[resolved].mode != "hard":
+            raise KinematicError("the scheduled continuation task must be hard")
         return resolved
     matches = [
         i for i, task in enumerate(tasks) if task.observable is schedule.observable
@@ -55,7 +57,10 @@ def _task_index(
         raise KinematicError(
             "the problem must contain exactly one task for the scheduled observable"
         )
-    return matches[0]
+    resolved = matches[0]
+    if tasks[resolved].mode != "hard":
+        raise KinematicError("the scheduled continuation task must be hard")
+    return resolved
 
 
 def _problem_at(
@@ -76,10 +81,72 @@ def _constraints(problem: "IKProblem") -> tuple[Any, ...]:
     return merge_model_constraints(problem.model, problem.constraints)
 
 
+def _verify_stored(path: "ContinuationPath", index: int) -> None:
+    """Recheck a cached node against current invariants and every hard task."""
+    from ._feasibility import merge_model_constraints, state_bound_violations
+    from ._task_contracts import missing_scheduled_bond_tasks
+    from .constraints import constraint_residuals
+    from .observables import GeometrySnapshot
+
+    state = path.states[index]
+    if path.problem.model is not path.model or not path.reports[index].accepted:
+        raise KinematicError("stored continuation report does not certify this model")
+    if (
+        path.task_index < 0
+        or path.task_index >= len(path.problem.tasks)
+        or path.problem.tasks[path.task_index].mode != "hard"
+        or path.problem.tasks[path.task_index].observable
+        is not path.schedule.observable
+    ):
+        raise KinematicError("stored continuation has an invalid scheduled task")
+    if missing_scheduled_bond_tasks(path.model, path.problem.tasks):
+        raise KinematicError(
+            "stored continuation is missing hard scheduled bond targets"
+        )
+    if state_bound_violations(path.model, state):
+        raise KinematicError("stored continuation state violates declared bounds")
+    constraints = merge_model_constraints(
+        path.model, path.constraints, path.problem.constraints
+    )
+    if any(
+        report.violated()
+        for report in constraint_residuals(path.model, state, constraints)
+    ):
+        raise KinematicError("stored continuation state violates a hard constraint")
+    geometry = GeometrySnapshot.from_state(path.model, state)
+    for task_index, task in enumerate(path.problem.tasks):
+        if task.mode != "hard":
+            continue
+        target = (
+            path.schedule.value(float(path.lambdas[index]))
+            if task_index == path.task_index
+            else task.target
+        )
+        value = np.asarray(task.observable.value(geometry), dtype=float).reshape(-1)
+        residual = np.asarray(
+            task.observable.residual(value, target), dtype=float
+        ).reshape(-1)
+        tolerance = np.broadcast_to(
+            np.asarray(task.tolerance, dtype=float).reshape(-1), residual.shape
+        )
+        if (
+            not residual.size
+            or not np.isfinite(residual).all()
+            or not np.isfinite(tolerance).all()
+            or np.any(tolerance < 0)
+            or np.any(np.abs(residual) > tolerance)
+        ):
+            raise KinematicError(
+                "stored continuation state violates a hard observable target"
+            )
+
+
 def _progress_values(
-    n_images: int, values: Sequence[float] | None = None
+    n_images: int | None, values: Sequence[float] | None = None
 ) -> np.ndarray:
     if values is None:
+        if n_images is None:
+            n_images = 21
         if isinstance(n_images, bool) or int(n_images) != n_images or int(n_images) < 2:
             raise KinematicError("n_images must be an integer of at least two")
         result = np.linspace(0.0, 1.0, int(n_images))
@@ -89,6 +156,12 @@ def _progress_values(
             raise KinematicError(
                 "continuation schedule needs at least two progress values"
             )
+        if n_images is not None and (
+            isinstance(n_images, bool)
+            or int(n_images) != n_images
+            or int(n_images) != result.size
+        ):
+            raise KinematicError("n_images must match the explicit progress count")
     if not np.isfinite(result).all() or not np.all(np.diff(result) > 0.0):
         raise KinematicError(
             "continuation progress values must be finite and strictly increasing"
@@ -158,6 +231,7 @@ class ContinuationPath:
                 raise KinematicError(
                     "stored continuation state differs from its solver report"
                 )
+            _verify_stored(self, index)
             return self.reports[index]
         left, right = index - 1, index
         fraction = (progress - self.lambdas[left]) / (
@@ -200,7 +274,7 @@ def plan_kinematic_continuation(
     problem: "IKProblem",
     schedule: ObservableSchedule,
     *,
-    n_images: int = 21,
+    n_images: int | None = None,
     progress: Sequence[float] | None = None,
     task_index: int | None = None,
 ) -> ContinuationResult:
@@ -267,7 +341,7 @@ def plan_kinematic_continuation(
 def resample_continuation(
     path: ContinuationPath,
     *,
-    n_images: int = 21,
+    n_images: int | None = None,
     progress: Sequence[float] | None = None,
     preserve_knots: bool = True,
 ) -> ContinuationPath:

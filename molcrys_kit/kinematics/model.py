@@ -208,9 +208,11 @@ class KinematicModel:
     pair_lattices: Mapping[str, np.ndarray | None] = field(default_factory=dict)
     pair_pbc: Mapping[str, tuple[bool, bool, bool]] = field(default_factory=dict)
     invariants: tuple[Any, ...] = ()
+    default_objectives: tuple[Any, ...] = ()
 
     def __post_init__(self) -> None:
         self.invariants = tuple(self.invariants)
+        self.default_objectives = tuple(self.default_objectives)
 
     # -- construction -------------------------------------------------
     @classmethod
@@ -364,6 +366,7 @@ class KinematicModel:
         pair_lattices: Mapping[str, np.ndarray | None] | None = None,
         pair_pbc: Mapping[str, tuple[bool, bool, bool]] | None = None,
         invariants: Sequence[Any] = (),
+        default_objectives: Sequence[Any] = (),
     ) -> "KinematicModel":
         """Assemble and validate a model from a decomposition result.
 
@@ -441,6 +444,7 @@ class KinematicModel:
             },
             pair_pbc=dict(pair_pbc or {}),
             invariants=tuple(invariants),
+            default_objectives=tuple(default_objectives),
         )
         model.validate()
         if reference_state is not None:

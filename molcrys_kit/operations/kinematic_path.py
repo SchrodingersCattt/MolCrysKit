@@ -57,6 +57,14 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 LAMBDA_TOLERANCE = 1e-12
 
 
+class _DefaultImageCount:
+    def __repr__(self) -> str:
+        return "21"
+
+
+_DEFAULT_IMAGE_COUNT = _DefaultImageCount()
+
+
 @dataclass(frozen=True)
 class KinematicPath:
     """Sampled continuous path in generalized coordinates.
@@ -364,12 +372,18 @@ def _resolve_schedule(
     at exactly ``1.0``) and the schedule class for provenance.
     """
     if schedule is None:
-        return np.linspace(0.0, 1.0, _resolve_n_images(n_images)), "uniform"
+        count = 21 if n_images is _DEFAULT_IMAGE_COUNT else _resolve_n_images(n_images)
+        return np.linspace(0.0, 1.0, count), "uniform"
     values = np.asarray(schedule, dtype=float)
     if values.ndim != 1:
         raise KinematicError("schedule must be one-dimensional")
     if values.size < 2:
         raise KinematicError("schedule needs at least two values")
+    if (
+        n_images is not _DEFAULT_IMAGE_COUNT
+        and _resolve_n_images(n_images) != values.size
+    ):
+        raise KinematicError("n_images must match the explicit schedule count")
     if not np.isfinite(values).all():
         raise KinematicError("schedule values must be finite")
     if not np.all(np.diff(values) > 0.0):
@@ -407,7 +421,7 @@ def interpolate_kinematic(
     start: KinematicState,
     stop: KinematicState,
     *,
-    n_images: int = 21,
+    n_images: int = _DEFAULT_IMAGE_COUNT,
     constraints: Sequence["KinematicConstraint"] = (),
     branch_policy: str | None = None,
     schedule: Sequence[float] | None = None,
@@ -481,7 +495,7 @@ def interpolate_kinematic(
 def resample_kinematic_path(
     path: KinematicPath,
     *,
-    n_images: int = 21,
+    n_images: int | None = None,
     schedule: Sequence[float] | None = None,
     preserve_knots: bool = True,
 ) -> KinematicPath:
@@ -515,6 +529,12 @@ def resample_kinematic_path(
         return resample_continuation(
             path, n_images=n_images, progress=schedule, preserve_knots=preserve_knots
         )
+    if (getattr(getattr(path, "model", None), "provenance", {}) or {}).get(
+        "ring_bond_policy"
+    ) == "scheduled":
+        raise KinematicError(
+            "cannot resample a scheduled ring without its per-bond schedule"
+        )
     model = getattr(path, "model", None)
     states = getattr(path, "states", None)
     lambdas = getattr(path, "lambdas", None)
@@ -533,7 +553,9 @@ def resample_kinematic_path(
     if not np.all(np.diff(values) > 0.0):
         raise KinematicError("path lambdas must be strictly increasing")
     policy = coerce_branch_policy(getattr(path, "branch_policy", None))
-    schedule_values, schedule_class = _resolve_schedule(n_images, schedule)
+    schedule_values, schedule_class = _resolve_schedule(
+        _DEFAULT_IMAGE_COUNT if n_images is None else n_images, schedule
+    )
     requested = np.array(schedule_values, dtype=float, copy=True)
     if preserve_knots:
         # The sorted union of the requested schedule and the stored knots: the
@@ -638,6 +660,17 @@ def optimize_kinematic_path(
     :func:`~molcrys_kit.analysis.path_diagnostics.validate_kinematic_path`.
     """
     from ..kinematics.optimize import optimize_kinematic_states
+    from ..kinematics.continuation import ContinuationPath
+
+    if (
+        isinstance(path, ContinuationPath)
+        or (getattr(path.model, "provenance", {}) or {}).get("ring_bond_policy")
+        == "scheduled"
+    ):
+        raise KinematicError(
+            "trajectory optimization of a scheduled continuation is unsupported: "
+            "the optimizer cannot enforce its per-sample target schedule"
+        )
 
     from ..kinematics._feasibility import merge_model_constraints
 

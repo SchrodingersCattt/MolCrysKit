@@ -175,6 +175,100 @@ def _frame_cell(
     return lattice, tuple(bool(value) for value in model.pbc)
 
 
+def _refresh_entity_embedding(
+    entity: Any,
+    coordinates: Mapping[str, np.ndarray],
+    lattice: np.ndarray | None,
+    *,
+    strict: bool = False,
+) -> tuple[Any, str]:
+    """Rebuild a typed entity's coordinate snapshot without changing its graph."""
+    from dataclasses import is_dataclass, replace
+    from ..chemistry.models import (
+        Embedding,
+        MulticomponentEntity,
+        PolymerChemicalEntity,
+    )
+
+    if isinstance(entity, MulticomponentEntity):
+        parts = [
+            (
+                _refresh_entity_embedding(item, coordinates, lattice, strict=strict),
+                count,
+            )
+            for item, count in entity.components
+        ]
+        return replace(
+            entity, components=tuple((updated, count) for (updated, _), count in parts)
+        ), "updated"
+    if isinstance(entity, PolymerChemicalEntity):
+        parts = [
+            _refresh_entity_embedding(item, coordinates, lattice, strict=strict)
+            for item in entity.repeat_units
+        ]
+        return replace(entity, repeat_units=tuple(item for item, _ in parts)), "updated"
+    ids = tuple(str(atom.atom_id) for atom in getattr(entity, "atoms", ()))
+    if not ids or any(atom_id not in coordinates for atom_id in ids):
+        if strict:
+            raise KinematicError(
+                "typed chemistry atom ids do not match the exported frame"
+            )
+        return (
+            replace(entity, embedding=None)
+            if getattr(entity, "embedding", None) is not None
+            else entity
+        ), "cleared_missing_identity"
+    old = getattr(entity, "embedding", None)
+    if old is None:
+        return entity, "absent"
+    if not is_dataclass(entity):
+        raise KinematicError(
+            "cannot safely refresh a non-dataclass chemistry embedding"
+        )
+    cell = (
+        None
+        if lattice is None or np.linalg.matrix_rank(lattice) < 3
+        else tuple(tuple(float(x) for x in row) for row in lattice)
+    )
+    embedding = Embedding(
+        coordinates_A=tuple(
+            (atom_id, tuple(float(x) for x in coordinates[atom_id])) for atom_id in ids
+        ),
+        coordinate_system="cartesian",
+        cell_A=cell,
+    )
+    return replace(entity, embedding=embedding), "updated"
+
+
+def _refresh_atom_entity(
+    atoms: Any, lattice: np.ndarray | None, fallback_ids: Sequence[str] | None = None
+) -> None:
+    entity = getattr(atoms, "chemical_entity", None)
+    if entity is None:
+        return
+    identifiers = atoms.arrays.get(KEY_ATOM_ID)
+    if identifiers is None and fallback_ids is not None:
+        identifiers = np.asarray(tuple(fallback_ids), dtype=str)
+        atoms.set_array(KEY_ATOM_ID, identifiers)
+    if identifiers is None or len(set(map(str, identifiers))) != len(atoms):
+        raise KinematicError(
+            "typed chemistry requires unique atom ids for frame export"
+        )
+    coordinates = {
+        str(atom_id): np.asarray(position, dtype=float)
+        for atom_id, position in zip(identifiers, atoms.positions)
+    }
+    if {str(atom.atom_id) for atom in getattr(entity, "atoms", ())} != set(coordinates):
+        raise KinematicError(
+            "typed molecule chemistry does not cover exactly its exported atoms"
+        )
+    atoms.chemical_entity, status = _refresh_entity_embedding(
+        entity, coordinates, lattice, strict=True
+    )
+    atoms.info["kinematic_chemical_embedding"] = status
+    atoms.info["kinematic_stereochemistry_verified"] = False
+
+
 def _frame_info(path: "KinematicPath", index: int, lam: float) -> dict[str, Any]:
     """Provenance recorded on every materialised frame."""
     from ..kinematics.model import _path_is_approximate
@@ -190,6 +284,41 @@ def _frame_info(path: "KinematicPath", index: int, lam: float) -> dict[str, Any]
     scope = (getattr(path, "provenance", {}) or {}).get("endpoint_scope")
     if scope:
         info["kinematic_endpoint_scope"] = str(scope)
+    schedule = getattr(path, "schedule", None)
+    problem = getattr(path, "problem", None)
+    selected = getattr(path, "task_index", None)
+    if schedule is not None and problem is not None and selected is not None:
+        from ..kinematics._feasibility import merge_model_constraints
+
+        tasks = []
+        for task_index, task in enumerate(problem.tasks):
+            if task.mode != "hard":
+                continue
+            target = schedule.value(lam) if task_index == selected else task.target
+            tasks.append(
+                {
+                    "name": task.name or type(task.observable).__name__,
+                    "observable_type": type(task.observable).__name__,
+                    "target": np.asarray(target, dtype=float).reshape(-1).tolist(),
+                    "tolerance": np.asarray(task.tolerance, dtype=float)
+                    .reshape(-1)
+                    .tolist(),
+                    "units": list(getattr(task.observable, "units", ())),
+                    "scheduled": task_index == selected,
+                }
+            )
+        info["kinematic_hard_tasks"] = tasks
+        info["kinematic_constraint_summary"] = [
+            {
+                "name": getattr(item, "name", type(item).__name__),
+                "type": type(item).__name__,
+            }
+            for item in merge_model_constraints(
+                path.model, getattr(path, "constraints", ()), problem.constraints
+            )
+        ]
+        info["kinematic_certificate"] = "sampled"
+        info["kinematic_revalidation_requires_model"] = True
     if approximate:
         info["kinematic_endpoint_residuals"] = dict(
             getattr(path, "endpoint_residuals", {}) or {}
@@ -250,6 +379,7 @@ def path_to_ase_images(
         if cell is not None:
             frame.cell = cell
         frame.pbc = pbc
+        _refresh_atom_entity(frame, cell, model.atom_ids)
         images.append(frame)
     return images
 
@@ -395,8 +525,36 @@ def _invalidate_molecule_payloads(frame: "MolecularCrystal") -> None:
         for key in _STALE_FRAME_ARRAYS:
             if key in molecule.arrays:
                 del molecule.arrays[key]
+        _refresh_atom_entity(molecule, np.asarray(frame.lattice, dtype=float))
     for key in _STALE_FRAME_ARRAYS:
         frame.extra_arrays.pop(key, None)
+    chemistry = frame.chemistry
+    if chemistry is not None:
+        from dataclasses import replace
+
+        coordinates = {
+            str(atom_id): np.asarray(position, dtype=float)
+            for molecule in frame.molecules
+            for atom_id, position in zip(
+                molecule.arrays[KEY_ATOM_ID], molecule.positions
+            )
+        }
+        lattice = np.asarray(frame.lattice, dtype=float)
+        components = tuple(
+            _refresh_entity_embedding(item, coordinates, lattice, strict=True)[0]
+            for item in chemistry.components
+        )
+        alternatives = tuple(
+            tuple(
+                _refresh_entity_embedding(item, coordinates, lattice)[0]
+                for item in group
+            )
+            for group in chemistry.alternatives
+        )
+        frame._set_chemistry(
+            replace(chemistry, components=components, alternatives=alternatives)
+        )
+    frame.metadata["kinematic_stereochemistry_verified"] = False
 
 
 def crystal_frames_from_path(

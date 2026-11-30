@@ -46,8 +46,8 @@ class ObservableTarget:
         target = np.array(self.target, dtype=float, copy=True).reshape(-1)
         tolerance = np.array(self.tolerance, dtype=float, copy=True).reshape(-1)
         scale = np.array(self.scale, dtype=float, copy=True).reshape(-1)
-        if not np.isfinite(target).all():
-            raise KinematicError("observable target must be finite")
+        if not target.size or not np.isfinite(target).all():
+            raise KinematicError("observable target must be nonempty and finite")
         if not np.isfinite(tolerance).all() or np.any(tolerance < 0):
             raise KinematicError("target tolerances must be finite and non-negative")
         if not np.isfinite(scale).all() or np.any(scale <= 0):

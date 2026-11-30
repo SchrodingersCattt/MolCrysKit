@@ -488,6 +488,7 @@ KINEMATICS_FIT_POSITION_TOL_A = 1e-6
 # Hard constraint residual classes: positions in Angstrom, angles in radians.
 KINEMATICS_CONSTRAINT_POSITION_TOL_A = 1e-6
 KINEMATICS_CONSTRAINT_ANGLE_TOL_RAD = 1e-6
+KINEMATICS_STEREO_COSINE_TOL = 1e-6
 # Agreement between analytic tangent blocks and central finite differences.
 KINEMATICS_DERIVATIVE_REL_TOL = 1e-5
 # Flexible-body attachment reconstruction and local-mode reconstruction.

@@ -25,6 +25,7 @@ from ._feasibility import (
     merge_model_constraints,
     state_bound_violations,
 )
+from ._observable_derivatives import residual_jvp
 from .constraints import ConstraintKind, constraint_jacobian, constraint_residuals
 from .coordinates import KinematicState
 from .errors import KinematicError
@@ -73,6 +74,13 @@ class IKProblem:
     active_dofs: Sequence[int] | None = None
     max_iterations: int = 200
     max_wall_seconds: float | None = None
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "tasks", tuple(self.tasks))
+        object.__setattr__(self, "constraints", tuple(self.constraints))
+        object.__setattr__(self, "objectives", tuple(self.objectives))
+        if self.active_dofs is not None:
+            object.__setattr__(self, "active_dofs", tuple(self.active_dofs))
 
 
 @dataclass(frozen=True, eq=False)
@@ -257,6 +265,10 @@ class _Evaluator:
             residual = np.asarray(
                 task.observable.residual(value, task.target), dtype=float
             ).reshape(-1)
+            if not value.size or value.shape != task.target.shape or not residual.size:
+                raise KinematicError(
+                    "observable value and target must match and residual must be nonempty"
+                )
             if not np.isfinite(value).all() or not np.isfinite(residual).all():
                 raise ValueError("observable returned non-finite values")
             tolerance = _broadcast(task.tolerance, residual.size, "target tolerance")
@@ -319,20 +331,9 @@ class _Evaluator:
                     dtype=float,
                 ).reshape(-1)
                 value = task_reports[index].value
-                step = (
-                    np.sqrt(np.finfo(float).eps)
-                    * max(1.0, float(np.linalg.norm(value)))
-                    / max(1.0, float(np.linalg.norm(value_step)))
+                result.append(
+                    residual_jvp(task.observable, value, task.target, value_step)
                 )
-                plus = np.asarray(
-                    task.observable.residual(value + step * value_step, task.target),
-                    dtype=float,
-                ).reshape(-1)
-                minus = np.asarray(
-                    task.observable.residual(value - step * value_step, task.target),
-                    dtype=float,
-                ).reshape(-1)
-                result.append((plus - minus) / (2 * step))
         except NotImplementedError:
             return self._task_fd(x, index)
         self.counts["task_jacobian"] += 1
@@ -463,13 +464,29 @@ def solve_kinematic_ik(problem: IKProblem) -> IKResult:
             not np.isfinite(problem.max_wall_seconds) or problem.max_wall_seconds < 0
         ):
             raise KinematicError("max_wall_seconds must be finite and non-negative")
-        tasks = tuple(problem.tasks) + tuple(problem.objectives)
+        default_objectives = tuple(getattr(model, "default_objectives", ()) or ())
+        all_objectives = []
+        for objective in (*default_objectives, *tuple(problem.objectives)):
+            if not any(
+                objective is existing for existing in (*problem.tasks, *all_objectives)
+            ):
+                all_objectives.append(objective)
+        tasks = tuple(problem.tasks) + tuple(all_objectives)
         if any(not isinstance(task, ObservableTarget) for task in tasks):
             raise KinematicError(
                 "all tasks and objectives must be ObservableTarget instances"
             )
-        if any(task.mode != "soft" for task in problem.objectives):
-            raise KinematicError("objectives must use mode='soft'")
+        if any(
+            task.mode != "soft" for task in (*default_objectives, *problem.objectives)
+        ):
+            raise KinematicError("model and problem objectives must use mode='soft'")
+        from ._task_contracts import missing_scheduled_bond_tasks
+
+        missing = missing_scheduled_bond_tasks(model, tasks)
+        if missing:
+            raise KinematicError(
+                f"scheduled ring needs a hard target for every bond; missing {missing}"
+            )
         constraints = _merge_constraints(model, problem.constraints)
         violations = state_bound_violations(model, problem.initial_state)
         if violations:
