@@ -77,7 +77,7 @@ Mercury `.mryx` is accepted by the shared IO loader (first stored structure by d
 zero-based structure; negative indices count from the end. This flag applies only
 to MRYX. CIF/POSCAR/XYZ/ExtXYZ output uses existing writers. Imported sites are
 **not symmetry-expanded**, and occupancy/bond/disorder semantics are not decoded;
-see [Mercury import limitations](mryx.md). `--resolve-disorder` is rejected for MRYX.
+see [Mercury import limitations](mryx.md). `--resolve-disorder` is rejected for MRYX, ExtXYZ, and POSCAR/CONTCAR.
 
 ### `mck operate` — Generate modified structures
 
@@ -120,13 +120,54 @@ recognized molecular units alongside cell and disorder details. Use
 `mck analyze summary --json` for the stable, generic structure facts consumed
 by scripts.
 
+`mck io info` reports three facts independently: whether disorder
+resolution (configuration selection) was applied, the site or atom count of
+the current loaded configuration, and whether non-unit occupancies remain
+on that loaded model.
+
+When resolution has not been applied and the loaded model still has
+partial occupancies or unresolved disorder metadata, the current-model
+count is labelled `Total sites (including disorder, unit cell)` for a
+fully periodic crystal, or `Total sites (including disorder, loaded
+structure)` otherwise, together with the corresponding occupancy sum.
+Those periodic counts are symmetry-expanded unit-cell totals, not an
+ordered-atom total and not the raw `_atom_site` ASU loop length. A warning
+explains this and, for CIF input, gives a copy-pasteable command to
+inspect an ordered replica:
+
+```bash
+mck io info --resolve-disorder structure.cif
+```
+
+`--resolve-disorder` is only applied when the input format implements
+disorder resolution (CIF). ExtXYZ, POSCAR/CONTCAR, and MRYX reject the flag
+instead of ignoring it. The summary reports `Total atoms (ordered unit cell)`
+(or `Total atoms (ordered loaded structure)` when the model is not fully
+periodic) only when resolution was actually applied and the loaded model
+has no remaining non-unit occupancies. Retained disorder-group labels on
+fully occupied sites do not change that wording. When the source CIF can
+be scanned, it also prints `Source refined sites (unit cell)` or
+`Source refined sites (loaded structure)`.
+
+If resolution was applied but some loaded sites still have non-unit
+occupancy, the summary reports `Disorder resolution: applied`,
+`Total sites (selected replica)`, `Partial-occupancy sites`, and the
+loaded-model occupancy sum. That is not treated as a solver failure, and
+the warning does not ask the user to re-run `--resolve-disorder`. Fully
+ordered structures with no resolution provenance keep the `Total atoms`
+label and do not warn.
+
 ## Common Patterns
 
 ### Disorder Resolution
 
 ```bash
-# View disorder information
+# View disorder information. If resolution has not been applied and the
+# loaded model still has partial occupancies or unresolved disorder
+# metadata, the site count is not an ordered-atom total and a warning
+# shows this command for CIF input:
 mck io info structure.cif
+mck io info --resolve-disorder structure.cif
 
 # Generate optimal ordered replica
 mck operate disorder structure.cif -o ordered.cif
