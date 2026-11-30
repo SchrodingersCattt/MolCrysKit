@@ -250,6 +250,16 @@ class TestGetSurfaceBasis:
         T2 = get_surface_basis(2, 2, 0, cubic_lattice)
         np.testing.assert_array_equal(T1, T2)
 
+    def test_021_uses_primitive_columns(self):
+        lattice = np.array([[7.0, 0, 0], [1.0, 8.0, 0], [2.0, 3.0, 9.0]])
+        miller = np.array([0, 2, 1])
+        basis = get_surface_basis(*miller, lattice)
+        vectors = (basis.T @ lattice)[:2]
+        primitive = np.array([[1, 0, 0], [0, 1, -2]]) @ lattice
+
+        np.testing.assert_array_equal(basis.T @ miller, [0, 0, 1])
+        assert np.linalg.norm(np.cross(*vectors)) == pytest.approx(np.linalg.norm(np.cross(*primitive)))
+
 
 # ---------------------------------------------------------------------------
 # reorient_crystal tests
