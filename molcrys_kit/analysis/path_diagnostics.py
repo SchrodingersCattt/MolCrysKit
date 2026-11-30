@@ -37,10 +37,14 @@ from ..kinematics.coordinates import KinematicState, root_rotation, root_transla
 from ..kinematics.errors import EndpointRepresentationError, KinematicError
 from ..kinematics.forward import body_transforms, current_lattice
 from ..kinematics.inverse import fit_state
+from ..kinematics.inverse import (
+    CELL_STRAIN_REL_TOL,
+    _position_displacements,
+    _relative_lattice_residual,
+)
 from ..kinematics.model import EndpointPolicy
 from ..kinematics.tolerances import DEFAULT_TOLERANCES, KinematicTolerances
-from ..utils.geometry import minimum_image_vector
-from ..utils.lattice_mic import minimum_image_cartesian, periodic_mask
+from ..utils.lattice_mic import periodic_mask
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..kinematics.inverse import FitResult
@@ -72,11 +76,13 @@ _HARD_CHECK_NAMES = (
     "fk_finite",
     "proper_rotations",
     "cell_validity",
+    "state_bounds",
     "identity_preservation",
     "continuity",
     "constraint_satisfaction",
     "periodic_contact",
     "endpoints",
+    "endpoint_cell",
 )
 _DIAGNOSTIC_CHECK_NAMES = (
     "spacing",
@@ -84,7 +90,7 @@ _DIAGNOSTIC_CHECK_NAMES = (
     "approximate_endpoints",
 )
 _ALL_CHECK_NAMES = _HARD_CHECK_NAMES + _DIAGNOSTIC_CHECK_NAMES
-_DEFAULT_CHECK_NAMES = tuple(name for name in _ALL_CHECK_NAMES if name != "endpoints")
+_DEFAULT_CHECK_NAMES = _ALL_CHECK_NAMES
 
 
 @dataclass(frozen=True)
@@ -408,64 +414,16 @@ def _graph_distances(graph: Any, node: Any, cutoff: int) -> dict[Any, int]:
     return distances
 
 
-def _screened_pairs(model: "KinematicModel", exclusion: int) -> list[tuple[int, int]]:
-    """Unordered atom pairs that the contact screen must cover."""
-    excluded = _excluded_pairs(model, exclusion)
-    count = model.view.n_atoms
-    return [
-        (left, right)
-        for left in range(count)
-        for right in range(left + 1, count)
-        if (left, right) not in excluded
-    ]
-
-
-def _mic_separations(
-    positions: np.ndarray,
-    pairs: Sequence[tuple[int, int]],
-    lattice: np.ndarray | None,
-    pbc: Sequence[bool],
-) -> np.ndarray:
-    """Authoritative minimum-image separation of every screened pair.
-
-    Fully periodic cells call the same kernel as
-    :func:`~molcrys_kit.utils.geometry.minimum_image_distance`
-    (``minimum_image_vector`` on the fractional deltas, batched), so every
-    screened pair gets exactly the distance that routine returns; partially
-    periodic cells wrap only the periodic axes through
-    :func:`~molcrys_kit.utils.lattice_mic.minimum_image_cartesian`, because
-    ``minimum_image_distance`` assumes a fully periodic cell. No cached pair
-    list or stored distance is reused.
-
-    ``lattice`` is the **state** lattice of the sample the positions came from
-    (``current_lattice``); a ``None`` lattice is only meaningful when no axis
-    is periodic, in which case the raw Cartesian separation is returned.
-    """
-    left = np.asarray([pair[0] for pair in pairs], dtype=int)
-    right = np.asarray([pair[1] for pair in pairs], dtype=int)
-    deltas = positions[left] - positions[right]
-    mask = periodic_mask(tuple(pbc))
-    if not np.any(mask) or lattice is None:
-        return np.linalg.norm(deltas, axis=1)
-    lattice = np.asarray(lattice, dtype=float)
-    if bool(mask.all()):
-        fractional = deltas @ np.linalg.inv(lattice)
-        vectors = minimum_image_vector(fractional, lattice)
-    else:
-        vectors = np.empty_like(deltas)
-        for index, delta in enumerate(deltas):
-            vectors[index] = minimum_image_cartesian(delta, lattice, mask)
-    return np.linalg.norm(vectors, axis=1)
-
-
-def _reconstructed_view(model: "KinematicModel", positions: np.ndarray) -> Any:
+def _reconstructed_view(
+    model: "KinematicModel", state: KinematicState, positions: np.ndarray
+) -> Any:
     """Materialise one frame and read its identity back through ``structure_view``."""
     from ase import Atoms
 
     from ..constants.config import KEY_ATOM_ID
     from ..kinematics.decomposition import structure_view
 
-    lattice = model.lattice
+    lattice = current_lattice(model, state)
     if lattice is None:
         atoms = Atoms(symbols=list(model.view.symbols), positions=positions)
         atoms.set_array(KEY_ATOM_ID, np.asarray(model.view.atom_ids, dtype=str))
@@ -490,8 +448,8 @@ def nearest_image_report(
 ) -> Mapping[str, tuple[int, int, int]]:
     """Report the integer image shift of every periodic root at a state.
 
-    The shift of a root is ``(floor(u_x), floor(u_y), floor(u_z))`` of the
-    stored **unwrapped** fractional root translation ``u``: the lattice
+    The shift is ``floor(u)`` on periodic axes and zero on non-periodic axes,
+    for the stored **unwrapped** fractional root translation ``u``: the lattice
     translation that wraps the stored unwrapped translation back into the cell.
     A reference state whose molecule lies inside the cell therefore reports all
     zeros, and the image shift introduced by another state relative to that
@@ -526,10 +484,11 @@ def nearest_image_report(
             continue
         block = layout.slice_for(f"root:{slot.body_id}")
         fractional = values[block.start + 4 : block.start + 7]
-        report[slot.body_id] = (
-            int(np.floor(fractional[0] + IMAGE_FACE_TOLERANCE)),
-            int(np.floor(fractional[1] + IMAGE_FACE_TOLERANCE)),
-            int(np.floor(fractional[2] + IMAGE_FACE_TOLERANCE)),
+        report[slot.body_id] = tuple(
+            int(np.floor(fractional[axis] + IMAGE_FACE_TOLERANCE))
+            if model.pbc[axis]
+            else 0
+            for axis in range(3)
         )
     return report
 
@@ -766,7 +725,7 @@ def _check_identity_preservation(
             first_failure = index if first_failure is None else first_failure
             continue
         try:
-            view = _reconstructed_view(model, array)
+            view = _reconstructed_view(model, states[index], array)
         except Exception as exc:  # noqa: BLE001 - reported, never raised
             mismatches += 1
             messages.append(f"sample {index}: reconstruction failed ({exc})")
@@ -822,6 +781,8 @@ def _check_continuity(
             previous = states[index - 1].values[block.start + 4 : block.start + 7]
             current = states[index].values[block.start + 4 : block.start + 7]
             for axis, (before, after) in enumerate(zip(previous, current)):
+                if not model.pbc[axis]:
+                    continue
                 jumps.append(
                     (
                         "fractional",
@@ -1025,8 +986,14 @@ def _check_periodic_contact(
     reference cell. A model without a cell slot reports its reference lattice,
     which is exactly the fixed-cell case.
     """
-    pairs = _screened_pairs(model, exclusion)
     periodic = bool(np.any(periodic_mask(model.pbc)))
+    excluded = _excluded_pairs(model, exclusion)
+    pairs = [
+        (left, right)
+        for left in range(model.view.n_atoms)
+        for right in range(left if periodic else left + 1, model.view.n_atoms)
+        if periodic or (left, right) not in excluded
+    ]
     lattice_note = (
         "minimum images use each sample's state lattice L(q)"
         if periodic
@@ -1053,6 +1020,7 @@ def _check_periodic_contact(
     worst = float("inf")
     worst_index: int | None = None
     worst_pair: tuple[int, int] | None = None
+    worst_offset: tuple[int, int, int] | None = None
     coincidence: tuple[int, float, tuple[int, int]] | None = None
     messages: list[str] = []
     for index, array in enumerate(positions):
@@ -1066,8 +1034,27 @@ def _check_periodic_contact(
                 "minimum-image separations were not evaluated"
             )
             continue
-        separations = _mic_separations(array, pairs, lattice, model.pbc)
-        if not np.isfinite(separations).all():
+        from ..kinematics._contact_geometry import nearest_allowed_image
+
+        try:
+            nearest = [
+                nearest_allowed_image(
+                    array[left] - array[right],
+                    lattice,
+                    model.pbc,
+                    exclude_zero=(left == right or (left, right) in excluded),
+                )
+                for left, right in pairs
+            ]
+        except (ValueError, np.linalg.LinAlgError, OverflowError) as exc:
+            messages.append(
+                f"sample {index}: periodic images could not be evaluated ({exc})"
+            )
+            continue
+        separations = np.asarray(
+            [item[0] if item is not None else float("inf") for item in nearest]
+        )
+        if np.isnan(separations).any():
             messages.append(f"sample {index}: non-finite pair separation")
             continue
         position = int(np.argmin(separations))
@@ -1078,9 +1065,12 @@ def _check_periodic_contact(
             worst = distance
             worst_index = index
             worst_pair = pairs[position]
-    screened = f"{len(pairs)} non-bonded atom pairs screened once each"
+            worst_offset = (
+                nearest[position][1] if nearest[position] is not None else None
+            )
+    screened = f"{len(pairs)} atom pairs including allowed periodic images screened"
     exclusion_note = (
-        f"bonded pairs and pairs within {exclusion} bonds excluded"
+        f"zero-image pairs within {exclusion} bonds excluded; other images retained"
         if exclusion > 0
         else "no bond-graph exclusion requested"
     )
@@ -1115,7 +1105,7 @@ def _check_periodic_contact(
         labels = tuple(model.view.atom_ids[atom] for atom in worst_pair)
         detail = (
             f"closest screened pair {labels[0]}-{labels[1]} at sample "
-            f"{worst_index} is {worst:.3e} A apart; {screened} "
+            f"{worst_index}, image {worst_offset}, is {worst:.3e} A apart; {screened} "
             f"({exclusion_note}, threshold {threshold:.4f} A from {source}); "
             f"{lattice_note}; {sampled_only}"
         )
@@ -1133,8 +1123,97 @@ def _check_periodic_contact(
     )
 
 
+def _check_state_bounds(
+    model: "KinematicModel", states: Sequence[KinematicState]
+) -> PathCheck:
+    """Check the same joint, mode and strain bounds used by fitting and optimization."""
+    from ..kinematics._feasibility import BOUND_TOLERANCE, state_bound_violations
+
+    found = [
+        (index, key, excess)
+        for index, state in enumerate(states)
+        for key, excess in state_bound_violations(model, state)
+    ]
+    if found:
+        index, key, excess = max(found, key=lambda item: item[2])
+        return PathCheck(
+            "state_bounds",
+            CHECK_KIND_HARD,
+            False,
+            excess,
+            "coordinate units",
+            BOUND_TOLERANCE,
+            index,
+            f"declared bound violated at sample {index}: {key}, excess {excess:.3e}",
+        )
+    return PathCheck(
+        "state_bounds",
+        CHECK_KIND_HARD,
+        True,
+        0.0,
+        "coordinate units",
+        BOUND_TOLERANCE,
+        detail="all declared joint, mode and cell strain norm bounds satisfied",
+    )
+
+
+def _check_endpoint_cells(
+    model: "KinematicModel", states: Sequence[KinematicState]
+) -> PathCheck:
+    """Compare both complete pair endpoints' PBC and lattices with the states."""
+    lattices = getattr(model, "pair_lattices", {})
+    periodicities = getattr(model, "pair_pbc", {})
+    if not lattices and not periodicities:
+        return PathCheck(
+            "endpoint_cell",
+            CHECK_KIND_DIAGNOSTIC,
+            True,
+            0.0,
+            "relative",
+            None,
+            detail="no complete pair cell targets supplied",
+        )
+    worst = 0.0
+    worst_index = None
+    problems = []
+    for key, index in (("initial", 0), ("final", len(states) - 1)):
+        target_pbc = periodicities.get(key)
+        if target_pbc is None or tuple(target_pbc) != tuple(model.pbc):
+            problems.append(f"{key} pbc differs from the model or is missing")
+        if key not in lattices:
+            problems.append(f"{key} lattice target metadata is missing")
+            continue
+        target = lattices.get(key)
+        try:
+            achieved = current_lattice(model, states[index])
+        except Exception as exc:  # noqa: BLE001 - report invalid endpoints
+            problems.append(f"{key} state lattice could not be evaluated: {exc}")
+            continue
+        if (target is None) != (achieved is None):
+            problems.append(f"{key} lattice is missing from the model or target")
+        elif target is not None:
+            value = _relative_lattice_residual(achieved, target, model.view.lattice)
+            if not np.isfinite(value):
+                problems.append(f"{key} lattice residual is non-finite")
+            elif value > worst:
+                worst, worst_index = value, index
+    if worst > CELL_STRAIN_REL_TOL:
+        problems.append(f"cell residual {worst:.3e} exceeds {CELL_STRAIN_REL_TOL:.1e}")
+    return PathCheck(
+        "endpoint_cell",
+        CHECK_KIND_HARD,
+        not problems,
+        worst,
+        "relative",
+        CELL_STRAIN_REL_TOL,
+        worst_index,
+        "; ".join(problems) if problems else "endpoint PBC and lattices match",
+    )
+
+
 def _check_endpoints(
     model: "KinematicModel",
+    states: Sequence[KinematicState],
     positions: Sequence[np.ndarray | None],
     tolerances: KinematicTolerances,
 ) -> PathCheck:
@@ -1155,7 +1234,7 @@ def _check_endpoints(
     """
     targets = getattr(model, "pair_targets", None) or {}
     policy = getattr(model, "endpoint_policy", None)
-    if "initial" not in targets or "final" not in targets:
+    if not targets:
         return PathCheck(
             name="endpoints",
             kind=CHECK_KIND_DIAGNOSTIC,
@@ -1169,17 +1248,46 @@ def _check_endpoints(
                 "reconstruction residual was not evaluated"
             ),
         )
+    if "initial" not in targets or "final" not in targets:
+        return PathCheck(
+            name="endpoints",
+            kind=CHECK_KIND_HARD,
+            passed=False,
+            worst_value=float("nan"),
+            units="A",
+            tolerance=tolerances.fit_position_A,
+            detail="the model has incomplete endpoint position targets",
+        )
     residuals: list[tuple[str, float, int]] = []
     for key, index in (("initial", 0), ("final", len(positions) - 1)):
         target = np.asarray(targets[key], dtype=float)
         achieved = positions[index]
-        if achieved is None or achieved.shape != target.shape:
+        if (
+            achieved is None
+            or achieved.shape != target.shape
+            or not np.isfinite(achieved).all()
+            or not np.isfinite(target).all()
+        ):
             residuals.append((key, float("nan"), index))
             continue
-        residuals.append((key, float(np.abs(achieved - target).max()), index))
+        displacement = _position_displacements(model, states[index], achieved, target)
+        residuals.append(
+            (key, float(np.linalg.norm(displacement, axis=1).max()), index)
+        )
     worst_key, worst_value, worst_index = max(
         residuals, key=lambda entry: entry[1] if np.isfinite(entry[1]) else float("inf")
     )
+    if not np.isfinite(worst_value):
+        return PathCheck(
+            name="endpoints",
+            kind=CHECK_KIND_HARD,
+            passed=False,
+            worst_value=worst_value,
+            units="A",
+            tolerance=tolerances.fit_position_A,
+            sample_index=worst_index,
+            detail=f"{worst_key} endpoint is unavailable or non-finite",
+        )
     policy_name = str(getattr(policy, "value", policy if policy is not None else "?"))
     achieved_text = ", ".join(f"{key} = {value:.3e} A" for key, value, _ in residuals)
     # Only an explicitly approximate model may be inexact; an undeclared policy
@@ -1402,18 +1510,16 @@ def validate_kinematic_path(
     approximate path is accepted only with its actual endpoints and residuals
     reported.
 
-    ``checks`` selects a subset of the available check names; the opt-in
-    ``"endpoints"`` check compares the stored endpoints with
-    ``model.pair_targets`` (hard under ``EndpointPolicy.STRICT_RIGID`` and
-    ``EndpointPolicy.BOUNDED_FLEXIBILITY``, diagnostic for an explicitly
-    ``BOUNDED_APPROXIMATION`` model).
+    By default all applicable checks run, including constraints carried by the
+    path and any additional ``constraints``. Explicitly selecting a subset
+    yields an incomplete report if an applicable hard check was omitted.
 
     Every certificate is sampled: a sampled mesh can certify clearance at its
     samples, never continuous clearance, and a rejected path is never a proof
     that no path exists. ``PathCheck.certified`` therefore stays ``False``.
     """
     model, states, lambdas = _path_parts(path)
-    resolved_tolerances = tolerances if tolerances is not None else DEFAULT_TOLERANCES
+    resolved_tolerances = tolerances if tolerances is not None else model.tolerances
     if not isinstance(resolved_tolerances, KinematicTolerances):
         raise KinematicError(
             "tolerances must be a KinematicTolerances instance, got "
@@ -1421,8 +1527,15 @@ def validate_kinematic_path(
         )
     requested = _resolve_checks(checks)
     requested_set = set(requested)
+    carried = tuple(getattr(path, "constraints", ()) or ())
+    merged_constraints = list(carried)
+    for constraint in constraints:
+        if not any(constraint is existing for existing in merged_constraints):
+            merged_constraints.append(constraint)
     threshold, exclusion, screen_source = _resolve_contact_screen(contact_screen)
-    approximate = bool(getattr(path, "approximate", False))
+    approximate = bool(getattr(path, "approximate", False)) or (
+        model.endpoint_policy is EndpointPolicy.BOUNDED_APPROXIMATION
+    )
 
     positions: list[np.ndarray | None] = []
     errors: list[str | None] = []
@@ -1438,17 +1551,21 @@ def validate_kinematic_path(
         "fk_finite": lambda: _check_fk_finite(model, states, positions, errors),
         "proper_rotations": lambda: _check_proper_rotations(model, states),
         "cell_validity": lambda: _check_cell_validity(model, states),
+        "state_bounds": lambda: _check_state_bounds(model, states),
         "identity_preservation": lambda: _check_identity_preservation(
             model, states, positions
         ),
         "continuity": lambda: _check_continuity(model, states, lambdas),
         "constraint_satisfaction": lambda: _check_constraint_satisfaction(
-            model, states, constraints
+            model, states, merged_constraints
         ),
         "periodic_contact": lambda: _check_periodic_contact(
             model, states, positions, threshold, exclusion, screen_source
         ),
-        "endpoints": lambda: _check_endpoints(model, positions, resolved_tolerances),
+        "endpoints": lambda: _check_endpoints(
+            model, states, positions, resolved_tolerances
+        ),
+        "endpoint_cell": lambda: _check_endpoint_cells(model, states),
         "spacing": lambda: _check_spacing(positions),
         "image_report": lambda: _check_image_report(model, states),
         "approximate_endpoints": lambda: _check_approximate_endpoints(
@@ -1468,21 +1585,39 @@ def validate_kinematic_path(
             continue
         reported.append(builders[name]())
     check_tuple = tuple(reported)
-    accepted = all(
-        check.passed for check in check_tuple if check.kind == CHECK_KIND_HARD
+    passed = all(check.passed for check in check_tuple if check.kind == CHECK_KIND_HARD)
+    required = set(_HARD_CHECK_NAMES)
+    if not merged_constraints:
+        required.discard("constraint_satisfaction")
+    if not getattr(model, "pair_targets", None):
+        required.discard("endpoints")
+    if not getattr(model, "pair_lattices", None) and not getattr(
+        model, "pair_pbc", None
+    ):
+        required.discard("endpoint_cell")
+    missing = sorted(required - requested_set)
+    if getattr(model, "pair_targets", None) and not (
+        getattr(model, "pair_lattices", None) and getattr(model, "pair_pbc", None)
+    ):
+        missing.append("endpoint_cell_metadata")
+    accepted = passed and not missing
+    status = (
+        "invalid"
+        if not passed
+        else ("incomplete" if missing else ("approximate" if approximate else "valid"))
     )
-    status = "invalid" if not accepted else ("approximate" if approximate else "valid")
     provenance = {
         "certificate": "sampled",
         "tolerance_classes": asdict(resolved_tolerances),
         "requested_checks": list(requested),
         "reported_checks": [check.name for check in check_tuple],
+        "omitted_hard_checks": missing,
         "contact_screen": {
             "min_separation_A": threshold,
             "graph_distance_exclusion": exclusion,
             "source": screen_source,
         },
-        "distance_routine": "utils.lattice_mic.minimum_image_cartesian(pbc)",
+        "distance_routine": "fresh nearest allowed periodic image enumeration",
         "coincidence_tolerance_A": COINCIDENCE_TOLERANCE_A,
         "rotation_determinant_tolerance": ROTATION_DETERMINANT_TOLERANCE,
         "fractional_continuity_tolerance": FRACTIONAL_CONTINUITY_TOLERANCE,

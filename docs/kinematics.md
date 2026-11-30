@@ -84,7 +84,9 @@ Cell generators are the six symmetric matrices
 `E_aa = e_a e_a^T`, `E_ab = (e_a e_b^T + e_b e_a^T) / 2`. The chart therefore
 spans positive-determinant deformations with no rotation component: the global
 cell-rotation gauge is removed by construction, and basis correspondence is the
-declared reference lattice. `|s|_F <= max_strain` is enforced by the layout.
+declared reference lattice. The six-component strain vector must satisfy
+`||s||_2 <= max_strain`; fitting, optimization and path validation check the
+same bound. Forward evaluation and tangent retraction do not clip states.
 This chart is used only when the caller asks for a variable cell; a fixed cell
 is the default and no cell slot is created.
 
@@ -185,6 +187,20 @@ rigid. `EndpointRepresentationError` is raised only when the caller asks for
 representation that the model cannot provide; the underlying `FitResult`
 objects carry the residuals and the reason.
 
+For a complete structure target, `fit_state` requires a bijection covering all
+atoms in both structures, matching elements, compatible supplied molecular
+graphs, identical PBC, and a matching lattice. A fixed-cell model refuses a
+different lattice; a variable-cell model fits the target lattice inside its
+strain bound. Endpoint position residuals use the maximum per-atom Euclidean
+displacement with minimum images on periodic axes of the **current** lattice.
+Stored molecular graphs are compared when available; otherwise the same
+covalent-distance rules used by decomposition infer connectivity from each
+structure. Such inferred connectivity depends on the endpoint geometry. The explicit
+`(atom_ids, positions)` target form requests a positional-only fit and carries
+no independent cell, PBC, element or topology claim; its successful status is
+`POSITIONALLY_REPRESENTABLE`, distinct from complete `REPRESENTABLE`. Partial-atom
+fitting is not provided by this interface.
+
 ## 7. Constraint semantics
 
 ```
@@ -205,8 +221,8 @@ diagnostics         reported, never enforced
   as an explicit coupling map over selected operations and body pairs.
   Improper operations are never replaced by a proper rotation. Symmetry-
   preserving and symmetry-released models are distinct.
-* Constraints carry `units` and `tolerance`; mixed unit systems are reported
-  per residual rather than in one undifferentiated norm.
+* Constraints carry `units` and finite non-negative tolerances; residuals must
+  be finite. Mixed units are reported per residual rather than in one norm.
 
 ## 8. Continuous paths
 
@@ -225,6 +241,16 @@ reproducible and never introduces a branch change.
 tolerance and the sample where it occurred. Certificates are honest: sampling
 the mesh can only produce `sampled` clearance, never a proof of continuous
 clearance.
+
+By default validation checks all applicable hard checks, the constraints stored
+on the path, and any additional constraints passed by the caller. Pair-built
+models retain endpoint positions, lattices and PBC for independent checking.
+Selecting `checks` can narrow a diagnostic run, but omitting an applicable hard
+check produces `accepted=False` and `status="incomplete"` rather than claiming
+complete validation. Periodic contact screening includes self-images and other
+images of bonded atoms; bond-graph exclusions apply to the zero image only.
+It re-enumerates images on each sampled state's lattice, independent of the
+optimizer's frozen list.
 
 ## 9. Module DAG and import rules
 

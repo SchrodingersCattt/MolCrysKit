@@ -121,11 +121,10 @@ indices and integer image offsets with these documented rules:
   chemical-graph distance from an atom to itself is zero. Explicit exclusions
   name two distinct atoms and therefore never apply to a self pair; the zero
   offset is never a contact;
-* **exclusions**: only the exclusions declared by :class:`TrajectoryObjective`
-  are applied - chemical-graph distance through
-  ``model.view.component_graph`` and the explicit ``excluded_atom_pairs`` - and
-  nothing else. Hydrogen bonds and coordination contacts are never silently
-  exempted, and atoms in different components have no graph path at all;
+* **exclusions**: chemical-graph distance excludes only the zero image of a
+  bonded pair; nonzero images remain contacts. Explicit ``excluded_atom_pairs``
+  exclude all images of the pair. Hydrogen bonds and coordination contacts are
+  never silently exempted;
 * **conservative superset**: every pair/image whose distance at the frozen
   frames is below ``contact_cutoff_A + contact_skin_A`` is kept. Image offsets
   come from the exact Gram-Schmidt shell enumeration on the **state lattice**
@@ -162,20 +161,16 @@ indices and integer image offsets with these documented rules:
   spike; a coincidence that survives at the returned states prevents
   ``CONVERGED``;
 * **independent re-evaluation**: the final path is re-screened frame by frame
-  with the authoritative minimum-image routine
-  (:func:`~molcrys_kit.utils.geometry.minimum_image_distance` for fully
-  periodic cells, the same exact Fincke-Pohst kernel with the model's ``pbc``
-  mask otherwise - ``ase.geometry.find_mic`` is not used because ASE is an
-  optional dependency of the package and the kinematic core stays NumPy-only) on
-  the *state lattice* of each frame
+  with a fresh exact enumeration of pair/image combinations on the *state lattice*
+  of each frame
   (:func:`~molcrys_kit.kinematics.forward.current_lattice`, never the reference
   lattice) and the violations of that screen are reported. The screen samples
   the stored path frames only: **a sampled check is never a proof of continuous
   clearance**, and that limitation is stated in the result message and in the
   diagnostics.
 
-The screen is an exact all-pairs scan followed by an exact minimum-image search
-per pair; a cell list is deliberately out of scope for this milestone, so the
+The screen is an exact all-pairs scan followed by an exact image search per pair;
+a cell list is deliberately out of scope for this milestone, so the
 screening cost grows with the square of the atom count.
 
 Status mapping
@@ -252,15 +247,8 @@ from ..constants.config import (
     KINEMATICS_CONTACT_MIN_SEPARATION_A,
     KINEMATICS_POSITION_TOL_A,
 )
-from ..utils.geometry import (
-    minimum_image_distance,
-    quaternion_to_rotation_matrix,
-    rotation_log_vector,
-)
-from ..utils.lattice_mic import (
-    minimum_image_cartesian,
-    translations_within_cartesian,
-)
+from ..utils.geometry import quaternion_to_rotation_matrix, rotation_log_vector
+from ..utils.lattice_mic import translations_within_cartesian
 from .constraints import ConstraintKind, constraint_residuals
 from .coordinates import KinematicState
 from .errors import KinematicError
@@ -825,15 +813,16 @@ def _screen_pairs(
             else:
                 if (first, second) in explicit:
                     continue
-                if _graph_adjacent(
+                bonded = _graph_adjacent(
                     model,
                     first,
                     second,
                     objective.graph_distance_exclusion,
                     cache,
-                ):
-                    continue
+                )
                 pair_iter = _pair_offsets(delta, lattice, pbc, radius, declared)
+                if bonded:
+                    pair_iter = [offset for offset in pair_iter if any(offset)]
             for offset in pair_iter:
                 pairs.append(_Pair(first, second, offset))
     return tuple(pairs)
@@ -1174,29 +1163,12 @@ def contact_energy(
     return float(energy), diagnostics
 
 
-def _authoritative_distance(
-    first: np.ndarray,
-    second: np.ndarray,
-    lattice: np.ndarray | None,
-    pbc: np.ndarray,
-) -> float:
-    """Minimum-image distance with the authoritative periodic routine."""
-    if lattice is None or not bool(np.any(pbc)):
-        return float(np.linalg.norm(first - second))
-    cell = np.asarray(lattice, dtype=float)
-    if bool(np.all(pbc)):
-        fractional_first = first @ np.linalg.inv(cell)
-        fractional_second = second @ np.linalg.inv(cell)
-        return float(minimum_image_distance(fractional_first, fractional_second, cell))
-    return float(np.linalg.norm(minimum_image_cartesian(first - second, cell, pbc)))
-
-
 def _authoritative_screen(
     model: "KinematicModel",
     objective: TrajectoryObjective,
     frames: Sequence[_Frame],
 ) -> Mapping[str, Any]:
-    """Independent minimum-image clearance report of a sampled path.
+    """Independent pair/image clearance report of a sampled path.
 
     Every frame is evaluated on its own state lattice
     (:func:`~molcrys_kit.kinematics.forward.current_lattice`), never on the
@@ -1209,6 +1181,7 @@ def _authoritative_screen(
     cache: dict[_IndexPair, bool] = {}
     atom_ids = model.atom_ids
     violations: list[tuple[str, str]] = []
+    violating_images: list[tuple[str, str, tuple[int, int, int]]] = []
     coincidences: list[tuple[str, str]] = []
     screened = 0
     minimum_distance = float("inf")
@@ -1217,34 +1190,54 @@ def _authoritative_screen(
         lattice = current_lattice(model, state)
         n_atoms = positions.shape[0]
         for first in range(n_atoms):
-            for second in range(first + 1, n_atoms):
+            for second in range(first, n_atoms):
                 if (first, second) in explicit:
                     continue
-                if _graph_adjacent(
+                bonded = first != second and _graph_adjacent(
                     model,
                     first,
                     second,
                     objective.graph_distance_exclusion,
                     cache,
-                ):
-                    continue
-                distance = _authoritative_distance(
-                    positions[first], positions[second], lattice, pbc
                 )
-                if distance >= radius:
-                    continue
-                screened += 1
-                if distance < minimum_distance:
-                    minimum_distance = distance
-                    minimum_pair = (atom_ids[first], atom_ids[second])
-                if distance < cutoff:
-                    violations.append((atom_ids[first], atom_ids[second]))
-                if distance <= _COINCIDENCE_TOLERANCE_A:
-                    coincidences.append((atom_ids[first], atom_ids[second]))
+                delta = positions[first] - positions[second]
+                if lattice is None or not np.any(pbc):
+                    offsets = (
+                        [(0, 0, 0)] if float(np.linalg.norm(delta)) < radius else []
+                    )
+                else:
+                    offsets = [
+                        tuple(int(x) for x in shift)
+                        for shift in translations_within_cartesian(
+                            delta, lattice, pbc, radius
+                        )
+                    ]
+                for offset in offsets:
+                    if (first == second or bonded) and not any(offset):
+                        continue
+                    if first == second and offset < tuple(-x for x in offset):
+                        continue
+                    distance = float(
+                        np.linalg.norm(
+                            delta + _lattice_offset(lattice, np.asarray(offset))
+                        )
+                    )
+                    screened += 1
+                    if distance < minimum_distance:
+                        minimum_distance = distance
+                        minimum_pair = (atom_ids[first], atom_ids[second])
+                    if distance < cutoff:
+                        violations.append((atom_ids[first], atom_ids[second]))
+                        violating_images.append(
+                            (atom_ids[first], atom_ids[second], offset)
+                        )
+                    if distance <= _COINCIDENCE_TOLERANCE_A:
+                        coincidences.append((atom_ids[first], atom_ids[second]))
     return {
-        "evaluator": "minimum_image_distance / minimum_image_cartesian",
+        "evaluator": "fresh exact pair/image shell enumeration",
         "screened_pair_count": screened,
         "violations": tuple(violations),
+        "violating_images": tuple(violating_images),
         "violation_count": len(violations),
         "coincidences": tuple(coincidences),
         "coincidence_count": len(coincidences),
@@ -1259,7 +1252,7 @@ def _authoritative_screen(
         "certificate": "sampled_mesh_only",
         "note": (
             "a sampled screen is not a proof of continuous clearance; the "
-            "minimum-image routine is the authoritative distance evaluation"
+            "fresh pair/image enumeration is the independent distance evaluation"
         ),
     }
 
@@ -1630,27 +1623,10 @@ def _unsupported(
 
 
 def _declared_bounds(model: "KinematicModel") -> dict[str, tuple[float, float]]:
-    """Declared chart bounds of the bounded joints and local modes.
+    """Component bounds shared with state feasibility validation."""
+    from ._feasibility import declared_bounds
 
-    ``JointSlot.bounds`` and ``LocalModeSlot.bounds`` are the model's declared
-    flexibility contract; a slot without bounds stays unbounded. Local-mode
-    bounds apply to every component of the mode block (``eta`` in ``[lo, hi]``
-    per component).
-    """
-    declared: dict[str, tuple[float, float]] = {}
-    for slot in model.layout.joints:
-        if slot.bounds is not None:
-            declared[f"joint:{slot.joint_id}"] = (
-                float(slot.bounds[0]),
-                float(slot.bounds[1]),
-            )
-    for slot in model.layout.local_modes:
-        if slot.bounds is not None:
-            declared[f"mode:{slot.mode_id}"] = (
-                float(slot.bounds[0]),
-                float(slot.bounds[1]),
-            )
-    return declared
+    return declared_bounds(model)
 
 
 def _offset_bounds(
@@ -1715,21 +1691,14 @@ def _bound_violations(
     :data:`_BOUND_VERIFY_TOL`, i.e. against the same contract the offset box is
     derived from, and independently of how the state was produced.
     """
-    declared = _declared_bounds(model)
-    if not declared:
-        return 0, 0.0
-    count = 0
-    worst = 0.0
-    for index in frames:
-        values = states[index].values
-        for key, (low, high) in declared.items():
-            layout_block = model.layout.slice_for(key)
-            for value in values[layout_block]:
-                excess = max(low - float(value), float(value) - high, 0.0)
-                if excess > _BOUND_VERIFY_TOL:
-                    count += 1
-                    worst = max(worst, excess)
-    return count, worst
+    from ._feasibility import state_bound_violations
+
+    violations = [
+        item
+        for index in frames
+        for item in state_bound_violations(model, states[index])
+    ]
+    return len(violations), max((value for _key, value in violations), default=0.0)
 
 
 def optimize_kinematic_states(
@@ -1753,9 +1722,10 @@ def optimize_kinematic_states(
     afterwards; a solve that cannot enforce them returns
     ``SolverStatus.INFEASIBLE_CONSTRAINTS`` instead of a converged state.
 
-    Declared chart bounds (``JointSlot.bounds``, ``LocalModeSlot.bounds``) are
-    enforced: the solver derives one box in its own offset variables per movable
-    frame, passes it to the inner solver, retracts any returned variable that
+    Joint and local-mode bounds and the cell strain norm bound are enforced.
+    The solver derives one box in its own offset variables per movable
+    frame and adds the strain-ball inequality for a variable cell. It retracts
+    any returned variable that
     still violates its bound and re-evaluates the objective there, and reports
     ``bounds_clipped`` in the diagnostics and the message. A bound violation that
     survives retraction is never reported as convergence. The input path itself
@@ -1925,6 +1895,23 @@ def optimize_kinematic_states(
             return np.zeros(0, dtype=float)
         return np.concatenate(values)
 
+    def cell_feasibility(x: np.ndarray) -> np.ndarray:
+        """SLSQP inequality for the complete strain ball of each free frame."""
+        states_now = states_from(x)
+        limit = float(model.cell_chart.max_strain)
+        block = model.layout.slice_for("cell")
+        return np.asarray(
+            [
+                limit * limit
+                - float(
+                    np.dot(
+                        states_now[index].values[block], states_now[index].values[block]
+                    )
+                )
+                for index in free
+            ]
+        )
+
     deadline = (
         None
         if resolved_budget.max_wall_seconds is None
@@ -2017,7 +2004,10 @@ def optimize_kinematic_states(
             break
         options: dict[str, Any] = {"maxiter": remaining}
         scipy_constraints: list[dict[str, Any]] = []
-        if hard:
+        cell_constrained = (
+            model.cell_chart is not None and model.cell_chart.max_strain > 0.0
+        )
+        if hard or cell_constrained:
             method = "SLSQP"
             options["ftol"] = float(resolved_budget.convergence_tol)
             if bool(np.any(equality_mask)):
@@ -2036,6 +2026,8 @@ def optimize_kinematic_states(
                         ],
                     }
                 )
+            if cell_constrained:
+                scipy_constraints.append({"type": "ineq", "fun": cell_feasibility})
         else:
             method = "L-BFGS-B"
             options["ftol"] = float(resolved_budget.convergence_tol)

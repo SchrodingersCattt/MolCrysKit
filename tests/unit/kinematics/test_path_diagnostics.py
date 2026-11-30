@@ -246,7 +246,7 @@ def test_selected_checks_report_only_a_subset():
     )
     report = validate_kinematic_path(path, checks=["fk_finite"])
     assert [check.name for check in report.checks] == ["fk_finite"]
-    assert report.accepted and report.status == "valid"
+    assert not report.accepted and report.status == "incomplete"
     assert report.check("fk_finite").kind == CHECK_KIND_HARD
     assert report.provenance["requested_checks"] == ["fk_finite"]
     with pytest.raises(KeyError):
@@ -277,7 +277,7 @@ def test_clean_periodic_path_is_accepted_and_reports_cell_and_contact():
     contact = report.check("periodic_contact")
     assert contact.passed
     assert contact.tolerance == pytest.approx(1.6, abs=1e-12)
-    assert "16 non-bonded atom pairs" in contact.detail
+    assert "including allowed periodic images" in contact.detail
     assert "sampled frames only" in contact.detail
     assert "A" == contact.units
 
@@ -565,7 +565,7 @@ def test_huge_but_finite_values_are_reported_not_rejected():
     check = report.check("fk_finite")
     assert check.passed
     assert check.worst_value > 1e9
-    assert report.accepted
+    assert not report.accepted and report.status == "incomplete"
 
 
 def test_non_finite_forward_kinematics_fails_the_finite_check():
@@ -625,7 +625,7 @@ def test_duck_typed_path_is_accepted():
     path = two_sample_path(model, model.reference_state(), model.reference_state())
     duck = SimpleNamespace(model=path.model, states=path.states, lambdas=path.lambdas)
     report = validate_kinematic_path(duck, checks=["fk_finite", "continuity"])
-    assert report.accepted
+    assert not report.accepted and report.status == "incomplete"
     assert report.provenance["path_source"] == "unknown"
     assert report.provenance["branch_policy"] == "unknown"
 
@@ -733,7 +733,7 @@ def test_endpoints_check_is_hard_for_a_strict_rigid_model():
     assert check.tolerance == pytest.approx(DEFAULT_TOLERANCES.fit_position_A)
     assert check.worst_value <= 1e-12
     assert "initial" in check.detail and "final" in check.detail
-    assert report.accepted
+    assert not report.accepted and report.status == "incomplete"
 
 
 def test_endpoints_check_rejects_a_mismatched_strict_endpoint():
@@ -783,7 +783,7 @@ def test_endpoints_check_is_hard_for_a_bounded_flexibility_model():
     assert "bounded_flexibility" in check.detail
     assert "initial" in check.detail and "final" in check.detail
     assert "worst endpoint" in check.detail
-    assert report.accepted
+    assert not report.accepted and report.status == "incomplete"
 
 
 def test_endpoints_check_rejects_a_bounded_flexibility_path_that_ignores_the_mode():
@@ -793,7 +793,9 @@ def test_endpoints_check_rejects_a_bounded_flexibility_path_that_ignores_the_mod
         two_sample_path(model, start, start), checks=["endpoints"]
     )
     check = report.check("endpoints")
-    expected = float(np.abs(model.forward(start) - model.pair_targets["final"]).max())
+    expected = float(
+        np.linalg.norm(model.forward(start) - model.pair_targets["final"], axis=1).max()
+    )
     assert expected > DEFAULT_TOLERANCES.fit_position_A
     assert check.kind == CHECK_KIND_HARD
     assert not check.passed
@@ -819,7 +821,9 @@ def test_endpoints_check_is_diagnostic_only_for_an_approximate_model():
     )
     check = report.check("endpoints")
     expected = float(
-        np.abs(model.forward(stop.state) - model.pair_targets["final"]).max()
+        np.linalg.norm(
+            model.forward(stop.state) - model.pair_targets["final"], axis=1
+        ).max()
     )
     assert expected > DEFAULT_TOLERANCES.fit_position_A
     assert check.kind == CHECK_KIND_DIAGNOSTIC
@@ -830,7 +834,7 @@ def test_endpoints_check_is_diagnostic_only_for_an_approximate_model():
     assert "bounded_approximation" in check.detail
     assert "actual reconstructed endpoints" in check.detail
     assert "never snapped" in check.detail
-    assert report.accepted
+    assert not report.accepted and report.status == "incomplete"
 
 
 def test_endpoints_check_reports_missing_pair_targets():
@@ -884,7 +888,7 @@ def test_approximate_endpoints_check_is_absent_by_default():
     path = two_sample_path(model, model.reference_state(), model.reference_state())
     names = [check.name for check in validate_kinematic_path(path).checks]
     assert "approximate_endpoints" not in names
-    assert "endpoints" not in names
+    assert "endpoints" in names
 
 
 def test_to_dict_and_summary_round_trip():

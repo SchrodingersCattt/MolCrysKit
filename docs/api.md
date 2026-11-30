@@ -76,7 +76,7 @@
 | Build periodic fragment chains | `build_periodic_chains` | templates, connection rules, cell, and closure | `PeriodicBundle` | [Periodic chains](periodic-chains.md) |
 | Validate periodic bundle | `validate_periodic_bundle` | bundle structure and sidecar metadata | integrity, graph, and periodic-distance report | [Periodic chains](periodic-chains.md) |
 | Build a kinematic model | `KinematicModel.from_structure`, `KinematicModel.from_structure_pair` | structure or mapped endpoint pair | rigid or bounded-flexibility model | [Kinematics](kinematics.md) |
-| Fit generalized coordinates | `fit_state`, `KinematicModel.fit` | model + target structure | `FitResult` with residuals and typed status | [Kinematics](kinematics.md) |
+| Fit generalized coordinates | `fit_state`, `KinematicModel.fit` | model + target structure or explicit coordinates | `FitResult` with residuals and distinct structure/positional status | [Kinematics](kinematics.md) |
 | Generate kinematic path | `interpolate_kinematic` | model + two states | `KinematicPath` | [Kinematics](kinematics.md) |
 | Validate a kinematic path | `validate_kinematic_path` | path + tolerances | `PathValidationReport` | [Kinematics](kinematics.md) |
 | Optimize a kinematic path (optional) | `optimize_kinematic_path` | path + objective + budget | `KinematicOptimizationResult` | [Kinematics](kinematics.md) |
@@ -231,6 +231,8 @@ Geometry-only kinematic intermediate representation: how a structure is allowed 
 - Forward kinematics and tangent derivatives: `evaluate_positions`, `body_transforms`, `current_lattice`, `JointFrame`, `joint_world_frame`, `jvp`, `vjp`, `materialize_jacobian`, `apply_tangent`, `tangent_size`, `tangent_slices`, `finite_difference_positions`, `local_mode_displacements`, `validate_state`
 - Constraints: `KinematicConstraint`, `ConstraintKind`, `ConstraintResidual`, `FixedAtomsConstraint`, `DistanceConstraint`, `RingClosureConstraint`, `SymmetryCouplingConstraint`, `evaluate_constraint`, `constraint_residuals`, `constraint_jacobian`, `constraints_satisfied`, `ring_closure_constraints`
 - Endpoint fitting: `FitResult`, `FitResiduals`, `FitStatus`, `fit_state`, `fit_reference`, `resolve_atom_mapping`, `require_endpoints`
+  Complete structure fits validate mapping, topology, PBC and lattice; explicit
+  coordinate-only fits use a separate success status.
 - Optional trajectory optimisation (M4, separately callable): `TrajectoryObjective`, `SolverBudget`, `SolverStatus`, `OptimizationResult`, `optimize_kinematic_states`, `interval_increments`, `deformation_energy`, `contact_energy`, `objective_breakdown`
 - Errors: `KinematicError`, `KinematicModelError`, `DecompositionError`, `UnsupportedStructureError`, `EndpointRepresentationError`, `ConstraintError`, `PathValidationError`
 

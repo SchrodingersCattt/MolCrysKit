@@ -31,7 +31,7 @@ from molcrys_kit.kinematics import (
     resolve_atom_mapping,
     tangent_size,
 )
-from molcrys_kit.kinematics.decomposition import CellPolicy
+from molcrys_kit.kinematics.decomposition import CellPolicy, FlexibilityPolicy
 from molcrys_kit.structures.crystal import MolecularCrystal
 from molcrys_kit.utils.geometry import get_rotation_matrix, rotation_exp_vector
 
@@ -249,11 +249,14 @@ def test_over_limit_pair_deformation_is_refused_with_a_warning():
     initial = rigid_structure()
     final = initial.copy()
     positions = final.get_positions()
-    positions[[0, 3]] += np.array([0.0, 0.0, 1.0])
-    positions[[1, 2]] += np.array([0.0, 0.0, -1.0])
+    positions[[0, 3]] += np.array([0.0, 0.0, 0.1])
+    positions[[1, 2]] += np.array([0.0, 0.0, -0.1])
     final.set_positions(positions)
     model = KinematicModel.from_structure_pair(
-        initial, final, decomposition=DecompositionPolicy(rotatable_policy="none")
+        initial,
+        final,
+        decomposition=DecompositionPolicy(rotatable_policy="none"),
+        flexibility=FlexibilityPolicy(max_local_displacement_A=0.01),
     )
     assert any("clipped" in warning for warning in model.warnings)
 
@@ -270,8 +273,8 @@ def test_bounded_approximation_is_labelled_and_accepted():
     initial = rigid_structure()
     final = initial.copy()
     positions = final.get_positions()
-    positions[[0, 3]] += np.array([0.0, 0.0, 1.0])
-    positions[[1, 2]] += np.array([0.0, 0.0, -1.0])
+    positions[[0, 3]] += np.array([0.0, 0.0, 0.1])
+    positions[[1, 2]] += np.array([0.0, 0.0, -0.1])
     final.set_positions(positions)
     model = KinematicModel.from_structure_pair(
         initial,
@@ -391,7 +394,7 @@ def test_explicit_target_pairs_are_accepted_and_validated():
     model = rigid_model()
     pair = (tuple(model.atom_ids), np.array(model.positions, dtype=float, copy=True))
     result = fit_state(model, pair)
-    assert result.status is FitStatus.REPRESENTABLE
+    assert result.status is FitStatus.POSITIONALLY_REPRESENTABLE
     assert result.diagnostics["mapping_source"] == "explicit"
 
     with pytest.raises(KinematicError, match="every model atom|missing"):
@@ -462,8 +465,8 @@ def test_periodic_root_fits_an_unwrapped_fractional_translation():
     step[4] = 0.10
     target = evaluate_positions(model, apply_tangent(model, reference, step))
 
-    result = fit_state(model, Atoms("C4", positions=target))
-    assert result.status is FitStatus.REPRESENTABLE
+    result = fit_state(model, (model.atom_ids, target))
+    assert result.status is FitStatus.POSITIONALLY_REPRESENTABLE
     assert result.residuals.max_atom_A <= model.tolerances.fit_position_A
     block = model.layout.slice_for(f"root:{model.bodies[0].body_id}")
     achieved = result.state.values[block.start + 4 : block.start + 7]
@@ -479,8 +482,8 @@ def test_periodic_target_in_the_next_cell_is_lifted_without_a_cell_jump():
     target = evaluate_positions(model, apply_tangent(model, reference, step))
     far = target + model.view.lattice[0]
 
-    result = fit_state(model, Atoms("C4", positions=far))
-    assert result.status is FitStatus.REPRESENTABLE
+    result = fit_state(model, (model.atom_ids, far))
+    assert result.status is FitStatus.POSITIONALLY_REPRESENTABLE
     assert result.residuals.max_atom_A <= model.tolerances.fit_position_A
     block = model.layout.slice_for(f"root:{model.bodies[0].body_id}")
     achieved = result.state.values[block.start + 4 : block.start + 7]

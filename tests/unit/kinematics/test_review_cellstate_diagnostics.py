@@ -118,7 +118,7 @@ def test_periodic_contact_passes_on_strained_samples_the_reference_lattice_would
     )
     check = report.check("periodic_contact")
     assert check.passed
-    assert report.accepted
+    assert not report.accepted and report.status == "incomplete"
     assert check.worst_value == pytest.approx(0.5 * CELL_A * np.exp(0.02), abs=1e-9)
     assert check.worst_value >= threshold
     assert check.sample_index == 0

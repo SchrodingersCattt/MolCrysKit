@@ -227,8 +227,8 @@ def test_pbc_mismatch_on_a_periodic_axis_is_an_unsupported_target():
     assert result.diagnostics["pbc_conflict_axes"] == (0,)
 
 
-def test_non_periodic_model_accepts_a_periodic_target_pointwise():
-    """The reverse case is supported: periodicity is a label, not a requirement."""
+def test_non_periodic_model_refuses_a_periodic_structure_target():
+    """A complete structure must agree on periodicity in both directions."""
     model = rigid_molecule_model()
     target = MolecularCrystal(
         np.diag([30.0, 30.0, 30.0]),
@@ -238,15 +238,14 @@ def test_non_periodic_model_accepts_a_periodic_target_pointwise():
 
     result = fit_state(model, target)
 
-    assert result.status is FitStatus.REPRESENTABLE
-    assert result.residuals.cell_strain_residual == 0.0
-    assert "no lattice" in result.diagnostics["cell"]["note"]
+    assert result.status is FitStatus.UNSUPPORTED_TARGET
+    assert result.diagnostics["pbc_conflict_axes"] == (0, 1, 2)
 
 
 # ── the fixed-cell contract stays positional ─────────────────────────
 
 
-def test_fixed_cell_model_notes_the_lattice_mismatch_and_never_claims_it():
+def test_fixed_cell_model_refuses_a_lattice_mismatch():
     model = fixed_cell_model()
     assert model.layout.cell is None
     target = MolecularCrystal(
@@ -257,13 +256,13 @@ def test_fixed_cell_model_notes_the_lattice_mismatch_and_never_claims_it():
 
     result = fit_state(model, target)
 
-    assert result.status is FitStatus.REPRESENTABLE
-    assert result.residuals.cell_strain_residual == 0.0
+    assert result.status is FitStatus.UNSUPPORTED_TARGET
+    assert result.residuals.cell_strain_residual > CELL_STRAIN_REL_TOL
     stage = result.diagnostics["cell"]
     assert stage["target_cell_supplied"] is True
     assert stage["model_cell_slot"] is False
     assert stage["reference_mismatch_rel"] > CELL_STRAIN_REL_TOL
-    assert "fixed" in stage["note"] and "positional only" in stage["note"]
+    assert "fixed" in stage["note"]
 
 
 def test_fixed_cell_model_keeps_its_lattice_after_the_fit():
@@ -287,7 +286,7 @@ def test_explicit_pair_target_records_that_it_carries_no_cell():
 
     result = fit_state(model, pair)
 
-    assert result.status is FitStatus.REPRESENTABLE
+    assert result.status is FitStatus.POSITIONALLY_REPRESENTABLE
     assert result.residuals.cell_strain_residual == 0.0
     assert result.diagnostics["cell"]["target_cell_supplied"] is False
     assert "no cell information" in result.diagnostics["cell"]["note"]

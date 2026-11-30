@@ -35,7 +35,7 @@ from ..constants.config import (
     KEY_ATOM_ID,
 )
 from .coordinates import CellChart
-from .errors import DecompositionError, UnsupportedStructureError
+from .errors import DecompositionError, KinematicError, UnsupportedStructureError
 from .model import BodySpec, JointSpec, LocalModeSpec
 
 
@@ -1571,6 +1571,20 @@ def _resolve_pair_mapping(
             "the pair mapping does not cover atoms: "
             f"{missing_after[:3]}{'...' if len(missing_after) > 3 else ''}"
         )
+    from ._mapping import validate_endpoint_mapping
+
+    try:
+        validate_endpoint_mapping(
+            view.atom_ids,
+            pair.atom_ids,
+            view.symbols,
+            pair.symbols,
+            mapping,
+            source_view=view,
+            target_view=pair,
+        )
+    except KinematicError as error:
+        raise DecompositionError(str(error)) from error
     info = {
         "method": "+".join(dict.fromkeys(methods)) or "none",
         "size": len(mapping),

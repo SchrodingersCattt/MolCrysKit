@@ -904,9 +904,9 @@ def test_optimizer_refuses_a_declared_offset_set_that_misses_the_screen():
     complete = TrajectoryObjective(
         image_offsets=tuple(
             (first, second, third)
-            for first in (-1, 0, 1)
-            for second in (-1, 0, 1)
-            for third in (-1, 0, 1)
+            for first in range(-3, 4)
+            for second in range(-3, 4)
+            for third in range(-3, 4)
         )
     )
     accepted = optimize_kinematic_states(model, states, objective=complete)

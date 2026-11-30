@@ -27,8 +27,8 @@ Two further stages complete the endpoint contract:
   (a cell rotation, or a strain beyond ``max_strain``) is a typed
   ``FitStatus.UNSUPPORTED_TARGET`` refusal that names the gauge refusal and the
   achieved positional residual; the lattice is never silently ignored. When the
-  model has no cell slot, a target lattice that differs from the model's fixed
-  lattice is recorded in the diagnostics and the fit stays positional.
+  model has no cell slot, a differing target lattice is refused. Explicit
+  ``(atom_ids, positions)`` targets request a positional-only fit.
 * **constraint projection.** When hard constraints are still violated after the
   unconstrained fit, a bounded projection stage runs up to
   :data:`_CONSTRAINT_PROJECTION_OUTER` relinearisations with at most
@@ -56,6 +56,7 @@ from ..constants.config import KINEMATICS_POSITION_TOL_A
 from .coordinates import KinematicState
 from .errors import EndpointRepresentationError, KinematicError
 from .model import EndpointPolicy
+from ._mapping import validate_endpoint_mapping
 
 #: Tolerance of the dimensionless cell residual
 #: ``||L(q) - L_target||_F / ||L_ref||_F`` of one fit. ``tolerances.py`` carries
@@ -100,6 +101,7 @@ class FitStatus(str, Enum):
     """Outcome class of a fit."""
 
     REPRESENTABLE = "representable"
+    POSITIONALLY_REPRESENTABLE = "positionally_representable"
     RESIDUAL_EXCEEDS_TOLERANCE = "residual_exceeds_tolerance"
     INFEASIBLE_CONSTRAINTS = "infeasible_constraints"
     UNSUPPORTED_TARGET = "unsupported_target"
@@ -118,8 +120,8 @@ class FitResiduals:
     of a joint anchor length in the target, which a joint that preserves bond
     lengths cannot represent. ``cell_strain_residual`` is the dimensionless
     lattice mismatch ``||L(q) - L_target||_F / ||L_ref||_F``; it stays ``0.0``
-    when no target lattice was supplied and when the model has no cell slot,
-    because then the achieved lattice *is* the model's declared fixed lattice.
+    when no target lattice was supplied. Fixed-cell targets are compared with
+    the model's fixed reference lattice.
     """
 
     per_body_A: Mapping[str, float] = field(default_factory=dict)
@@ -166,7 +168,11 @@ class FitResult:
     @property
     def accepted(self) -> bool:
         """True when the fit both reconstructs and satisfies hard constraints."""
-        if self.status not in {FitStatus.REPRESENTABLE, FitStatus.APPROXIMATE}:
+        if self.status not in {
+            FitStatus.REPRESENTABLE,
+            FitStatus.POSITIONALLY_REPRESENTABLE,
+            FitStatus.APPROXIMATE,
+        }:
             return False
         return not any(
             getattr(report, "violated", lambda: False)()
@@ -215,6 +221,7 @@ class _Target:
     explicit_pairs: bool = False
     lattice: np.ndarray | None = None
     pbc: tuple[bool, bool, bool] | None = None
+    view: Any = None
 
     @property
     def has_cell(self) -> bool:
@@ -261,18 +268,18 @@ def _target_data(target: Any) -> _Target:
             f"an (atom_ids, positions) pair: {error}"
         ) from None
     lattice = None
-    pbc: tuple[bool, bool, bool] | None = None
+    pbc = tuple(bool(value) for value in view.pbc)
     if view.lattice is not None:
         candidate = np.asarray(view.lattice, dtype=float)
         if candidate.shape == (3, 3) and abs(float(np.linalg.det(candidate))) > 1e-12:
             lattice = candidate
-            pbc = tuple(bool(value) for value in view.pbc)  # type: ignore[assignment]
     return _Target(
         ids=tuple(view.atom_ids),
         positions=np.asarray(view.positions, dtype=float),
         symbols=tuple(view.symbols),
         lattice=lattice,
         pbc=pbc,
+        view=view,
     )
 
 
@@ -284,8 +291,7 @@ def _resolve_mapping(
     """Resolve the model-to-target atom mapping of a normalised target.
 
     Every path ends in the same verification: the resolution must be a
-    bijection onto the target atoms the model covers (no target atom used twice,
-    no model atom left unresolved) and, whenever the target carries element
+    bijection over all model and target atoms and, whenever the target carries element
     symbols, every mapped pair must agree on the element. An explicit mapping is
     validated exactly like a derived one, so a caller can never pair two
     different elements or silently drop a model atom.
@@ -384,18 +390,16 @@ def _resolve_mapping(
         raise KinematicError(
             f"atom mapping is not one-to-one; reused target atoms {duplicated[:3]}"
         )
-    if not data.explicit_pairs:
-        # The pair form carries no independent symbols, so the check applies to
-        # every mapping the target can verify: derived *and* explicit.
-        target_symbols = dict(zip(data.ids, data.symbols))
-        model_symbols = dict(zip(model.atom_ids, model.view.symbols))
-        for atom_id in model.atom_ids:
-            destination = resolved[atom_id]
-            if model_symbols[atom_id] != target_symbols[destination]:
-                raise KinematicError(
-                    f"element mismatch: model atom {model_symbols[atom_id]}"
-                    f"{atom_id} would map to {target_symbols[destination]}{destination}"
-                )
+    validate_endpoint_mapping(
+        model.atom_ids,
+        data.ids,
+        model.view.symbols,
+        data.symbols,
+        resolved,
+        positional_only=data.explicit_pairs,
+        source_view=model.view,
+        target_view=data.view,
+    )
     info = {
         "method": "+".join(dict.fromkeys(methods)) or "none",
         "explicit_entries": explicit_entries,
@@ -415,9 +419,8 @@ def resolve_atom_mapping(
     missing atoms are typed errors). Without an explicit mapping, atoms are
     matched by stable ``mck_atom_id``; a target without stable ids is matched by
     order and the choice is recorded in the fit diagnostics. Every resolution is
-    then verified with the same rules: it must be a bijection onto the target
-    atoms the model covers (no target atom used twice, no model atom left
-    unresolved) and, whenever the target carries element symbols, every mapped
+    then verified with the same rules: it must be a complete bijection over both
+    structures and, whenever the target carries element symbols, every mapped
     pair must agree on the element. Element mismatch is refused on every path -
     including an explicit mapping - never silently reordered.
     """
@@ -443,6 +446,8 @@ def _pair_mapping_for(
     """
     if mapping is not None:
         return mapping, False
+    if data.view is not None and data.view.structure is model.view.structure:
+        return {atom_id: atom_id for atom_id in model.atom_ids}, False
     stored = getattr(model, "pair_mapping", None)
     if not stored:
         return None, False
@@ -562,16 +567,18 @@ def _fit_root(
     values[block.start : block.start + 4] = rotation_matrix_to_quaternion(rotation)
     slot = root_slot(model.layout, body.body_id)
     if slot is not None and slot.periodic:
-        lattice = model.view.lattice
+        from .forward import current_lattice
+
+        lattice = current_lattice(model, state)
         if lattice is None:  # pragma: no cover - guarded by validate_state
             raise KinematicError(f"periodic root {body.body_id!r} needs a lattice")
         fractional = centroid @ np.linalg.inv(np.asarray(lattice, dtype=float))
         reference = values[block.start + 4 : block.start + 7]
         # Lift to the image nearest the reference value: a target that sits in
         # the next cell must not jump a whole cell.
-        values[block.start + 4 : block.start + 7] = fractional + np.round(
-            reference - fractional
-        )
+        mask = np.asarray(model.pbc, dtype=bool)
+        fractional[mask] += np.round((reference - fractional)[mask])
+        values[block.start + 4 : block.start + 7] = fractional
     else:
         values[block.start + 4 : block.start + 7] = centroid
     return KinematicState(values)
@@ -696,6 +703,7 @@ def _bounded_slots(
       change the image branch the hierarchical fit selected.
     """
     from .forward import tangent_size, tangent_slices
+    from ._feasibility import declared_bounds
 
     size = tangent_size(model)
     lower = np.full(size, -np.inf, dtype=float)
@@ -709,26 +717,17 @@ def _bounded_slots(
         if not slot.periodic:
             continue
         block = slices[f"root:{slot.body_id}"]
-        lower[block.start + 3 : block.start + 6] = -0.5
-        upper[block.start + 3 : block.start + 6] = 0.5
-    for slot in model.layout.joints:
-        if slot.bounds is None:
+        for axis, periodic in enumerate(model.pbc):
+            if periodic:
+                lower[block.start + 3 + axis] = -0.5
+                upper[block.start + 3 + axis] = 0.5
+    for key, (low, high) in declared_bounds(model).items():
+        if key == "cell":
             continue
-        block = slices[f"joint:{slot.joint_id}"]
-        current = float(
-            state.values[model.layout.slice_for(f"joint:{slot.joint_id}")][0]
-        )
-        lower[block.start] = float(slot.bounds[0]) - current
-        upper[block.start] = float(slot.bounds[1]) - current
-    for slot in model.layout.local_modes:
-        if slot.bounds is None:
-            continue
-        block = slices[f"mode:{slot.mode_id}"]
-        current = np.asarray(
-            state.values[model.layout.slice_for(f"mode:{slot.mode_id}")], dtype=float
-        )
-        lower[block] = float(slot.bounds[0]) - current
-        upper[block] = float(slot.bounds[1]) - current
+        block = slices[key]
+        current = state.values[model.layout.slice_for(key)]
+        lower[block] = low - current
+        upper[block] = high - current
     return lower, upper
 
 
@@ -889,11 +888,11 @@ def _refine_state(
         return state, 0, False
     size = tangent_size(model)
     lower, upper = _bounded_slots(model, state)
-    flat_target = np.asarray(target, dtype=float).reshape(-1)
 
     def residual(step: np.ndarray) -> np.ndarray:
-        moved = evaluate_positions(model, apply_tangent(model, state, step))
-        return moved.reshape(-1) - flat_target
+        candidate = apply_tangent(model, state, step)
+        moved = evaluate_positions(model, candidate)
+        return _position_displacements(model, candidate, moved, target).reshape(-1)
 
     tolerances = (
         {"xtol": 1e-14, "ftol": 1e-14, "gtol": 1e-14}
@@ -988,11 +987,9 @@ def _cell_strain_residual(
 ) -> float:
     """Relative lattice residual of a state, or ``0.0`` without a cell target.
 
-    The residual is only meaningful when the model has a cell slot *and* the
-    target declared a lattice; a fixed-cell model always reports ``0.0`` because
-    its achieved lattice is its declared reference lattice.
+    Fixed and variable cells use the same relative lattice metric.
     """
-    if target_lattice is None or model.layout.cell is None:
+    if target_lattice is None:
         return 0.0
     from .forward import current_lattice
 
@@ -1012,7 +1009,7 @@ def _residual_report(
     from .forward import evaluate_positions
 
     reconstructed = evaluate_positions(model, state)
-    difference = _position_displacements(model, reconstructed, target)
+    difference = _position_displacements(model, state, reconstructed, target)
     per_atom = np.linalg.norm(difference, axis=1)
     per_body = {
         body.body_id: (
@@ -1036,7 +1033,10 @@ def _residual_report(
 
 
 def _position_displacements(
-    model: "KinematicModel", reconstructed: np.ndarray, target: np.ndarray
+    model: "KinematicModel",
+    state: KinematicState,
+    reconstructed: np.ndarray,
+    target: np.ndarray,
 ) -> np.ndarray:
     """Per-atom displacement in Angstrom under the model's declared pbc.
 
@@ -1053,7 +1053,9 @@ def _position_displacements(
     difference = np.asarray(reconstructed, dtype=float) - np.asarray(
         target, dtype=float
     )
-    lattice = model.view.lattice
+    from .forward import current_lattice
+
+    lattice = current_lattice(model, state)
     if lattice is None:
         return difference
     periodic = np.asarray(model.view.pbc, dtype=bool)
@@ -1078,7 +1080,7 @@ def _max_atom_residual(
     from .forward import evaluate_positions
 
     displacements = _position_displacements(
-        model, evaluate_positions(model, state), target
+        model, state, evaluate_positions(model, state), target
     )
     return float(np.linalg.norm(displacements, axis=1).max())
 
@@ -1195,6 +1197,7 @@ def _project_onto_constraints(
     """
     from .coordinates import clip_state
     from .forward import apply_tangent, tangent_size
+    from ._feasibility import state_bound_violations
 
     size = tangent_size(model)
     start_worst = _worst_weighted_violation(model, state, constraints)
@@ -1229,6 +1232,8 @@ def _project_onto_constraints(
                 break
             for scale in _CONSTRAINT_PROJECTION_SCALES:
                 candidate = apply_tangent(model, state, step, scale=scale)
+                if state_bound_violations(model, candidate):
+                    continue
                 trial = _constraint_projection_system(model, candidate, constraints)
                 trial_worst = 0.0 if trial is None else float(np.max(np.abs(trial[0])))
                 if trial_worst <= 1.0 or trial_worst < worst * (1.0 - 1e-9):
@@ -1385,22 +1390,11 @@ def _unsupported_result(
 
 
 def _pbc_conflict(model: "KinematicModel", data: _Target) -> tuple[int, ...]:
-    """Axes where the model is periodic but the target declares no periodicity.
-
-    A periodic model cannot represent a non-periodic endpoint: its positions are
-    read modulo the cell, so a slab/half-space claim on an axis the model treats
-    as a torus is outside the model's scope. The reverse case (a non-periodic
-    model against a periodic target) is *supported*: periodicity is a label the
-    target carries and the model does not, and the fit compares the declared
-    positions pointwise under the model's own metric. That asymmetry is
-    deliberate and recorded in the fit diagnostics.
-    """
+    """Axes where a complete target and model declare different periodicity."""
     if data.pbc is None:
         return ()
     model_pbc = tuple(bool(value) for value in model.view.pbc)
-    return tuple(
-        axis for axis in range(3) if model_pbc[axis] and not bool(data.pbc[axis])
-    )
+    return tuple(axis for axis in range(3) if model_pbc[axis] != bool(data.pbc[axis]))
 
 
 def _cell_stage(
@@ -1429,32 +1423,34 @@ def _cell_stage(
     if data.pbc is None:
         stage["note"] = (
             "the target carries no cell information (an explicit (atom_ids, "
-            "positions) pair, or a structure without a usable lattice); the fit "
+            "positions) pair); the fit "
             "is positional and the model keeps its own lattice"
         )
+    elif any(data.pbc) and not data.has_cell:
+        stage["note"] = "the periodic structure target has no usable lattice"
+        return base, stage, stage["note"]
+    if not data.explicit_pairs and (model.view.lattice is None) != (
+        data.lattice is None
+    ):
+        stage["note"] = "the complete target and model do not both provide a lattice"
+        return base, stage, stage["note"]
     if model.layout.cell is None:
         if data.has_cell:
             reference = model.view.lattice
             if reference is None:
                 stage["reference_mismatch_rel"] = None
                 stage["note"] = (
-                    "the model declares no lattice (it is non-periodic), so the "
-                    "target's cell is a label the model does not represent; the fit "
-                    "is positional and never claims a cell match"
+                    "the complete target declares a lattice but the model has no lattice"
                 )
-            else:
-                mismatch = _relative_lattice_residual(
-                    reference, data.lattice, reference
+                return base, stage, stage["note"]
+            mismatch = _relative_lattice_residual(reference, data.lattice, reference)
+            stage["reference_mismatch_rel"] = float(mismatch)
+            if mismatch > CELL_STRAIN_REL_TOL:
+                stage["note"] = (
+                    "the model's fixed lattice differs from the target by "
+                    f"{mismatch:.3e} (relative, tolerance {CELL_STRAIN_REL_TOL:.1e})"
                 )
-                stage["reference_mismatch_rel"] = float(mismatch)
-                if mismatch > CELL_STRAIN_REL_TOL:
-                    stage["note"] = (
-                        "the model has no cell slot: its lattice is fixed at the "
-                        f"reference lattice, which differs from the target by "
-                        f"{mismatch:.3e} (relative, tolerance "
-                        f"{CELL_STRAIN_REL_TOL:.1e}). The fit is positional only and "
-                        "never claims a cell match"
-                    )
+                return base, stage, stage["note"]
         return base, stage, None
 
     chart = model.cell_chart
@@ -1477,7 +1473,9 @@ def _cell_stage(
     norm = float(np.linalg.norm(strain))
     stage["strain"] = [float(value) for value in strain]
     stage["strain_norm"] = norm
-    if norm > float(chart.max_strain):
+    from ._feasibility import BOUND_TOLERANCE
+
+    if norm > float(chart.max_strain) + BOUND_TOLERANCE:
         return (
             base,
             stage,
@@ -1530,12 +1528,11 @@ def fit_state(
       dimensionless cell residual is reported next to the positional one
       (``FitResiduals.cell_strain_residual``, gated by
       :data:`CELL_STRAIN_REL_TOL`). A lattice the chart refuses - a cell
-      rotation, or a strain beyond ``max_strain`` - and a pbc mismatch on an
-      axis the model treats as periodic are typed
+      rotation, or a strain beyond ``max_strain`` - and any pbc mismatch are typed
       ``FitStatus.UNSUPPORTED_TARGET`` refusals that name the reason and the
-      achieved positional residual. A model without a cell slot keeps its fixed
-      lattice: a differing target cell is recorded in the diagnostics and never
-      reported as matched;
+      achieved positional residual. A model without a cell slot refuses a
+      differing complete target lattice. An explicit pair requests positions
+      only and returns ``POSITIONALLY_REPRESENTABLE`` on an exact fit;
     * when hard constraints are still violated after the unconstrained fit, a
       bounded projection stage (see :func:`_project_onto_constraints`) moves
       along the tangent space to reduce the tolerance-weighted violation, and
@@ -1604,9 +1601,7 @@ def fit_state(
             resolved_policy,
             used_tolerance,
             resolved,
-            "the target declares non-periodic pbc on axis "
-            f"{list(conflict)} while the model is periodic there; a periodic "
-            "model cannot represent a non-periodic endpoint",
+            f"the target and model have different periodic/non-periodic pbc on axes {list(conflict)}",
             target_lattice=data.lattice,
             diagnostics={"pbc_conflict_axes": conflict},
         )
@@ -1653,6 +1648,8 @@ def fit_state(
     refined = False
     refinement_accepted = False
     if refine:
+        from ._feasibility import state_bound_violations
+
         before = _max_atom_residual(model, state, target_positions)
         candidate, iterations, refined = _refine_state(
             model,
@@ -1662,7 +1659,8 @@ def fit_state(
             strict=strict,
         )
         refinement_accepted = (
-            _max_atom_residual(model, candidate, target_positions) < before
+            not state_bound_violations(model, candidate)
+            and _max_atom_residual(model, candidate, target_positions) < before
         )
         if refinement_accepted:
             state = candidate
@@ -1684,6 +1682,11 @@ def fit_state(
         policy=resolved_policy,
         projection=projection,
     )
+    if data.explicit_pairs and status is FitStatus.REPRESENTABLE:
+        status = FitStatus.POSITIONALLY_REPRESENTABLE
+        reason = (
+            "positional-only target; no cell, PBC or chemistry was verified; " + reason
+        )
     if cell_refusal is not None:
         # The lattice is never silently ignored: keep the achieved positional
         # residual in the report and refuse the cell part explicitly.
@@ -1694,6 +1697,12 @@ def fit_state(
             f"the cell residual is {residuals.cell_strain_residual:.3e} (relative, "
             f"tolerance {CELL_STRAIN_REL_TOL:.1e})"
         )
+    from ._feasibility import state_bound_violations
+
+    bound_violations = state_bound_violations(model, state)
+    if bound_violations and cell_refusal is None:
+        status = FitStatus.INFEASIBLE_CONSTRAINTS
+        reason = f"the fitted state violates declared bounds: {bound_violations}"
     joint_values = {
         joint.joint_id: float(
             state.values[model.layout.slice_for(f"joint:{joint.joint_id}")][0]
@@ -1710,7 +1719,11 @@ def fit_state(
     cell_stage["strain_residual"] = float(residuals.cell_strain_residual)
     diagnostics = {
         "mapping_source": info["method"],
+        "target_scope": "positions_only"
+        if data.explicit_pairs
+        else "complete_structure",
         "mapping_info": dict(info),
+        "state_bound_violations": bound_violations,
         "joint_values": joint_values,
         "joint_subtree_displacement_A": joint_deltas,
         "mode_values": mode_values,
@@ -1771,7 +1784,8 @@ def fit_reference(model: "KinematicModel") -> FitResult:
     """
     return fit_state(
         model,
-        (tuple(model.atom_ids), np.array(model.positions, dtype=float, copy=True)),
+        model.view.structure,
+        mapping={atom_id: atom_id for atom_id in model.atom_ids},
         tolerance=model.tolerances.rigid_position_A,
     )
 

@@ -142,7 +142,7 @@ def test_raw_endpoint_order_would_misdescribe_the_same_endpoint():
     )
     raw = fit_state(model, (tuple(model.atom_ids), final.get_positions()))
 
-    assert stored.status is FitStatus.REPRESENTABLE
+    assert stored.status is FitStatus.POSITIONALLY_REPRESENTABLE
     assert stored.residuals.max_atom_A <= model.tolerances.fit_position_A
     assert raw.status is FitStatus.RESIDUAL_EXCEEDS_TOLERANCE
     assert raw.residuals.max_atom_A > 1.0
@@ -172,7 +172,7 @@ def test_bounded_flexibility_pair_targets_reconstruct_strictly():
         stored = np.asarray(model.pair_targets[key], dtype=float)
         assert stored.shape == (model.view.n_atoms, 3)
         result = fit_state(model, (tuple(model.atom_ids), stored), strict=True)
-        assert result.status is FitStatus.REPRESENTABLE
+        assert result.status is FitStatus.POSITIONALLY_REPRESENTABLE
         assert result.accepted is True
         assert result.residuals.max_atom_A <= model.tolerances.fit_position_A
         assert np.abs(result.positions() - stored).max() <= (
@@ -202,11 +202,10 @@ def test_pair_mapping_is_not_reused_when_the_target_cannot_honour_it():
 
 def test_explicit_mapping_still_wins_over_the_stored_pair_mapping():
     model, final = permuted_pair_model()
-    final_ids = np.asarray(final.arrays[KEY_ATOM_ID], dtype=str)
-    # Pair model atom ``i`` with the endpoint atom listed at index ``i``: that
-    # is deliberately *not* the pairing the model resolved at construction.
+    # Reverse the chain: this differs from the stored mapping while preserving
+    # its bond graph, so the explicit mapping is chemically admissible.
     declared = {
-        model.atom_ids[index]: str(final_ids[index])
+        model.atom_ids[index]: ATOM_IDS[len(ATOM_IDS) - 1 - index]
         for index in range(model.view.n_atoms)
     }
     assert declared != model.pair_mapping

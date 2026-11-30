@@ -57,7 +57,9 @@ def test_slab_z_displacement_is_reported_in_full():
     target = np.array(model.positions, dtype=float)
     reconstructed[0] = reconstructed[0] + np.array([0.0, 0.0, 5.0])
 
-    displacements = _position_displacements(model, reconstructed, target)
+    displacements = _position_displacements(
+        model, model.reference_state(), reconstructed, target
+    )
 
     assert np.linalg.norm(displacements[0]) == pytest.approx(5.0, abs=1e-12)
     assert np.linalg.norm(displacements[1:], axis=1).max() == pytest.approx(0.0)
@@ -74,10 +76,12 @@ def test_slab_pbc_only_admits_lattice_translations_on_periodic_axes():
     aperiodic[:, 2] += 12.0
 
     assert np.linalg.norm(
-        _position_displacements(model, periodic, target), axis=1
+        _position_displacements(model, model.reference_state(), periodic, target),
+        axis=1,
     ).max() == pytest.approx(0.0, abs=1e-9)
     assert np.linalg.norm(
-        _position_displacements(model, aperiodic, target), axis=1
+        _position_displacements(model, model.reference_state(), aperiodic, target),
+        axis=1,
     ).max() == pytest.approx(12.0, abs=1e-9)
 
 
@@ -86,7 +90,9 @@ def test_skewed_partial_cell_reports_the_true_minimum_image():
     target = np.zeros((model.view.n_atoms, 3), dtype=float)
     reconstructed = np.tile(SKEW_DELTA, (model.view.n_atoms, 1))
 
-    displacements = _position_displacements(model, reconstructed, target)
+    displacements = _position_displacements(
+        model, model.reference_state(), reconstructed, target
+    )
 
     expected = minimum_image_cartesian(SKEW_DELTA, SKEW_LATTICE, (True, True, False))
     assert np.allclose(displacements[0], expected, atol=1e-12)
@@ -112,7 +118,9 @@ def test_partial_and_full_periodicity_agree_with_the_authoritative_kernel(
     reconstructed = np.tile(delta, (model.view.n_atoms, 1))
     target = np.zeros((model.view.n_atoms, 3), dtype=float)
 
-    displacements = _position_displacements(model, reconstructed, target)
+    displacements = _position_displacements(
+        model, model.reference_state(), reconstructed, target
+    )
 
     expected = minimum_image_cartesian(delta, SKEW_LATTICE, pbc)
     assert np.allclose(displacements[0], expected, atol=1e-10)
@@ -128,7 +136,9 @@ def test_fully_periodic_case_is_unchanged():
     reconstructed = np.tile(delta, (model.view.n_atoms, 1))
     target = np.zeros((model.view.n_atoms, 3), dtype=float)
 
-    displacements = _position_displacements(model, reconstructed, target)
+    displacements = _position_displacements(
+        model, model.reference_state(), reconstructed, target
+    )
 
     expected = minimum_image_cartesian(delta, np.diag([12.0, 12.0, 12.0]), True)
     assert np.allclose(displacements, expected, atol=1e-12)
@@ -142,7 +152,9 @@ def test_aperiodic_model_keeps_the_raw_cartesian_error():
     target = np.array(model.positions, dtype=float)
     reconstructed = target + np.array([3.0, -4.0, 5.0])
 
-    displacements = _position_displacements(model, reconstructed, target)
+    displacements = _position_displacements(
+        model, model.reference_state(), reconstructed, target
+    )
 
     assert np.allclose(displacements, [3.0, -4.0, 5.0], atol=1e-12)
 

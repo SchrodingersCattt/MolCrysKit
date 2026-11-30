@@ -125,6 +125,13 @@ class CifCase:
 
 CASES: list[CifCase] = [
     CifCase(
+        "kinematic-bonded-image",
+        "kinematic_bonded_image.cif",
+        2,
+        expected_element_totals={"C": 2},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
         "synthetic-bonded-assemblies", "synthetic_bonded_assemblies.cif", 2,
         expected_element_totals={"C": 2},
     ),
@@ -642,6 +649,26 @@ def _assert_matches_optimal(case: CifCase, crystal, context: str) -> None:
 # ---------------------------------------------------------------------------
 # Targeted formula assertions (catch silent topology drift)
 # ---------------------------------------------------------------------------
+
+
+def test_kinematic_bonded_image_topology(cif_data_dir: str):
+    """A bonded C2 molecule remains whole while its periodic image collides."""
+    from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
+    from molcrys_kit.kinematics import CellPolicy, KinematicModel
+    from molcrys_kit.operations.kinematic_path import interpolate_kinematic
+
+    path = os.path.join(cif_data_dir, "kinematic_bonded_image.cif")
+    crystal, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 2
+    assert formulas == Counter({"C2": 1})
+    model = KinematicModel.from_structure(crystal, cell=CellPolicy(max_strain=2.0))
+    values = model.reference_state().as_array()
+    values[model.layout.slice_for("cell")][0] = np.log(2.6 / 8.0)
+    state = model.state_from_array(values)
+    path = interpolate_kinematic(model, state, state, n_images=2)
+    contact = validate_kinematic_path(path).check("periodic_contact")
+    assert not contact.passed
+    assert contact.worst_value == pytest.approx(1.2, abs=1e-8)
 
 
 def test_forward_methane_i43m_topology(cif_data_dir: str):

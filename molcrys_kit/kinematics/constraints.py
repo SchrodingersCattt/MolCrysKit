@@ -69,6 +69,13 @@ class ConstraintResidual:
                 f"constraint {self.name!r} declares {len(self.tolerances)} "
                 f"tolerances for {residuals.size} residuals"
             )
+        if not np.isfinite(residuals).all():
+            raise ConstraintError(f"constraint {self.name!r} has non-finite residuals")
+        tolerances = np.asarray(self.tolerances, dtype=float)
+        if not np.isfinite(tolerances).all() or np.any(tolerances < 0.0):
+            raise ConstraintError(
+                f"constraint {self.name!r} tolerances must be finite and non-negative"
+            )
         if self.labels and len(self.labels) != residuals.size:
             raise ConstraintError(
                 f"constraint {self.name!r} declares {len(self.labels)} labels for "

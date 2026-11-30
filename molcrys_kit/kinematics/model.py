@@ -186,6 +186,8 @@ class KinematicModel:
     closure_edges: tuple[tuple[str, str], ...] = ()
     pair_targets: Mapping[str, np.ndarray] = field(default_factory=dict)
     pair_mapping: Mapping[str, str] = field(default_factory=dict)
+    pair_lattices: Mapping[str, np.ndarray | None] = field(default_factory=dict)
+    pair_pbc: Mapping[str, tuple[bool, bool, bool]] = field(default_factory=dict)
 
     # -- construction -------------------------------------------------
     @classmethod
@@ -250,7 +252,8 @@ class KinematicModel:
         a stored endpoint can be compared with forward kinematics directly. The
         pairing itself is stored in ``pair_mapping`` (the explicit ``mapping=``
         when supplied, otherwise the resolution the decomposition derived), and
-        ``fit_state(target, mapping=None)`` reuses it for either endpoint.
+        ``fit_state(target, mapping=None)`` reuses it for the paired target;
+        fitting the original reference object uses the identity mapping.
         """
         from .decomposition import (
             _resolve_pair_mapping,
@@ -309,6 +312,8 @@ class KinematicModel:
             endpoint_policy=policy,
             pair_targets=pair_targets,
             pair_mapping=resolved_pair,
+            pair_lattices={"initial": view.lattice, "final": target_view.lattice},
+            pair_pbc={"initial": view.pbc, "final": target_view.pbc},
         )
         return model
 
@@ -323,6 +328,8 @@ class KinematicModel:
         reference_state: KinematicState | None = None,
         pair_targets: Mapping[str, np.ndarray] | None = None,
         pair_mapping: Mapping[str, str] | None = None,
+        pair_lattices: Mapping[str, np.ndarray | None] | None = None,
+        pair_pbc: Mapping[str, tuple[bool, bool, bool]] | None = None,
     ) -> "KinematicModel":
         """Assemble and validate a model from a decomposition result.
 
@@ -394,6 +401,11 @@ class KinematicModel:
                 for key, value in (pair_targets or {}).items()
             },
             pair_mapping=stored_pair_mapping,
+            pair_lattices={
+                key: None if value is None else np.array(value, dtype=float, copy=True)
+                for key, value in (pair_lattices or {}).items()
+            },
+            pair_pbc=dict(pair_pbc or {}),
         )
         model.validate()
         if reference_state is not None:
