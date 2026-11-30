@@ -562,17 +562,24 @@ def test_objective_breakdowns_are_attached_without_claiming_validity(monkeypatch
     assert "not validity" in check.detail
 
 
-def test_unavailable_objective_breakdown_is_reported_without_raising():
+def test_objective_breakdown_is_reported_when_the_solver_is_available():
+    """The objective surface is available, so the comparison reports values.
+
+    M5 shipped while the optional solver was still a stub and the fallback
+    wording was "unavailable on this build"; after M4 merged, the comparison
+    must report the real per-term breakdown through the diagnostic check.
+    """
     from molcrys_kit.kinematics.optimize import TrajectoryObjective
 
     path = comparison_path()
     comparison = compare_kinematic_paths(path, path, objective=TrajectoryObjective())
     assert comparison.compatible is True
-    assert "unavailable on this build" in comparison.message
+    assert "unavailable on this build" not in comparison.message
     check = next(
         item for item in comparison.checks if item.name == "objective_comparison"
     )
     assert check.passed is True
+    assert check.detail
 
 
 def test_candidate_without_continuous_evaluation_compares_by_stored_samples():

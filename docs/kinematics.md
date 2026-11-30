@@ -286,3 +286,12 @@ guards these rules.
 | M3 | direct paths, validation, resampling, periodic composition | `operations/kinematic_path.py`, `analysis/path_diagnostics.py` |
 | M4 | optional fixed-topology trajectory optimizer | `kinematics/optimize.py` |
 | M5 | adapters, examples and integration with existing workflows | `operations/kinematic_bridge.py`, `examples/`, `docs/tutorials.md` |
+
+## 13. Implementation status
+
+M0 through M5 are implemented on `feat/kinematic-model`. Core readiness
+(decomposition, forward kinematics, tangent derivatives, endpoint fitting,
+constraints, direct paths, validation, adapters) is covered by
+`tests/unit/kinematics`; M4 stays an optional, separately callable solver and is
+not a prerequisite for the core. Unfinished scope and deferrals are tracked in
+issue #247 rather than in this document.
