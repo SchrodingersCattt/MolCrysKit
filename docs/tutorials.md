@@ -1,4 +1,4 @@
-# MolCrysKit Tutorials
+﻿# MolCrysKit Tutorials
 
 ## Composable Geometry for Initial Paths
 
@@ -133,9 +133,11 @@ arrays, cached calculator results and coordinate-derived bond records, and they
 record the path source, progress value and frame index in `Atoms.info` or
 crystal metadata. Pass `template=` to control the payload and cell of the
 frames; a template whose atom count differs from the model raises
-`KinematicError`. `states_from_crystal_frames` fits an existing trajectory into
-one existing model, so every frame is described with the same ownership and
-charts and carries its own residual.
+`KinematicError`. When the model declares a variable cell, every frame carries
+the **state** lattice (`current_lattice(model, state)`) and its pbc, not the
+reference cell of the template. `states_from_crystal_frames` fits an existing
+trajectory into one existing model, so every frame is described with the same
+ownership and charts and carries its own residual.
 
 Describe a trajectory with `describe_trajectory`, which accepts model states or
 external structures. It reports lifted joint values, bounded mode values, cell
@@ -150,18 +152,40 @@ divergence and is not labelled invalid.
 Read the validation report literally. Clearance and contact checks certify the
 sampled frames only; they never prove continuous clearance. A rejected or
 missing path never proves that no path exists. These are geometric paths: they
-make no claim about mechanisms, transition states, barriers, dynamics or
-free energies. A local shape mode is a geometric allowance, not a chemical
-certification, and a cut ring is reported through its explicit closure
-constraint rather than through a ring solver.
+make no claim about mechanisms, transition states, barriers, dynamics or free
+energies. A local shape mode is a geometric allowance, not a chemical
+certification.
+
+A variable-cell model also fits the cell. `fit` reads the target lattice and
+pbc, fits the strain chart (rotations and strains beyond `max_strain` are typed
+refusals) and reports `cell_strain_residual` next to the positional residual;
+an endpoint is accepted only when both are inside tolerance.
+
+Rings need one caveat that the report states plainly. Cutting one ring bond
+turns the pucker into a kinematic degree of freedom and
+`ring_closure_constraints` supplies the minimal closure set (the cut-bond
+length and the two adjacent bond angles). At a symmetric planar reference those
+three residuals are first-order flat, so a pucker is genuinely second-order and
+the fit honestly reports `INFEASIBLE_CONSTRAINTS` instead of snapping the ring
+shut; a ring-specific solver remains tracked in #118, and an explicit flexible
+coordinate is the supported way to make a ring mobile today. Contact screening
+and periodic constraints always use the **state** lattice, so an image
+condition stays physically meaningful while the cell strains.
 
 The direct interpolation above is sufficient for the core workflow. An
 optional fixed-topology trajectory optimizer is separately callable through
 `optimize_kinematic_path`; it is not required to build, validate or export a
-kinematic path. See `examples/kinematic_path_example.py` for a deterministic,
-offline script that builds a pair-based model, fits both endpoints,
-interpolates, validates and prints the report.
+kinematic path. It enforces declared joint and mode bounds as a solver box,
+weights a non-uniform mesh by its interval widths and keeps the iteration and
+wall-clock budgets cumulative across its frozen-list rebuilds.
 
+Two deterministic offline scripts document the workflows:
+`examples/kinematic_path_example.py` builds a pair-based model, fits both
+endpoints, interpolates, validates and prints the report, and
+`examples/kinematic_ring_example.py` adds a hinged pair and a cut-ring closure
+workflow, printing the measured closure sensitivity, the honest refusal of a
+closure-violating path, a closure-preserving path and the infeasible-target
+report.
 ## Extended XYZ Dataset Bundles
 
 MolCrysKit can write molecular-crystal datasets as multi-frame ASE Extended XYZ
@@ -237,7 +261,7 @@ frames = interpolate_symmetry_path(plan)
 
 The operation defines the exact transformed endpoint.  Every accepted molecule
 must also be reachable by a proper rigid rotation and translation.  The default
-limits are a mass-weighted fit RMSD of 0.05 Å and a maximum covalent-bond length
+limits are a mass-weighted fit RMSD of 0.05 脜 and a maximum covalent-bond length
 error of 2%; both are configurable through `RigidReachabilityTolerance`.  If an
 improper crystal operation or a relaxed target requires real intramolecular
 deformation, planning raises `RigidReachabilityError` rather than compressing
@@ -341,7 +365,7 @@ MolCrysKit provides functionality for generating surface slabs from molecular cr
 
 ### Best Practices:
 - Choose Miller indices that align with crystal symmetry for optimal results
-- Use sufficient vacuum spacing (typically 10-20 Å) to avoid inter-slab interactions
+- Use sufficient vacuum spacing (typically 10-20 脜) to avoid inter-slab interactions
 - Consider the number of layers needed for your specific application
 - Validate that molecules remain intact after slab generation
 
@@ -403,7 +427,7 @@ for facet in facets:
   print(
     facet.rank,
     facet.miller_index,
-    f"d={facet.d_hkl:.3f} Å",
+    f"d={facet.d_hkl:.3f} 脜",
     f"importance={facet.relative_morphological_importance:.3f}",
   )
 
@@ -441,7 +465,7 @@ topology-preserving slabs for the selected terminations.
 
 ### Key Concepts
 
-- **Termination** – a specific way to cut the crystal perpendicular to a Miller
+- **Termination** 鈥?a specific way to cut the crystal perpendicular to a Miller
   plane, defined by a fractional *shift* along the stacking direction.  Different
   shifts expose different molecular layers at the surface.
 - **Tasker Classification (molecular adaptation)**
@@ -456,9 +480,9 @@ topology-preserving slabs for the selected terminations.
 
 Molecular formal charges are determined by a three-level fallback:
 
-1. **user_map** – explicit `mol_charge_map={"formula": charge}` argument.
-2. **auto_guess** – pymatgen `BVAnalyzer` bond-valence oxidation-state sum.
-3. **none** – zero with a `UserWarning`; Tasker analysis degrades to
+1. **user_map** 鈥?explicit `mol_charge_map={"formula": charge}` argument.
+2. **auto_guess** 鈥?pymatgen `BVAnalyzer` bond-valence oxidation-state sum.
+3. **none** 鈥?zero with a `UserWarning`; Tasker analysis degrades to
    topology-only ordering.
 
 ### Example 1: Neutral Organic Crystal (Fast Path)
@@ -479,7 +503,7 @@ for ti in term_infos:
     )
 # For a neutral organic crystal all terminations are TypeI_like (fast path).
 
-# Build slabs – default returns Tasker-preferred terminations
+# Build slabs 鈥?default returns Tasker-preferred terminations
 results = generate_slabs_with_terminations(
     crystal,
     miller_index=(1, 0, 0),
@@ -512,7 +536,7 @@ results = generate_slabs_with_terminations(
 for slab, info in results:
     print(
         f"Termination {info.termination_index}: {info.tasker_type}, "
-        f"dipole/area={info.dipole_per_area:.4f} e·Å/Å², "
+        f"dipole/area={info.dipole_per_area:.4f} e路脜/脜虏, "
         f"preferred={info.is_tasker_preferred}"
     )
     write_cif(slab, f"slab_term{info.termination_index}.cif",
@@ -530,7 +554,7 @@ following custom fields are written to the CIF header:
 | `_molcrys_termination_index` | Zero-based termination index |
 | `_molcrys_tasker_type` | Tasker classification string |
 | `_molcrys_tasker_polar` | Boolean polarity flag |
-| `_molcrys_tasker_dipole_per_area` | Dipole per surface area (e·Å/Å²) |
+| `_molcrys_tasker_dipole_per_area` | Dipole per surface area (e路脜/脜虏) |
 | `_molcrys_charge_source` | Origin of charge data |
 
 ---
@@ -539,7 +563,7 @@ following custom fields are written to the CIF header:
 
 MolCrysKit provides targeted operations on specific molecules within a molecular crystal, including **translation**, **rotation**, **single-atom translation**, and **replacement** (with automatic clash detection and resolution).
 
-All manipulation operations return a **new** `MolecularCrystal` — the original crystal is never mutated.
+All manipulation operations return a **new** `MolecularCrystal` 鈥?the original crystal is never mutated.
 
 Rigid translation, rigid rotation, and single-atom translation keep explicit bond records addressable by their original crystal-global endpoints, including distinct signed periodic images of the same atom pair. Those operations recompute each record's Cartesian vector from the edited coordinates, including when the molecule graph has not been built yet. They keep the input bond graph instead of inferring a new one. Replacement may change composition, so it drops the source formula context.
 
@@ -549,11 +573,11 @@ Rigid translation, rigid rotation, and single-atom translation keep explicit bon
 - Translate one molecule-local atom without inferring bonds
 - Rotate molecules around their centre of mass or geometric centroid
 - Replace molecules with new ones loaded from XYZ files
-- Automatic clash detection: checks minimum atom–atom distance to host framework
+- Automatic clash detection: checks minimum atom鈥揳tom distance to host framework
 - Automatic clash resolution: random rotations to find a clash-free orientation
 - Raises `MoleculeClashError` when clashes cannot be resolved
 
-### Basic Usage — Functional API:
+### Basic Usage 鈥?Functional API:
 
 ```python
 import molcrys_kit as mck
@@ -577,7 +601,7 @@ new_crystal = translate_atom(crystal, molecule_index=0, atom_index=1, vector=[0.
 # Translate using fractional coordinates
 new_crystal = translate_molecule(crystal, molecule_index=0, vector=[0.1, 0.0, 0.0], fractional=True)
 
-# Rotate molecule #0 by 45° around z-axis (pivoting at centre of mass)
+# Rotate molecule #0 by 45掳 around z-axis (pivoting at centre of mass)
 new_crystal = rotate_molecule(crystal, molecule_index=0, axis=[0, 0, 1], angle=45.0)
 
 # Rotate around centroid instead of COM
@@ -589,7 +613,7 @@ try:
         crystal,
         molecule_index=0,
         new_molecule="guest.xyz",     # path to XYZ file
-        clash_threshold=1.0,           # minimum acceptable distance (Å)
+        clash_threshold=1.0,           # minimum acceptable distance (脜)
         max_rotation_attempts=100,     # max random rotations to resolve clashes
     )
 except MoleculeClashError as e:
@@ -689,7 +713,7 @@ When replacing a molecule, the system automatically checks whether the replaceme
 
 1. The replacement molecule's COM is aligned to the original molecule's COM
 2. Minimum pairwise distance to all host atoms is computed
-3. If any distance < `clash_threshold` (default 1.0 Å):
+3. If any distance < `clash_threshold` (default 1.0 脜):
    - Random rotations around COM are attempted (up to `max_rotation_attempts`)
    - Each rotation preserves the COM position
    - If a clash-free orientation is found, it is used
@@ -708,7 +732,7 @@ When replacing a molecule, the system automatically checks whether the replaceme
 | | `angle` | required | Rotation angle in degrees |
 | | `center` | `"com"` | Pivot: `"com"` or `"centroid"` |
 | `replace_molecule` | `new_molecule` | required | XYZ file path or `CrystalMolecule` |
-| | `clash_threshold` | `1.0` | Min distance (Å) to host atoms |
+| | `clash_threshold` | `1.0` | Min distance (脜) to host atoms |
 | | `max_rotation_attempts` | `100` | Max rotation tries for clash resolution |
 | | `align_method` | `"com"` | Alignment: `"com"` or `"centroid"` |
 
@@ -935,7 +959,7 @@ system-specific citation when appropriate.
 
 By default (`seed_merge_radius=0.0`) each resolved seed produces its
 own cluster. Set it to the diameter of a multi-atom node (paddle-wheel
-~3.0 Å, M3 trimer ~3.5-3.8 Å, ...) when you want one cluster per node
+~3.0 脜, M3 trimer ~3.5-3.8 脜, ...) when you want one cluster per node
 group.
 
 ### Metal-boundary rule
@@ -980,7 +1004,7 @@ solvent.  Adding a Zn-H / Cu-H hydride at the metal endpoint would be
 chemically wrong and is forbidden.
 
 Cap H placement on non-carbon keepers is also **chemistry-aware**: a
-single bridging atom (e.g. a μ-N that loses two Zn contacts at once) is
+single bridging atom (e.g. a 渭-N that loses two Zn contacts at once) is
 protonated only ONCE, not once per cut.  This rule is what prevents
 the over-capping NH2 pathology in azolate-based frameworks where a
 ring N coordinates several metals through periodic images.
@@ -1236,11 +1260,11 @@ molecule per orientation, copying ordered atoms into each.
 
 Unlabelled PART labels are resolved per site. Occupancy-only alternatives are
 whole orientations with one element composition. Values may sum to 1.10.
-Metal–ligand contacts are not counted as covalent valence. At or below that
+Metal鈥搇igand contacts are not counted as covalent valence. At or below that
 sum a tight angle splits two partial atoms even if they are bonded; above it
 they coexist. Radii are compared as distance divided by the pair bond cutoff,
-so different elements can share a shell. A 50:50 shell shifted by 0.2 Å is
-still one orientation when its angle spread is within 10° of the best. A wider
+so different elements can share a shell. A 50:50 shell shifted by 0.2 脜 is
+still one orientation when its angle spread is within 10掳 of the best. A wider
 shift keeps that one orientation and warns. The choice prefers the tighter
 shell, then the smaller radius, then geometry, and does not follow atom order.
 A copy with no ordered anchor is a whole connected molecule, not a centre
@@ -1254,8 +1278,8 @@ group, is split the same way. A cage whose bridges are fewer than the
 centre's maximum coordination uses the occupancy count instead. Shell records
 store parent molecule indices, and a minor ligand atom is not an extra
 vertex. Defaults: occupancy-sum tolerance 0.10, minimum simultaneous angle
-80°, orientation spread slack 10°, spread-cluster gap 6°, normalized radius
-standard deviation 0.08, same-vertex angle 35°, and a cap of 20000 substituent
+80掳, orientation spread slack 10掳, spread-cluster gap 6掳, normalized radius
+standard deviation 0.08, same-vertex angle 35掳, and a cap of 20000 substituent
 combinations. Molecule-level grouping on a long chain is near-linear.
 Atom-level scoring is an array pass per centre.
 
