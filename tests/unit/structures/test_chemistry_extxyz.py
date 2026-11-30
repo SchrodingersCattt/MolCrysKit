@@ -33,7 +33,7 @@ from molcrys_kit.structures.crystal import MolecularCrystal
 pytestmark = pytest.mark.filterwarnings("ignore::UserWarning")
 
 
-def _typed_crystal(bond_stereo="Z"):
+def _typed_crystal(bond_stereo="Z", atom_stereo="R"):
     """Synthetic puckered ring with distinct F/H substituents and a spectator."""
     source = (
         Path(__file__).resolve().parents[2]
@@ -51,7 +51,7 @@ def _typed_crystal(bond_stereo="Z"):
             ChemicalAtom(
                 atom_id=atom_id,
                 element=symbol,
-                stereochemistry="R" if index == 0 and j == 0 else None,
+                stereochemistry=atom_stereo if index == 0 and j == 0 else None,
                 evidence=(evidence,),
             )
             for j, (atom_id, symbol) in enumerate(zip(ids, symbols))
@@ -166,7 +166,7 @@ def test_direct_frame_from_path_keeps_topology_through_extxyz():
     from molcrys_kit.operations.kinematic_bridge import path_to_ase_images
     from molcrys_kit.operations.kinematic_path import interpolate_kinematic
 
-    crystal = _typed_crystal()
+    crystal = _typed_crystal(atom_stereo="S")
     ring = build_ring_model(crystal, RingPolicy(range(6), angle_policy="free"))
     model = ring.model
     state = model.reference_state()
@@ -174,7 +174,7 @@ def test_direct_frame_from_path_keeps_topology_through_extxyz():
     image = _extxyz(path_to_ase_images(path)[-1])
     restored = MolecularCrystal.from_ase_atoms(image)
     entity = restored.molecules[0].chemical_entity
-    assert entity.atoms[0].stereochemistry == "R"
+    assert entity.atoms[0].stereochemistry == "S"
     assert [
         (bond.order, bond.stereochemistry) for bond in entity.bonds if bond.order == 2
     ] == [(2.0, "Z")]

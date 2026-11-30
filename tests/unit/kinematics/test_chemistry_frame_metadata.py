@@ -37,7 +37,7 @@ def typed_crystal():
     symbols = molecule.get_chemical_symbols()
     chemical_atoms = tuple(
         ChemicalAtom(
-            atom_id=atom_id, element=symbol, stereochemistry="R" if index == 0 else None
+            atom_id=atom_id, element=symbol, stereochemistry="S" if index == 0 else None
         )
         for index, (atom_id, symbol) in enumerate(zip(ids, symbols))
     )

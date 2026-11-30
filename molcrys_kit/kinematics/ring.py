@@ -177,20 +177,13 @@ def _marked_stereocenters(view: Any) -> tuple[str, ...]:
     )
     for component in view.components:
         arrays = getattr(component.source, "arrays", {})
-        labels = next(
-            (
-                arrays[key]
-                for key in ("stereochemistry", "cip_code", "stereo")
-                if key in arrays
-            ),
-            None,
-        )
-        if labels is not None:
-            marked.extend(
-                atom_id
-                for atom_id, label in zip(component.atom_ids, labels)
-                if str(label).strip().lower() not in unknown
-            )
+        for key in ("stereochemistry", "cip_code", "stereo"):
+            if key in arrays:
+                marked.extend(
+                    atom_id
+                    for atom_id, label in zip(component.atom_ids, arrays[key])
+                    if str(label).strip().lower() not in unknown
+                )
         entity = getattr(component.source, "chemical_entity", None)
         if entity is not None and not any(entity is existing for existing in entities):
             entities.append(entity)
@@ -222,6 +215,7 @@ def build_ring_model(
     from .attachments import ThreeAtomAttachmentFrame
     from .body_geometry import CartesianGeometry
     from ._stereo_geometry import _NormalizedStereoVolume
+    from ._stereo_reference import _reference_atom_cip_checks
     from .observables import (
         AtomDistance,
         BondAngle,
@@ -550,6 +544,9 @@ def build_ring_model(
                 )
             invariants.extend(guards)
             guarded_bonds.append((first, second, label))
+    reference_cip_checks = (
+        _reference_atom_cip_checks(view) if policy.preserve_stereochemistry else {}
+    )
     mode = geometry.as_mode(ring_body.body_id, "ring_shape")
     angles = _angles(positions)
     default_objectives: list[Any] = []
@@ -617,6 +614,8 @@ def build_ring_model(
                 "MIN_DOUBLE_BOND_SIDE_COSINE"
             ],
             "stereo_bond_ligands": "all_explicit_neighbor_pairs",
+            "stereochemistry_verified": False,
+            "reference_atom_cip_checks": reference_cip_checks,
             "fixed_joint_ids": tuple(fixed_joints),
         },
         warnings=tuple(warnings),
