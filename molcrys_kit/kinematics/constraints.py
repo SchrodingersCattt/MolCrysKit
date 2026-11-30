@@ -8,7 +8,11 @@ Semantics are fixed by ``docs/kinematics.md`` (section 7):
 * hard constraints are verified independently on accepted samples - optimizer
   convergence or a small penalty value is never accepted as satisfaction;
 * residuals carry per-component units and tolerances, so a mixed-unit closure
-  set is reported honestly instead of being collapsed into one norm.
+  set is reported honestly instead of being collapsed into one norm;
+* a declared periodic image offset is an integer triple whose Cartesian image
+  ``m @ L(q)`` is formed on the *state* lattice (``current_lattice``), so a
+  bounded cell-strain slot keeps one periodic distance convention:
+  ``d = ||x_j(q) - x_i(q) + m @ L(q)||``.
 
 Ring-specific solvers stay in #118. This module provides the generic protocol
 plus the minimal closure set (one length, two angles, one chirality
@@ -26,6 +30,7 @@ import numpy as np
 
 from .coordinates import KinematicState
 from .errors import ConstraintError
+from .forward import current_lattice
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .model import KinematicModel
@@ -269,17 +274,25 @@ def _spatial_jacobian(model: "KinematicModel", state: KinematicState) -> np.ndar
     return jacobian.reshape(model.view.n_atoms, 3, -1)
 
 
-def _image_lattice(model: "KinematicModel", shift: Sequence[int]) -> np.ndarray:
-    """Reference lattice used by a declared integer image shift.
+def _image_lattice(
+    model: "KinematicModel", state: KinematicState, shift: Sequence[int]
+) -> np.ndarray:
+    """State lattice used to convert one declared integer image shift.
 
-    A declared image offset is expressed in the model's *reference* lattice: the
-    offset is part of the constraint declaration, so a strained cell moves the
-    atoms and never the declared offset. Non-zero shifts on a non-periodic model
-    are refused instead of being silently dropped.
+    A declared image offset is an integer combination of *lattice* vectors and
+    is part of the constraint declaration, so the integer triple never changes
+    when the cell strains. Its Cartesian image, however, is ``m @ L(q)`` on the
+    **state** lattice returned by
+    :func:`~molcrys_kit.kinematics.forward.current_lattice`, so the periodic
+    distance contract ``d = ||x_j(q) - x_i(q) + m @ L(q)||`` holds for a
+    bounded cell-strain slot as well. A model without a cell slot reports its
+    reference lattice, so the fixed-cell case is the degenerate case of this
+    one convention rather than a separate one. Non-zero shifts on a
+    non-periodic model are refused instead of being silently dropped.
     """
     if not any(int(value) != 0 for value in shift):
         return np.zeros((0, 0), dtype=float)
-    lattice = model.view.lattice
+    lattice = current_lattice(model, state)
     if lattice is None:
         raise ConstraintError(
             f"image shift {tuple(int(v) for v in shift)} needs a periodic model"
@@ -465,14 +478,17 @@ class DistanceConstraint:
         """``(distance, b - a offset, unit vector a -> b)`` in Angstrom.
 
         The declared ``image_shift`` is authoritative and is applied to atom
-        ``b`` in the reference lattice (the codebase convention of
-        ``BondRecord.right_image_shift``); the shortest-image convention is
-        never substituted for it.
+        ``b`` as ``m @ L(q)``: the integer triple is fixed by the declaration
+        (the codebase convention of ``BondRecord.right_image_shift``), while
+        its Cartesian image follows the **state** lattice
+        (:func:`~molcrys_kit.kinematics.forward.current_lattice`), which is the
+        reference lattice when the model has no cell slot. The shortest-image
+        convention is never substituted for the declaration.
         """
         indices = _atom_indices(model, (self.atom_id_a, self.atom_id_b))
         positions = _flat_positions(model, state)
         offset = positions[indices[1]] - positions[indices[0]]
-        lattice = _image_lattice(model, self.image_shift)
+        lattice = _image_lattice(model, state, self.image_shift)
         if lattice.size:
             offset = offset + np.asarray(self.image_shift, dtype=float) @ lattice
         distance = float(np.linalg.norm(offset))
@@ -508,7 +524,12 @@ class DistanceConstraint:
         what = (
             f"= {self.target:.4f} A" if self.target is not None else f"in {self.bounds}"
         )
-        return f"distance {self.atom_id_a}-{self.atom_id_b} {what} image={self.image_shift}"
+        image = (
+            f" image={self.image_shift} -> m @ L(q) on the state lattice"
+            if any(int(value) != 0 for value in self.image_shift)
+            else ""
+        )
+        return f"distance {self.atom_id_a}-{self.atom_id_b} {what}{image}"
 
 
 @dataclass(frozen=True)
@@ -697,8 +718,18 @@ class SymmetryCouplingConstraint:
         )
 
     def residual(self, model: "KinematicModel", state: KinematicState) -> np.ndarray:
-        """Per-pair Euclidean coupling residual in Angstrom."""
-        lattice = model.view.lattice
+        """Per-pair Euclidean coupling residual in Angstrom.
+
+        Both the fractional conversion of the source position, the Cartesian
+        image of the declared integer shift and the back-conversion of the
+        mapped fractional coordinate use the **state** lattice
+        (:func:`~molcrys_kit.kinematics.forward.current_lattice`): the operation
+        acts on the fractional coordinates of the strained cell, so a bounded
+        cell-strain slot keeps the declared coupling in one convention. A model
+        without a cell slot reports its reference lattice, which leaves the
+        fixed-cell case unchanged.
+        """
+        lattice = current_lattice(model, state)
         if lattice is None:
             raise ConstraintError(
                 "symmetry coupling needs a periodic model with a lattice"
@@ -740,7 +771,8 @@ class SymmetryCouplingConstraint:
         determinant = getattr(self.operation, "determinant", None)
         return (
             f"symmetry coupling of {len(self.pairs)} pairs "
-            f"(operation det={determinant})"
+            f"(operation det={determinant}, fractional map and image offsets "
+            "in the state lattice L(q))"
         )
 
 
