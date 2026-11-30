@@ -329,6 +329,17 @@ def test_inspect_route_documents_io_info_and_disorder_policy() -> None:
         assert "--resolve-disorder" in text
         assert "as_refined" in text
         assert "Total atoms" in text
+        assert "Total sites (including disorder, unit cell)" in text
+        assert "loaded structure" in text
+        assert "Occupancy sum" in text
+        assert "Total atoms (ordered unit cell)" in text
+        assert "request, not proof of success" in text
+        assert "ExtXYZ" in text and "POSCAR/CONTCAR" in text and "MRYX" in text
+        assert "Disorder resolution: applied" in text
+        assert "Total sites (selected replica)" in text
+        assert "Partial-occupancy sites" in text
+        assert "Source refined sites (unit cell)" in text
+        assert "do not tell the user to re-run" in text
         found = True
     assert found, "Missing first-class inspect route for mck io info"
 
