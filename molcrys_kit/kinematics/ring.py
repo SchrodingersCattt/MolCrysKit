@@ -19,6 +19,7 @@ from ..constants.config import (
 )
 from .constraints import ConstraintKind, DistanceConstraint
 from .decomposition import (
+    CellPolicy,
     DecompositionPolicy,
     DecompositionResult,
     _component_graph,
@@ -163,7 +164,14 @@ def _marked_stereocenters(view: Any) -> tuple[str, ...]:
     return tuple(marked)
 
 
-def build_ring_model(structure: Any, policy: RingPolicy) -> RingModel:
+def build_ring_model(
+    structure: Any,
+    policy: RingPolicy,
+    *,
+    cell: CellPolicy | None = None,
+    decomposition: DecompositionPolicy | None = None,
+    reference_state: Any = None,
+) -> RingModel:
     """Build one 5--7 membered ring model with transported rigid branches."""
     import networkx as nx
 
@@ -173,6 +181,10 @@ def build_ring_model(structure: Any, policy: RingPolicy) -> RingModel:
 
     if not isinstance(policy, RingPolicy):
         raise KinematicError("policy must be a RingPolicy")
+    if decomposition is not None and decomposition != DecompositionPolicy():
+        raise UnsupportedStructureError(
+            "the ring builder does not yet apply non-default decomposition overrides"
+        )
     view = structure_view(structure)
     _reject_non_finite(view, DecompositionPolicy())
     ring_ids = _ids(view, policy.atom_ids)
@@ -369,10 +381,20 @@ def build_ring_model(structure: Any, policy: RingPolicy) -> RingModel:
             )
         )
     mode = geometry.as_mode(ring_body.body_id, "ring_shape")
-    decomposition = DecompositionResult(
+    cell_chart = None
+    if cell is not None and cell.enabled:
+        if not view.is_periodic or view.lattice is None:
+            raise KinematicError(
+                "a variable-cell ring model requires a periodic lattice"
+            )
+        from .coordinates import CellChart
+
+        cell_chart = CellChart(view.lattice, max_strain=cell.max_strain)
+    result = DecompositionResult(
         bodies=tuple(bodies),
         joints=tuple(joints),
         modes=(mode,),
+        cell_chart=cell_chart,
         provenance={
             "ring_atoms": ring_ids,
             "ring_bond_policy": policy.bond_policy,
@@ -381,9 +403,10 @@ def build_ring_model(structure: Any, policy: RingPolicy) -> RingModel:
     )
     model = KinematicModel.from_decomposition(
         view,
-        decomposition,
+        result,
         endpoint_policy=EndpointPolicy.BOUNDED_FLEXIBILITY,
         invariants=tuple(invariants),
+        reference_state=reference_state,
     )
     return RingModel(
         model,

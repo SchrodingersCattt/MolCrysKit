@@ -6,6 +6,9 @@ from ase import Atoms
 
 from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
 from molcrys_kit.kinematics import (
+    CellPolicy,
+    DecompositionPolicy,
+    KinematicModel,
     apply_tangent,
     constraint_jacobian,
     constraint_residuals,
@@ -14,6 +17,7 @@ from molcrys_kit.kinematics import (
 from molcrys_kit.kinematics.errors import KinematicError, UnsupportedStructureError
 from molcrys_kit.kinematics.ring import RingPolicy, build_ring_model
 from molcrys_kit.operations.kinematic_path import interpolate_kinematic
+from molcrys_kit.structures.crystal import MolecularCrystal
 
 
 def cyclic_structure(n: int, *, substituent: bool = False):
@@ -97,3 +101,20 @@ def test_ring_builder_refuses_unsupported_or_ambiguous_cycles():
     )
     with pytest.raises(UnsupportedStructureError, match="fused|bridged|spiro"):
         build_ring_model(Atoms("C7", positions=points), RingPolicy(range(6)))
+
+
+def test_model_factory_accepts_ring_policy_and_preserves_periodic_cell():
+    structure = cyclic_structure(6)
+    crystal = MolecularCrystal(np.diag([20.0, 20.0, 20.0]), [structure])
+    model = KinematicModel.from_structure(
+        crystal, flexibility=RingPolicy(range(6)), cell=CellPolicy(max_strain=0.1)
+    )
+    assert model.layout.cell is not None
+    assert len(model.invariants) == 6
+    assert np.allclose(model.forward(model.reference_state()), structure.positions)
+    with pytest.raises(UnsupportedStructureError, match="non-default decomposition"):
+        KinematicModel.from_structure(
+            structure,
+            flexibility=RingPolicy(range(6)),
+            decomposition=DecompositionPolicy(rotatable_policy="none"),
+        )

@@ -233,6 +233,16 @@ class KinematicModel:
         :class:`~molcrys_kit.kinematics.decomposition.CellPolicy`.
         """
         from .decomposition import build_decomposition, structure_view
+        from .ring import RingPolicy, build_ring_model
+
+        if isinstance(flexibility, RingPolicy):
+            return build_ring_model(
+                structure,
+                flexibility,
+                cell=cell,
+                decomposition=decomposition,
+                reference_state=reference_state,
+            ).model
 
         view = structure_view(structure)
         result = build_decomposition(
