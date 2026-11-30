@@ -10,6 +10,7 @@ from molcrys_kit.kinematics.attachments import (
     FixedAttachmentFrame,
     ThreeAtomAttachmentFrame,
     TwoAtomAttachmentFrame,
+    validate_attachment_pose,
 )
 from molcrys_kit.kinematics.body_geometry import (
     CartesianGeometry,
@@ -222,6 +223,87 @@ def test_attachment_frames_reject_degenerate_anchors_and_improper_rotations():
     )
     with pytest.raises(KinematicModelError, match="owned"):
         KinematicModel.from_decomposition(model.view, bad_result)
+
+
+@pytest.mark.parametrize("frame_kind", ["three_atom", "two_atom"])
+def test_near_collinear_frame_remains_proper_and_its_jvp_is_consistent(frame_kind):
+    _, model, _ = geometry_fixture()
+    body = model.body("root")
+    # A fixed rotated, nearly antiparallel configuration. Projection-based
+    # construction produced a ~5e-12 nonorthogonal rotation on this input.
+    points = np.array(
+        [
+            [-0.4936948992325543, 0.9830011193118303, -0.7147962301285494],
+            [-0.8503119462291763, -0.4714406794265077, -0.6286374472088898],
+            [-0.13702328760321342, 2.437437802976226, -0.8008153830483663],
+        ]
+    )
+    directions = np.random.default_rng(503).normal(size=(3, 3, 3))
+    if frame_kind == "two_atom":
+        frame = TwoAtomAttachmentFrame(body.atom_ids[:2], points[2] - points[0])
+        directions[:, 2] = directions[:, 0]
+    else:
+        frame = ThreeAtomAttachmentFrame(body.atom_ids)
+    rotation, origin = validate_attachment_pose(frame, body, points)
+    np.testing.assert_allclose(rotation.T @ rotation, np.eye(3), atol=2e-15, rtol=0)
+    assert np.linalg.det(rotation) == pytest.approx(1.0, abs=2e-15)
+    np.testing.assert_allclose(origin, points[0])
+    derivatives, origin_derivatives = frame.jvp(body, points, directions)
+    np.testing.assert_allclose(origin_derivatives, directions[:, 0])
+    for tangent, derivative in zip(directions, derivatives):
+        step = 1e-8
+        numerical = (
+            frame.pose(body, points + step * tangent)[0]
+            - frame.pose(body, points - step * tangent)[0]
+        ) / (2 * step)
+        relative_error = np.max(np.abs(numerical - derivative)) / max(
+            1.0, np.max(np.abs(derivative))
+        )
+        assert relative_error < 1e-6
+        tangent_to_so3 = rotation.T @ derivative
+        np.testing.assert_allclose(
+            tangent_to_so3 + tangent_to_so3.T, np.zeros((3, 3)), atol=1e-9, rtol=0
+        )
+
+
+def test_near_straight_rotated_frames_stay_orthogonal_without_relaxing_checks():
+    _, model, _ = geometry_fixture()
+    body = model.body("root")
+    frame = ThreeAtomAttachmentFrame(body.atom_ids)
+    rng = np.random.default_rng(20261201)
+    for _ in range(128):
+        orientation, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+        origin = rng.normal(size=3)
+        axis, plane = orientation[:, 0], orientation[:, 1]
+        points = np.array(
+            [
+                origin,
+                origin + 1.5 * axis,
+                origin + 1.5 * (-np.cos(1e-4) * axis + np.sin(1e-4) * plane),
+            ]
+        )
+        rotation, _ = validate_attachment_pose(frame, body, points)
+        np.testing.assert_allclose(rotation.T @ rotation, np.eye(3), atol=2e-15, rtol=0)
+        assert np.linalg.det(rotation) == pytest.approx(1.0, abs=2e-15)
+
+
+@pytest.mark.parametrize(
+    "points,reason",
+    [
+        ([[0, 0, 0], [0, 0, 0], [0, 1, 0]], "coincident"),
+        ([[0, 0, 0], [1, 0, 0], [2, 0, 0]], "collinear"),
+        ([[0, 0, 0], [1, 0, 0], [2, 1e-13, 0]], "collinear"),
+        ([[0, 0, 0], [1e12, 0, 0], [2e12, 1e-2, 0]], "collinear"),
+    ],
+)
+def test_degenerate_attachment_still_raises_typed_error(points, reason):
+    _, model, _ = geometry_fixture()
+    body = model.body("root")
+    frame = ThreeAtomAttachmentFrame(body.atom_ids)
+    with pytest.raises(KinematicModelError, match=reason):
+        frame.pose(body, np.asarray(points, dtype=float))
+    with pytest.raises(KinematicModelError, match=reason):
+        frame.jvp(body, np.asarray(points, dtype=float), np.zeros((1, 3, 3)))
 
 
 def test_model_rejects_a_chart_with_an_inconsistent_mode_basis():

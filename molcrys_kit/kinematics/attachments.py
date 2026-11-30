@@ -12,7 +12,10 @@ from typing import Protocol, runtime_checkable
 
 import numpy as np
 
-from ..constants.config import KINEMATICS_ATTACHMENT_FRAME_TOL
+from ..constants.config import (
+    KINEMATICS_ATTACHMENT_FRAME_TOL,
+    RING_CONFORMATION_TOLERANCE_FACTOR,
+)
 from .errors import KinematicModelError
 
 
@@ -83,24 +86,40 @@ def _anchors(body, positions, atom_ids):
 def _triad(origin, axis_point, plane_point, d_origin, d_axis_point, d_plane_point):
     u = axis_point - origin
     length = float(np.linalg.norm(u))
-    if length <= KINEMATICS_ATTACHMENT_FRAME_TOL:
+    if not np.isfinite(length) or length <= KINEMATICS_ATTACHMENT_FRAME_TOL:
         raise KinematicModelError("attachment frame axis atoms are coincident")
     ex = u / length
     v = plane_point - origin
-    projection = float(ex @ v)
-    perpendicular = v - projection * ex
-    height = float(np.linalg.norm(perpendicular))
-    if height <= KINEMATICS_ATTACHMENT_FRAME_TOL:
+    # Subtracting the parallel projection of v is ill-conditioned near a
+    # straight angle: round-off in that subtraction can leave a component
+    # along ex larger than the strict orthogonality tolerance. Construct a
+    # normal by cross product and explicitly reconstruct the transverse axes.
+    normal = np.cross(ex, v)
+    height = float(np.linalg.norm(normal))
+    relative_floor = (
+        RING_CONFORMATION_TOLERANCE_FACTOR
+        * np.finfo(float).eps
+        * float(np.linalg.norm(v))
+    )
+    if not np.isfinite(height) or height <= max(
+        KINEMATICS_ATTACHMENT_FRAME_TOL, relative_floor
+    ):
         raise KinematicModelError("attachment frame anchors are collinear")
-    ey = perpendicular / height
+    normal_unit = normal / height
+    transverse = np.cross(normal_unit, ex)
+    transverse_norm = float(np.linalg.norm(transverse))
+    if not np.isfinite(transverse_norm) or transverse_norm == 0.0:
+        raise KinematicModelError("attachment frame anchors are collinear")
+    ey = transverse / transverse_norm
     ez = np.cross(ex, ey)
     rotation = np.column_stack((ex, ey, ez))
     du = d_axis_point - d_origin
     dv = d_plane_point - d_origin
     dex = (du - np.outer(du @ ex, ex)) / length
-    dprojection = dex @ v + dv @ ex
-    dperpendicular = dv - projection * dex - np.outer(dprojection, ex)
-    dey = (dperpendicular - np.outer(dperpendicular @ ey, ey)) / height
+    dnormal = np.cross(dex, v) + np.cross(ex, dv)
+    dnormal_unit = (dnormal - np.outer(dnormal @ normal_unit, normal_unit)) / height
+    dtransverse = np.cross(dnormal_unit, ex) + np.cross(normal_unit, dex)
+    dey = (dtransverse - np.outer(dtransverse @ ey, ey)) / transverse_norm
     dez = np.cross(dex, ey) + np.cross(ex, dey)
     return rotation, np.stack((dex, dey, dez), axis=2)
 
