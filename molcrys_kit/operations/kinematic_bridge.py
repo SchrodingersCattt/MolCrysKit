@@ -177,13 +177,25 @@ def _frame_cell(
 
 def _frame_info(path: "KinematicPath", index: int, lam: float) -> dict[str, Any]:
     """Provenance recorded on every materialised frame."""
-    return {
+    from ..kinematics.model import _path_is_approximate
+
+    approximate = _path_is_approximate(path.model, getattr(path, "approximate", False))
+    info = {
         _FRAME_INFO_INDEX: int(index),
         _FRAME_INFO_LAMBDA: float(lam),
         _FRAME_INFO_SOURCE: str(getattr(path, "source", "unknown")),
         _FRAME_INFO_BRANCH: str(getattr(path, "branch_policy", "unknown")),
-        _FRAME_INFO_APPROXIMATE: bool(getattr(path, "approximate", False)),
+        _FRAME_INFO_APPROXIMATE: approximate,
     }
+    if approximate:
+        info["kinematic_endpoint_residuals"] = dict(
+            getattr(path, "endpoint_residuals", {}) or {}
+        )
+        info["kinematic_actual_endpoints"] = {
+            key: np.asarray(value, dtype=float).tolist()
+            for key, value in (getattr(path, "actual_endpoints", {}) or {}).items()
+        }
+    return info
 
 
 def path_to_ase_images(
@@ -209,6 +221,8 @@ def path_to_ase_images(
     reference cell at every sample. Each frame records
     ``kinematic_frame_index``, ``kinematic_lambda``, ``kinematic_path_source``,
     ``kinematic_branch_policy`` and ``kinematic_approximate`` in ``info``.
+    Approximate paths also carry ``kinematic_endpoint_residuals`` and
+    ``kinematic_actual_endpoints`` as serialization-friendly metadata.
     """
     model = _model_of(path)
     resolved = _resolve_template_atoms(model, template)

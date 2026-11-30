@@ -612,7 +612,9 @@ def test_symmetry_improper_operation_is_applied_as_declared():
         position
         - (position @ np.linalg.inv(lattice)) @ np.diag([-1.0, 1.0, 1.0]) @ lattice
     )
-    assert np.allclose(constraint.residual(model, state), expected, atol=1e-12)
+    residual = constraint.residual(model, state)
+    assert np.allclose(residual[:3], expected, atol=1e-12)
+    assert np.allclose(residual[3:], 0.0, atol=1e-12)
 
 
 def test_symmetry_coupling_applies_the_declared_image_shift():

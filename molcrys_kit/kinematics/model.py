@@ -49,6 +49,16 @@ class EndpointPolicy(str, Enum):
     BOUNDED_APPROXIMATION = "bounded_approximation"
 
 
+def _path_is_approximate(model: Any, declared: bool = False) -> bool:
+    """One approximation label for construction, validation and export."""
+    policy = getattr(model, "endpoint_policy", None)
+    return (
+        bool(declared)
+        or getattr(policy, "value", policy)
+        == EndpointPolicy.BOUNDED_APPROXIMATION.value
+    )
+
+
 class JointKind(str, Enum):
     """Supported joint parameterisations."""
 

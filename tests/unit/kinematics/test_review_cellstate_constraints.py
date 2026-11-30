@@ -218,13 +218,14 @@ def test_symmetry_fractional_map_uses_the_state_lattice():
     target = model.global_index(model.atom_ids[0])
     reference = model.reference_state()
     strained = strained_state(model, xy_shear(0.05))
-    assert np.allclose(constraint.residual(model, reference), [1.0, -1.0, 0.0])
+    assert np.allclose(constraint.residual(model, reference)[:3], [1.0, -1.0, 0.0])
 
     lattice = current_lattice(model, strained)
     positions = model.forward(strained)
     fractional = positions[source] @ np.linalg.inv(lattice)
     expected = positions[target] - (fractional @ mirror.T) @ lattice
-    assert np.allclose(constraint.residual(model, strained), expected, atol=1e-12)
+    assert np.allclose(constraint.residual(model, strained)[:3], expected, atol=1e-12)
+    assert np.linalg.norm(constraint.residual(model, strained)[3:]) > 0.0
 
     reference_lattice = np.asarray(model.lattice, dtype=float)
     fractional_reference = positions[source] @ np.linalg.inv(reference_lattice)
@@ -232,6 +233,7 @@ def test_symmetry_fractional_map_uses_the_state_lattice():
         positions[target] - (fractional_reference @ mirror.T) @ reference_lattice
     )
     assert (
-        np.abs(constraint.residual(model, strained) - reference_convention).max() > 1e-2
+        np.abs(constraint.residual(model, strained)[:3] - reference_convention).max()
+        > 1e-2
     )
     assert "state lattice" in constraint.describe()

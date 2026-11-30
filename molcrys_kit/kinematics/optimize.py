@@ -48,8 +48,8 @@ Design constraints fixed by ``docs/kinematics.md``:
   :func:`~molcrys_kit.kinematics.forward.apply_tangent`;
 * first differences, second differences and deformation-from-reference are
   distinct terms; a second-difference penalty alone never limits motion;
-* periodic contacts use a frozen pair/image list per inner solve, a smooth
-  cutoff with zero derivative at the cutoff, a conservative skin bound and an
+* periodic contacts use a frozen pair/image list per inner solve, a C1
+  repulsive penalty at the minimum separation, a conservative skin bound and an
   explicit rebuild-and-restart path, and the final path is re-evaluated with the
   authoritative periodic distance routine;
 * no local solver proves that no path exists. Statuses distinguish
@@ -149,12 +149,10 @@ indices and integer image offsets with these documented rules:
   periodic screen. A contact that only emerges later through an undeclared image
   is caught by the independent authoritative re-evaluation and prevents
   ``CONVERGED``;
-* **energy**: ``E = sum_pairs (d_min - d)^2 q(t)`` with
-  ``t = (d - d_min) / (cutoff - d_min)`` clamped to ``[0, 1]`` and
-  ``q(t) = 1 - 3 t^2 + 2 t^3``. It is exactly zero with zero derivative at the
-  Angstrom^2 per pair. The screened shell between ``d_min`` and the cut-off
-  carries a smooth taper rather than a hard step, so the term is twice
-  continuously differentiable everywhere;
+* **energy**: ``E = sum_pairs max(0, d_min - d)^2``. The penalty is
+  monotone repulsive and continuously differentiable at ``d_min``. The
+  search cutoff and skin only define the neighbor envelope; a pair is a hard
+  collision precisely when its distance is below ``d_min``;
 * **coincidence**: an exactly coincident pair is reported in the diagnostics
   (atom ids and image offset) and evaluated at the coincidence floor
   ``KINEMATICS_POSITION_TOL_A`` instead of being turned into a non-differentiable
@@ -317,14 +315,19 @@ class TrajectoryObjective:
 
     def __post_init__(self) -> None:
         for name in ("w_length", "w_smoothness", "w_deformation", "w_contact"):
-            if getattr(self, name) < 0.0:
-                raise KinematicError(f"{name} must be non-negative")
-        if self.contact_cutoff_A <= 0.0:
-            raise KinematicError("contact_cutoff_A must be positive")
-        if self.contact_min_separation_A <= 0.0:
-            raise KinematicError("contact_min_separation_A must be positive")
-        if self.contact_skin_A <= 0.0:
-            raise KinematicError("contact_skin_A must be positive")
+            if not np.isfinite(getattr(self, name)) or getattr(self, name) < 0.0:
+                raise KinematicError(f"{name} must be finite and non-negative")
+        if not np.isfinite(self.contact_cutoff_A) or self.contact_cutoff_A <= 0.0:
+            raise KinematicError("contact_cutoff_A must be finite and positive")
+        if (
+            not np.isfinite(self.contact_min_separation_A)
+            or self.contact_min_separation_A <= 0.0
+        ):
+            raise KinematicError("contact_min_separation_A must be finite and positive")
+        if self.contact_cutoff_A < self.contact_min_separation_A:
+            raise KinematicError("contact_cutoff_A must cover contact_min_separation_A")
+        if not np.isfinite(self.contact_skin_A) or self.contact_skin_A <= 0.0:
+            raise KinematicError("contact_skin_A must be finite and positive")
 
 
 @dataclass(frozen=True)
@@ -842,16 +845,9 @@ def _pair_distance(
     return float(np.linalg.norm(delta + shift))
 
 
-def _pair_energy(distance: float, cutoff: float, separation: float) -> float:
-    """Smooth cut-off pair energy with zero derivative at the cut-off."""
-    if distance >= cutoff:
-        return 0.0
-    overlap = separation - distance
-    if distance <= separation:
-        return overlap * overlap
-    fraction = (distance - separation) / (cutoff - separation)
-    taper = 1.0 - 3.0 * fraction * fraction + 2.0 * fraction**3
-    return overlap * overlap * taper
+def _pair_energy(distance: float, separation: float) -> float:
+    """Squared hinge: repulsive below the minimum separation and zero above."""
+    return max(0.0, separation - distance) ** 2
 
 
 def _coincidence_floor(distance: float) -> float:
@@ -1078,7 +1074,7 @@ def _contact_sum(
                     atom_ids[pair.second],
                     pair.offset,
                 )
-            total += _pair_energy(_coincidence_floor(distance), cutoff, separation)
+            total += _pair_energy(_coincidence_floor(distance), separation)
             evaluated += 1
         if screen is not None and not missing_pair:
             frozen_keys = {pair.key for pair in screen.pairs}
@@ -1145,7 +1141,7 @@ def contact_energy(
 ) -> tuple[float, Mapping[str, Any]]:
     """Periodic contact energy of one state with its pair/image diagnostics.
 
-    Uses a smooth cutoff with zero derivative at the cutoff and the frozen
+    Uses a squared-hinge penalty at the minimum separation and the frozen
     image-offset contract; exact coincidence is reported rather than turned into
     a non-differentiable spike. The screen is built on the state lattice
     (:func:`~molcrys_kit.kinematics.forward.current_lattice`) with the exact
@@ -1175,6 +1171,7 @@ def _authoritative_screen(
     reference lattice of the model.
     """
     cutoff = float(objective.contact_cutoff_A)
+    separation = float(objective.contact_min_separation_A)
     radius = _screen_radius(objective)
     pbc = np.asarray(model.pbc, dtype=bool)
     explicit = _explicit_pairs(model, objective)
@@ -1226,7 +1223,7 @@ def _authoritative_screen(
                     if distance < minimum_distance:
                         minimum_distance = distance
                         minimum_pair = (atom_ids[first], atom_ids[second])
-                    if distance < cutoff:
+                    if distance < separation:
                         violations.append((atom_ids[first], atom_ids[second]))
                         violating_images.append(
                             (atom_ids[first], atom_ids[second], offset)
@@ -1247,6 +1244,7 @@ def _authoritative_screen(
         "minimum_pair": minimum_pair,
         "radius_A": radius,
         "cutoff_A": cutoff,
+        "collision_threshold_A": separation,
         "sampled_frames": len(frames),
         "lattice": "state_lattice(current_lattice)",
         "certificate": "sampled_mesh_only",
@@ -2224,9 +2222,9 @@ def optimize_kinematic_states(
     elif violations or coincidences:
         status = SolverStatus.MODEL_INADEQUATE
         reasons.append(
-            "the authoritative minimum-image screen disagrees with the scoring "
-            f"screen ({violations} pair(s) inside the cut-off, {coincidences} "
-            "coincidence(s)); a coincident pair has no defined separation direction"
+            "the independent contact screen found "
+            f"{violations} pair(s) below the minimum separation and {coincidences} "
+            "coincidence(s); a coincident pair has no defined separation direction"
         )
     elif not consistency:
         status = SolverStatus.MODEL_INADEQUATE

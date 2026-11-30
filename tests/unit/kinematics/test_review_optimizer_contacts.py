@@ -255,7 +255,7 @@ def test_self_images_are_screened_and_the_state_lattice_matches_the_reference():
     # No cell slot: the anchor lattice is the state lattice, which is the
     # reference lattice, and the diagnostics say so instead of hiding it.
     assert diagnostics["lattice_source"] == "cell_slot_absent"
-    assert energy > 0.0
+    assert energy == 0.0
 
 
 def test_contact_screen_uses_the_state_lattice_of_a_cell_slot_model():

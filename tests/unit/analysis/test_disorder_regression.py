@@ -125,6 +125,13 @@ class CifCase:
 
 CASES: list[CifCase] = [
     CifCase(
+        "kinematic-symmetry-metric",
+        "kinematic_symmetry_metric.cif",
+        2,
+        expected_element_totals={"C": 2},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
         "kinematic-bonded-image",
         "kinematic_bonded_image.cif",
         2,
@@ -649,6 +656,34 @@ def _assert_matches_optimal(case: CifCase, crystal, context: str) -> None:
 # ---------------------------------------------------------------------------
 # Targeted formula assertions (catch silent topology drift)
 # ---------------------------------------------------------------------------
+
+
+def test_kinematic_symmetry_metric_topology(cif_data_dir: str):
+    """The same C2 topology cannot make an anisotropic cell admit x/y swap."""
+    from molcrys_kit.kinematics import (
+        CellPolicy,
+        KinematicModel,
+        SymmetryCouplingConstraint,
+        constraint_residuals,
+    )
+
+    crystal, n_atoms, _, formulas = _resolve(
+        os.path.join(cif_data_dir, "kinematic_symmetry_metric.cif")
+    )
+    assert n_atoms == 2
+    assert formulas == Counter({"C2": 1})
+    model = KinematicModel.from_structure(crystal, cell=CellPolicy(max_strain=0.1))
+    swap = np.array([[0, 1, 0], [1, 0, 0], [0, 0, 1]])
+    constraint = SymmetryCouplingConstraint(
+        pairs=(), operation=(swap, np.zeros(3)), tolerance=1e-6
+    )
+    reference = model.reference_state()
+    assert not constraint_residuals(model, reference, (constraint,))[0].violated()
+    values = reference.as_array()
+    values[model.layout.slice_for("cell")][0] = 0.02
+    assert constraint_residuals(model, model.state_from_array(values), (constraint,))[
+        0
+    ].violated()
 
 
 def test_kinematic_bonded_image_topology(cif_data_dir: str):

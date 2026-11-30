@@ -24,10 +24,12 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum
+from functools import lru_cache
 from typing import TYPE_CHECKING, Protocol, Sequence, runtime_checkable
 
 import numpy as np
 
+from ..constants.symmetry_path import AFFINE_METRIC_TOLERANCE
 from .coordinates import KinematicState
 from .errors import ConstraintError
 from .forward import current_lattice
@@ -629,6 +631,26 @@ class RingClosureConstraint:
         )
 
 
+@lru_cache(maxsize=128)
+def _metric_projection(rotation_values: tuple[float, ...]) -> np.ndarray:
+    """Independent coordinates of the linear metric-invariance equations."""
+    rotation = np.asarray(rotation_values, dtype=float).reshape(3, 3)
+    basis = []
+    for row, col in ((0, 0), (1, 1), (2, 2), (0, 1), (0, 2), (1, 2)):
+        value = np.zeros((3, 3))
+        value[row, col] = value[col, row] = 1.0
+        basis.append(value)
+    operator = np.column_stack(
+        [(rotation.T @ value @ rotation - value).reshape(-1) for value in basis]
+    )
+    left, singular, _ = np.linalg.svd(operator, full_matrices=False)
+    threshold = np.finfo(float).eps * max(operator.shape) * max(1.0, singular[0])
+    rank = int(np.count_nonzero(singular > threshold))
+    result = left[:, :rank].T.copy()
+    result.setflags(write=False)
+    return result
+
+
 @dataclass(frozen=True)
 class SymmetryCouplingConstraint:
     """Crystallographic group action coupling two declared body sets.
@@ -638,7 +660,15 @@ class SymmetryCouplingConstraint:
     The operation is a
     :class:`~molcrys_kit.structures.symmetry.FractionalAffineOperation`; an
     improper operation is never replaced by a proper rotation - it is applied
-    as declared, and its determinant is part of the provenance.
+    as declared, and its determinant is part of the provenance. By default the
+    operation must be a verifiable crystallographic affine operation and the
+    state lattice must preserve its metric. Set ``crystallographic=False`` to
+    use an opaque callable as a general geometric coupling; it then makes no
+    crystallographic symmetry claim. ``metric_tolerance`` bounds the metric
+    residual in A^2: each of its independent components uses this tolerance
+    divided by the square root of their count, so acceptance bounds the full
+    Frobenius norm as well. This verifies one operation and the declared pairs,
+    not closure of a complete space group.
     """
 
     pairs: tuple[tuple[str, str], ...]
@@ -646,6 +676,38 @@ class SymmetryCouplingConstraint:
     tolerance: float
     image_shifts: tuple[tuple[int, int, int], ...] = ()
     name: str = "symmetry_coupling"
+    crystallographic: bool = True
+    metric_tolerance: float = AFFINE_METRIC_TOLERANCE
+
+    def __post_init__(self) -> None:
+        if not self.crystallographic and self.name == "symmetry_coupling":
+            object.__setattr__(self, "name", "geometric_coupling")
+
+    def _crystal_operation(self):
+        from ..structures.symmetry import FractionalAffineOperation
+
+        operation = self.operation
+        if isinstance(operation, FractionalAffineOperation):
+            return operation
+        if isinstance(operation, (tuple, list)) and len(operation) == 2:
+            try:
+                return FractionalAffineOperation(operation[0], operation[1])
+            except (TypeError, ValueError) as exc:
+                raise ConstraintError(
+                    f"invalid crystallographic operation: {exc}"
+                ) from exc
+        raise ConstraintError(
+            "crystallographic symmetry requires a verifiable fractional affine "
+            "operation; use crystallographic=False for a general geometric coupling"
+        )
+
+    def _metric_rows(self) -> np.ndarray:
+        if not self.crystallographic:
+            return np.zeros((0, 9), dtype=float)
+        if not np.isfinite(self.metric_tolerance) or self.metric_tolerance <= 0:
+            raise ConstraintError("metric_tolerance must be finite and positive")
+        rotation = self._crystal_operation().rotation
+        return _metric_projection(tuple(float(value) for value in rotation.reshape(-1)))
 
     @property
     def kind(self) -> ConstraintKind:
@@ -653,17 +715,22 @@ class SymmetryCouplingConstraint:
 
     @property
     def units(self) -> tuple[str, ...]:
-        return tuple("A" for _ in self.pairs for _ in range(3))
+        return ("A",) * (3 * len(self.pairs)) + ("A^2",) * len(self._metric_rows())
 
     @property
     def tolerances(self) -> tuple[float, ...]:
-        return tuple(float(self.tolerance) for _ in self.pairs for _ in range(3))
+        count = len(self._metric_rows())
+        metric_tol = float(self.metric_tolerance) / np.sqrt(count) if count else 0.0
+        return (float(self.tolerance),) * (3 * len(self.pairs)) + (metric_tol,) * count
 
     def labels(self) -> Sequence[str]:
-        return tuple(
+        labels = tuple(
             f"map({source}->{target})[{axis}]"
             for source, target in self.pairs
             for axis in ("x", "y", "z")
+        )
+        return labels + tuple(
+            f"lattice_metric[{i}]" for i in range(len(self._metric_rows()))
         )
 
     def _shifts(self) -> tuple[tuple[int, int, int], ...]:
@@ -682,7 +749,9 @@ class SymmetryCouplingConstraint:
     def _operation(self):
         """Resolve the declared operation into a fractional affine map.
 
-        Supported forms, in order of precedence:
+        Crystallographic mode accepts a ``FractionalAffineOperation`` or a
+        ``(matrix, translation)`` pair validated by that class. General
+        geometric mode additionally supports, in order of precedence:
 
         * anything exposing ``apply(fractional, wrap=False)`` - this is what
           :class:`~molcrys_kit.structures.symmetry.FractionalAffineOperation`
@@ -696,6 +765,8 @@ class SymmetryCouplingConstraint:
         operation is silently converted into a proper rotation.
         """
         operation = self.operation
+        if self.crystallographic:
+            return self._crystal_operation().apply
         applier = getattr(operation, "apply", None)
         if callable(applier):
             return applier
@@ -725,7 +796,7 @@ class SymmetryCouplingConstraint:
         )
 
     def residual(self, model: "KinematicModel", state: KinematicState) -> np.ndarray:
-        """Per-pair Euclidean coupling residual in Angstrom.
+        """Per-pair Euclidean residual and independent metric residuals.
 
         Both the fractional conversion of the source position, the Cartesian
         image of the declared integer shift and the back-conversion of the
@@ -734,7 +805,8 @@ class SymmetryCouplingConstraint:
         acts on the fractional coordinates of the strained cell, so a bounded
         cell-strain slot keeps the declared coupling in one convention. A model
         without a cell slot reports its reference lattice, which leaves the
-        fixed-cell case unchanged.
+        fixed-cell case unchanged. In crystallographic mode, independent
+        components of ``W.T @ (L @ L.T) @ W - L @ L.T`` are appended in A^2.
         """
         lattice = current_lattice(model, state)
         if lattice is None:
@@ -742,6 +814,10 @@ class SymmetryCouplingConstraint:
                 "symmetry coupling needs a periodic model with a lattice"
             )
         lattice = np.asarray(lattice, dtype=float)
+        if self.crystallographic and not all(model.pbc):
+            raise ConstraintError(
+                "crystallographic symmetry requires three periodic axes"
+            )
         inverse = np.linalg.inv(lattice)
         indices = _atom_indices(
             model, tuple(atom_id for pair in self.pairs for atom_id in pair)
@@ -761,7 +837,14 @@ class SymmetryCouplingConstraint:
             ).reshape(3)
             image = np.asarray(shift, dtype=float) @ lattice
             residuals[row] = positions[target_index] - (mapped @ lattice + image)
-        return residuals.reshape(-1)
+        positional = residuals.reshape(-1)
+        if not self.crystallographic:
+            return positional
+        rotation = self._crystal_operation().rotation
+        metric = lattice @ lattice.T
+        difference = rotation.T @ metric @ rotation - metric
+        metric_residual = self._metric_rows() @ difference.reshape(-1)
+        return np.concatenate((positional, metric_residual))
 
     def jacobian(
         self, model: "KinematicModel", state: KinematicState
@@ -776,8 +859,13 @@ class SymmetryCouplingConstraint:
 
     def describe(self) -> str:
         determinant = getattr(self.operation, "determinant", None)
+        label = (
+            "crystallographic symmetry"
+            if self.crystallographic
+            else "general geometric coupling"
+        )
         return (
-            f"symmetry coupling of {len(self.pairs)} pairs "
+            f"{label} of {len(self.pairs)} pairs "
             f"(operation det={determinant}, fractional map and image offsets "
             "in the state lattice L(q))"
         )

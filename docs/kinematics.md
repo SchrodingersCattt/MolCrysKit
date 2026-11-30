@@ -90,6 +90,13 @@ same bound. Forward evaluation and tangent retraction do not clip states.
 This chart is used only when the caller asks for a variable cell; a fixed cell
 is the default and no cell slot is created.
 
+The symmetric strain is defined in this reference basis. Under a general
+unimodular change of lattice basis `L' = U L`, the deformation becomes
+`U exp(S) U^-1`, which need not have a symmetric logarithm. Consequently the
+same physical cell change can be representable in one basis and refused in an
+equivalent basis. A Cartesian-strain or metric-based chart is deferred; this
+implementation does not establish the basis-independence H5 benchmark in #248.
+
 Torsions are stored lifted. `wrap_angle` and `lift_angle` exist for output
 conventions and for reading external trajectories; they are never applied
 implicitly inside evaluation, so `f_K` stays single valued on the chart and
@@ -193,6 +200,8 @@ graphs, identical PBC, and a matching lattice. A fixed-cell model refuses a
 different lattice; a variable-cell model fits the target lattice inside its
 strain bound. Endpoint position residuals use the maximum per-atom Euclidean
 displacement with minimum images on periodic axes of the **current** lattice.
+Periodic root translations are lifted with the exact Cartesian minimum image,
+including for skewed cells; non-periodic fractional components are not wrapped.
 Stored molecular graphs are compared when available; otherwise the same
 covalent-distance rules used by decomposition infer connectivity from each
 structure. Such inferred connectivity depends on the endpoint geometry. The explicit
@@ -217,10 +226,18 @@ diagnostics         reported, never enforced
   Full ring-specific solvers remain #118's responsibility; fused, spiro and
   bridged systems that this constraint set cannot solve are refused, not
   approximated.
-* Symmetry is a crystallographic group action on the configuration, declared
-  as an explicit coupling map over selected operations and body pairs.
-  Improper operations are never replaced by a proper rotation. Symmetry-
-  preserving and symmetry-released models are distinct.
+* Crystallographic coupling accepts a verifiable fractional affine operation
+  and checks both the selected atom-pair maps and the state-lattice metric:
+  `W.T @ (L @ L.T) @ W = L @ L.T`. Independent metric residuals carry units
+  of `A^2` and are enforced alongside positional residuals. This is a necessary
+  compatibility check for an individual operation and selected atoms; it does
+  not establish full space-group closure or map every atom automatically.
+  Improper operations are never replaced by proper rotations. Opaque callables
+  require `crystallographic=False` and are reported as general geometric
+  coupling, with no space-group claim. Full crystallographic mode requires
+  three periodic axes. The local optimizer may fail on redundant positional
+  equalities, such as a symmetry-fixed atom; that failure does not establish
+  that no feasible path exists.
 * Constraints carry `units` and finite non-negative tolerances; residuals must
   be finite. Mixed units are reported per residual rather than in one norm.
 
@@ -231,6 +248,12 @@ labelled approximate result). A list of independently optimized Cartesian
 frames is not a continuous path. `KinematicPath` stores the model, the sampled
 states, their parameters and provenance (direct / resampled / optimized,
 branch and embedding choices).
+
+Paths built for a bounded-approximation model are labelled approximate at
+construction and retain reconstructed endpoint coordinates and maximum-atom
+residuals against available mapped targets. Resampling and optimization retain
+that label; ASE and crystal-frame exports include the label and endpoint
+metadata so those frames cannot be mistaken for exact-endpoint results.
 
 The direct planner interpolates each slot on its own chart - `SO(3)` geodesic
 for rotations, linear interpolation of lifted torsion values, linear unwrapped
@@ -251,6 +274,13 @@ complete validation. Periodic contact screening includes self-images and other
 images of bonded atoms; bond-graph exclusions apply to the zero image only.
 It re-enumerates images on each sampled state's lattice, independent of the
 optimizer's frozen list.
+
+The optional optimizer's contact energy is the squared hinge
+`max(0, contact_min_separation_A - d)^2` per atom/image pair. It is monotone
+repulsive and continuously differentiable at the minimum separation. The
+same minimum separation defines a hard collision in independent checks;
+`contact_cutoff_A` and `contact_skin_A` define the neighbor-search envelope,
+with the cutoff required to cover the minimum separation.
 
 ## 9. Module DAG and import rules
 

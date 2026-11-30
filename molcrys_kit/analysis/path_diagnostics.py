@@ -42,7 +42,7 @@ from ..kinematics.inverse import (
     _position_displacements,
     _relative_lattice_residual,
 )
-from ..kinematics.model import EndpointPolicy
+from ..kinematics.model import EndpointPolicy, _path_is_approximate
 from ..kinematics.tolerances import DEFAULT_TOLERANCES, KinematicTolerances
 from ..utils.lattice_mic import periodic_mask
 
@@ -1533,9 +1533,7 @@ def validate_kinematic_path(
         if not any(constraint is existing for existing in merged_constraints):
             merged_constraints.append(constraint)
     threshold, exclusion, screen_source = _resolve_contact_screen(contact_screen)
-    approximate = bool(getattr(path, "approximate", False)) or (
-        model.endpoint_policy is EndpointPolicy.BOUNDED_APPROXIMATION
-    )
+    approximate = _path_is_approximate(model, getattr(path, "approximate", False))
 
     positions: list[np.ndarray | None] = []
     errors: list[str | None] = []

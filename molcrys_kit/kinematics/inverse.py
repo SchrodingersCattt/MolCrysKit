@@ -572,12 +572,17 @@ def _fit_root(
         lattice = current_lattice(model, state)
         if lattice is None:  # pragma: no cover - guarded by validate_state
             raise KinematicError(f"periodic root {body.body_id!r} needs a lattice")
-        fractional = centroid @ np.linalg.inv(np.asarray(lattice, dtype=float))
+        from ._contact_geometry import nearest_allowed_image
+
+        lattice = np.asarray(lattice, dtype=float)
+        fractional = centroid @ np.linalg.inv(lattice)
         reference = values[block.start + 4 : block.start + 7]
-        # Lift to the image nearest the reference value: a target that sits in
-        # the next cell must not jump a whole cell.
-        mask = np.asarray(model.pbc, dtype=bool)
-        fractional[mask] += np.round((reference - fractional)[mask])
+        # The exact Cartesian MIC picks a lattice image on periodic axes only;
+        # componentwise fractional rounding is not sufficient for skewed cells.
+        _, shift = nearest_allowed_image(
+            (fractional - reference) @ lattice, lattice, model.pbc, exclude_zero=False
+        )
+        fractional += np.where(model.pbc, np.asarray(shift, dtype=float), 0.0)
         values[block.start + 4 : block.start + 7] = fractional
     else:
         values[block.start + 4 : block.start + 7] = centroid

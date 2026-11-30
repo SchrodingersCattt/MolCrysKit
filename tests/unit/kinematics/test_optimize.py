@@ -446,9 +446,9 @@ def test_contact_energy_is_zero_beyond_the_cutoff():
             assert diagnostics["minimum_distance_A"] == pytest.approx(gap)
 
 
-def test_contact_energy_has_zero_one_sided_derivative_at_the_cutoff():
+def test_contact_energy_has_zero_one_sided_derivative_at_the_collision_threshold():
     model = two_atom_model()
-    cutoff = 4.0
+    cutoff = 1.6
     step = 1e-6
     at_cutoff = contact_energy(model, state_at_gap(model, cutoff - step))[0]
     assert at_cutoff > 0.0
@@ -531,14 +531,14 @@ def test_contact_energy_respects_explicit_excluded_pairs():
 
 
 def test_cross_component_contacts_are_not_exempted():
-    model = two_molecule_model(shift_z=2.0)
+    model = two_molecule_model(shift_z=1.2)
     energy, diagnostics = contact_energy(model, model.reference_state())
     assert energy > 0.0
     assert diagnostics["pair_count"] >= 1
     assert diagnostics["minimum_distance_A"] < 4.0
     first, second, _offset = diagnostics["minimum_pair"]
     assert first.split(":")[0] != second.split(":")[0]
-    assert diagnostics["minimum_distance_A"] == pytest.approx(2.0, abs=1e-12)
+    assert diagnostics["minimum_distance_A"] == pytest.approx(1.2, abs=1e-12)
 
 
 def test_self_image_pairs_are_screened_and_deduplicated_in_a_small_cell():
@@ -547,7 +547,7 @@ def test_self_image_pairs_are_screened_and_deduplicated_in_a_small_cell():
     assert diagnostics["pair_count"] == 3
     assert diagnostics["minimum_pair"] == ("m0:a0", "m0:a0", (0, 0, 1))
     assert diagnostics["minimum_distance_A"] == pytest.approx(3.5, rel=1e-12)
-    assert energy > 0.0
+    assert energy == 0.0
     beyond, beyond_diagnostics = contact_energy(
         model, model.reference_state(), TrajectoryObjective(contact_cutoff_A=3.0)
     )
@@ -562,7 +562,7 @@ def test_declared_image_offsets_restrict_and_validate_the_screen():
     )
     energy, diagnostics = contact_energy(model, model.reference_state(), declared)
     assert diagnostics["pair_count"] == 1
-    assert energy > 0.0
+    assert energy == 0.0
     printable = MolecularCrystal(
         np.diag([12.0, 12.0, 12.0]),
         [Atoms("C1", positions=[[0.0, 0.0, 0.0]])],
