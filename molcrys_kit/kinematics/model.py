@@ -397,8 +397,8 @@ class KinematicModel:
                 body_id=mode.body_id,
                 mode_id=mode.mode_id,
                 size=int(mode.basis.shape[0]),
-                bounded=mode.kind == "bounded_shape",
-                bounds=mode.bounds if mode.kind == "bounded_shape" else None,
+                bounded=mode.bounds is not None,
+                bounds=mode.bounds,
             )
             for mode in modes
         ]

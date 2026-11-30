@@ -502,7 +502,8 @@ class FlexibilityPolicy:
     ``mode="bounded_shape"`` adds one pair-derived shape mode per body whose
     local template changes between the two mapped endpoints, with ``eta`` in
     ``eta_bounds``. ``mode="free"`` adds caller-declared local displacements
-    from ``free_basis`` instead. ``protected_atom_groups`` lists atom-id groups
+    from ``free_basis`` instead, with each mode coordinate constrained by
+    ``free_bounds`` when provided. ``protected_atom_groups`` lists atom-id groups
     whose internal geometry must be preserved: the component of the mode basis
     that would rigidly distort such a group is projected out before the mode is
     declared.
@@ -534,6 +535,22 @@ class FlexibilityPolicy:
             raise DecompositionError(f"unknown flexibility mode {self.mode!r}")
         if self.eta_bounds[0] >= self.eta_bounds[1]:
             raise DecompositionError("eta_bounds must be non-empty")
+        if self.free_bounds is not None:
+            try:
+                bounds = np.asarray(self.free_bounds, dtype=float)
+            except (TypeError, ValueError) as error:
+                raise DecompositionError(
+                    "free_bounds must contain two finite, ordered numbers"
+                ) from error
+            if (
+                bounds.shape != (2,)
+                or not np.isfinite(bounds).all()
+                or bounds[0] >= bounds[1]
+            ):
+                raise DecompositionError(
+                    "free_bounds must contain two finite, ordered numbers"
+                )
+            object.__setattr__(self, "free_bounds", tuple(float(x) for x in bounds))
         if self.max_local_displacement_A <= 0.0:
             raise DecompositionError("max_local_displacement_A must be positive")
 
@@ -2069,7 +2086,7 @@ def _free_modes(
                 body_id=body.body_id,
                 basis=basis,
                 kind="free",
-                bounds=None,
+                bounds=flexibility.free_bounds,
                 provenance="caller-declared free basis",
             )
         )
