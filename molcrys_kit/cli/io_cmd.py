@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import json
 import logging
-import re
+import os
+import shlex
 from collections import defaultdict
 from pathlib import Path
 from typing import Any
@@ -236,40 +237,74 @@ def _loaded_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int]]:
     return n_partial, occupancy_sum, assemblies, groups
 
 
+def _counting_space_label(crystal) -> str:
+    """Return 'unit cell' for a fully periodic crystal, else 'loaded structure'."""
+    pbc = tuple(bool(flag) for flag in crystal.pbc)
+    if pbc == (True, True, True):
+        return "unit cell"
+    return "loaded structure"
+
+
 def _atom_count_lines(
     *,
     loaded_sites: int,
-    remaining_disorder: bool,
+    remaining_partial: int,
     resolution_applied: bool,
+    unresolved_disorder: bool,
     source_site_count: int | None,
     occupancy_sum: float | None,
+    counting_space: str,
 ) -> list[str]:
     # Labels follow the loaded model's actual state, not the CLI flag.
-    if resolution_applied and not remaining_disorder:
-        lines = [f"  Total atoms (ordered unit cell): {loaded_sites}"]
+    # Provenance (resolution applied) and remaining non-unit occupancies
+    # are independent: a selected replica may still carry partial occupancy.
+    if resolution_applied and remaining_partial == 0:
+        lines = [f"  Total atoms (ordered {counting_space}): {loaded_sites}"]
         if source_site_count is not None:
-            lines.append(f"  Source refined sites (unit cell): {source_site_count}")
+            lines.append(
+                f"  Source refined sites ({counting_space}): {source_site_count}"
+            )
         return lines
-    if remaining_disorder:
-        lines = [f"  Total sites (including disorder, unit cell): {loaded_sites}"]
+    if resolution_applied:
+        lines = [
+            "  Disorder resolution: applied",
+            f"  Total sites (selected replica): {loaded_sites}",
+            f"  Partial-occupancy sites: {remaining_partial}",
+        ]
         if occupancy_sum is not None:
             lines.append(
-                f"  Occupancy sum (unit cell): {_format_occupancy_sum(occupancy_sum)}"
+                f"  Occupancy sum ({counting_space}): {_format_occupancy_sum(occupancy_sum)}"
+            )
+        return lines
+    if unresolved_disorder:
+        lines = [
+            f"  Total sites (including disorder, {counting_space}): {loaded_sites}"
+        ]
+        if occupancy_sum is not None:
+            lines.append(
+                f"  Occupancy sum ({counting_space}): {_format_occupancy_sum(occupancy_sum)}"
             )
         return lines
     return [f"  Total atoms: {loaded_sites}"]
 
 
-# Conservative token that is safe unquoted in POSIX shells and Windows cmd.
-_SAFE_CLI_PATH = re.compile(r"^[A-Za-z0-9_./:\-]+$")
+_WINDOWS_CMD_UNSAFE = frozenset(' \t"&|<>^()%!^=;,')
+
+
+def _quote_windows_cmd_path(text: str) -> str:
+    """Quote a path for cmd.exe without treating backslashes as escapes."""
+    if text and not any(ch in _WINDOWS_CMD_UNSAFE for ch in text):
+        return text
+    escaped = text.replace("%", "%%").replace('"', '""')
+    return f'"{escaped}"'
 
 
 def _quote_cli_path(path: Path | str) -> str:
-    """Quote a path so the warning command is copy-pasteable on POSIX and Windows."""
-    text = str(path)
-    if _SAFE_CLI_PATH.fullmatch(text):
-        return text
-    return '"' + text.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    """Quote a path so the warning command is copy-pasteable on this platform."""
+    text = os.fspath(path)
+    if os.name == "nt":
+        return _quote_windows_cmd_path(text)
+    return shlex.quote(text)
 
 
 def _supports_disorder_resolution(path: Path) -> bool:
@@ -289,6 +324,13 @@ def _unresolved_disorder_warning(path: Path) -> list[str]:
         )
         lines.append(f"  mck io info --resolve-disorder {_quote_cli_path(path)}")
     return lines
+
+
+def _remaining_partial_occupancy_warning() -> list[str]:
+    return [
+        "Warning: The selected replica still contains non-unit occupancies. "
+        "The reported site count is not a fully occupied atom count.",
+    ]
 
 
 @click.command()
@@ -349,20 +391,23 @@ def info(
     )
     loaded_has_disorder = loaded_info.has_disorder
     # The --resolve-disorder flag is a request, not proof of success.
-    # Resolution was applied only when the loaded crystal carries
-    # disorder_provenance. Retained group/occupancy labels after a
-    # successful resolve are source metadata, not remaining disorder.
+    # Provenance records that configuration selection was applied; it does
+    # not imply that every remaining site has unit occupancy. Retained
+    # disorder-group labels on fully occupied sites are source metadata.
     resolution_applied = crystal.disorder_provenance is not None
-    remaining_disorder = loaded_has_disorder and not resolution_applied
-    if occupancy_sum is None:
+    remaining_partial = loaded_partial
+    unresolved_disorder = loaded_has_disorder and not resolution_applied
+    if resolution_applied or occupancy_sum is None:
         occupancy_sum = loaded_occupancy_sum
 
     count_lines = _atom_count_lines(
         loaded_sites=_loaded_site_count(crystal),
-        remaining_disorder=remaining_disorder,
+        remaining_partial=remaining_partial,
         resolution_applied=resolution_applied,
+        unresolved_disorder=unresolved_disorder,
         source_site_count=source_site_count,
         occupancy_sum=occupancy_sum,
+        counting_space=_counting_space_label(crystal),
     )
     click.echo(_replace_total_atoms_line(crystal.summary().rstrip(), count_lines))
     try:
@@ -404,8 +449,11 @@ def info(
         else:
             click.echo("  Disorder: none detected")
 
-    if remaining_disorder:
+    if unresolved_disorder:
         for line in _unresolved_disorder_warning(input):
+            click.echo(line)
+    elif resolution_applied and remaining_partial:
+        for line in _remaining_partial_occupancy_warning():
             click.echo(line)
 
 

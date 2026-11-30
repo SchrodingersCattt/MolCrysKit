@@ -327,7 +327,7 @@ def test_io_info_quotes_path_with_whitespace(tmp_path: Path) -> None:
     dest.write_text(WATER_ORIENTATION.read_text(encoding="utf-8"), encoding="utf-8")
     result = CliRunner().invoke(main, ["io", "info", str(dest)])
     assert result.exit_code == 0, result.output
-    command = f'mck io info --resolve-disorder "{dest}"'
+    command = f"mck io info --resolve-disorder {shlex.quote(str(dest))}"
     assert command in result.output
 
     command_line = next(
@@ -350,7 +350,10 @@ def test_io_info_vacancy_partial_occupancy_warning() -> None:
     assert "Total sites (including disorder, unit cell): 2" in result.output
     assert "Occupancy sum (unit cell): 1.5" in result.output
     assert "partial occupancies" in result.output
+    assert "should not be interpreted as an ordered atom count" in result.output
     assert "includes alternate disorder sites" not in result.output
+    assert "Disorder resolution: applied" not in result.output
+    assert f"mck io info --resolve-disorder {path}" in result.output
 
 
 def test_io_info_non_p1_counts_are_unit_cell(tmp_path: Path) -> None:
@@ -388,6 +391,109 @@ def test_io_info_non_p1_counts_are_unit_cell(tmp_path: Path) -> None:
     assert "Occupancy sum (unit cell): 2.5" in result.output
     assert "Source refined sites" not in result.output
     assert "Total atoms (ordered" not in result.output
+
+
+def test_io_info_resolved_lone_partial_na_reports_remaining_occupancy() -> None:
+    """Resolution applied is independent of remaining non-unit occupancy."""
+    path = DATA / "issue226_lone_partial_na.cif"
+    result = CliRunner().invoke(
+        main, ["io", "info", str(path), "--resolve-disorder"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "Disorder resolution: applied" in result.output
+    assert "Total sites (selected replica): 2" in result.output
+    assert "Partial-occupancy sites: 1" in result.output
+    assert "Occupancy sum (unit cell): 1.5" in result.output
+    assert "Total atoms (ordered" not in result.output
+    assert "still contains non-unit occupancies" in result.output
+    assert "mck io info --resolve-disorder" not in result.output
+
+
+def test_io_info_resolved_explicit_alternatives_is_ordered() -> None:
+    """A fully occupied selected replica keeps the ordered-atom wording."""
+    path = DATA / "issue226_explicit_alternatives.cif"
+    result = CliRunner().invoke(
+        main, ["io", "info", str(path), "--resolve-disorder"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "Total atoms (ordered unit cell): 1" in result.output
+    assert "Source refined sites (unit cell): 2" in result.output
+    assert "Total sites (selected replica)" not in result.output
+    assert "still contains non-unit occupancies" not in result.output
+    assert "mck io info --resolve-disorder" not in result.output
+
+
+def test_io_info_resolved_overlap_uses_loaded_occupancy_stats() -> None:
+    """After resolve, occupancy stats come from the loaded replica, not the source CIF."""
+    path = DATA / "issue226_group0_geometric_overlap.cif"
+    result = CliRunner().invoke(
+        main, ["io", "info", str(path), "--resolve-disorder"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "Disorder resolution: applied" in result.output
+    assert "Total sites (selected replica): 1" in result.output
+    assert "Partial-occupancy sites: 1" in result.output
+    assert "Occupancy sum (unit cell): 0.65" in result.output
+    assert "Total atoms (ordered" not in result.output
+    assert "Occupancy sum (unit cell): 1" not in result.output
+
+
+def test_io_info_nonperiodic_extxyz_uses_loaded_structure_wording(
+    tmp_path: Path,
+) -> None:
+    """A non-periodic ExtXYZ cluster is not described as a unit cell."""
+    from molcrys_kit.io import read_mol_crystal, write_extxyz
+
+    crystal = read_mol_crystal(str(WATER_ORIENTATION), resolve_disorder=False)
+    crystal.pbc = (False, False, False)
+    path = tmp_path / "cluster.extxyz"
+    write_extxyz(crystal, str(path))
+    result = CliRunner().invoke(main, ["io", "info", str(path)])
+    assert result.exit_code == 0, result.output
+    assert "Total sites (including disorder, loaded structure): 5" in result.output
+    assert "Occupancy sum (loaded structure): 3" in result.output
+    assert "unit cell" not in result.output
+    assert "Total atoms (ordered" not in result.output
+    assert "mck io info --resolve-disorder" not in result.output
+
+
+def test_io_info_quote_cli_path_posix_special_characters(monkeypatch) -> None:
+    """POSIX warnings must use shlex.quote so $ and backticks cannot expand."""
+    import shlex
+
+    from molcrys_kit.cli.io_cmd import _quote_cli_path
+
+    monkeypatch.setattr("molcrys_kit.cli.io_cmd.os.name", "posix")
+    assert _quote_cli_path("structure.cif") == "structure.cif"
+    cases = (
+        "water orientation.cif",
+        "foo$bar.cif",
+        "foo`bar.cif",
+        'foo"bar.cif',
+    )
+    for raw in cases:
+        quoted = _quote_cli_path(raw)
+        assert quoted == shlex.quote(raw)
+        assert quoted.startswith("'") and quoted.endswith("'")
+
+
+def test_io_info_quote_cli_path_windows_cmd(monkeypatch) -> None:
+    """Windows warnings quote for cmd.exe and must not double path backslashes."""
+    from molcrys_kit.cli.io_cmd import _quote_cli_path
+
+    monkeypatch.setattr("molcrys_kit.cli.io_cmd.os.name", "nt")
+    assert _quote_cli_path(r"C:\Users\me\file.cif") == r"C:\Users\me\file.cif"
+    spaced = _quote_cli_path(r"C:\Users\me\my file.cif")
+    assert spaced == r'"C:\Users\me\my file.cif"'
+    assert spaced.count("\\") == r"C:\Users\me\my file.cif".count("\\")
+    assert (
+        _quote_cli_path(r'C:\Users\me\foo"bar.cif')
+        == r'"C:\Users\me\foo""bar.cif"'
+    )
+    assert (
+        _quote_cli_path(r"C:\Users\me\%TEMP%\a.cif")
+        == r'"C:\Users\me\%%TEMP%%\a.cif"'
+    )
 
 
 def test_io_info_bond_scale_changes_output() -> None:
