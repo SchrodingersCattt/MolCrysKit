@@ -77,7 +77,7 @@ coordinate values.
 | `JointSlot(kind="revolute")` | angle in `R`, optional bounds, no period | |
 | `JointSlot(kind="prismatic")` | length in Angstrom, optional bounds | |
 | `LocalModeSlot(bounded=True)` | `eta` in `[lo, hi]` per component | pair-derived shape mode, standard endpoint workflow |
-| `LocalModeSlot(bounded=False)` | free local displacement, caller-declared | explicitly independent geometry-only DOF |
+| `LocalModeSlot` for a free mode | free local displacement, caller-declared | unbounded by default; `free_bounds` declares limits for each component |
 | `CellSlot` | 6 strain components in the reference lattice basis | `L(s) = expm(sum_a s_a E_a) @ L_ref` |
 
 Cell generators are the six symmetric matrices
@@ -367,7 +367,9 @@ guards these rules.
   presented as a newly verified assignment. Export metadata records the
   certificate and endpoint scope; revalidation requires the model.
 * ASE/ExtXYZ round trips can preserve a complete finite typed chemical graph,
-  including stable atom IDs and declared atom/bond stereochemistry. The
+  including stable atom IDs and declared atom/bond stereochemistry. A typed
+  frame used as a model input is independently decoded and validated, so its
+  declared bonds and stereochemistry govern the new model. The
   graph-only representation does not retain source evidence, alternatives or
   embeddings. Partial or non-finite chemistry is explicitly marked as
   unsupported for graph reconstruction instead of being silently treated as a
