@@ -410,6 +410,19 @@ class FlexibilityPolicy:
     whose internal geometry must be preserved: the component of the mode basis
     that would rigidly distort such a group is projected out before the mode is
     declared.
+
+    ``freeze_joint_anchors`` (default ``False``) selects how a declared mode
+    that moves a joint attachment atom is handled. A joint frame is only valid
+    while its attachment atoms keep the reference geometry. By default the
+    model reconstructs the joint frame from the *deformed* attachment atoms
+    (state-dependent attachment, ``docs/kinematics.md`` section 3), so the mode
+    carries an anchor-bond change and only the displacement magnitudes are
+    recorded in the provenance for auditability. Set it to ``True`` to freeze
+    the frame at the reference instead: the attachment displacement is projected
+    out of the mode basis of the owning body, every removal is recorded, a
+    removal above a documented numerical floor warns, and a declared mode whose
+    whole content was that displacement is refused with
+    :class:`~molcrys_kit.kinematics.errors.DecompositionError`.
     """
 
     mode: str = "bounded_shape"
@@ -418,6 +431,7 @@ class FlexibilityPolicy:
     protected_atom_groups: tuple[tuple[str, ...], ...] = ()
     free_basis: Mapping[str, np.ndarray] | None = None
     free_bounds: tuple[float, float] | None = None
+    freeze_joint_anchors: bool = False
 
     def __post_init__(self) -> None:
         if self.mode not in {"bounded_shape", "free"}:
@@ -496,7 +510,7 @@ def build_decomposition(
     if len(set(view.atom_ids)) != len(view.atom_ids):
         raise DecompositionError("duplicate atom ids in the structure view")
 
-    _reject_non_finite(view, policy)
+    symmetric_components = _reject_non_finite(view, policy)
     owner_component = _component_of_atom(view)
 
     forced = _override_keys(view, policy.force_joints, "force_joints")
@@ -547,10 +561,20 @@ def build_decomposition(
             typed_bonds=typed_bonds,
             warnings=warnings,
             truncations=truncations,
+            symmetric_components=symmetric_components,
         )
         component_records.append(record)
         closure_edges.extend(record["closure_edges"])
         component_reports.append(record["report"])
+    if symmetric_components:
+        for index in sorted(symmetric_components):
+            record = symmetric_components[index]
+            warnings.append(
+                f"kinematics: molecule {index} repeats by a whole-lattice "
+                f"translation of itself (rank {record['rank']}, basis "
+                f"{record['translation_basis']}); it is treated as a finite "
+                "component with a periodic root"
+            )
 
     body_records: list[dict[str, Any]] = []
     for record in component_records:
@@ -574,6 +598,8 @@ def build_decomposition(
     modes: list[LocalModeSpec] = []
     pair_info: dict[str, Any] = {}
     protected_notes: list[dict[str, Any]] = []
+    attachment_notes: list[str] = []
+    joint_anchor_report: dict[str, Any] | None = None
     if pair is not None:
         mapping, pair_info = _resolve_pair_mapping(
             view, pair, pair_mapping, warnings=warnings
@@ -588,14 +614,27 @@ def build_decomposition(
                 mapping,
                 flexibility,
                 bodies,
+                joints=joints,
                 warnings=warnings,
                 protected_notes=protected_notes,
+                pair_notes=attachment_notes,
             )
         else:
             warnings.append(
                 "kinematics: flexibility requested without a pair; no bounded "
                 "shape mode can be derived"
             )
+    if flexibility is not None:
+        # Attachment handling runs last: the frozen-frame projection must not be
+        # undone by an earlier projection, and the audit record covers
+        # pair-derived and free modes alike.
+        modes, joint_anchor_report = _freeze_joint_anchor_modes(
+            joints,
+            bodies,
+            modes,
+            freeze=flexibility.freeze_joint_anchors,
+            warnings=warnings,
+        )
 
     cell_chart = None
     if cell is not None and cell.enabled:
@@ -628,6 +667,14 @@ def build_decomposition(
             "protected_projections": protected_notes,
         }
     )
+    if joint_anchor_report is not None:
+        provenance["joint_anchors"] = joint_anchor_report
+    if pair_info and attachment_notes:
+        pair_info["attachment_aware_bodies"] = list(attachment_notes)
+    if symmetric_components:
+        provenance["symmetric_components"] = [
+            symmetric_components[index] for index in sorted(symmetric_components)
+        ]
 
     return DecompositionResult(
         bodies=tuple(bodies),
@@ -647,6 +694,12 @@ def build_decomposition(
 
 #: Below this local-template residual a pair-derived body is treated as rigid.
 _PAIR_LOCAL_DISPLACEMENT_TOL_A = 1e-8
+
+#: Attachment-atom displacement below this magnitude counts as zero. It is a
+#: numerical floor, not a chemical acceptance bound: anchor projection removes
+#: every component above it, and a mode that loses all of its content to the
+#: projection is refused (see ``_freeze_joint_anchor_modes``).
+_JOINT_ANCHOR_DISPLACEMENT_TOL_A = 1e-8
 
 #: Bond orders within this tolerance of 1.0 count as typed single bonds.
 _SINGLE_BOND_ORDER_TOLERANCE = 1e-3
@@ -690,22 +743,106 @@ def _override_keys(
     return keys
 
 
-def _reject_non_finite(view: StructureView, policy: DecompositionPolicy) -> None:
+def _translation_symmetric_components(
+    view: StructureView, policy: DecompositionPolicy
+) -> tuple[dict[int, dict[str, Any]], list[str]]:
+    """Components that repeat by a whole-lattice translation of themselves.
+
+    A molecule can be *wrapped*: its bond graph closes only through the periodic
+    image, so the connectivity report gives the component translational rank
+    ``>= 1`` although the molecule itself is finite (the "simple ring in a
+    one-molecule crystal" case). Such a component is accepted as a finite
+    component with a periodic root when **both** hold:
+
+    * the winding does not span every periodic direction (``rank`` is smaller
+      than the number of periodic axes). A component that repeats along *all*
+      periodic directions is a full-dimensional covalent or coordination net and
+      stays refused;
+    * the component graph has no bond from an atom to *its own* image. That is
+      the degenerate repeat unit of an infinite chain (one atom bonded to its
+      own neighbour image) and cannot be represented as a finite body cluster.
+
+    The accepted record carries the integer (Hermite) basis of the component's
+    translation subgroup, so the periodicity is auditable. Anything else is
+    reported through the second return value as a refusal message.
+
+    Failure modes are deliberate: a wrapped ring and the repeat unit of a 1D
+    polymer are graph-theoretically identical, so the rule accepts both; the
+    difference shows up only in the caller's declared chemistry. Only a
+    component that repeats along every periodic direction, or that bonds an atom
+    to its own image, is refused.
+    """
+    from ..chemistry.topology import integer_translation_basis
+
     if not policy.require_finite_components:
-        return
-    if view.connectivity_regime == "extended":
+        return {}, []
+    report = view.connectivity_report
+    components = tuple(getattr(report, "components", ()) or ())
+    periodic_axes = max(sum(1 for flag in view.pbc if flag), 1)
+    accepted: dict[int, dict[str, Any]] = {}
+    refusals: list[str] = []
+    for index, component in enumerate(components):
+        rank = int(getattr(component, "rank", 0) or 0)
+        if rank <= 0:
+            continue
+        generators = tuple(
+            tuple(int(value) for value in vector)
+            for vector in getattr(component, "translation_generators", ()) or ()
+        )
+        if rank >= periodic_axes:
+            refusals.append(
+                f"molecule {index} winds along every periodic direction "
+                f"(translational rank {rank}); infinite covalent or coordination "
+                "networks are not representable"
+            )
+            continue
+        if _has_self_image_bond(view, index):
+            refusals.append(
+                f"molecule {index} has a bond to its own periodic image; the "
+                "component is a repeat unit, not a finite component"
+            )
+            continue
+        accepted[index] = {
+            "component": index,
+            "rank": rank,
+            "translation_generators": [list(vector) for vector in generators],
+            "translation_basis": [
+                list(vector) for vector in integer_translation_basis(generators)
+            ],
+            "treatment": "finite component with a periodic root",
+        }
+    return accepted, refusals
+
+
+def _has_self_image_bond(view: StructureView, index: int) -> bool:
+    """True when the component graph bonds an atom to its own periodic image."""
+    try:
+        raw = view.component_graph(index)
+    except Exception:  # pragma: no cover - diagnostics must never block a view
+        return False
+    for left, right in raw.edges():
+        if int(left) == int(right):
+            return True
+    return False
+
+
+def _reject_non_finite(
+    view: StructureView, policy: DecompositionPolicy
+) -> dict[int, dict[str, Any]]:
+    """Refuse genuinely infinite components; return the accepted symmetric ones."""
+    if not policy.require_finite_components:
+        return {}
+    report = view.connectivity_report
+    components = tuple(getattr(report, "components", ()) or ())
+    if not components and view.connectivity_regime == "extended":
         raise UnsupportedStructureError(
             "the connectivity report classifies this structure as extended; "
             "infinite covalent or coordination networks are not representable"
         )
-    report = view.connectivity_report
-    for index, component in enumerate(getattr(report, "components", ()) or ()):
-        rank = int(getattr(component, "rank", 0) or 0)
-        if rank > 0:
-            raise UnsupportedStructureError(
-                f"molecule {index} winds around the lattice (translational "
-                f"rank {rank}); extended components are not representable"
-            )
+    accepted, refusals = _translation_symmetric_components(view, policy)
+    if refusals:
+        raise UnsupportedStructureError(refusals[0])
+    return accepted
 
 
 def _component_graph(
@@ -713,8 +850,14 @@ def _component_graph(
     component: ComponentView,
     *,
     require_finite: bool,
+    allow_image_shifts: bool = False,
 ) -> Any:
-    """Return the covalent subgraph of one component as a simple graph."""
+    """Return the covalent subgraph of one component as a simple graph.
+
+    ``allow_image_shifts`` keeps bonds that cross a cell face: for a component
+    accepted as translation-symmetric those are the wrapping bonds of one finite
+    molecule, so dropping them would silently open its rings.
+    """
     import networkx as nx
 
     from ..structures.records import BOND_ROLE_COVALENT
@@ -746,7 +889,11 @@ def _component_graph(
         if role is not None and role != BOND_ROLE_COVALENT:
             continue
         shift = data.get("image_shift")
-        if shift is not None and any(int(value) != 0 for value in shift):
+        if (
+            shift is not None
+            and any(int(value) != 0 for value in shift)
+            and not allow_image_shifts
+        ):
             if require_finite:
                 raise UnsupportedStructureError(
                     f"molecule {component.index} has a bond with a non-zero "
@@ -896,12 +1043,21 @@ def _build_component(
     typed_bonds: Mapping[frozenset[str], Any],
     warnings: list[str],
     truncations: list[dict[str, Any]],
+    symmetric_components: Mapping[int, dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """Decide cut bonds for one component and return its fragment record."""
     import networkx as nx
 
     require_finite = policy.require_finite_components
-    graph = _component_graph(view, component, require_finite=require_finite)
+    symmetric = policy.require_finite_components and component.index in (
+        symmetric_components or {}
+    )
+    graph = _component_graph(
+        view,
+        component,
+        require_finite=require_finite and not symmetric,
+        allow_image_shifts=symmetric,
+    )
     cycles = _cycle_basis(graph)
     ring_edges = _cycle_edge_keys(cycles)
     global_index = {
@@ -1423,6 +1579,138 @@ def _resolve_pair_mapping(
     return mapping, info
 
 
+def _endpoint_rotation(local: np.ndarray, target: np.ndarray) -> np.ndarray:
+    """Rotation carrying a body's reference orientation onto its endpoint.
+
+    :func:`~molcrys_kit.utils.geometry.kabsch_align` is unique only when the
+    template spans two directions. A collinear template (a dimer) leaves the
+    spin about its own axis free, and the SVD may return the 180 degree flip that
+    swaps the two ends, which would reverse the attachment direction for every
+    descendant of the body. For such a template the shortest-arc rotation of the
+    long axis is used instead: it is deterministic, continuous in the endpoint,
+    and never flips the body.
+    """
+    from ..utils.geometry import get_rotation_matrix, kabsch_align
+
+    local = np.asarray(local, dtype=float)
+    target = np.asarray(target, dtype=float)
+    if len(local) < 2 or not np.any(local):
+        return np.eye(3)
+    singular = np.linalg.svd(local, compute_uv=False)
+    collinear = len(singular) < 2 or singular[1] <= 1e-8 * max(singular[0], 1e-300)
+    if not collinear:
+        rotation, _ = kabsch_align(local, target)
+        return rotation
+    norms = np.linalg.norm(local, axis=1)
+    index = int(np.argmax(norms))
+    reference = local[index]
+    direction = target[index]
+    if norms[index] <= 0.0:
+        return np.eye(3)
+    start = reference / norms[index]
+    length = float(np.linalg.norm(direction))
+    if length <= 0.0:  # pragma: no cover - degenerate target position
+        return np.eye(3)
+    end = direction / length
+    cross = np.cross(start, end)
+    sine = float(np.linalg.norm(cross))
+    cosine = float(start @ end)
+    if sine <= 1e-12:
+        if cosine > 0.0:
+            return np.eye(3)
+        rotation, _ = kabsch_align(local, target)
+        return rotation
+    return get_rotation_matrix(cross / sine, float(np.arctan2(sine, cosine)))
+
+
+def _parent_first_order(bodies: Sequence[BodySpec]) -> list[str]:
+    """Body ids ordered so every parent precedes its children (deterministic)."""
+    order: list[str] = []
+    queue = [body.body_id for body in bodies if body.is_root]
+    seen = set(queue)
+    cursor = 0
+    while cursor < len(queue):
+        body_id = queue[cursor]
+        cursor += 1
+        order.append(body_id)
+        for body in bodies:
+            if body.parent_id == body_id and body.body_id not in seen:
+                seen.add(body.body_id)
+                queue.append(body.body_id)
+    # A body without a resolvable root keeps its declaration order at the end.
+    order.extend(body.body_id for body in bodies if body.body_id not in seen)
+    return order
+
+
+def _attachment_pair_displacement(
+    body: BodySpec,
+    joint: JointSpec,
+    body_by_id: Mapping[str, BodySpec],
+    reference_centroids: Mapping[str, np.ndarray],
+    endpoint_frames: Mapping[str, tuple[np.ndarray, np.ndarray]],
+    parent_phi: Mapping[str, np.ndarray],
+    target_positions: np.ndarray,
+) -> np.ndarray | None:
+    """Pair-derived displacement that keeps the joint attachment consistent.
+
+    The child body is expressed in its parent's endpoint frame, and the only
+    rigid motion removed from it is a rotation about the *target attachment
+    axis*. The joint reconstructs its frame from the deformed attachment atoms
+    (state-dependent attachment), so the anchor lies on the rotation axis by
+    construction: the displacement of the anchor atom therefore has to be the
+    target displacement itself, and the remaining atoms keep the shape part
+    after the one-parameter rotation is removed. That makes the declared endpoint
+    exactly representable at ``eta = 1`` with the joint at the removed angle,
+    which is what the pair workflow promises; the full 3-parameter Kabsch
+    rotation cannot be used here because the joint only supplies one.
+
+    Returns ``None`` when the joint or its attachment pair cannot be resolved,
+    and raises :class:`DecompositionError` when the target collapses the anchor
+    bond (the reconstructed axis would be undefined).
+    """
+    from ..utils.geometry import get_rotation_matrix
+
+    parent = body_by_id.get(joint.parent_body_id)
+    anchor = joint.chemical_anchor
+    if parent is None or anchor is None or len(anchor) != 2:
+        return None
+    pivot_atom, anchor_atom = anchor
+    if pivot_atom not in parent.atom_ids or anchor_atom not in body.atom_ids:
+        return None
+    pivot_index = parent.atom_ids.index(pivot_atom)
+    anchor_index = body.atom_ids.index(anchor_atom)
+    parent_rotation, parent_translation = endpoint_frames[parent.body_id]
+    offset = reference_centroids[body.body_id] - reference_centroids[parent.body_id]
+    pivot_reference = np.asarray(parent.local_positions, dtype=float)[pivot_index]
+    pivot_shift = np.asarray(parent_phi[parent.body_id], dtype=float)[pivot_index]
+    pivot_deformed = pivot_reference + pivot_shift
+    in_parent_frame = (target_positions - parent_translation) @ parent_rotation
+    target_from_pivot = in_parent_frame - pivot_deformed
+    reference_from_pivot = (
+        np.asarray(body.local_positions, dtype=float) + offset - pivot_reference
+    )
+    distance = float(np.linalg.norm(target_from_pivot[anchor_index]))
+    if distance <= _PAIR_LOCAL_DISPLACEMENT_TOL_A:
+        raise DecompositionError(
+            f"pair endpoint collapses the attachment bond of joint "
+            f"{joint.joint_id!r} ({pivot_atom!r}-{anchor_atom!r}, {distance:.3e} A); "
+            "the reconstructed joint axis would be undefined"
+        )
+    axis = target_from_pivot[anchor_index] / distance
+    products = target_from_pivot.T @ reference_from_pivot
+    # Maximize sum_i (U_i M) . V_i over the one-parameter rotation M about the
+    # target attachment axis; the projected part is already removed by `axis`.
+    cosine_term = float(np.trace(products) - axis @ products @ axis)
+    skew = products - products.T
+    sine_term = float(axis @ np.array([skew[2, 1], skew[0, 2], skew[1, 0]]))
+    angle = float(np.arctan2(sine_term, cosine_term))
+    rotation = get_rotation_matrix(axis, angle)
+    # The model measures the body from the *deformed* pivot atom, so the mode also
+    # has to carry the parent-side pivot displacement; otherwise the reconstructed
+    # axis would be measured from the wrong origin.
+    return target_from_pivot @ rotation - reference_from_pivot + pivot_shift
+
+
 def _pair_shape_modes(
     view: StructureView,
     pair: StructureView,
@@ -1430,17 +1718,31 @@ def _pair_shape_modes(
     flexibility: FlexibilityPolicy,
     bodies: Sequence[BodySpec],
     *,
+    joints: Sequence[JointSpec] = (),
     warnings: list[str],
     protected_notes: list[dict[str, Any]] | None = None,
+    pair_notes: list[str] | None = None,
 ) -> list[LocalModeSpec]:
-    from ..utils.geometry import kabsch_align
+    """Derive one bounded shape mode per body whose mapped template changed.
 
-    modes: list[LocalModeSpec] = []
-    clipped_bodies: list[str] = []
-    collected_notes: list[dict[str, Any]] = []
+    ``JointSpec`` is used for the bodies that hang from a joint: their template
+    change is expressed in the parent's endpoint frame with only the attachment
+    rotation removed, so the frozen-joint coordinates stay meaningful and the
+    endpoint is exactly representable (see
+    :func:`_attachment_pair_displacement`). A root body has a free pose, so its
+    best rigid fit is removed instead and the root pose carries it; that is the
+    degenerate case of the same construction without a joint.
+    """
+    body_by_id = {body.body_id: body for body in bodies}
+    joint_of_body = {joint.child_body_id: joint for joint in joints}
+    reference_centroids = {
+        body.body_id: view.centroid_of(body.global_indices) for body in bodies
+    }
+    target_positions: dict[str, np.ndarray] = {}
+    endpoint_frames: dict[str, tuple[np.ndarray, np.ndarray]] = {}
     for body in bodies:
         local = np.asarray(body.local_positions, dtype=float)
-        target_positions = np.asarray(
+        target_positions[body.body_id] = np.asarray(
             [
                 pair.positions[pair.index_of[mapping[atom_id]]]
                 for atom_id in body.atom_ids
@@ -1448,11 +1750,46 @@ def _pair_shape_modes(
             dtype=float,
         )
         target_centroid = (
-            target_positions.mean(axis=0) if len(target_positions) else 0.0
+            target_positions[body.body_id].mean(axis=0)
+            if len(target_positions[body.body_id])
+            else 0.0
         )
-        target_centered = target_positions - target_centroid
-        rotation, _ = kabsch_align(local, target_centered)
-        displacement = target_centered @ rotation - local
+        rotation = _endpoint_rotation(
+            local, target_positions[body.body_id] - target_centroid
+        )
+        endpoint_frames[body.body_id] = (rotation, target_centroid)
+
+    modes: list[LocalModeSpec] = []
+    clipped_bodies: list[str] = []
+    collected_notes: list[dict[str, Any]] = []
+    attachment_bodies: list[str] = []
+    delivered: dict[str, np.ndarray] = {
+        body.body_id: np.zeros_like(body.local_positions, dtype=float)
+        for body in bodies
+    }
+    for body_id in _parent_first_order(bodies):
+        body = body_by_id[body_id]
+        local = np.asarray(body.local_positions, dtype=float)
+        displacement = None
+        joint = joint_of_body.get(body_id)
+        if joint is not None:
+            displacement = _attachment_pair_displacement(
+                body,
+                joint,
+                body_by_id,
+                reference_centroids,
+                endpoint_frames,
+                delivered,
+                target_positions[body_id],
+            )
+            if displacement is not None:
+                attachment_bodies.append(body_id)
+        if displacement is None:
+            target_centroid = endpoint_frames[body_id][1]
+            rotation = endpoint_frames[body_id][0]
+            displacement = (
+                target_positions[body_id] - target_centroid
+            ) @ rotation - local
         norms = np.linalg.norm(displacement, axis=1)
         maximum = float(norms.max()) if norms.size else 0.0
         if maximum <= _PAIR_LOCAL_DISPLACEMENT_TOL_A:
@@ -1466,6 +1803,7 @@ def _pair_shape_modes(
             displacement, local, body, flexibility.protected_atom_groups
         )
         collected_notes.extend(notes)
+        delivered[body_id] = displacement
         modes.append(
             LocalModeSpec(
                 mode_id=f"mode{len(modes):03d}",
@@ -1476,6 +1814,8 @@ def _pair_shape_modes(
                 provenance="pair-derived",
             )
         )
+    if pair_notes is not None and attachment_bodies:
+        pair_notes.extend(attachment_bodies)
     if clipped_bodies:
         warnings.append(
             "kinematics: local deformation of bodies "
@@ -1609,6 +1949,202 @@ def _free_modes(
             )
         )
     return modes
+
+
+def _joint_anchor_sites(
+    joints: Sequence[JointSpec],
+    bodies: Sequence[BodySpec],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return the attachment atoms that define every joint frame.
+
+    ``JointSpec.chemical_anchor`` records ``(parent_atom_id, child_atom_id)``
+    for decomposition joints and for ``force_joints`` overrides alike, because
+    both are created by the same joint builder. Only a hand-built joint without
+    an anchor pair has none; such a joint is reported as skipped instead of
+    being guessed at, and so is an anchor atom that is not owned by the body the
+    joint names. One site is returned per (joint, side) in joint order, so the
+    report is deterministic.
+    """
+    templated = {
+        body.body_id: {atom_id: index for index, atom_id in enumerate(body.atom_ids)}
+        for body in bodies
+    }
+    sites: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for joint in joints:
+        anchor = joint.chemical_anchor
+        if anchor is None or len(anchor) != 2:
+            skipped.append(
+                {
+                    "joint": joint.joint_id,
+                    "reason": "no chemical anchor pair; nothing to freeze",
+                }
+            )
+            continue
+        parent_atom, child_atom = anchor
+        for role, atom_id, body_id in (
+            ("parent", parent_atom, joint.parent_body_id),
+            ("child", child_atom, joint.child_body_id),
+        ):
+            index = templated.get(body_id, {}).get(atom_id)
+            if index is None:
+                skipped.append(
+                    {
+                        "joint": joint.joint_id,
+                        "role": role,
+                        "atom": str(atom_id),
+                        "reason": (
+                            f"anchor atom is not owned by body {body_id!r}; the "
+                            "attachment geometry cannot be projected"
+                        ),
+                    }
+                )
+                continue
+            sites.append(
+                {
+                    "joint": joint.joint_id,
+                    "role": role,
+                    "atom": str(atom_id),
+                    "body": body_id,
+                    "index": index,
+                }
+            )
+    return sites, skipped
+
+
+def _freeze_joint_anchor_modes(
+    joints: Sequence[JointSpec],
+    bodies: Sequence[BodySpec],
+    modes: Sequence[LocalModeSpec],
+    *,
+    freeze: bool,
+    warnings: list[str],
+) -> tuple[list[LocalModeSpec], dict[str, Any]]:
+    """Couple the declared mode bases to the joint attachment geometry.
+
+    The default model reconstructs a joint frame from the *deformed* attachment
+    atoms (state-dependent attachment, ``docs/kinematics.md`` section 3). A
+    caller can instead freeze every joint frame at the reference geometry, which
+    is the explicit opt-out handled here: the frame is then composed from the
+    reference pivot and axis, the child's anchor atom has to stay on the joint's
+    rotation circle, and an internal displacement of an attachment atom is not
+    representable. Freezing therefore projects that displacement out of the mode
+    and reports the removed magnitude so the resulting endpoint residual is
+    handled honestly by the fit.
+
+    Every attachment atom (the parent-side pivot atom and the child-side anchor
+    atom of each joint) owned by a body is projected out of that body's mode
+    bases when freezing is requested. A lone atom has no internal geometry, so
+    the projected subspace is its full three-dimensional displacement and the
+    numerical approach is the one :func:`_project_protected_groups` uses for a
+    one-atom group.
+
+    The projection runs after the protected-group projection, so a protected
+    group that contains an attachment atom cannot reintroduce the anchor
+    displacement.
+
+    Refusal rule (``freeze=True`` only): a mode whose whole content is
+    attachment displacement has no usable coordinate once the anchor is frozen.
+    Such a mode is structurally inconsistent rather than merely imprecise, so it
+    raises :class:`DecompositionError`; there is deliberately no magnitude
+    threshold for "acceptable" anchor motion. A mode that keeps content away
+    from the anchors is accepted and its larger endpoint residual is reported by
+    the fit.
+
+    With ``freeze=False`` (the default) nothing is removed and no warning is
+    raised: the model reconstructs the joint frame from the deformed attachment
+    atoms, so it represents the anchor displacement instead of contradicting it.
+    The magnitudes are still recorded in the provenance for auditability, with
+    ``removed_norm_A`` zero and ``frozen`` false.
+    """
+    sites, skipped = _joint_anchor_sites(joints, bodies)
+    sites_by_body: dict[str, list[dict[str, Any]]] = {}
+    for site in sites:
+        sites_by_body.setdefault(site["body"], []).append(site)
+
+    projections: list[dict[str, Any]] = []
+    projected: list[LocalModeSpec] = []
+    for mode in modes:
+        body_sites = sites_by_body.get(mode.body_id, ())
+        if not body_sites:
+            projected.append(mode)
+            continue
+        basis = np.array(mode.basis, dtype=float, copy=True)
+        before = float(np.abs(basis).max()) if basis.size else 0.0
+        entries: list[dict[str, Any]] = []
+        for site in body_sites:
+            index = site["index"]
+            per_coordinate = np.linalg.norm(basis[:, index, :], axis=1)
+            magnitude = float(per_coordinate.max()) if per_coordinate.size else 0.0
+            entries.append(
+                {
+                    "mode": mode.mode_id,
+                    "body": mode.body_id,
+                    "joint": site["joint"],
+                    "role": site["role"],
+                    "atom": site["atom"],
+                    "anchor_displacement_A": magnitude,
+                    "displacement_per_coordinate_A": [
+                        float(value) for value in per_coordinate
+                    ],
+                    "removed_norm_A": magnitude if freeze else 0.0,
+                    "frozen": bool(freeze),
+                }
+            )
+            projections.append(entries[-1])
+            if freeze and magnitude > _JOINT_ANCHOR_DISPLACEMENT_TOL_A:
+                warnings.append(
+                    f"kinematics: mode {mode.mode_id!r} on body "
+                    f"{mode.body_id!r} moves joint {site['joint']!r} "
+                    f"{site['role']} anchor atom {site['atom']!r} by "
+                    f"{magnitude:.3e} A; the displacement was projected out so "
+                    "the frozen joint frame keeps its reference attachment "
+                    "geometry"
+                )
+            if freeze:
+                basis[:, index, :] = 0.0
+        after = float(np.abs(basis).max()) if basis.size else 0.0
+        if (
+            freeze
+            and before > _JOINT_ANCHOR_DISPLACEMENT_TOL_A
+            and after <= _JOINT_ANCHOR_DISPLACEMENT_TOL_A
+        ):
+            worst = entries[
+                int(np.argmax([e["anchor_displacement_A"] for e in entries]))
+            ]
+            raise DecompositionError(
+                f"mode {mode.mode_id!r} on body {mode.body_id!r} consists only "
+                f"of the displacement of joint {worst['joint']!r} "
+                f"{worst['role']} anchor atom {worst['atom']!r} "
+                f"({worst['anchor_displacement_A']:.6g} A); projecting the "
+                "frozen attachment geometry leaves no usable mode content, so "
+                "the joint frame cannot stay consistent with the deformed body. "
+                "Declare a flexible coordinate that leaves the anchor atom "
+                "fixed, or set FlexibilityPolicy.freeze_joint_anchors=False to "
+                "keep the unprojected mode explicitly."
+            )
+        if freeze:
+            projected.append(
+                LocalModeSpec(
+                    mode_id=mode.mode_id,
+                    body_id=mode.body_id,
+                    basis=basis,
+                    kind=mode.kind,
+                    bounds=mode.bounds,
+                    provenance=mode.provenance,
+                )
+            )
+        else:
+            projected.append(mode)
+
+    report = {
+        "freeze": bool(freeze),
+        "tolerance_A": _JOINT_ANCHOR_DISPLACEMENT_TOL_A,
+        "sites": sites,
+        "skipped": skipped,
+        "projections": projections,
+    }
+    return projected, report
 
 
 __all__ = [

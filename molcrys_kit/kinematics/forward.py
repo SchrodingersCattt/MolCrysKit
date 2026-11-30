@@ -8,6 +8,14 @@ on the model and the state, never on path progress. Body transforms compose as
     K_j(theta) = Rot(axis, pivot, theta) o (I, c_child - c_parent)
     world(r)   = r @ R.T + t
 
+The joint frame is state dependent (``docs/kinematics.md`` section 3): ``axis``
+and ``pivot`` are reconstructed from the *deformed* attachment atoms, so the
+child anchor always lies on the rotation axis and the anchor bond keeps exactly
+its mode-deformed length for every joint coordinate. A joint without a usable
+chemical anchor pair falls back to the declared
+:class:`~molcrys_kit.kinematics.model.JointSpec` frame, and the fallback is
+recorded in the evaluation context.
+
 The analytic tangent blocks are (see ``docs/kinematics.md``, section 4):
 
 * rotational joint ``j``: ``dX_i/dtheta_j = axis_world x (X_i - pivot_world)``;
@@ -15,7 +23,10 @@ The analytic tangent blocks are (see ``docs/kinematics.md``, section 4):
 * fractional root translation at fixed cell: the row lattice ``L``;
 * cell strain: ``frechet_derivative(expm, A, E_a) @ L_ref`` for the six
   symmetric generators;
-* local modes: the body-frame basis rotated into the world frame.
+* local modes: the body-frame basis rotated into the world frame, plus the
+  joint-frame reorientation the mode causes on every joint attached to its body
+  (``daxis/deta = (I - axis axis^T) dd/deta / |d|``, ``dR/daxis`` from
+  Rodrigues, and ``(I - R) dpivot/deta`` for descendants of the pivot).
 
 Nothing here builds a dense global Jacobian unless the caller asks for it, and
 no derivative is defined across a minimum-image switch.
@@ -50,6 +61,31 @@ class JointFrame:
     pivot_world: np.ndarray
 
 
+#: Below this distance the two attachment atoms of a joint have coalesced and the
+#: joint axis is undefined; a mode that collapses them is refused, not smoothed.
+_DEGENERATE_ATTACHMENT_A = 1e-12
+
+
+@dataclass(frozen=True)
+class _JointAttachment:
+    """Deformed attachment geometry of one joint, in the parent body frame.
+
+    ``axis`` and ``pivot`` are reconstructed from the *deformed* attachment
+    atoms when ``reconstructed`` is true; otherwise they are the declared
+    ``JointSpec`` values (a joint without a usable chemical anchor pair). The
+    flag is what makes the fallback auditable in the evaluation context.
+    """
+
+    parent_body_id: str
+    child_body_id: str
+    pivot_index: int | None
+    anchor_index: int | None
+    axis: np.ndarray
+    pivot: np.ndarray
+    distance: float
+    reconstructed: bool
+
+
 @dataclass
 class _Evaluation:
     """Everything one forward evaluation needs for value and tangent queries."""
@@ -63,6 +99,12 @@ class _Evaluation:
     mode_phi: dict[str, np.ndarray]
     body_atoms: dict[str, np.ndarray]
     subtree_atoms: dict[str, np.ndarray]
+    body_local: dict[str, np.ndarray] = field(default_factory=dict)
+    joint_attachments: dict[str, _JointAttachment] = field(default_factory=dict)
+    joint_rotations: dict[str, np.ndarray] = field(default_factory=dict)
+    joint_translations: dict[str, np.ndarray] = field(default_factory=dict)
+    centroids: dict[str, np.ndarray] = field(default_factory=dict)
+    children: dict[str, list[str]] = field(default_factory=dict)
     positions: np.ndarray = field(default_factory=lambda: np.zeros((0, 3)))
 
 
@@ -113,6 +155,219 @@ def _body_centroid(model: "KinematicModel", body) -> np.ndarray:
     return np.asarray(
         model.view.positions[list(body.global_indices)], dtype=float
     ).mean(axis=0)
+
+
+def _joint_attachments(
+    model: "KinematicModel",
+    body_by_id: dict[str, object],
+    body_phi: dict[str, np.ndarray],
+    centroids: dict[str, np.ndarray],
+) -> dict[str, _JointAttachment]:
+    """Deformed attachment geometry of every joint, in the parent body frame.
+
+    ``pivot_local = r0[parent_pivot_atom] + phi_parent[pivot_atom]`` and
+    ``anchor_local = (c_child - c_parent) + r0[child_anchor_atom] +
+    phi_child[anchor_atom]`` with ``r0`` the body-local reference template and
+    ``phi`` the mode displacement of the owning body. The axis is the normalized
+    vector between the two *deformed* attachment atoms.
+
+    Two consequences make this the state-dependent attachment of
+    ``docs/kinematics.md`` section 3: the child anchor lies on the rotation axis
+    for every joint coordinate, so rotating the joint never changes the anchor
+    bond; and the anchor bond length is exactly its mode-deformed value, so a
+    local mode can carry an attachment-bond change that a frozen frame cannot.
+
+    A joint whose ``chemical_anchor`` is missing or unusable keeps the declared
+    :class:`~molcrys_kit.kinematics.model.JointSpec` frame and is flagged
+    ``reconstructed=False`` in the evaluation context. At zero mode amplitude the
+    reconstruction reproduces the declared frame to machine precision, so
+    ``reference_state()`` still reproduces the reference structure exactly.
+    """
+    attachments: dict[str, _JointAttachment] = {}
+    for joint in model.joints:
+        parent = body_by_id.get(joint.parent_body_id)
+        child = body_by_id.get(joint.child_body_id)
+        if parent is None or child is None:  # pragma: no cover - model validation
+            raise KinematicModelError(
+                f"joint {joint.joint_id!r} references an unknown body"
+            )
+        pivot_index = anchor_index = None
+        anchor = joint.chemical_anchor
+        if anchor is not None and len(anchor) == 2:
+            parent_atom, child_atom = anchor
+            if parent_atom in parent.atom_ids and child_atom in child.atom_ids:
+                pivot_index = parent.atom_ids.index(parent_atom)
+                anchor_index = child.atom_ids.index(child_atom)
+        if pivot_index is None or anchor_index is None:
+            attachments[joint.joint_id] = _JointAttachment(
+                parent_body_id=joint.parent_body_id,
+                child_body_id=joint.child_body_id,
+                pivot_index=None,
+                anchor_index=None,
+                axis=joint.axis_parent,
+                pivot=joint.pivot_parent,
+                distance=0.0,
+                reconstructed=False,
+            )
+            continue
+        parent_atom = parent.atom_ids[pivot_index]
+        child_atom = child.atom_ids[anchor_index]
+        parent_centroid = centroids[parent.body_id]
+        # Reference position minus the parent centroid plus the body-local mode
+        # displacement: the body frames are identity-oriented at the reference,
+        # so the sum is directly the deformed coordinate in the parent frame.
+        # An undeformed atom gives exactly the declared pivot/axis operands.
+        pivot_local = (
+            model.view.positions[model.view.index(parent_atom)]
+            - parent_centroid
+            + body_phi[parent.body_id][pivot_index]
+        )
+        anchor_local = (
+            model.view.positions[model.view.index(child_atom)]
+            - parent_centroid
+            + body_phi[child.body_id][anchor_index]
+        )
+        direction = anchor_local - pivot_local
+        distance = float(np.linalg.norm(direction))
+        if distance <= _DEGENERATE_ATTACHMENT_A:
+            raise KinematicModelError(
+                f"joint {joint.joint_id!r} attachment atoms {parent_atom!r}-"
+                f"{child_atom!r} coincide ({distance:.3e} A); the joint axis is "
+                "undefined. Declare a mode that keeps the attachment atoms apart"
+            )
+        attachments[joint.joint_id] = _JointAttachment(
+            parent_body_id=joint.parent_body_id,
+            child_body_id=joint.child_body_id,
+            pivot_index=pivot_index,
+            anchor_index=anchor_index,
+            axis=direction / distance,
+            pivot=pivot_local,
+            distance=distance,
+            reconstructed=True,
+        )
+    return attachments
+
+
+def _attachment_derivative(
+    context: "_Evaluation",
+    joint,
+    mode,
+) -> tuple[np.ndarray, np.ndarray]:
+    """``(d axis, d pivot)`` of one joint frame w.r.t. one mode's coordinates.
+
+    Only a mode on one of the two bodies that own the attachment atoms can move
+    the frame: the child anchor row belongs to the child body's basis, the
+    parent pivot row to the parent's. ``d axis = (I - a a^T) d w / |w|`` with
+    ``d w`` the difference of those two rows.
+    """
+    size = mode.basis.shape[0]
+    attachment = context.joint_attachments[joint.joint_id]
+    if not attachment.reconstructed:
+        return np.zeros((size, 3)), np.zeros((size, 3))
+    direction = np.zeros((size, 3))
+    pivot = np.zeros((size, 3))
+    if attachment.child_body_id == mode.body_id:
+        direction += mode.basis[:, attachment.anchor_index, :]
+    if attachment.parent_body_id == mode.body_id:
+        direction -= mode.basis[:, attachment.pivot_index, :]
+        pivot += mode.basis[:, attachment.pivot_index, :]
+    axis = attachment.axis
+    projector = np.eye(3) - np.outer(axis, axis)
+    return (direction @ projector) / attachment.distance, pivot
+
+
+def _mode_frame_effect(
+    model: "KinematicModel",
+    context: "_Evaluation",
+    mode,
+) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
+    """``(dR, dt)`` per body moved by the joint frames that a mode reorients.
+
+    The joint frame of a joint is a function of the two attachment atoms, so a
+    mode on the parent body (through the pivot row) and a mode on the child body
+    (through the anchor row) changes ``axis`` and ``pivot`` of that joint, and
+    therefore the transform of the whole child subtree. The walk starts at the
+    mode's own body -- whose incoming joint is reoriented by the mode's own
+    anchor row -- and descends the body forest, so the parent-side pivot motion
+    reaches every descendant.
+
+    Derivative chain, with ``M`` and ``J`` the joint rotation and translation::
+
+        dR_b = dR_p M + R_p dM
+        dJ   = dpivot (I - M^T) + (offset - pivot) dM^T     # torsion
+        dJ   = daxis * theta                               # prismatic
+        dt_b = dJ R_p^T + J dR_p^T + dt_p
+    """
+    size = mode.basis.shape[0]
+    body_by_id = {body.body_id: body for body in model.bodies}
+    joint_by_id = {joint.joint_id: joint for joint in model.joints}
+    d_rotations: dict[str, np.ndarray] = {}
+    d_translations: dict[str, np.ndarray] = {}
+    mode_body = body_by_id[mode.body_id]
+
+    def joint_terms(joint, parent_id: str, child_id: str):
+        d_axis, d_pivot = _attachment_derivative(context, joint, mode)
+        theta = context.joint_values[joint.joint_id]
+        joint_rotation = context.joint_rotations[joint.joint_id]
+        if joint.kind == "prismatic":
+            d_rotation = np.zeros((size, 3, 3))
+            d_translation = d_axis * theta
+        else:
+            sin_theta = np.sin(theta)
+            cos_theta = np.cos(theta)
+            axis = context.joint_attachments[joint.joint_id].axis
+            skew = np.zeros((size, 3, 3))
+            skew[:, 0, 1] = -d_axis[:, 2]
+            skew[:, 0, 2] = d_axis[:, 1]
+            skew[:, 1, 0] = d_axis[:, 2]
+            skew[:, 1, 2] = -d_axis[:, 0]
+            skew[:, 2, 0] = -d_axis[:, 1]
+            skew[:, 2, 1] = d_axis[:, 0]
+            d_rotation = sin_theta * skew + (1.0 - cos_theta) * (
+                d_axis[:, :, None] * axis[None, None, :]
+                + axis[None, :, None] * d_axis[:, None, :]
+            )
+            offset = context.centroids[child_id] - context.centroids[parent_id]
+            pivot = context.joint_attachments[joint.joint_id].pivot
+            d_translation = d_pivot @ (np.eye(3) - joint_rotation.T) + (
+                offset - pivot
+            ) @ d_rotation.transpose(0, 2, 1)
+        return d_rotation, d_translation
+
+    if mode_body.parent_id is not None:
+        joint = joint_by_id[mode_body.joint_id]
+        parent_rotation = context.rotations[mode_body.parent_id]
+        d_rotation, d_translation = joint_terms(
+            joint, mode_body.parent_id, mode_body.body_id
+        )
+        d_rotations[mode_body.body_id] = parent_rotation @ d_rotation
+        d_translations[mode_body.body_id] = d_translation @ parent_rotation.T
+    else:
+        d_rotations[mode_body.body_id] = np.zeros((size, 3, 3))
+        d_translations[mode_body.body_id] = np.zeros((size, 3))
+
+    queue = [mode_body.body_id]
+    cursor = 0
+    while cursor < len(queue):
+        body_id = queue[cursor]
+        cursor += 1
+        for child_id in context.children[body_id]:
+            child = body_by_id[child_id]
+            joint = joint_by_id[child.joint_id]
+            d_rotation, d_translation = joint_terms(joint, body_id, child_id)
+            parent_rotation = context.rotations[body_id]
+            joint_translation = context.joint_translations[joint.joint_id]
+            d_rotations[child_id] = (
+                d_rotations[body_id] @ context.joint_rotations[joint.joint_id]
+                + parent_rotation @ d_rotation
+            )
+            d_translations[child_id] = (
+                d_translation @ parent_rotation.T
+                + joint_translation @ d_rotations[body_id].transpose(0, 2, 1)
+                + d_translations[body_id]
+            )
+            queue.append(child_id)
+    return d_rotations, d_translations
 
 
 def _build_context(model: "KinematicModel", state: KinematicState) -> _Evaluation:
@@ -183,7 +438,20 @@ def _build_context(model: "KinematicModel", state: KinematicState) -> _Evaluatio
             translations[root_id] = translation
 
     centroids = {body.body_id: _body_centroid(model, body) for body in bodies}
+    body_local: dict[str, np.ndarray] = {}
+    body_phi: dict[str, np.ndarray] = {}
+    for body in bodies:
+        local = np.array(body.local_positions, dtype=float, copy=True)
+        for mode_id in mode_ids_by_body[body.body_id]:
+            local = local + mode_phi[mode_id]
+        body_local[body.body_id] = local
+        body_phi[body.body_id] = local - np.asarray(body.local_positions, dtype=float)
+
+    attachments = _joint_attachments(model, body_by_id, body_phi, centroids)
+
     joint_frames: dict[str, JointFrame] = {}
+    joint_rotations: dict[str, np.ndarray] = {}
+    joint_translations: dict[str, np.ndarray] = {}
     order: list[str] = []
     queue = list(roots)
     cursor = 0
@@ -201,21 +469,23 @@ def _build_context(model: "KinematicModel", state: KinematicState) -> _Evaluatio
         parent_rotation = rotations[parent_id]
         parent_translation = translations[parent_id]
         offset = centroids[body_id] - centroids[parent_id]
+        attachment = attachments[joint.joint_id]
         if joint.kind == "prismatic":
             joint_rotation = np.eye(3)
-            joint_translation = offset + joint.axis_parent * theta
+            joint_translation = offset + attachment.axis * theta
         else:
-            joint_rotation = get_rotation_matrix(joint.axis_parent, theta)
-            joint_translation = (
-                joint.pivot_parent + (offset - joint.pivot_parent) @ joint_rotation.T
-            )
+            joint_rotation = get_rotation_matrix(attachment.axis, theta)
+            pivot = attachment.pivot
+            joint_translation = pivot + (offset - pivot) @ joint_rotation.T
         rotations[body_id] = parent_rotation @ joint_rotation
         translations[body_id] = (
             joint_translation @ parent_rotation.T + parent_translation
         )
+        joint_rotations[joint.joint_id] = joint_rotation
+        joint_translations[joint.joint_id] = joint_translation
         joint_frames[joint.joint_id] = JointFrame(
-            axis_world=joint.axis_parent @ parent_rotation.T,
-            pivot_world=joint.pivot_parent @ parent_rotation.T + parent_translation,
+            axis_world=attachment.axis @ parent_rotation.T,
+            pivot_world=attachment.pivot @ parent_rotation.T + parent_translation,
         )
     if len(order) != len(bodies):
         raise KinematicModelError(
@@ -239,9 +509,7 @@ def _build_context(model: "KinematicModel", state: KinematicState) -> _Evaluatio
 
     positions = np.zeros((model.view.n_atoms, 3), dtype=float)
     for body in bodies:
-        local = np.array(body.local_positions, dtype=float, copy=True)
-        for mode_id in mode_ids_by_body[body.body_id]:
-            local = local + mode_phi[mode_id]
+        local = body_local[body.body_id]
         assigned = local @ rotations[body.body_id].T + translations[body.body_id]
         positions[body_atoms[body.body_id]] = assigned
 
@@ -255,6 +523,12 @@ def _build_context(model: "KinematicModel", state: KinematicState) -> _Evaluatio
         mode_phi=mode_phi,
         body_atoms=body_atoms,
         subtree_atoms=subtree_arrays,
+        body_local=body_local,
+        joint_attachments=attachments,
+        joint_rotations=joint_rotations,
+        joint_translations=joint_translations,
+        centroids=centroids,
+        children=children,
         positions=positions,
     )
 
@@ -446,6 +720,16 @@ def _jvp_with_context(
         atoms = context.body_atoms[mode.body_id]
         local = np.einsum("k,kij->ij", eta, mode.basis)
         result[atoms] += local @ context.rotations[mode.body_id].T
+        # A mode also reorients the frames of the joints attached to its body,
+        # which moves the whole affected subtree on top of the local row.
+        d_rotations, d_translations = _mode_frame_effect(model, context, mode)
+        for body_id, d_rotation in d_rotations.items():
+            body_atoms = context.body_atoms[body_id]
+            moved = (
+                context.body_local[body_id] @ d_rotation.transpose(0, 2, 1)
+                + d_translations[body_id][:, None, :]
+            )
+            result[body_atoms] += np.einsum("k,kij->ij", eta, moved)
     if model.layout.cell is not None:
         strain_step = step[slices["cell"]]
         if np.any(strain_step):
@@ -536,6 +820,18 @@ def vjp(
         atoms = context.body_atoms[mode.body_id]
         rotated_gradient = gradient[atoms] @ context.rotations[mode.body_id]
         result[block] += np.einsum("kij,ij->k", mode.basis, rotated_gradient)
+        d_rotations, d_translations = _mode_frame_effect(model, context, mode)
+        for body_id, d_rotation in d_rotations.items():
+            body_atoms = context.body_atoms[body_id]
+            body_gradient = gradient[body_atoms]
+            result[block] += np.einsum(
+                "kij,ij->k",
+                body_gradient @ d_rotation,
+                context.body_local[body_id],
+            )
+            result[block] += np.einsum(
+                "kj,ij->k", d_translations[body_id], body_gradient
+            )
     if model.layout.cell is not None:
         chart = model.layout.cell.chart
         block = model.layout.slice_for("cell")

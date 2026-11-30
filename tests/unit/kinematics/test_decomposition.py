@@ -469,11 +469,24 @@ def test_free_basis_is_used_verbatim():
 
 
 def test_protected_group_rigid_component_is_projected_out():
-    view, target = _pair_views()
-    group = (view.atom_ids[2], view.atom_ids[3])
+    initial = Atoms("C6", positions=zigzag(6))
+    view = structure_view(initial)
+    # A four-atom child body keeps the protected group clear of the joint anchor
+    # atom, which the joint-anchor projection freezes independently.
+    policy = DecompositionPolicy(
+        forbid_joints=(
+            (view.atom_ids[2], view.atom_ids[3]),
+            (view.atom_ids[3], view.atom_ids[4]),
+        )
+    )
+    positions = initial.get_positions()
+    positions[5] += np.array([0.0, 0.0, 0.02])
+    target = structure_view(Atoms("C6", positions=positions))
+    group = (view.atom_ids[3], view.atom_ids[4], view.atom_ids[5])
     result = build_decomposition(
         view,
         pair=target,
+        policy=policy,
         flexibility=FlexibilityPolicy(protected_atom_groups=(group,)),
     )
     assert result.modes
