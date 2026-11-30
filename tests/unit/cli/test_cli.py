@@ -570,6 +570,98 @@ def test_analyze_sanity_check_reads_all_extxyz_frames(tmp_path: Path) -> None:
     assert report["n_frames"] == 2
 
 
+def _two_methane_crystal(*, invert_lattice: bool = False, clash: bool = False):
+    """Simple passing two-methane cell, optionally with a known failure mode."""
+    import numpy as np
+    from ase import Atoms
+    from molcrys_kit.structures.crystal import MolecularCrystal
+
+    cell = np.diag([10.0, 10.0, 10.0])
+    positions_1 = np.array(
+        [
+            [2.0, 2.0, 2.0],
+            [3.09, 2.0, 2.0],
+            [1.64, 3.03, 2.0],
+            [1.64, 1.33, 2.89],
+            [1.64, 1.33, 1.11],
+        ]
+    )
+    if clash:
+        positions_1[1] = positions_1[0]
+    positions = np.vstack([positions_1, positions_1 + 5.0])
+    symbols = ["C", "H", "H", "H", "H"] * 2
+    atoms = Atoms(symbols=symbols, positions=positions, cell=cell, pbc=True)
+    atoms.arrays["molecule_index"] = np.array([0, 0, 0, 0, 0, 1, 1, 1, 1, 1])
+    crystal = MolecularCrystal.from_ase_atoms(atoms)
+    if invert_lattice:
+        crystal.lattice = np.diag([-10.0, 10.0, 10.0])
+    return crystal
+
+
+def test_analyze_sanity_check_reports_failing_middle_extxyz_frame(
+    tmp_path: Path,
+) -> None:
+    from molcrys_kit.io import write_extxyz
+
+    good = _two_methane_crystal()
+    path = tmp_path / "path.extxyz"
+    write_extxyz([good, _two_methane_crystal(clash=True), good], str(path))
+
+    result = CliRunner().invoke(
+        main,
+        ["analyze", "sanity-check", str(path), "--json"],
+    )
+    # Failed frames are reported in JSON; the command still exits 0.
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["n_frames"] == 3
+    assert report["n_passed"] == 2
+    assert report["n_failed"] == 1
+    assert [frame["frame"] for frame in report["frames"]] == [0, 1, 2]
+    assert [frame["passed"] for frame in report["frames"]] == [True, False, True]
+    failed_checks = [
+        item["name"]
+        for item in report["frames"][1]["results"]
+        if not item["passed"]
+    ]
+    assert "hard_clash" in failed_checks
+
+    # cell-integrity reads every ExtXYZ frame but does not treat a hard clash
+    # as a lattice/integrity failure.
+    audited = CliRunner().invoke(
+        main, ["analyze", "cell-integrity", str(path), "--json"]
+    )
+    assert audited.exit_code == 0, audited.output
+    integrity = json.loads(audited.output)
+    assert integrity["n_frames"] == 3
+    assert [frame["passed"] for frame in integrity["frames"]] == [True, True, True]
+
+
+def test_analyze_cell_integrity_reports_failing_middle_extxyz_frame(
+    tmp_path: Path,
+) -> None:
+    from molcrys_kit.io import write_extxyz
+
+    good = _two_methane_crystal()
+    path = tmp_path / "path.extxyz"
+    write_extxyz(
+        [good, _two_methane_crystal(invert_lattice=True), good], str(path)
+    )
+
+    result = CliRunner().invoke(
+        main, ["analyze", "cell-integrity", str(path), "--json"]
+    )
+    # Failed frames are reported in JSON; the command still exits 0 and has
+    # no top-level n_failed field.
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["n_frames"] == 3
+    assert "n_failed" not in report
+    assert [frame["frame"] for frame in report["frames"]] == [0, 1, 2]
+    assert [frame["passed"] for frame in report["frames"]] == [True, False, True]
+    assert report["frames"][1]["checks"]["lattice_right_handed"] is False
+
+
 def test_analyze_sanity_check_fragment_profile_skips_hydrogen(tmp_path: Path) -> None:
     from ase import Atoms
     from ase.io import write

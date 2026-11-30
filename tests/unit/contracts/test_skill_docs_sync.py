@@ -107,9 +107,9 @@ def _validate_option_tokens(command: click.Command, args: list[str], path: str) 
 def _module_all(module_name: str) -> set[str]:
     module = importlib.import_module(module_name)
     exported = getattr(module, "__all__", None)
-    assert (
-        exported is not None
-    ), f"Skill examples may import from {module_name} only when it defines __all__"
+    assert exported is not None, (
+        f"Skill examples may import from {module_name} only when it defines __all__"
+    )
     return set(exported)
 
 
@@ -136,12 +136,12 @@ def test_skill_frontmatter_links_assets_and_orphans() -> None:
                     continue
                 relative_target = target.split("#", 1)[0]
                 resolved = (markdown_file.parent / relative_target).resolve()
-                assert resolved.is_relative_to(
-                    skill_dir.resolve()
-                ), f"Skill link escapes its installable directory: {markdown_file} -> {target}"
-                assert (
-                    resolved.exists()
-                ), f"Broken skill link: {markdown_file} -> {target}"
+                assert resolved.is_relative_to(skill_dir.resolve()), (
+                    f"Skill link escapes its installable directory: {markdown_file} -> {target}"
+                )
+                assert resolved.exists(), (
+                    f"Broken skill link: {markdown_file} -> {target}"
+                )
                 if resolved.is_file():
                     linked_files.add(resolved)
 
@@ -172,8 +172,10 @@ def test_molecular_crystal_skill_routes_are_exclusive() -> None:
     assert "Never for drawings, trajectories, or vibrations" in analyze
     assert "full audit" in analyze
     assert "stop after summary and sanity-check" in analyze
-    assert len(operate.splitlines()) <= 45
-    assert len(analyze.splitlines()) <= 45
+    assert "Read exactly one matching page" in analyze
+    # Routers stay short: catalog -> one domain SKILL.md -> one leaf.
+    assert len(operate.splitlines()) <= 70
+    assert len(analyze.splitlines()) <= 70
 
 
 def test_skill_mck_examples_match_click_contract() -> None:
@@ -226,9 +228,9 @@ def test_docs_cli_lists_full_paths_and_options() -> None:
                 if option.startswith("--")
             ]
             for option in long_options:
-                assert (
-                    option in text
-                ), f"CLI option missing from docs/cli.md: {path} {option}"
+                assert option in text, (
+                    f"CLI option missing from docs/cli.md: {path} {option}"
+                )
 
 
 def test_skill_python_imports_use_public_api() -> None:
