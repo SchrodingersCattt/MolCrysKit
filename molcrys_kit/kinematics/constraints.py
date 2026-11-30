@@ -239,6 +239,116 @@ def constraint_jacobian(
     return np.column_stack(columns)
 
 
+#: Below this length an atom pair is treated as coincident (degenerate geometry).
+_DEGENERATE_LENGTH_A = 1e-12
+
+#: Below this ``|sin|`` an angle triple is collinear and its gradient undefined.
+_COLLINEAR_SIN = 1e-8
+
+
+def _flat_positions(model: "KinematicModel", state: KinematicState) -> np.ndarray:
+    """Cartesian positions of a state in the model's flat atom order."""
+    from .forward import evaluate_positions
+
+    return evaluate_positions(model, state)
+
+
+def _atom_indices(model: "KinematicModel", atom_ids: Sequence[str]) -> list[int]:
+    """Flat indices of a declared atom-id sequence, typed on unknown ids."""
+    try:
+        return [model.global_index(atom_id) for atom_id in atom_ids]
+    except KeyError as error:
+        raise ConstraintError(str(error)) from None
+
+
+def _spatial_jacobian(model: "KinematicModel", state: KinematicState) -> np.ndarray:
+    """Analytic ``(N, 3, tangent_size)`` position derivatives of every atom."""
+    from .forward import materialize_jacobian
+
+    jacobian = materialize_jacobian(model, state)
+    return jacobian.reshape(model.view.n_atoms, 3, -1)
+
+
+def _image_lattice(model: "KinematicModel", shift: Sequence[int]) -> np.ndarray:
+    """Reference lattice used by a declared integer image shift.
+
+    A declared image offset is expressed in the model's *reference* lattice: the
+    offset is part of the constraint declaration, so a strained cell moves the
+    atoms and never the declared offset. Non-zero shifts on a non-periodic model
+    are refused instead of being silently dropped.
+    """
+    if not any(int(value) != 0 for value in shift):
+        return np.zeros((0, 0), dtype=float)
+    lattice = model.view.lattice
+    if lattice is None:
+        raise ConstraintError(
+            f"image shift {tuple(int(v) for v in shift)} needs a periodic model"
+        )
+    return np.asarray(lattice, dtype=float)
+
+
+def _interval_angle(first: np.ndarray, second: np.ndarray, label: str) -> float:
+    """Angle in ``[0, pi]`` between two vectors, refusing degenerate triples."""
+    norm_first = float(np.linalg.norm(first))
+    norm_second = float(np.linalg.norm(second))
+    if norm_first <= _DEGENERATE_LENGTH_A or norm_second <= _DEGENERATE_LENGTH_A:
+        raise ConstraintError(f"{label}: zero-length bond vector")
+    unit_first = first / norm_first
+    unit_second = second / norm_second
+    sine = float(np.linalg.norm(np.cross(unit_first, unit_second)))
+    cosine = float(np.clip(np.dot(unit_first, unit_second), -1.0, 1.0))
+    if sine <= _COLLINEAR_SIN:
+        raise ConstraintError(
+            f"{label}: collinear triple; the angle gradient is undefined"
+        )
+    return float(np.arctan2(sine, cosine))
+
+
+def _other_ring_neighbour(index: int, partner: int, count: int) -> int:
+    """The ring neighbour of ``index`` that is not its cut partner."""
+    for candidate in ((index - 1) % count, (index + 1) % count):
+        if candidate != partner:
+            return candidate
+    raise ConstraintError("ring closure: an atom has no ring neighbour left")
+
+
+def _ring_closure_values(
+    positions: np.ndarray,
+    indices: Sequence[int],
+    cut_bond: tuple[int, int],
+) -> tuple[float, float, float]:
+    """``(cut bond length, angle at first, angle at second)`` of one ring cut.
+
+    The adjacent atom of each cut atom is its other ring neighbour: the cut
+    partner cannot define an angle with itself, so the "cyclic predecessor" of
+    the contract is read on the ring path that does not contain the cut bond.
+    """
+    points = np.asarray(positions, dtype=float)[list(indices)]
+    count = len(indices)
+    first, second = int(cut_bond[0]), int(cut_bond[1])
+    cut = points[second] - points[first]
+    length = float(np.linalg.norm(cut))
+    if length <= _DEGENERATE_LENGTH_A:
+        raise ConstraintError(
+            "ring closure: the cut bond has zero length; closure is undefined"
+        )
+    neighbours = {
+        first: _other_ring_neighbour(first, second, count),
+        second: _other_ring_neighbour(second, first, count),
+    }
+    angle_first = _interval_angle(
+        points[neighbours[first]] - points[first],
+        cut,
+        "ring closure at first",
+    )
+    angle_second = _interval_angle(
+        points[neighbours[second]] - points[second],
+        points[first] - points[second],
+        "ring closure at second",
+    )
+    return length, angle_first, angle_second
+
+
 @dataclass(frozen=True)
 class FixedAtomsConstraint:
     """Anchor: selected atoms must keep their reference positions.
@@ -271,15 +381,32 @@ class FixedAtomsConstraint:
             for axis in ("x", "y", "z")
         )
 
+    def _targets(self, model: "KinematicModel") -> np.ndarray:
+        """Declared targets, or the reference positions they default to."""
+        if self.targets is None:
+            indices = _atom_indices(model, self.atom_ids)
+            return np.asarray(model.positions, dtype=float)[indices]
+        targets = np.asarray(self.targets, dtype=float)
+        expected = (len(self.atom_ids), 3)
+        if targets.shape != expected:
+            raise ConstraintError(
+                f"fixed-atom targets have shape {targets.shape}, expected {expected}"
+            )
+        return targets
+
     def residual(self, model: "KinematicModel", state: KinematicState) -> np.ndarray:
         """Position residual of every anchored atom, in Angstrom."""
-        raise NotImplementedError("M2: constraints are implemented in milestone M2")
+        indices = _atom_indices(model, self.atom_ids)
+        current = _flat_positions(model, state)[indices]
+        return (current - self._targets(model)).reshape(-1)
 
     def jacobian(
         self, model: "KinematicModel", state: KinematicState
     ) -> np.ndarray | None:
         """Analytic translation/rotation derivatives of the anchored positions."""
-        raise NotImplementedError("M2: constraints are implemented in milestone M2")
+        indices = _atom_indices(model, self.atom_ids)
+        blocks = _spatial_jacobian(model, state)[indices]
+        return blocks.reshape(3 * len(indices), blocks.shape[-1])
 
     def describe(self) -> str:
         return f"fixed atoms {list(self.atom_ids)} within {self.tolerance:.1e} A"
@@ -332,15 +459,50 @@ class DistanceConstraint:
             return (f"distance({pair})",)
         return (f"min_distance({pair})", f"max_distance({pair})")
 
+    def _geometry(
+        self, model: "KinematicModel", state: KinematicState
+    ) -> tuple[float, np.ndarray, np.ndarray]:
+        """``(distance, b - a offset, unit vector a -> b)`` in Angstrom.
+
+        The declared ``image_shift`` is authoritative and is applied to atom
+        ``b`` in the reference lattice (the codebase convention of
+        ``BondRecord.right_image_shift``); the shortest-image convention is
+        never substituted for it.
+        """
+        indices = _atom_indices(model, (self.atom_id_a, self.atom_id_b))
+        positions = _flat_positions(model, state)
+        offset = positions[indices[1]] - positions[indices[0]]
+        lattice = _image_lattice(model, self.image_shift)
+        if lattice.size:
+            offset = offset + np.asarray(self.image_shift, dtype=float) @ lattice
+        distance = float(np.linalg.norm(offset))
+        if distance <= _DEGENERATE_LENGTH_A:
+            raise ConstraintError(
+                f"distance {self.atom_id_a}-{self.atom_id_b} is zero; its "
+                "gradient is undefined"
+            )
+        return distance, offset, offset / distance
+
     def residual(self, model: "KinematicModel", state: KinematicState) -> np.ndarray:
         """Distance residual(s) including the declared image offset."""
-        raise NotImplementedError("M2: constraints are implemented in milestone M2")
+        distance, _, _ = self._geometry(model, state)
+        if self.target is not None:
+            return np.array([distance - float(self.target)], dtype=float)
+        assert self.bounds is not None
+        lower, upper = float(self.bounds[0]), float(self.bounds[1])
+        return np.array([distance - lower, upper - distance], dtype=float)
 
     def jacobian(
         self, model: "KinematicModel", state: KinematicState
     ) -> np.ndarray | None:
         """Analytic distance derivatives."""
-        raise NotImplementedError("M2: constraints are implemented in milestone M2")
+        indices = _atom_indices(model, (self.atom_id_a, self.atom_id_b))
+        _, _, unit = self._geometry(model, state)
+        blocks = _spatial_jacobian(model, state)
+        gradient = unit @ (blocks[indices[1]] - blocks[indices[0]])
+        if self.target is not None:
+            return gradient.reshape(1, gradient.shape[0])
+        return np.vstack([gradient, -gradient])
 
     def describe(self) -> str:
         what = (
@@ -393,15 +555,44 @@ class RingClosureConstraint:
     def labels(self) -> Sequence[str]:
         return ("cut_bond_length", "angle_at_first", "angle_at_second")
 
+    def _values(
+        self, model: "KinematicModel", state: KinematicState
+    ) -> tuple[float, float, float]:
+        indices = _atom_indices(model, self.atom_ids)
+        return _ring_closure_values(
+            _flat_positions(model, state), indices, self.cut_bond
+        )
+
+    def _target_values(self, model: "KinematicModel") -> tuple[float, float, float]:
+        if self.target is not None:
+            values = tuple(float(value) for value in self.target)
+            if len(values) != 3:
+                raise ConstraintError(
+                    "ring closure target must be (length, angle_a, angle_b)"
+                )
+            return values  # type: ignore[return-value]
+        indices = _atom_indices(model, self.atom_ids)
+        return _ring_closure_values(
+            np.asarray(model.positions, dtype=float), indices, self.cut_bond
+        )
+
     def residual(self, model: "KinematicModel", state: KinematicState) -> np.ndarray:
         """Closure residuals ``(length, angle_a, angle_b)``."""
-        raise NotImplementedError("M2: constraints are implemented in milestone M2")
+        achieved = np.array(self._values(model, state), dtype=float)
+        return achieved - np.array(self._target_values(model), dtype=float)
 
     def jacobian(
         self, model: "KinematicModel", state: KinematicState
     ) -> np.ndarray | None:
-        """Closure derivatives, or ``None`` for the central-difference fallback."""
-        raise NotImplementedError("M2: constraints are implemented in milestone M2")
+        """Closure derivatives, or ``None`` for the central-difference fallback.
+
+        The length row has the same closed form as :class:`DistanceConstraint`,
+        but the two angle rows would need hand-derived spherical-derivative
+        chains. Returning ``None`` keeps the whole closure set on one consistent
+        central-difference fallback through :func:`constraint_jacobian`; the
+        tests verify that fallback against a finite difference of the residual.
+        """
+        return None
 
     def describe(self) -> str:
         return (
@@ -447,15 +638,103 @@ class SymmetryCouplingConstraint:
             for axis in ("x", "y", "z")
         )
 
+    def _shifts(self) -> tuple[tuple[int, int, int], ...]:
+        """One integer image shift per declared pair."""
+        if not self.image_shifts:
+            return tuple((0, 0, 0) for _ in self.pairs)
+        if len(self.image_shifts) != len(self.pairs):
+            raise ConstraintError(
+                f"symmetry coupling declares {len(self.image_shifts)} image "
+                f"shifts for {len(self.pairs)} pairs"
+            )
+        return tuple(
+            tuple(int(value) for value in shift) for shift in self.image_shifts
+        )
+
+    def _operation(self):
+        """Resolve the declared operation into a fractional affine map.
+
+        Supported forms, in order of precedence:
+
+        * anything exposing ``apply(fractional, wrap=False)`` - this is what
+          :class:`~molcrys_kit.structures.symmetry.FractionalAffineOperation`
+          provides, and it is applied verbatim (an improper operation keeps its
+          negative determinant);
+        * a callable taking ``(3,)`` fractional coordinates and returning ``(3,)``;
+        * a pair ``(matrix, translation)`` interpreted in the column convention
+          ``f' = W f + w`` of the structures layer.
+
+        A rotation-only row matrix is never reinterpreted, so no improper
+        operation is silently converted into a proper rotation.
+        """
+        operation = self.operation
+        applier = getattr(operation, "apply", None)
+        if callable(applier):
+            return applier
+        if callable(operation):
+            return operation
+        if isinstance(operation, (tuple, list)) and len(operation) == 2:
+            matrix = np.asarray(operation[0], dtype=float)
+            translation = np.asarray(operation[1], dtype=float)
+            if matrix.shape != (3, 3) or translation.shape != (3,):
+                raise ConstraintError(
+                    "symmetry operation pair must be a (3, 3) matrix and a (3,) "
+                    "translation"
+                )
+
+            def affine(
+                fractional: np.ndarray,
+                *,
+                _matrix: np.ndarray = matrix,
+                _translation: np.ndarray = translation,
+            ) -> np.ndarray:
+                return np.asarray(fractional, dtype=float) @ _matrix.T + _translation
+
+            return affine
+        raise ConstraintError(
+            "symmetry coupling needs an operation with apply(), a callable, or a "
+            "(matrix, translation) pair"
+        )
+
     def residual(self, model: "KinematicModel", state: KinematicState) -> np.ndarray:
         """Per-pair Euclidean coupling residual in Angstrom."""
-        raise NotImplementedError("M2: constraints are implemented in milestone M2")
+        lattice = model.view.lattice
+        if lattice is None:
+            raise ConstraintError(
+                "symmetry coupling needs a periodic model with a lattice"
+            )
+        lattice = np.asarray(lattice, dtype=float)
+        inverse = np.linalg.inv(lattice)
+        indices = _atom_indices(
+            model, tuple(atom_id for pair in self.pairs for atom_id in pair)
+        )
+        positions = _flat_positions(model, state)
+        apply_operation = self._operation()
+        residuals = np.zeros((len(self.pairs), 3), dtype=float)
+        for row, ((source, target), shift) in enumerate(
+            zip(self.pairs, self._shifts())
+        ):
+            source_index = indices[2 * row]
+            target_index = indices[2 * row + 1]
+            source_fractional = positions[source_index] @ inverse
+            mapped = np.asarray(
+                apply_operation(np.asarray(source_fractional, dtype=float)),
+                dtype=float,
+            ).reshape(3)
+            image = np.asarray(shift, dtype=float) @ lattice
+            residuals[row] = positions[target_index] - (mapped @ lattice + image)
+        return residuals.reshape(-1)
 
     def jacobian(
         self, model: "KinematicModel", state: KinematicState
     ) -> np.ndarray | None:
-        """Coupling derivatives, or ``None`` for the central-difference fallback."""
-        raise NotImplementedError("M2: constraints are implemented in milestone M2")
+        """Coupling derivatives, or ``None`` for the central-difference fallback.
+
+        The operation is an opaque callable, so its derivative is not available
+        analytically. Returning ``None`` keeps the declared operation applied
+        exactly as written instead of assuming a linearisation.
+        """
+        return None
 
     def describe(self) -> str:
         determinant = getattr(self.operation, "determinant", None)
@@ -479,9 +758,76 @@ def ring_closure_constraints(
     callers share the same target extraction from the reference state; a ring
     whose declared atoms are not a single cycle is refused.
     """
-    raise NotImplementedError(
-        "M2: ring closure helpers are implemented in milestone M2"
+    ring = tuple(str(atom_id) for atom_id in ring_atom_ids)
+    if len(set(ring)) != len(ring):
+        raise ConstraintError("ring closure atom ids must be distinct")
+    indices = _atom_indices(model, ring)
+    members = set(indices)
+    component_index = None
+    for component in model.view.components:
+        if members <= set(component.global_indices):
+            component_index = component.index
+            break
+    if component_index is None:
+        raise ConstraintError(
+            "ring closure atoms must belong to one component of the model"
+        )
+
+    graph = model.view.component_graph(component_index)
+    local_of = {
+        global_index: local
+        for local, global_index in enumerate(
+            model.view.components[component_index].global_indices
+        )
+    }
+    if not members <= set(local_of):
+        raise ConstraintError("ring closure atom ids do not resolve to the graph")
+    local_ring = [local_of[index] for index in indices]
+
+    import networkx as nx
+
+    induced = graph.subgraph(local_ring)
+    degrees = dict(induced.degree())
+    if any(degrees[node] != 2 for node in local_ring):
+        raise ConstraintError(
+            "ring closure atoms must form one cycle; each atom needs exactly two "
+            f"ring neighbours, got degrees {sorted(degrees.values())}"
+        )
+    if not nx.is_connected(induced):
+        raise ConstraintError(
+            "ring closure atoms form more than one ring; a single closure "
+            "constraint cannot represent it"
+        )
+
+    pair = (0, len(ring) - 1) if cut_bond is None else cut_bond
+    first, second = int(pair[0]), int(pair[1])
+    if first == second or not (0 <= first < len(ring) and 0 <= second < len(ring)):
+        raise ConstraintError("cut_bond indices are outside the ring order")
+    gap = abs(first - second) % len(ring)
+    if gap not in (1, len(ring) - 1):
+        raise ConstraintError(
+            "cut_bond must join two consecutive ring atoms; a non-adjacent pair "
+            "would not close the cycle"
+        )
+
+    constraint = RingClosureConstraint(
+        atom_ids=ring,
+        cut_bond=(first, second),
+        tolerance_position_A=float(
+            model.tolerances.constraint_position_A
+            if tolerance_position_A is None
+            else tolerance_position_A
+        ),
+        tolerance_angle_rad=float(
+            model.tolerances.constraint_angle_rad
+            if tolerance_angle_rad is None
+            else tolerance_angle_rad
+        ),
     )
+    # The target is extracted now, from the model's reference state, so callers
+    # cannot accidentally close the ring onto a deformed current state.
+    constraint.residual(model, model.reference_state())
+    return (constraint,)
 
 
 __all__ = [
