@@ -65,11 +65,11 @@ def test_skills_show_is_raw_and_file_is_explicit() -> None:
             "show",
             "analyze-molecular-crystal",
             "--file",
-            "references/cli-analyses.md",
+            "references/readiness.md",
         ],
     )
     assert result.exit_code == 0, result.output
-    assert "# CLI Analyses" in result.output
+    assert "# Structure Summary and Readiness" in result.output
 
 
 def test_skills_tree_has_links_without_bodies() -> None:
@@ -127,7 +127,9 @@ def test_skills_tree_all_shows_aggregate() -> None:
     for name in names:
         assert _first_markdown_heading_from_show(runner, name) not in text.output
 
-    payload = json.loads(runner.invoke(main, ["skills", "tree", "--all", "--json"]).output)
+    payload = json.loads(
+        runner.invoke(main, ["skills", "tree", "--all", "--json"]).output
+    )
     assert payload["schema"] == "mck.skills.trees/v1"
     assert [entry["skill"] for entry in payload["trees"]] == names
     for entry in payload["trees"]:
@@ -380,5 +382,7 @@ def test_skill_show_ignores_code_links_and_allows_directories(
     skill = skill_viewer.get_skill("demo")
     skill_viewer.emit_show(skill, "SKILL.md", all_files=False, as_json=False)
     rows = skill_viewer.tree(skill)
-    assert any(row["path"] == "references" and row["kind"] == "directory" for row in rows)
+    assert any(
+        row["path"] == "references" and row["kind"] == "directory" for row in rows
+    )
     assert all(row["path"] != "references/missing.md" for row in rows)

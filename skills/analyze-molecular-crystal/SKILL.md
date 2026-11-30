@@ -13,10 +13,19 @@ requests, read [installation](./references/installation.md); PyPI is the default
 
 1. Start with `mck analyze summary input.cif --json`.
 2. Read exactly one matching page:
-   - readiness, components, disorder, interactions, facets, or coordination:
-     [CLI analyses](./references/cli-analyses.md);
-   - stoichiometry, formal charge, accessible volume, local environments, or
-     detailed CShM: [advanced analyses](./references/advanced-analyses.md).
+   - site inventory or load-time disorder: [inspect](./references/inspect.md)
+   - readiness or sanity: [readiness](./references/readiness.md)
+   - component identity or count: [components](./references/components.md)
+   - interactions: [interactions](./references/interactions.md)
+   - BFDH facets: [bfdh](./references/bfdh.md)
+   - coordination polyhedra or CShM: [polyhedra](./references/polyhedra.md)
+   - bond orders: [bond orders](./references/bond-orders.md)
+   - cell integrity: [cell integrity](./references/cell-integrity.md)
+   - polyhedron networks: [polyhedron network](./references/polyhedron-network.md)
+   - net topology: [net topology](./references/net-topology.md)
+   - stoichiometry, formal charge, volume, or local environment:
+     [advanced analyses](./references/advanced-analyses.md)
+   - names or SMILES: [chemistry notation](./references/chemistry-notation.md)
 3. Run the listed command or public API directly. Use `--help` once only if
    that exact command rejects an option.
 4. Apply the corresponding limits in
@@ -28,12 +37,12 @@ reports a version/capability error.
 
 ## When extra checks are justified
 
-- Run `mck io molecules input.cif --json` when component identity/count matters.
 - For readiness, stop after summary and sanity-check unless either result names a
-  specific unresolved condition; use `mck analyze sanity-check input.cif --json`.
+  specific unresolved condition.
 - Compare ordered replicas when disorder changes the requested observable.
-- Visualize only when spatial arrangement is part of the evidence; use the
-  atomistic visualization skill, not custom plotting.
+- Visualization is not a bundled skill. Include a figure only when spatial
+  arrangement is required evidence, using the optional `molcrys-kit[vis]` extra
+  (nglview/py3Dmol) or a separately installed MatterVis environment.
 
 ## Boundaries
 

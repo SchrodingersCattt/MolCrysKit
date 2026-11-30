@@ -10,15 +10,11 @@ Retrieve licensed CSD data reproducibly and export analysis-ready CIF files with
 MolCrysKit is needed only for the optional handoff below. If it is not installed,
 see [installation](./references/installation.md); PyPI is the default.
 
-## Core workflow
-
-1. Read [CSD environment](./references/csd-environment.md) and verify the licensed CCDC Python interpreter.
-2. Read [query and filter](./references/query-and-filter.md). Record the CSD version, exact query, filters, refcodes, and retrieval date.
-3. For exact refcodes, use the bundled [export script](./scripts/demo_csd_disorder_workflow.py) as described in [export and handoff](./references/export-and-handoff.md).
-4. Verify exported atom counts and CIF occupancy/disorder tags before using the structures.
-5. Read [provenance and licensing](./references/provenance-and-licensing.md) before sharing files or reporting a dataset.
-
 ## Exact-refcode export
+
+If the caller already has refcodes, export now with the bundled [export script](./scripts/demo_csd_disorder_workflow.py). Do not
+read the environment, query, or provenance pages first unless a step below
+applies.
 
 ```bash
 python scripts/demo_csd_disorder_workflow.py \
@@ -28,6 +24,8 @@ python scripts/demo_csd_disorder_workflow.py \
 
 When running from another directory, use the path to this skill's bundled script. The script lazily imports `ccdc`, exports one metadata-preserving CIF per refcode, and writes `retrieval_manifest.json` with successes and failures.
 
+Read [export and handoff](./references/export-and-handoff.md) only for exporter details or post-export checks. Read [CSD environment](./references/csd-environment.md) only if the CCDC API is missing or the interpreter is unverified. Read [query and filter](./references/query-and-filter.md) only when you must search before export. Read [provenance and licensing](./references/provenance-and-licensing.md) before sharing files, publishing, or reporting a dataset.
+
 ## Search before export
 
 Use the CCDC Python API for text, substructure, similarity, or numeric searches. Keep search logic separate from export: save the resulting identifiers, then pass the stable refcode list to the bundled exporter.
@@ -36,21 +34,10 @@ Do not embed credentials or licensed coordinates in the skill. Do not substitute
 
 ## Handoff to MolCrysKit
 
-After export, diagnose before operating or analyzing:
-
-```bash
-mck io info csd_export/cifs/ABACIR.cif
-mck io molecules csd_export/cifs/ABACIR.cif --json
-mck analyze sanity-check csd_export/cifs/ABACIR.cif --json \
-  -o csd_export/ABACIR.sanity.json
-```
-
-If disorder must be resolved, use the production MolCrysKit CLI rather than implementing a second solver in the retrieval script:
-
-```bash
-mck operate disorder csd_export/cifs/ABACIR.cif \
-  -o csd_export/ABACIR_ordered.cif --method optimal
-```
+After export, switch to the bundled `analyze-molecular-crystal` and
+`operate-molecular-crystal` skills for diagnosis, disorder resolution, and
+later analysis. Do not reimplement those recipes here. Retrieval and export
+are not disorder resolution.
 
 ## Non-negotiable rules
 

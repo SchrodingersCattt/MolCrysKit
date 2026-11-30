@@ -11,7 +11,7 @@ mck --help
 mck io --help
 mck operate cluster --help
 mck skills list --json
-mck skills show analyze-molecular-crystal --file references/cli-analyses.md
+mck skills show analyze-molecular-crystal --file references/readiness.md
 ```
 
 ### `mck build`
@@ -42,8 +42,8 @@ mck validate-periodic-bundle structure.cif --json
 ## `mck skills` — bundled Agent Skills
 
 The read-only `skills` viewer exposes the installed Agent Skills without
-requiring a repository checkout. `list` returns entrypoint names and
-frontmatter descriptions; `show NAME` prints only the raw `SKILL.md`; and
+requiring a repository checkout. Start with `mck skills list` to choose a
+domain skill; then `show NAME` prints only the raw `SKILL.md`, and
 `show NAME --file PATH` reads one resource relative to that skill. `tree NAME`
 reports one skill's local links and assets without outputting bodies; omitting
 the name prints a usage error listing bundled skill names. Use `tree --all` only
@@ -51,7 +51,8 @@ when every bundled skill's link map is needed explicitly. Use
 `show NAME --all` only when the reachable Markdown pages should be expanded in
 deterministic link order. Scripts, binaries, and external URLs are never
 executed or expanded. Add `--json` to any subcommand for machine-readable
-metadata and text.
+metadata and text. The bundled skills are the progressive entry for agents
+using the library; `docs/api.md` remains the deep API fallback.
 
 ```bash
 mck skills list --json

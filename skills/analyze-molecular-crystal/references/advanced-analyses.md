@@ -1,6 +1,7 @@
 # Advanced Public API Analyses
 
-Use only when the CLI page does not cover the requested result.
+Use only when the CLI page does not cover the requested result. For
+coordination shape classification, use the polyhedra page.
 
 ## Topology-aware stoichiometry
 
@@ -53,9 +54,10 @@ boundary = calculate_accessible_boundary(
 )
 ```
 
-The boundary calculation is nonperiodic; use a finite model when periodic images
-matter. Report radii, probe radius, voxel size, overlap correction, and sampling,
-and converge numerical parameters for quantitative comparisons.
+The boundary calculation is nonperiodic; use a finite model when periodic
+images matter. Report radii, probe radius, voxel size, overlap correction,
+and sampling, and converge numerical parameters for quantitative
+comparisons.
 
 ## Local environment
 
@@ -72,17 +74,3 @@ print(environment.compute_anion_protonation_groups())
 
 Indices are molecule-local and zero-based. Aromaticity, planarity, rings, and
 protonation groups are geometry-based heuristics.
-
-## Detailed polyhedra and CShM
-
-```python
-from molcrys_kit.analysis import classify_shell, cshm, find_polyhedra
-from molcrys_kit.io import read_mol_crystal
-
-crystal = read_mol_crystal("input.cif")
-records = find_polyhedra(crystal, central="Zn", ligand="O", level="atom")
-```
-
-Use the selected record's centered ligand coordinates with `classify_shell` or
-`cshm`. Report the reference shape, score, neighbors, cutoff, and ambiguity
-between close candidates.
