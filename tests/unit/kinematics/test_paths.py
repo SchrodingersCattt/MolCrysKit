@@ -19,9 +19,12 @@ from molcrys_kit.kinematics import (
     DecompositionPolicy,
     KinematicModel,
     KinematicState,
+    SolverBudget,
+    apply_tangent,
     replace_root_pose,
     root_rotation,
     root_translation,
+    tangent_size,
 )
 from molcrys_kit.kinematics.coordinates import interpolate_states
 from molcrys_kit.kinematics.decomposition import CellPolicy
@@ -30,6 +33,7 @@ from molcrys_kit.operations.kinematic_path import (
     LAMBDA_TOLERANCE,
     interpolate_kinematic,
     optimize_kinematic_path,
+    path_from_states,
     resample_kinematic_path,
 )
 from molcrys_kit.structures.crystal import MolecularCrystal
@@ -522,10 +526,24 @@ def test_resampling_rejects_objects_without_a_path(broken):
 # ── milestone boundary ───────────────────────────────────────────────
 
 
-def test_trajectory_optimisation_stays_a_stub():
+def test_trajectory_optimisation_is_reachable_through_the_path_api():
+    """The optional M4 solver stays reachable from the path workflow.
+
+    Milestone M3 shipped while the solver was still a stub; after M4 the same
+    call must run the solver and hand back a path with frozen endpoints. The
+    detailed solver behaviour is covered by ``test_optimize.py``.
+    """
     model = rigid_model()
-    path = interpolate_kinematic(
-        model, model.reference_state(), model.reference_state(), n_images=3
-    )
-    with pytest.raises(NotImplementedError):
-        optimize_kinematic_path(path)
+    reference = model.reference_state()
+    step = np.zeros(tangent_size(model))
+    step[:3] = np.array([0.0, 0.0, 0.35])
+    step[3:6] = np.array([0.2, 0.0, 0.0])
+    interior = apply_tangent(model, reference, step)
+    path = path_from_states(model, [reference, interior, reference])
+    result = optimize_kinematic_path(path, budget=SolverBudget(max_iterations=60))
+    assert result.path.source == "optimized"
+    assert result.path.n_frames == path.n_frames
+    assert np.array_equal(result.path.states[0].values, path.states[0].values)
+    assert np.array_equal(result.path.states[-1].values, path.states[-1].values)
+    assert result.objective_history
+    assert result.status is not None
