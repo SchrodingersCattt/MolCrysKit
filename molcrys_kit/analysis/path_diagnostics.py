@@ -1527,11 +1527,10 @@ def validate_kinematic_path(
         )
     requested = _resolve_checks(checks)
     requested_set = set(requested)
+    from ..kinematics._feasibility import merge_model_constraints
+
     carried = tuple(getattr(path, "constraints", ()) or ())
-    merged_constraints = list(carried)
-    for constraint in constraints:
-        if not any(constraint is existing for existing in merged_constraints):
-            merged_constraints.append(constraint)
+    merged_constraints = merge_model_constraints(model, carried, constraints)
     threshold, exclusion, screen_source = _resolve_contact_screen(contact_screen)
     approximate = _path_is_approximate(model, getattr(path, "approximate", False))
 

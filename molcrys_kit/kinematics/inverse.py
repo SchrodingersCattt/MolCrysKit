@@ -1552,7 +1552,9 @@ def fit_state(
     independently evaluated constraint reports rather than a converged state.
     """
     from .constraints import constraint_residuals
+    from ._feasibility import merge_model_constraints
 
+    constraints = merge_model_constraints(model, constraints)
     data = _target_data(target)
     effective_mapping, pair_reused = _pair_mapping_for(model, data, mapping)
     resolved, info = _resolve_mapping(model, data, effective_mapping)

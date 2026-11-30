@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, Sequence
 
 import numpy as np
 
@@ -11,6 +11,18 @@ if TYPE_CHECKING:
     from .model import KinematicModel
 
 BOUND_TOLERANCE = 1e-12
+
+
+def merge_model_constraints(
+    model: KinematicModel, *groups: Sequence[Any]
+) -> tuple[Any, ...]:
+    """Keep model invariants and additional constraints, deduplicated by identity."""
+    result: list[Any] = []
+    for group in (tuple(getattr(model, "invariants", ()) or ()), *groups):
+        for constraint in group:
+            if not any(constraint is existing for existing in result):
+                result.append(constraint)
+    return tuple(result)
 
 
 def declared_bounds(model: KinematicModel) -> dict[str, tuple[float, float]]:

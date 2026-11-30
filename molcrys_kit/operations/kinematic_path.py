@@ -452,6 +452,9 @@ def interpolate_kinematic(
     """
     if getattr(model, "layout", None) is None:
         raise KinematicError("interpolate_kinematic requires a kinematic model")
+    from ..kinematics._feasibility import merge_model_constraints
+
+    constraints = merge_model_constraints(model, constraints)
     resolved_start = _checked_state(start, model, "start")
     resolved_stop = _checked_state(stop, model, "stop")
     policy = coerce_branch_policy(branch_policy)
@@ -531,6 +534,12 @@ def resample_kinematic_path(
     resulting frame count and ``provenance["requested_frame_count"]`` the
     requested one.
     """
+    from ..kinematics.continuation import ContinuationPath, resample_continuation
+
+    if isinstance(path, ContinuationPath):
+        return resample_continuation(
+            path, n_images=n_images, progress=schedule, preserve_knots=preserve_knots
+        )
     model = getattr(path, "model", None)
     states = getattr(path, "states", None)
     lambdas = getattr(path, "lambdas", None)
@@ -655,7 +664,11 @@ def optimize_kinematic_path(
     """
     from ..kinematics.optimize import optimize_kinematic_states
 
-    merged_constraints = tuple(path.constraints) + tuple(constraints)
+    from ..kinematics._feasibility import merge_model_constraints
+
+    merged_constraints = merge_model_constraints(
+        path.model, path.constraints, constraints
+    )
     solver = optimize_kinematic_states(
         path.model,
         path.states,

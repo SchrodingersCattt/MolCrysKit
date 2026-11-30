@@ -1737,7 +1737,9 @@ def optimize_kinematic_states(
     state_tuple = tuple(states)
     _validate_states(model, state_tuple)
     lam = _resolve_lambdas(lambdas, len(state_tuple))
-    resolved_constraints = tuple(constraints)
+    from ._feasibility import merge_model_constraints
+
+    resolved_constraints = merge_model_constraints(model, constraints)
     if len(state_tuple) < 3:
         return _unsupported(
             model,
