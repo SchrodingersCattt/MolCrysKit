@@ -20,6 +20,12 @@ file. The existing CLI therefore splits as follows:
 There is no CLI command that checks adjacent-frame continuity (overlaps,
 bad periodic mapping, or implausible cell changes between neighbours).
 
+When a command writes JSON, inspect the reported status fields rather than
+the process exit code alone. `mck analyze sanity-check` exposes `n_failed`,
+`n_passed`, and per-frame `passed`. `mck analyze cell-integrity` exposes
+`n_frames` and per-frame `passed`, but not top-level `n_failed`. A zero
+exit code is not proof that every frame passed.
+
 ## Product types
 
 ### Single structure
@@ -47,8 +53,14 @@ mck analyze sanity-check path.extxyz --json -o path.sanity.json
 mck analyze cell-integrity path.extxyz --json
 ```
 
-Confirm the JSON `n_frames` value against the expected image count. Do not
-cite `mck analyze summary path.extxyz` or `mck io info` as a path-wide
+Confirm the JSON `n_frames` value against the expected image count. For
+`mck analyze sanity-check`, also inspect `n_failed` and `n_passed` and
+each frame's `passed` field. For `mck analyze cell-integrity`, inspect
+each frame's `passed` field; that command reports `n_frames` and
+per-frame results but does not emit top-level `n_failed` / `n_passed`.
+A zero process exit code is not proof that every frame passed; both
+commands can exit 0 after reporting failed frames in JSON. Do not cite
+`mck analyze summary path.extxyz` or `mck io info` as a path-wide
 result; both see only the last frame.
 
 There is no existing all-frame continuity or adjacent-frame command. After
@@ -71,7 +83,9 @@ if not isinstance(frames, list):
 `mck operate disorder` writes one ExtXYZ file containing every replica, or a
 numbered CIF/POSCAR set (`stem_replica0.cif`, `stem_replica1.cif`, ...).
 For an ExtXYZ ensemble, use the same all-frame `sanity-check` and
-`cell-integrity` commands as a path and confirm `n_frames`. For a numbered
+`cell-integrity` commands as a path. Confirm `n_frames` and, as above,
+inspect `n_failed` / `n_passed` (when present) and each frame's `passed`
+field; a zero exit code is not a passing ensemble. For a numbered
 file set, run those commands on each replica file; the CLI does not discover
 sibling replica files automatically. A last-frame or first-file check is not
 a check of the ensemble.

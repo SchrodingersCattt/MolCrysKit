@@ -135,6 +135,10 @@ def test_skill_runtime_recovery_uses_current_lower_bound() -> None:
             f"{path} must install or upgrade only when the package is missing "
             "or below the cited lower bound"
         )
+        assert "optional extra" in lowered, (
+            f"{path} must allow a targeted install when a missing optional "
+            "extra caused the failure"
+        )
         for match in _PIP_SPEC_RE.finditer(text):
             assert match.group("op") == ">=", (
                 f"{path} recovery pin must use >= so a working newer install "
@@ -306,6 +310,9 @@ def test_operate_verification_distinguishes_product_types() -> None:
     assert "adjacent-frame" in text
     assert "read_extxyz" in text
     assert "mck validate-periodic-bundle" in text
+    assert "n_failed" in text
+    assert "passed" in text
+    assert "zero" in text.lower() and "exit" in text.lower()
     assert "Do not invent an output file" in text or "do not invent an output file" in text
     interpolate = (
         SKILLS_ROOT / "operate-molecular-crystal" / "references" / "interpolate.md"
