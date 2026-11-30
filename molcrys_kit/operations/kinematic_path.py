@@ -19,8 +19,16 @@ from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 import numpy as np
 
-from ..kinematics.coordinates import KinematicState
+from ..kinematics.coordinates import (
+    KinematicState,
+    coerce_branch_policy,
+    interpolate_rotation,
+    interpolate_scalar,
+    interpolate_states,
+    root_rotation,
+)
 from ..kinematics.errors import KinematicError
+from ..utils.geometry import rotation_matrix_to_quaternion
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ase import Atoms
@@ -33,6 +41,12 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
         TrajectoryObjective,
     )
     from ..structures.crystal import MolecularCrystal
+
+#: Absolute progress tolerance of :meth:`KinematicPath.evaluate`. A progress
+#: value inside ``[lambdas[0] - LAMBDA_TOLERANCE, lambdas[-1] + LAMBDA_TOLERANCE]``
+#: is clamped onto the stored range (so ``evaluate(lambdas[i])`` hits the stored
+#: sample bit-identically); anything further outside is a typed failure.
+LAMBDA_TOLERANCE = 1e-12
 
 
 @dataclass(frozen=True)
@@ -100,10 +114,17 @@ class KinematicPath:
 
         Values are interpolated on their own charts between the two enclosing
         samples, so ``evaluate(lambdas[i])`` returns ``states[i]`` exactly and
-        no branch change is introduced by resampling.
+        no branch change is introduced by resampling. A progress value within
+        :data:`LAMBDA_TOLERANCE` of a stored endpoint is clamped onto it;
+        values further outside ``[lambdas[0], lambdas[-1]]`` raise
+        :class:`~molcrys_kit.kinematics.errors.KinematicError`.
         """
-        raise NotImplementedError(
-            "M3: direct path evaluation is implemented in milestone M3"
+        return _evaluate_continuous(
+            self.model,
+            self.states,
+            self.lambdas,
+            self.branch_policy,
+            lam,
         )
 
     def positions_at(self, lam: float) -> np.ndarray:
@@ -139,6 +160,213 @@ class KinematicPath:
         )
 
 
+def _scalar_progress(lam: Any) -> float:
+    """Return one finite scalar progress value."""
+    raw = np.asarray(lam, dtype=float)
+    if raw.ndim != 0:
+        raise KinematicError(f"path progress must be a scalar, got shape {raw.shape}")
+    value = float(raw)
+    if not np.isfinite(value):
+        raise KinematicError("path progress must be finite")
+    return value
+
+
+def _interpolate_slots(
+    model: "KinematicModel",
+    start: KinematicState,
+    stop: KinematicState,
+    fraction: float,
+    branch_policy: str,
+) -> tuple[KinematicState, str]:
+    """Interpolate two states on the charts of the coordinate layer.
+
+    :func:`~molcrys_kit.kinematics.coordinates.interpolate_states` is the
+    authoritative per-chart interpolation and is used whenever the states are
+    accepted by it. Size-one joint slots are rejected by it on NumPy versions
+    that no longer convert a length-1 array to a scalar (a kinematic layer fix
+    is out of scope here), so in that case every slot is interpolated with the
+    same coordinate-layer primitives in the same order and the route is
+    reported as ``"chart-primitives"``. Rotations, lifted torsions, unwrapped
+    fractional translations, modes and cell strain are interpolated
+    identically either way.
+    """
+    try:
+        state = interpolate_states(
+            model.layout,
+            start,
+            stop,
+            fraction,
+            branch_policy=branch_policy,
+        )
+    except TypeError:
+        if not model.layout.joints:
+            raise
+        return (
+            _interpolate_slots_fallback(model, start, stop, fraction, branch_policy),
+            "chart-primitives",
+        )
+    return state, "interpolate_states"
+
+
+def _interpolate_slots_fallback(
+    model: "KinematicModel",
+    start: KinematicState,
+    stop: KinematicState,
+    fraction: float,
+    branch_policy: str,
+) -> KinematicState:
+    """Per-chart interpolation used while the layer helper rejects joint slots.
+
+    The slot order, the charts and the primitives are the ones
+    ``coordinates.interpolate_states`` documents; the helper refuses size-one
+    joint blocks on NumPy releases that no longer convert a length-1 array to a
+    scalar, because it passes the sliced block to ``interpolate_scalar``.
+    """
+    layout = model.layout
+    result = start.as_array()
+    for slot in layout.roots:
+        block = layout.slice_for(f"root:{slot.body_id}")
+        rotation = interpolate_rotation(
+            root_rotation(start, layout, slot.body_id),
+            root_rotation(stop, layout, slot.body_id),
+            fraction,
+            policy=branch_policy,
+        )
+        result[block.start : block.start + 4] = rotation_matrix_to_quaternion(rotation)
+        result[block.start + 4 : block.start + 7] = start.values[
+            block.start + 4 : block.start + 7
+        ] + fraction * (
+            stop.values[block.start + 4 : block.start + 7]
+            - start.values[block.start + 4 : block.start + 7]
+        )
+    for slot in layout.joints:
+        block = layout.slice_for(f"joint:{slot.joint_id}")
+        for offset in range(block.start, block.stop):
+            result[offset] = interpolate_scalar(
+                float(start.values[offset]),
+                float(stop.values[offset]),
+                fraction,
+                period=slot.period,
+            )
+    for slot in layout.local_modes:
+        block = layout.slice_for(f"mode:{slot.mode_id}")
+        result[block] = start.values[block] + fraction * (
+            stop.values[block] - start.values[block]
+        )
+    if layout.cell is not None:
+        block = layout.slice_for("cell")
+        result[block] = start.values[block] + fraction * (
+            stop.values[block] - start.values[block]
+        )
+    return KinematicState(result)
+
+
+def _evaluate_continuous(
+    model: "KinematicModel",
+    states: Sequence[KinematicState],
+    lambdas: Sequence[float] | np.ndarray,
+    branch_policy: str,
+    lam: Any,
+) -> KinematicState:
+    """Evaluate an already-sampled path on its own charts.
+
+    Shared by :meth:`KinematicPath.evaluate` and by resampling, so a resampled
+    path is always produced by evaluating the continuous path and never by
+    re-interpolating fitted frames. ``lambdas`` must be strictly increasing.
+    """
+    values = np.asarray(lambdas, dtype=float)
+    if values.ndim != 1 or values.size == 0:
+        raise KinematicError("path lambdas must be a non-empty 1D array")
+    stored = tuple(states)
+    if len(stored) != values.size:
+        raise KinematicError(f"path has {len(stored)} states for {values.size} lambdas")
+    progress = _scalar_progress(lam)
+    lower = float(values[0])
+    upper = float(values[-1])
+    if progress < lower - LAMBDA_TOLERANCE or progress > upper + LAMBDA_TOLERANCE:
+        raise KinematicError(
+            f"progress {progress!r} is outside the stored path range "
+            f"[{lower!r}, {upper!r}] (tolerance {LAMBDA_TOLERANCE:g})"
+        )
+    progress = min(max(progress, lower), upper)
+    position = int(np.searchsorted(values, progress, side="left"))
+    if position < values.size and float(values[position]) == progress:
+        return stored[position]
+    upper_index = int(np.searchsorted(values, progress, side="right"))
+    lower_index = upper_index - 1
+    span = float(values[upper_index]) - float(values[lower_index])
+    fraction = (progress - float(values[lower_index])) / span
+    return _interpolate_slots(
+        model,
+        stored[lower_index],
+        stored[upper_index],
+        fraction,
+        branch_policy,
+    )[0]
+
+
+def _resolve_n_images(n_images: Any) -> int:
+    """Validate a frame count and return it as an ``int``."""
+    if isinstance(n_images, bool) or not isinstance(n_images, (int, np.integer)):
+        raise KinematicError(
+            f"n_images must be an integer >= 2 (endpoints included), got {n_images!r}"
+        )
+    count = int(n_images)
+    if count < 2:
+        raise KinematicError(
+            f"n_images must be at least 2 (endpoints included), got {count}"
+        )
+    return count
+
+
+def _resolve_schedule(
+    n_images: Any,
+    schedule: Sequence[float] | None,
+) -> tuple[np.ndarray, str]:
+    """Validate ``n_images`` or an explicit ``schedule``.
+
+    Returns the progress array (always starting at exactly ``0.0`` and ending
+    at exactly ``1.0``) and the schedule class for provenance.
+    """
+    if schedule is None:
+        return np.linspace(0.0, 1.0, _resolve_n_images(n_images)), "uniform"
+    values = np.asarray(schedule, dtype=float)
+    if values.ndim != 1:
+        raise KinematicError("schedule must be one-dimensional")
+    if values.size < 2:
+        raise KinematicError("schedule needs at least two values")
+    if not np.isfinite(values).all():
+        raise KinematicError("schedule values must be finite")
+    if not np.all(np.diff(values) > 0.0):
+        raise KinematicError("schedule must be strictly increasing")
+    if values[0] < -LAMBDA_TOLERANCE or values[-1] > 1.0 + LAMBDA_TOLERANCE:
+        raise KinematicError("schedule values must lie inside [0, 1]")
+    if (
+        abs(float(values[0])) > LAMBDA_TOLERANCE
+        or abs(float(values[-1]) - 1.0) > LAMBDA_TOLERANCE
+    ):
+        raise KinematicError("schedule must start at 0 and end at 1")
+    resolved = np.array(values, dtype=float, copy=True)
+    resolved[0] = 0.0
+    resolved[-1] = 1.0
+    return resolved, "explicit"
+
+
+def _checked_state(state: Any, model: "KinematicModel", label: str) -> KinematicState:
+    """Return ``state`` after validating it against the model layout."""
+    array = getattr(state, "values", None)
+    if array is None:
+        array = np.asarray(state, dtype=float)
+    array = np.asarray(array, dtype=float)
+    expected = model.layout.size
+    if array.shape != (expected,):
+        raise KinematicError(
+            f"{label} state has {array.shape} coordinates; the model layout "
+            f"expects ({expected},)"
+        )
+    return state if isinstance(state, KinematicState) else KinematicState(array)
+
+
 def interpolate_kinematic(
     model: "KinematicModel",
     start: KinematicState,
@@ -155,10 +383,61 @@ def interpolate_kinematic(
 
     ``n_images`` counts the sampled frames including the endpoints
     (``n_images >= 2``). ``schedule`` optionally supplies the progress values
-    explicitly (strictly increasing, within ``[0, 1]``). Endpoints are stored
-    exactly as supplied: the planner never re-fits or snaps them.
+    explicitly (strictly increasing, within ``[0, 1]``, first ``0`` and last
+    ``1``). Endpoints are stored exactly as supplied: the planner never
+    re-fits or snaps them. Interior samples interpolate each slot on its own
+    chart - ``SO(3)`` geodesic for root rotations, lifted torsions, unwrapped
+    fractional translations, modes and cell strain - so every sample lies on
+    the same branch as the endpoints.
     """
-    raise NotImplementedError("M3: direct paths are implemented in milestone M3")
+    if getattr(model, "layout", None) is None:
+        raise KinematicError("interpolate_kinematic requires a kinematic model")
+    resolved_start = _checked_state(start, model, "start")
+    resolved_stop = _checked_state(stop, model, "stop")
+    policy = coerce_branch_policy(branch_policy)
+    values, schedule_class = _resolve_schedule(n_images, schedule)
+    routes: set[str] = set()
+    samples = []
+    for fraction in values[1:-1]:
+        sample, route = _interpolate_slots(
+            model,
+            resolved_start,
+            resolved_stop,
+            float(fraction),
+            policy.value,
+        )
+        routes.add(route)
+        samples.append(sample)
+    states = (resolved_start, *samples, resolved_stop)
+    recorded: dict[str, Any] = dict(provenance or {})
+    recorded.update(
+        {
+            "model_policy": getattr(
+                model.endpoint_policy, "value", str(model.endpoint_policy)
+            ),
+            "coordinates": model.layout.size,
+            "branch_policy": policy.value,
+            "source": source,
+            "interpolation": "per-chart geodesic/lifted-linear",
+            "interpolation_helper": (
+                "coordinates.interpolate_states"
+                if not routes
+                else "|".join(sorted(routes))
+            ),
+            "n_images": int(values.size),
+            "schedule": schedule_class,
+            "constraints": [getattr(item, "name", "?") for item in tuple(constraints)],
+        }
+    )
+    return KinematicPath(
+        model=model,
+        states=states,
+        lambdas=values,
+        source=source,
+        constraints=tuple(constraints),
+        branch_policy=policy.value,
+        provenance=recorded,
+    )
 
 
 def resample_kinematic_path(
@@ -169,10 +448,63 @@ def resample_kinematic_path(
 ) -> KinematicPath:
     """Resample a path at a uniform or explicitly supplied progress schedule.
 
-    Resampling is reproducible and preserves the model, constraints, branch
-    policy and provenance; only ``source`` is updated.
+    Samples come from evaluating the continuous path (:meth:`KinematicPath.evaluate`)
+    at the new progress values, so resampling is reproducible, identical for
+    identical arguments and can never introduce a branch change. The model,
+    constraints, branch policy, approximation label, actual endpoints,
+    endpoint residuals and provenance are preserved; ``source`` becomes
+    ``"resampled"`` and the previous frame count is recorded.
     """
-    raise NotImplementedError("M3: path resampling is implemented in milestone M3")
+    model = getattr(path, "model", None)
+    states = getattr(path, "states", None)
+    lambdas = getattr(path, "lambdas", None)
+    if model is None or states is None or lambdas is None:
+        raise KinematicError(
+            "resample_kinematic_path expects a path with model, states and lambdas"
+        )
+    if getattr(model, "layout", None) is None:
+        raise KinematicError("resample_kinematic_path requires a kinematic model")
+    stored = tuple(states)
+    values = np.asarray(lambdas, dtype=float)
+    if values.ndim != 1 or values.size != len(stored):
+        raise KinematicError(f"path has {len(stored)} states for {values.size} lambdas")
+    if values.size < 2 or not np.isfinite(values).all():
+        raise KinematicError("path lambdas must be finite with at least two samples")
+    if not np.all(np.diff(values) > 0.0):
+        raise KinematicError("path lambdas must be strictly increasing")
+    policy = coerce_branch_policy(getattr(path, "branch_policy", None))
+    schedule_values, schedule_class = _resolve_schedule(n_images, schedule)
+    resampled = tuple(
+        _evaluate_continuous(model, stored, values, policy.value, float(progress))
+        for progress in schedule_values
+    )
+    recorded: dict[str, Any] = dict(getattr(path, "provenance", None) or {})
+    recorded.update(
+        {
+            "model_policy": getattr(
+                model.endpoint_policy, "value", str(model.endpoint_policy)
+            ),
+            "coordinates": model.layout.size,
+            "branch_policy": policy.value,
+            "source": "resampled",
+            "resampled_from": getattr(path, "source", "unknown"),
+            "original_frame_count": len(stored),
+            "n_images": int(schedule_values.size),
+            "schedule": schedule_class,
+        }
+    )
+    return KinematicPath(
+        model=model,
+        states=resampled,
+        lambdas=schedule_values,
+        source="resampled",
+        constraints=tuple(getattr(path, "constraints", ()) or ()),
+        branch_policy=policy.value,
+        approximate=bool(getattr(path, "approximate", False)),
+        actual_endpoints=dict(getattr(path, "actual_endpoints", None) or {}),
+        endpoint_residuals=dict(getattr(path, "endpoint_residuals", None) or {}),
+        provenance=recorded,
+    )
 
 
 @dataclass(frozen=True)
@@ -289,6 +621,7 @@ def path_from_states(
 __all__ = [
     "KinematicOptimizationResult",
     "KinematicPath",
+    "LAMBDA_TOLERANCE",
     "interpolate_kinematic",
     "optimize_kinematic_path",
     "path_from_states",
