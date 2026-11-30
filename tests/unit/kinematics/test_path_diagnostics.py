@@ -17,6 +17,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from ase import Atoms
+from scipy.spatial.transform import Rotation
 
 from molcrys_kit.analysis.path_diagnostics import (
     CHECK_KIND_DIAGNOSTIC,
@@ -674,14 +675,40 @@ def rigid_pair_model():
     )
 
 
-def flexible_pair_model():
-    """Bounded-flexibility pair model with one pair-derived shape mode."""
+def hinge_pair_endpoints():
+    """Initial/final pair: a torsion hinge plus an isotropic shape change.
+
+    The pair is exactly representable by the one-joint/one-mode model that
+    :func:`hinge_pair_model` builds, so a correctly fitted path reaches both
+    targets inside ``fit_position_A``.
+    """
     initial = Atoms("C4", positions=zigzag(4))
-    final = initial.copy()
-    positions = final.get_positions()
-    positions[3] += np.array([0.0, 0.0, 0.02])
-    final.set_positions(positions)
+    positions = initial.get_positions()
+    axis = positions[2] - positions[1]
+    axis = axis / np.linalg.norm(axis)
+    centroid = positions[[2, 3]].mean(axis=0)
+    target = positions.copy()
+    target[[2, 3]] = centroid + 1.03 * (positions[[2, 3]] - centroid)
+    rotation = Rotation.from_rotvec(axis * np.radians(55.0)).as_matrix()
+    target[[2, 3]] = (target[[2, 3]] - positions[1]) @ rotation.T + positions[1]
+    return initial, Atoms("C4", positions=target)
+
+
+def hinge_pair_model():
+    """Bounded-flexibility pair model with one joint and one shape mode."""
+    initial, final = hinge_pair_endpoints()
     return KinematicModel.from_structure_pair(initial, final)
+
+
+def approximate_pair_model():
+    """Explicitly approximate pair model: one rigid body, no shape mode."""
+    initial, final = hinge_pair_endpoints()
+    return KinematicModel.from_structure_pair(
+        initial,
+        final,
+        decomposition=DecompositionPolicy(rotatable_policy="none"),
+        flexibility="approximate",
+    )
 
 
 def test_endpoints_check_is_hard_for_a_strict_rigid_model():
@@ -731,18 +758,78 @@ def test_endpoints_check_rejects_a_mismatched_strict_endpoint():
     assert not report.accepted
 
 
-def test_endpoints_check_is_diagnostic_for_a_flexible_model():
-    model = flexible_pair_model()
+def test_endpoints_check_is_hard_for_a_bounded_flexibility_model():
+    """A bounded-flexibility model promises accurate endpoints under its model.
+
+    This replaces the earlier expectation that every non-rigid policy was a
+    pure diagnostic: the epic contract makes endpoint accuracy hard for
+    ``strict_rigid`` *and* ``bounded_flexibility``, and only an explicitly
+    ``bounded_approximation`` model is reported without rejection.
+    """
+    initial, final = hinge_pair_endpoints()
+    model = hinge_pair_model()
     assert model.endpoint_policy is EndpointPolicy.BOUNDED_FLEXIBILITY
-    start = model.reference_state()
-    path = two_sample_path(model, start, start)
+    start = model.fit(initial, strict=True)
+    stop = model.fit(final, strict=True)
+    assert start.accepted is True and stop.accepted is True
+    path = interpolate_kinematic(model, start.state, stop.state, n_images=5)
     report = validate_kinematic_path(path, checks=["endpoints"])
     check = report.check("endpoints")
+    assert check.kind == CHECK_KIND_HARD
+    assert check.passed
+    assert check.units == "A"
+    assert check.tolerance == pytest.approx(DEFAULT_TOLERANCES.fit_position_A)
+    assert check.worst_value <= DEFAULT_TOLERANCES.fit_position_A
+    assert "bounded_flexibility" in check.detail
+    assert "initial" in check.detail and "final" in check.detail
+    assert "worst endpoint" in check.detail
+    assert report.accepted
+
+
+def test_endpoints_check_rejects_a_bounded_flexibility_path_that_ignores_the_mode():
+    model = hinge_pair_model()
+    start = model.reference_state()
+    report = validate_kinematic_path(
+        two_sample_path(model, start, start), checks=["endpoints"]
+    )
+    check = report.check("endpoints")
+    expected = float(np.abs(model.forward(start) - model.pair_targets["final"]).max())
+    assert expected > DEFAULT_TOLERANCES.fit_position_A
+    assert check.kind == CHECK_KIND_HARD
+    assert not check.passed
+    assert check.units == "A"
+    assert check.tolerance == pytest.approx(DEFAULT_TOLERANCES.fit_position_A)
+    assert check.worst_value == pytest.approx(expected, rel=1e-9)
+    assert check.sample_index == 1
+    assert "worst endpoint final at sample 1" in check.detail
+    assert [failure.name for failure in report.failures] == ["endpoints"]
+    assert not report.accepted
+
+
+def test_endpoints_check_is_diagnostic_only_for_an_approximate_model():
+    initial, final = hinge_pair_endpoints()
+    model = approximate_pair_model()
+    assert model.endpoint_policy is EndpointPolicy.BOUNDED_APPROXIMATION
+    start = model.fit(initial)
+    stop = model.fit(final)
+    assert start.accepted is True
+    assert stop.accepted is True and stop.approximate is True
+    report = validate_kinematic_path(
+        two_sample_path(model, start.state, stop.state), checks=["endpoints"]
+    )
+    check = report.check("endpoints")
+    expected = float(
+        np.abs(model.forward(stop.state) - model.pair_targets["final"]).max()
+    )
+    assert expected > DEFAULT_TOLERANCES.fit_position_A
     assert check.kind == CHECK_KIND_DIAGNOSTIC
     assert check.passed
     assert check.tolerance is None
-    assert check.worst_value > 0.0
-    assert "diagnostic only" in check.detail
+    assert check.worst_value == pytest.approx(expected, rel=1e-9)
+    assert check.sample_index == 1
+    assert "bounded_approximation" in check.detail
+    assert "actual reconstructed endpoints" in check.detail
+    assert "never snapped" in check.detail
     assert report.accepted
 
 

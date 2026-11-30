@@ -25,6 +25,7 @@ from molcrys_kit.kinematics import (
     constraint_jacobian,
     constraint_residuals,
     constraints_satisfied,
+    current_lattice,
     evaluate_constraint,
     ring_closure_constraints,
     structure_view,
@@ -351,7 +352,13 @@ def test_distance_analytic_jacobian_matches_finite_difference():
     assert np.allclose(analytic_bounded[0], -analytic_bounded[1])
 
 
-def test_distance_declared_image_shift_uses_the_reference_lattice():
+def test_distance_declared_image_shift_uses_the_state_lattice():
+    """The declared integer offset is imaged on the *state* lattice ``L(q)``.
+
+    Renamed from ``..._uses_the_reference_lattice``: the integer offset stays
+    part of the declaration, but its Cartesian image is ``m @ L(q)``, which is
+    exactly the reference-lattice image only at a zero-strain state.
+    """
     model = periodic_model()
     state = model.reference_state()
     first, second = model.atom_ids[0], model.atom_ids[1]
@@ -373,6 +380,26 @@ def test_distance_declared_image_shift_uses_the_reference_lattice():
         atom_id_a=first, atom_id_b=second, tolerance=1e-6, target=expected
     )
     assert without_shift.residual(model, state)[0] < -1.0
+
+    values = state.as_array()
+    values[model.layout.slice_for("cell")] = [0.01, 0.0, 0.0, 0.0, 0.0, 0.0]
+    strained = model.state_from_array(values)
+    state_lattice = current_lattice(model, strained)
+    assert not np.allclose(state_lattice, lattice)
+    strain_pair = (
+        model.forward(strained)[model.global_index(second)]
+        - model.forward(strained)[model.global_index(first)]
+    )
+    image = np.array([1.0, 0.0, 0.0])
+    distance_at_strain = float(np.linalg.norm(strain_pair + image @ state_lattice))
+    assert constraint.residual(model, strained)[0] == pytest.approx(
+        distance_at_strain - expected, abs=1e-12
+    )
+    # The reference-lattice image is short by exactly the cell change, so the
+    # obsolete convention would have kept reporting a satisfied constraint.
+    reference_distance = float(np.linalg.norm(strain_pair + image @ lattice))
+    assert reference_distance - expected == pytest.approx(0.0, abs=1e-12)
+    assert abs(distance_at_strain - expected) > 0.1
 
 
 def test_distance_image_shift_on_a_non_periodic_model_raises():
