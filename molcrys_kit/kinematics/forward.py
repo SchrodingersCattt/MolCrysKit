@@ -81,6 +81,34 @@ def _current_lattice(
     return model.layout.cell.chart.lattice(state.values[block])
 
 
+def current_lattice(
+    model: "KinematicModel", state: KinematicState
+) -> np.ndarray | None:
+    """Lattice of a state: the strain-chart image, or the fixed reference.
+
+    This is the single state-dependent cell accessor every consumer must use -
+    forward kinematics, endpoint fitting (including the cell residual),
+    periodic constraints, contact screening and the structure/ASE adapters. A
+    model without a cell slot always reports the reference lattice, so the
+    fixed-cell case is the degenerate case of the same code path rather than a
+    separate convention.
+
+    The returned matrix follows the row convention (rows are lattice vectors)
+    and is a fresh array; mutating it never touches the model.
+    """
+    if not isinstance(state, KinematicState):
+        raise KinematicModelError("current_lattice expects a KinematicState")
+    if state.values.shape[0] != model.layout.size:
+        raise KinematicModelError(
+            f"state carries {state.values.shape[0]} coordinates; the model layout "
+            f"expects {model.layout.size}"
+        )
+    lattice = _current_lattice(model, state)
+    if lattice is None:
+        return None
+    return np.array(lattice, dtype=float, copy=True)
+
+
 def _body_centroid(model: "KinematicModel", body) -> np.ndarray:
     return np.asarray(
         model.view.positions[list(body.global_indices)], dtype=float
@@ -671,6 +699,7 @@ __all__ = [
     "JointFrame",
     "apply_tangent",
     "body_transforms",
+    "current_lattice",
     "evaluate_positions",
     "finite_difference_positions",
     "joint_world_frame",
