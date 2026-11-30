@@ -112,6 +112,7 @@ import numpy as np
 from scipy.optimize import linear_sum_assignment
 
 from ..structures.polyhedra import (
+    _has_nonplanar_vertices,
     _polyhedron_topology_signature,
     get_polyhedron,
     ideal_polyhedra_for_cn,
@@ -441,9 +442,14 @@ def _candidate_polys_for_cn(
     core_cn: int,
     *,
     topology_match: bool,
+    vertex_positions: np.ndarray,
 ) -> Tuple[List[Any], Dict[str, Any]]:
     actual_topology = topology_signature(coords)
-    all_polys = [poly for poly in list_polyhedra() if poly.cn == core_cn]
+    all_polys = [
+        poly for poly in list_polyhedra()
+        if poly.cn == core_cn
+        and (poly.name != "seesaw" or _has_nonplanar_vertices(vertex_positions))
+    ]
     if topology_match and actual_topology["face_signature"]:
         candidates = [
             poly
@@ -607,7 +613,7 @@ def classify_shell(
         cn = int(cn)
     actual = _unit_sphere(coords_arr, center=center)
     _, shell_topology = _candidate_polys_for_cn(
-        actual, cn, topology_match=topology_match
+        actual, cn, topology_match=topology_match, vertex_positions=coords_arr
     )
     if max_strip is None:
         max_strip = min(cn // 3, 4)
@@ -626,7 +632,10 @@ def classify_shell(
             core_indices = [idx for idx in range(cn) if idx not in residual_set]
             core_points = actual[core_indices]
             core_candidates, core_topology = _candidate_polys_for_cn(
-                core_points, core_cn, topology_match=topology_match
+                core_points,
+                core_cn,
+                topology_match=topology_match,
+                vertex_positions=coords_arr[core_indices],
             )
             if k > 0:
                 core_candidates = [

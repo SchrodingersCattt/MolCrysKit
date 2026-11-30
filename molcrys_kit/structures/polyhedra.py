@@ -58,6 +58,14 @@ def _normalize_points(
     return arr
 
 
+def _has_nonplanar_vertices(points: np.ndarray) -> bool:
+    """Check vertex planarity before projection can change it."""
+    return bool(
+        np.isfinite(points).all()
+        and np.linalg.matrix_rank(points - points.mean(axis=0)) == 3
+    )
+
+
 def _group_coplanar_hull_faces(
     coords: np.ndarray,
     hull,

@@ -24,7 +24,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ..structures.polyhedra import ideal_polyhedra_for_cn
+from ..structures.polyhedra import _has_nonplanar_vertices, ideal_polyhedra_for_cn
 from .disorder.policy import DEFAULT_DISORDER_POLICY, collapse_disorder_warnings
 from .formula_moiety import (
     Fragment,
@@ -343,6 +343,8 @@ def angular_rmsd_vs_ideals(
     actual = np.array(signature["sorted_angles"], dtype=float)
     results = []
     for name, ideal in ideal_polyhedra_for_cn(cn).items():
+        if name == "seesaw" and not _has_nonplanar_vertices(coords):
+            continue
         ideal_signature = np.array(
             compute_angular_signature(ideal)["sorted_angles"], dtype=float
         )

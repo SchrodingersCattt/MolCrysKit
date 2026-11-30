@@ -68,6 +68,19 @@ def test_seesaw_matches_about_the_coordination_center():
     assert result["cshm_value"] == pytest.approx(0.0, abs=1e-8)
 
 
+def test_coplanar_vertices_exclude_seesaw_even_with_an_offset_center():
+    from molcrys_kit.analysis.packing_shell import angular_rmsd_vs_ideals
+
+    coordinates = np.array([[-2, -1, 0], [2, -1, 0], [2, 1, 0], [-2, 1, 0]])
+    center = np.array([1.0, 0.5, 0.1])
+
+    angles = angular_rmsd_vs_ideals(coordinates, center=center)
+    assert angles["best_match"]["name"] == "square_planar"
+    result = classify_shell(coordinates, center=center)
+    assert "seesaw" not in result["topology"]["candidate_names"]
+    assert result["primary_label"] != "seesaw"
+
+
 def test_self_cshm_is_zero_for_registered_ideals():
     for poly in list_polyhedra():
         result = cshm(poly.vertices, poly.vertices, n_random_inits=1)
