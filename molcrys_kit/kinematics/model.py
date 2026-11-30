@@ -37,6 +37,8 @@ from .errors import KinematicModelError
 from .tolerances import DEFAULT_TOLERANCES, KinematicTolerances
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from .attachments import AttachmentFrame
+    from .body_geometry import BodyGeometry
     from .decomposition import DecompositionResult, StructureView
     from .inverse import FitResult
 
@@ -73,7 +75,9 @@ class JointSpec:
 
     ``axis_parent`` and ``pivot_parent`` are expressed in the parent body
     frame, so they are invariant under root motion. ``chemical_anchor`` records
-    the atom-id pair that motivated the joint (None for an override).
+    the atom-id pair that motivated the joint (None for an override). Optional
+    attachment frames are evaluated on the parent and child body geometries;
+    either frame may be omitted to use a fixed reference-local frame.
     """
 
     joint_id: str
@@ -87,6 +91,8 @@ class JointSpec:
     provenance: str = "decomposition"
     chemical_anchor: tuple[str, str] | None = None
     rationale: str = ""
+    parent_attachment: "AttachmentFrame | None" = None
+    child_attachment: "AttachmentFrame | None" = None
 
     def __post_init__(self) -> None:
         axis = np.array(self.axis_parent, dtype=float, copy=True)
@@ -147,7 +153,9 @@ class BodySpec:
     ``local_positions`` is the body-local reference template
     ``x_i^ref - c_b^ref`` in Angstrom; the body frame is identity-oriented at
     the reference structure, so the same numbers also serve as the reference
-    Cartesian offsets.
+    Cartesian offsets. An optional linear ``geometry`` declares the same
+    local-mode basis held in the coordinate layout and validates its gauge at
+    each evaluated state; it is never added to the positions a second time.
     """
 
     body_id: str
@@ -158,6 +166,7 @@ class BodySpec:
     local_positions: np.ndarray
     is_root: bool
     provenance: str = "decomposition"
+    geometry: "BodyGeometry | None" = None
 
     def __post_init__(self) -> None:
         template = np.array(self.local_positions, dtype=float, copy=True)
@@ -198,6 +207,10 @@ class KinematicModel:
     pair_mapping: Mapping[str, str] = field(default_factory=dict)
     pair_lattices: Mapping[str, np.ndarray | None] = field(default_factory=dict)
     pair_pbc: Mapping[str, tuple[bool, bool, bool]] = field(default_factory=dict)
+    invariants: tuple[Any, ...] = ()
+
+    def __post_init__(self) -> None:
+        self.invariants = tuple(self.invariants)
 
     # -- construction -------------------------------------------------
     @classmethod
@@ -340,6 +353,7 @@ class KinematicModel:
         pair_mapping: Mapping[str, str] | None = None,
         pair_lattices: Mapping[str, np.ndarray | None] | None = None,
         pair_pbc: Mapping[str, tuple[bool, bool, bool]] | None = None,
+        invariants: Sequence[Any] = (),
     ) -> "KinematicModel":
         """Assemble and validate a model from a decomposition result.
 
@@ -416,6 +430,7 @@ class KinematicModel:
                 for key, value in (pair_lattices or {}).items()
             },
             pair_pbc=dict(pair_pbc or {}),
+            invariants=tuple(invariants),
         )
         model.validate()
         if reference_state is not None:
@@ -536,6 +551,15 @@ class KinematicModel:
                 raise KinematicModelError(
                     f"joint {joint.joint_id!r} connects a body to itself"
                 )
+            from .attachments import validate_attachment_pose
+
+            for body_id, frame in (
+                (joint.parent_body_id, joint.parent_attachment),
+                (joint.child_body_id, joint.child_attachment),
+            ):
+                if frame is not None:
+                    owner = self.body(body_id)
+                    validate_attachment_pose(frame, owner, owner.local_positions)
         parent_of: dict[str, str] = {}
         for body in self.bodies:
             if body.is_root:
@@ -569,6 +593,43 @@ class KinematicModel:
                 raise KinematicModelError(
                     f"mode {mode.mode_id!r} expects {body.size} local atoms, "
                     f"got {mode.basis.shape[1]}"
+                )
+        from ..constants.config import KINEMATICS_RIGID_POSITION_TOL_A
+
+        for body in self.bodies:
+            geometry = body.geometry
+            if geometry is None:
+                continue
+            try:
+                geometry.validate_positions(body.local_positions)
+                reference = np.asarray(geometry.reference_positions, dtype=float)
+                declared = np.asarray(geometry.basis, dtype=float)
+            except AttributeError as exc:
+                raise KinematicModelError(
+                    "the current FK backend requires a linear body geometry with a reference and basis"
+                ) from exc
+            if reference.shape != body.local_positions.shape or not np.allclose(
+                reference,
+                body.local_positions,
+                atol=KINEMATICS_RIGID_POSITION_TOL_A,
+                rtol=0,
+            ):
+                raise KinematicModelError(
+                    f"body {body.body_id!r} geometry reference differs from its template"
+                )
+            body_modes = [
+                mode.basis for mode in self.modes if mode.body_id == body.body_id
+            ]
+            actual = (
+                np.concatenate(body_modes, axis=0)
+                if body_modes
+                else np.zeros((0, body.size, 3))
+            )
+            if actual.shape != declared.shape or not np.allclose(
+                actual, declared, atol=KINEMATICS_RIGID_POSITION_TOL_A, rtol=0
+            ):
+                raise KinematicModelError(
+                    f"body {body.body_id!r} mode slots do not reproduce its geometry basis"
                 )
         if self.layout.size == 0:
             raise KinematicModelError("the model has no generalized coordinates")

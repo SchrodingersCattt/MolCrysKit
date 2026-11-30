@@ -492,6 +492,8 @@ KINEMATICS_CONSTRAINT_ANGLE_TOL_RAD = 1e-6
 KINEMATICS_DERIVATIVE_REL_TOL = 1e-5
 # Flexible-body attachment reconstruction and local-mode reconstruction.
 KINEMATICS_RECONSTRUCTION_TOL_A = 1e-6
+KINEMATICS_CARTESIAN_GAUGE_TOL = 1e-10
+KINEMATICS_ATTACHMENT_FRAME_TOL = 1e-12
 # Default maximum Frobenius strain for an optional variable-cell slot.
 KINEMATICS_DEFAULT_MAX_STRAIN = 0.05
 # Contact screen: lower bound on a nonbonded heavy-atom separation, Angstrom.

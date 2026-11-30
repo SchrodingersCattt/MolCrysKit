@@ -14,7 +14,10 @@ child anchor always lies on the rotation axis and the anchor bond keeps exactly
 its mode-deformed length for every joint coordinate. A joint without a usable
 chemical anchor pair falls back to the declared
 :class:`~molcrys_kit.kinematics.model.JointSpec` frame, and the fallback is
-recorded in the evaluation context.
+recorded in the evaluation context. Explicit parent or child attachment frames
+instead use the reference-calibrated SE(3) composition
+``A_parent(q) J(theta) A_child(q)^-1``. Their derivatives are included in the
+same JVP/VJP chain as the existing two-anchor joints.
 
 The analytic tangent blocks are (see ``docs/kinematics.md``, section 4):
 
@@ -191,6 +194,18 @@ def _joint_attachments(
             raise KinematicModelError(
                 f"joint {joint.joint_id!r} references an unknown body"
             )
+        if joint.parent_attachment is not None or joint.child_attachment is not None:
+            attachments[joint.joint_id] = _JointAttachment(
+                parent_body_id=joint.parent_body_id,
+                child_body_id=joint.child_body_id,
+                pivot_index=None,
+                anchor_index=None,
+                axis=joint.axis_parent,
+                pivot=joint.pivot_parent,
+                distance=0.0,
+                reconstructed=False,
+            )
+            continue
         pivot_index = anchor_index = None
         anchor = joint.chemical_anchor
         if anchor is not None and len(anchor) == 2:
@@ -246,6 +261,127 @@ def _joint_attachments(
             reconstructed=True,
         )
     return attachments
+
+
+def _general_joint_data(joint, parent, child, body_local, centroids, theta):
+    """Evaluate ``A_parent J A_child^-1`` with exact reference calibration."""
+    from .attachments import FixedAttachmentFrame, validate_attachment_pose
+
+    parent_frame = joint.parent_attachment or FixedAttachmentFrame(
+        origin=joint.pivot_parent
+    )
+    child_frame = joint.child_attachment or FixedAttachmentFrame()
+    parent_rotation, parent_origin = validate_attachment_pose(
+        parent_frame, parent, body_local[parent.body_id]
+    )
+    child_rotation, child_origin = validate_attachment_pose(
+        child_frame, child, body_local[child.body_id]
+    )
+    parent_ref, parent_origin_ref = validate_attachment_pose(
+        parent_frame, parent, parent.local_positions
+    )
+    child_ref, child_origin_ref = validate_attachment_pose(
+        child_frame, child, child.local_positions
+    )
+    offset = centroids[child.body_id] - centroids[parent.body_id]
+    constant_rotation = parent_ref.T @ child_ref
+    constant_translation = parent_ref.T @ (
+        offset + child_origin_ref - parent_origin_ref
+    )
+    local_axis = parent_ref.T @ joint.axis_parent
+    if joint.kind == "prismatic":
+        joint_rotation = np.eye(3)
+        joint_shift = local_axis * theta
+    else:
+        joint_rotation = get_rotation_matrix(local_axis, theta)
+        joint_shift = np.zeros(3)
+    shift = joint_rotation @ constant_translation + joint_shift
+    relative_rotation = (
+        parent_rotation @ joint_rotation @ constant_rotation @ child_rotation.T
+    )
+    relative_translation = (
+        parent_origin + parent_rotation @ shift - relative_rotation @ child_origin
+    )
+    return (
+        relative_rotation,
+        relative_translation,
+        parent_rotation @ local_axis,
+        parent_origin,
+        parent_frame,
+        child_frame,
+        parent_rotation,
+        child_rotation,
+        child_origin,
+        joint_rotation,
+        constant_rotation,
+        shift,
+    )
+
+
+def _general_joint_derivatives(
+    joint, parent, child, body_local, centroids, theta, mode
+):
+    """Analytic mode derivatives of the generalized relative pose."""
+    (
+        rotation,
+        _translation,
+        _axis,
+        _pivot,
+        parent_frame,
+        child_frame,
+        parent_rotation,
+        child_rotation,
+        child_origin,
+        joint_rotation,
+        constant_rotation,
+        shift,
+    ) = _general_joint_data(joint, parent, child, body_local, centroids, theta)
+    size = mode.basis.shape[0]
+    d_parent, d_parent_origin = np.zeros((size, 3, 3)), np.zeros((size, 3))
+    d_child, d_child_origin = np.zeros((size, 3, 3)), np.zeros((size, 3))
+    if mode.body_id == parent.body_id:
+        d_parent, d_parent_origin = parent_frame.jvp(
+            parent, body_local[parent.body_id], mode.basis
+        )
+    if mode.body_id == child.body_id:
+        d_child, d_child_origin = child_frame.jvp(
+            child, body_local[child.body_id], mode.basis
+        )
+    d_parent, d_parent_origin = (
+        np.asarray(d_parent, dtype=float),
+        np.asarray(d_parent_origin, dtype=float),
+    )
+    d_child, d_child_origin = (
+        np.asarray(d_child, dtype=float),
+        np.asarray(d_child_origin, dtype=float),
+    )
+    for derivative, origin_derivative in (
+        (d_parent, d_parent_origin),
+        (d_child, d_child_origin),
+    ):
+        if (
+            np.shape(derivative) != (size, 3, 3)
+            or np.shape(origin_derivative) != (size, 3)
+            or not np.isfinite(derivative).all()
+            or not np.isfinite(origin_derivative).all()
+        ):
+            raise KinematicModelError(
+                "attachment frame jvp returned an invalid or non-finite derivative"
+            )
+    d_rotation = (
+        d_parent @ joint_rotation @ constant_rotation @ child_rotation.T
+        + parent_rotation
+        @ joint_rotation
+        @ constant_rotation
+        @ d_child.transpose(0, 2, 1)
+    )
+    d_translation = (
+        d_parent_origin
+        + np.einsum("kij,j->ki", d_parent, shift)
+        - np.einsum("kij,j->ki", d_rotation, child_origin)
+        - d_child_origin @ rotation.T
+    )
+    return d_rotation, d_translation
 
 
 def _attachment_derivative(
@@ -306,6 +442,16 @@ def _mode_frame_effect(
     mode_body = body_by_id[mode.body_id]
 
     def joint_terms(joint, parent_id: str, child_id: str):
+        if joint.parent_attachment is not None or joint.child_attachment is not None:
+            return _general_joint_derivatives(
+                joint,
+                body_by_id[parent_id],
+                body_by_id[child_id],
+                context.body_local,
+                context.centroids,
+                context.joint_values[joint.joint_id],
+                mode,
+            )
         d_axis, d_pivot = _attachment_derivative(context, joint, mode)
         theta = context.joint_values[joint.joint_id]
         joint_rotation = context.joint_rotations[joint.joint_id]
@@ -444,6 +590,8 @@ def _build_context(model: "KinematicModel", state: KinematicState) -> _Evaluatio
         local = np.array(body.local_positions, dtype=float, copy=True)
         for mode_id in mode_ids_by_body[body.body_id]:
             local = local + mode_phi[mode_id]
+        if body.geometry is not None:
+            body.geometry.validate_positions(local)
         body_local[body.body_id] = local
         body_phi[body.body_id] = local - np.asarray(body.local_positions, dtype=float)
 
@@ -470,12 +618,19 @@ def _build_context(model: "KinematicModel", state: KinematicState) -> _Evaluatio
         parent_translation = translations[parent_id]
         offset = centroids[body_id] - centroids[parent_id]
         attachment = attachments[joint.joint_id]
-        if joint.kind == "prismatic":
+        if joint.parent_attachment is not None or joint.child_attachment is not None:
+            general = _general_joint_data(
+                joint, body_by_id[parent_id], body, body_local, centroids, theta
+            )
+            joint_rotation, joint_translation, axis, pivot = general[:4]
+        elif joint.kind == "prismatic":
             joint_rotation = np.eye(3)
             joint_translation = offset + attachment.axis * theta
+            axis, pivot = attachment.axis, attachment.pivot
         else:
             joint_rotation = get_rotation_matrix(attachment.axis, theta)
             pivot = attachment.pivot
+            axis = attachment.axis
             joint_translation = pivot + (offset - pivot) @ joint_rotation.T
         rotations[body_id] = parent_rotation @ joint_rotation
         translations[body_id] = (
@@ -484,8 +639,8 @@ def _build_context(model: "KinematicModel", state: KinematicState) -> _Evaluatio
         joint_rotations[joint.joint_id] = joint_rotation
         joint_translations[joint.joint_id] = joint_translation
         joint_frames[joint.joint_id] = JointFrame(
-            axis_world=attachment.axis @ parent_rotation.T,
-            pivot_world=attachment.pivot @ parent_rotation.T + parent_translation,
+            axis_world=axis @ parent_rotation.T,
+            pivot_world=pivot @ parent_rotation.T + parent_translation,
         )
     if len(order) != len(bodies):
         raise KinematicModelError(
