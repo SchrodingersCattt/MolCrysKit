@@ -852,19 +852,3 @@ def test_provenance_records_tolerances_screen_and_independence():
     assert provenance["model_policy"] == model.endpoint_policy.value
     assert "re-evaluated" in provenance["independence"]
     assert provenance["coincidence_tolerance_A"] == pytest.approx(1e-8)
-
-
-# ── milestone boundary ───────────────────────────────────────────────
-
-
-def test_trajectory_description_and_comparison_stay_stubs():
-    from molcrys_kit.analysis.path_diagnostics import (
-        compare_kinematic_paths,
-        describe_trajectory,
-    )
-
-    model = rigid_model()
-    with pytest.raises(NotImplementedError):
-        describe_trajectory(model, [model.positions])
-    with pytest.raises(NotImplementedError):
-        compare_kinematic_paths(None, None)
