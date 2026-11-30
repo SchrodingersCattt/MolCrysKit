@@ -1682,7 +1682,8 @@ def _attachment_pair_displacement(
     parent_rotation, parent_translation = endpoint_frames[parent.body_id]
     offset = reference_centroids[body.body_id] - reference_centroids[parent.body_id]
     pivot_reference = np.asarray(parent.local_positions, dtype=float)[pivot_index]
-    pivot_deformed = pivot_reference + parent_phi[parent.body_id][pivot_index]
+    pivot_shift = np.asarray(parent_phi[parent.body_id], dtype=float)[pivot_index]
+    pivot_deformed = pivot_reference + pivot_shift
     in_parent_frame = (target_positions - parent_translation) @ parent_rotation
     target_from_pivot = in_parent_frame - pivot_deformed
     reference_from_pivot = (
@@ -1704,7 +1705,10 @@ def _attachment_pair_displacement(
     sine_term = float(axis @ np.array([skew[2, 1], skew[0, 2], skew[1, 0]]))
     angle = float(np.arctan2(sine_term, cosine_term))
     rotation = get_rotation_matrix(axis, angle)
-    return target_from_pivot @ rotation - reference_from_pivot
+    # The model measures the body from the *deformed* pivot atom, so the mode also
+    # has to carry the parent-side pivot displacement; otherwise the reconstructed
+    # axis would be measured from the wrong origin.
+    return target_from_pivot @ rotation - reference_from_pivot + pivot_shift
 
 
 def _pair_shape_modes(

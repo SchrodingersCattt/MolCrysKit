@@ -175,6 +175,14 @@ def test_pair_derived_mode_keeps_its_anchor_displacement():
     assert np.linalg.norm(mode.basis[0, index]) > 1e-3
 
 
+def test_two_body_pair_endpoint_stays_representable():
+    _view, target, result, model = two_body_hinge_model()
+    assert len(result.modes) == 2, "both bodies declare a mode"
+    fitted = model.fit(target.structure, strict=True)
+    assert fitted.accepted is True
+    assert fitted.residuals.max_atom_A <= model.tolerances.fit_position_A
+
+
 def test_anchor_bond_is_preserved_along_the_joint_coordinate():
     view, _target, result, model = hinge_model()
     (joint,) = result.joints
