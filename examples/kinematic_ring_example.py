@@ -231,13 +231,17 @@ def ring_workflow() -> None:
         else float("nan")
     )
     print(
-        "  fit of the closure-violating target:",
+        "  projected fit of a closure-violating target:",
         f"status={fit.status.value}",
         f"max position residual={fit.residuals.max_atom_A:.3e} A",
         f"closure violated={violated}",
         f"worst closure residual={worst:.3e}",
     )
     print("   reason:", fit.reason)
+    print(
+        "   the projection reaches closure and reports the positional price it paid;",
+        "no state is snapped and no status is claimed without a residual.",
+    )
     print(
         "  a local solver cannot prove infeasibility; a pucker needs the ring",
         "solver in #118 or an explicit flexible coordinate.",
