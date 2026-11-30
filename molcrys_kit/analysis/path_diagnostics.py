@@ -7,14 +7,16 @@ A sampled mesh can certify clearance only at its samples - the report says
 
 Reported check families (see ``docs/kinematics.md``, sections 6-8):
 
-* endpoint reconstruction and declared policy (strict / flexible / approximate);
+* endpoint reconstruction and declared policy: hard for a strict-rigid or
+  bounded-flexibility model, diagnostic only for an explicitly approximate one;
 * forward-kinematics consistency and single-valuedness of a state;
 * atom identity, order, element and cell/pbc preservation;
 * proper rotations (``det R = +1``) and finite frames;
 * image/embedding continuity, alternative embeddings and wrapping;
 * hard constraints, closure residuals and protected geometry;
 * authoritative periodic distance/contact screening on a conservative
-  neighbour superset, with coincidence reported instead of spiked;
+  neighbour superset, on each sample's state lattice, with coincidence
+  reported instead of spiked;
 * sampled spacing and ROM/progress monotonicity diagnostics.
 
 The report distinguishes optimizer convergence, geometric validity, incomplete
@@ -33,7 +35,7 @@ from ..constants.config import KINEMATICS_CONTACT_MIN_SEPARATION_A
 from ..kinematics.constraints import constraint_residuals
 from ..kinematics.coordinates import KinematicState, root_rotation, root_translation
 from ..kinematics.errors import EndpointRepresentationError, KinematicError
-from ..kinematics.forward import body_transforms
+from ..kinematics.forward import body_transforms, current_lattice
 from ..kinematics.inverse import fit_state
 from ..kinematics.model import EndpointPolicy
 from ..kinematics.tolerances import DEFAULT_TOLERANCES, KinematicTolerances
@@ -421,7 +423,7 @@ def _screened_pairs(model: "KinematicModel", exclusion: int) -> list[tuple[int, 
 def _mic_separations(
     positions: np.ndarray,
     pairs: Sequence[tuple[int, int]],
-    lattice: np.ndarray,
+    lattice: np.ndarray | None,
     pbc: Sequence[bool],
 ) -> np.ndarray:
     """Authoritative minimum-image separation of every screened pair.
@@ -434,13 +436,18 @@ def _mic_separations(
     :func:`~molcrys_kit.utils.lattice_mic.minimum_image_cartesian`, because
     ``minimum_image_distance`` assumes a fully periodic cell. No cached pair
     list or stored distance is reused.
+
+    ``lattice`` is the **state** lattice of the sample the positions came from
+    (``current_lattice``); a ``None`` lattice is only meaningful when no axis
+    is periodic, in which case the raw Cartesian separation is returned.
     """
     left = np.asarray([pair[0] for pair in pairs], dtype=int)
     right = np.asarray([pair[1] for pair in pairs], dtype=int)
     deltas = positions[left] - positions[right]
     mask = periodic_mask(tuple(pbc))
-    if not np.any(mask):
+    if not np.any(mask) or lattice is None:
         return np.linalg.norm(deltas, axis=1)
+    lattice = np.asarray(lattice, dtype=float)
     if bool(mask.all()):
         fractional = deltas @ np.linalg.inv(lattice)
         vectors = minimum_image_vector(fractional, lattice)
@@ -887,6 +894,18 @@ def _check_continuity(
     )
 
 
+def _declares_image_offsets(constraints: Sequence[Any]) -> bool:
+    """True when any supplied constraint declares a non-zero integer image."""
+    for constraint in constraints:
+        shift = getattr(constraint, "image_shift", None)
+        if shift is not None and any(int(value) != 0 for value in shift):
+            return True
+        shifts = getattr(constraint, "image_shifts", None) or ()
+        if any(any(int(value) != 0 for value in item) for item in shifts):
+            return True
+    return False
+
+
 def _check_constraint_satisfaction(
     model: "KinematicModel",
     states: Sequence[KinematicState],
@@ -909,6 +928,11 @@ def _check_constraint_satisfaction(
         )
     worst: tuple[float, float, str, str, int] | None = None
     messages: list[str] = []
+    lattice_note = (
+        "; declared image offsets are evaluated on the state lattice (m @ L(q))"
+        if _declares_image_offsets(constraints)
+        else ""
+    )
     for index, state in enumerate(states):
         try:
             reports = constraint_residuals(model, state, constraints)
@@ -961,7 +985,8 @@ def _check_constraint_satisfaction(
             units="dimensionless",
             tolerance=None,
             sample_index=None,
-            detail="; ".join(messages[:3]) or "no constraint residual was evaluated",
+            detail=("; ".join(messages[:3]) or "no constraint residual was evaluated")
+            + lattice_note,
         )
     metrics, tolerance, units, label, index = worst
     detail = (
@@ -970,6 +995,7 @@ def _check_constraint_satisfaction(
     )
     if messages:
         detail = "; ".join([*messages[:3], detail])
+    detail += lattice_note
     return PathCheck(
         name="constraint_satisfaction",
         kind=CHECK_KIND_HARD,
@@ -990,9 +1016,22 @@ def _check_periodic_contact(
     exclusion: int,
     source: str,
 ) -> PathCheck:
-    """Authoritative equal-and-opposite contact screen on the flat atom list."""
+    """Authoritative equal-and-opposite contact screen on the flat atom list.
+
+    Every sample is screened on its own **state** lattice: the minimum-image
+    image vectors are ``m @ L(q)`` with ``L(q)`` from
+    :func:`~molcrys_kit.kinematics.forward.current_lattice`, so a path whose
+    bounded cell-strain slot shrinks the cell is never screened against the
+    reference cell. A model without a cell slot reports its reference lattice,
+    which is exactly the fixed-cell case.
+    """
     pairs = _screened_pairs(model, exclusion)
-    lattice = model.lattice
+    periodic = bool(np.any(periodic_mask(model.pbc)))
+    lattice_note = (
+        "minimum images use each sample's state lattice L(q)"
+        if periodic
+        else "no periodic axis; separations are raw Cartesian distances"
+    )
     sampled_only = (
         "clearance is certified at the sampled frames only, never continuously"
     )
@@ -1008,7 +1047,7 @@ def _check_periodic_contact(
             detail=(
                 f"0 screened atom pairs (all {model.view.n_atoms} atoms are "
                 f"coupled within {exclusion} bonds); threshold "
-                f"{threshold:.4f} A from {source}; {sampled_only}"
+                f"{threshold:.4f} A from {source}; {lattice_note}; {sampled_only}"
             ),
         )
     worst = float("inf")
@@ -1019,6 +1058,13 @@ def _check_periodic_contact(
     for index, array in enumerate(positions):
         if array is None or not np.isfinite(array).all():
             messages.append(f"sample {index}: positions unavailable or non-finite")
+            continue
+        lattice = current_lattice(model, states[index])
+        if lattice is None and periodic:
+            messages.append(
+                f"sample {index}: a periodic model reported no state lattice; "
+                "minimum-image separations were not evaluated"
+            )
             continue
         separations = _mic_separations(array, pairs, lattice, model.pbc)
         if not np.isfinite(separations).all():
@@ -1054,7 +1100,7 @@ def _check_periodic_contact(
                 f"{distance:.3e} A apart at sample {index} "
                 f"(coincidence tolerance {COINCIDENCE_TOLERANCE_A:g} A); "
                 f"{screened} ({exclusion_note}, threshold {threshold:.4f} A "
-                f"from {source}); {sampled_only}"
+                f"from {source}); {lattice_note}; {sampled_only}"
             ),
         )
     passed = not messages and worst >= threshold
@@ -1062,7 +1108,7 @@ def _check_periodic_contact(
         detail = "; ".join(
             [
                 *messages[:3],
-                f"{screened} ({exclusion_note}); {sampled_only}",
+                f"{screened} ({exclusion_note}); {lattice_note}; {sampled_only}",
             ]
         )
     elif worst_pair is not None:
@@ -1071,7 +1117,7 @@ def _check_periodic_contact(
             f"closest screened pair {labels[0]}-{labels[1]} at sample "
             f"{worst_index} is {worst:.3e} A apart; {screened} "
             f"({exclusion_note}, threshold {threshold:.4f} A from {source}); "
-            f"{sampled_only}"
+            f"{lattice_note}; {sampled_only}"
         )
     else:  # pragma: no cover - defensive
         detail = f"{screened} ({exclusion_note}); {sampled_only}"
@@ -1092,9 +1138,23 @@ def _check_endpoints(
     positions: Sequence[np.ndarray | None],
     tolerances: KinematicTolerances,
 ) -> PathCheck:
-    """Endpoint reconstruction against the model's mapped pair targets."""
+    """Endpoint reconstruction against the model's mapped pair targets.
+
+    Severity follows the declared endpoint policy: ``strict_rigid`` and
+    ``bounded_flexibility`` both promise accurate endpoints *under the declared
+    model*, so their residual is compared with ``tolerances.fit_position_A`` as
+    a **hard** check; only an explicitly ``bounded_approximation`` model may be
+    inexact, and its residual is reported as a diagnostic together with the
+    actual reconstructed endpoints and their residual against the original
+    targets.
+
+    ``model.pair_targets["initial"]``/``["final"]`` are compared directly with
+    the forward-kinematics positions of the stored endpoints, i.e. the check
+    relies on ``KinematicModel.from_structure_pair`` storing both targets in
+    ``model.atom_ids`` order. No re-permutation is applied here.
+    """
     targets = getattr(model, "pair_targets", None) or {}
-    strict = getattr(model, "endpoint_policy", None) is EndpointPolicy.STRICT_RIGID
+    policy = getattr(model, "endpoint_policy", None)
     if "initial" not in targets or "final" not in targets:
         return PathCheck(
             name="endpoints",
@@ -1120,13 +1180,12 @@ def _check_endpoints(
     worst_key, worst_value, worst_index = max(
         residuals, key=lambda entry: entry[1] if np.isfinite(entry[1]) else float("inf")
     )
-    detail = (
-        "forward kinematics at the stored endpoints compared with "
-        "model.pair_targets: "
-        + ", ".join(f"{key} = {value:.3e} A" for key, value, _ in residuals)
-        + f"; policy {getattr(model.endpoint_policy, 'value', '?')}"
-    )
-    if strict:
+    policy_name = str(getattr(policy, "value", policy if policy is not None else "?"))
+    achieved_text = ", ".join(f"{key} = {value:.3e} A" for key, value, _ in residuals)
+    # Only an explicitly approximate model may be inexact; an undeclared policy
+    # cannot claim that exemption, so anything else is compared hard.
+    hard = policy_name != EndpointPolicy.BOUNDED_APPROXIMATION.value
+    if hard:
         return PathCheck(
             name="endpoints",
             kind=CHECK_KIND_HARD,
@@ -1136,8 +1195,12 @@ def _check_endpoints(
             tolerance=tolerances.fit_position_A,
             sample_index=worst_index,
             detail=(
-                f"strict_rigid policy: hard endpoint residual within "
-                f"fit_position_A; {detail}"
+                f"{policy_name} policy: endpoints are promised accurate under "
+                "the declared model, so forward kinematics at the stored "
+                "endpoints is compared with model.pair_targets (atom-id order); "
+                f"worst endpoint {worst_key} at sample {worst_index} = "
+                f"{worst_value:.3e} A (tol {tolerances.fit_position_A:.1e} A); "
+                f"{achieved_text}"
             ),
         )
     return PathCheck(
@@ -1149,9 +1212,13 @@ def _check_endpoints(
         tolerance=None,
         sample_index=worst_index,
         detail=(
-            "diagnostic only: the declared policy does not promise exact rigid "
-            f"endpoints, so the raw residual ({worst_key}) is reported and never "
-            f"rejected; {detail}"
+            f"{policy_name} policy: the model is explicitly approximate, so the "
+            "actual reconstructed endpoints (forward kinematics at the stored "
+            "samples) and their residual against the original targets are "
+            f"reported, never rejected and never snapped; worst endpoint "
+            f"{worst_key} at sample {worst_index}: {achieved_text} "
+            f"(fit_position_A {tolerances.fit_position_A:.1e} A is "
+            "informational for this policy)"
         ),
     )
 
@@ -1337,7 +1404,9 @@ def validate_kinematic_path(
 
     ``checks`` selects a subset of the available check names; the opt-in
     ``"endpoints"`` check compares the stored endpoints with
-    ``model.pair_targets`` (hard only under ``EndpointPolicy.STRICT_RIGID``).
+    ``model.pair_targets`` (hard under ``EndpointPolicy.STRICT_RIGID`` and
+    ``EndpointPolicy.BOUNDED_FLEXIBILITY``, diagnostic for an explicitly
+    ``BOUNDED_APPROXIMATION`` model).
 
     Every certificate is sampled: a sampled mesh can certify clearance at its
     samples, never continuous clearance, and a rejected path is never a proof
@@ -1494,15 +1563,21 @@ def _describe_frame(
     images: Mapping[str, tuple[int, int, int]],
     residual: float | None,
 ) -> FrameDescription:
-    """Describe one state in lifted coordinates, poses and image shifts."""
+    """Describe one state in lifted coordinates, poses and image shifts.
+
+    A periodic root translation is reported as ``u @ L(q)`` on the **state**
+    lattice (``current_lattice``), so the reported Cartesian pose is the one
+    the model actually evaluates for that sample.
+    """
     layout = model.layout
+    lattice = current_lattice(model, state)
     root_poses: dict[str, tuple[np.ndarray, np.ndarray, tuple[int, int, int]]] = {}
     for slot in layout.roots:
         body_id = slot.body_id
         root_poses[body_id] = (
             np.array(root_rotation(state, layout, body_id), dtype=float),
             np.array(
-                root_translation(state, layout, body_id, lattice=model.lattice),
+                root_translation(state, layout, body_id, lattice=lattice),
                 dtype=float,
             ),
             tuple(images.get(body_id, (0, 0, 0))),
