@@ -15,6 +15,7 @@ import click
 from ._common import (
     INDEPENDENT_ASSEMBLIES,
     STRICT_FORMULA,
+    count_partial_occupancies,
     load_crystal,
     rows_to_json,
     write_structure,
@@ -202,12 +203,6 @@ def _loaded_site_count(crystal) -> int:
     return sum(len(molecule) for molecule in crystal.molecules)
 
 
-def _partial_occupancy_count(occupancies) -> int:
-    from ..constants.config import PARTIAL_OCCUPANCY_TOLERANCE
-
-    return sum(1 for occ in occupancies if occ < 1.0 - PARTIAL_OCCUPANCY_TOLERANCE)
-
-
 def _assembly_labels(assemblies) -> list[str]:
     return sorted({str(item) for item in assemblies if item and str(item) != "."})
 
@@ -217,7 +212,7 @@ def _nonzero_groups(groups) -> list[int]:
 
 
 def _source_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int], int]:
-    n_partial = _partial_occupancy_count(dinfo.occupancies)
+    n_partial = count_partial_occupancies(dinfo.occupancies)
     occupancy_sum = float(sum(dinfo.occupancies))
     assemblies = _assembly_labels(dinfo.assemblies)
     groups = _nonzero_groups(dinfo.disorder_groups)
@@ -230,7 +225,7 @@ def _source_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int], int
 
 
 def _loaded_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int]]:
-    n_partial = _partial_occupancy_count(dinfo.occupancies)
+    n_partial = count_partial_occupancies(dinfo.occupancies)
     occupancy_sum = float(sum(dinfo.occupancies))
     assemblies = _assembly_labels(dinfo.assemblies)
     groups = _nonzero_groups(dinfo.disorder_groups)

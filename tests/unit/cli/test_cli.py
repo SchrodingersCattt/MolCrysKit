@@ -1011,6 +1011,22 @@ def test_operate_supercell_rejects_zero_scale(tmp_path: Path) -> None:
     assert "--scale factors must each be >= 1." in result.output
 
 
+def test_operate_disorder_reports_remaining_partial_occupancies(tmp_path: Path) -> None:
+    from molcrys_kit.io import scan_cif_disorder
+
+    source = DATA / "synthetic_methyl_rotor.cif"
+    output = tmp_path / "selected.cif"
+    report = tmp_path / "audit.json"
+    result = CliRunner().invoke(
+        main, ["operate", "disorder", str(source), "-o", str(output), "--report", str(report)],
+    )
+    assert result.exit_code == 0
+    assert "still contains 3 partial-occupancy sites" in result.output
+    rows = json.loads(report.read_text(encoding="utf-8"))
+    assert rows[0]["remaining_partial_occupancy_sites"] == 3
+    assert sorted(scan_cif_disorder(str(output)).occupancies) == [0.5, 0.5, 0.5, 1.0, 1.0]
+
+
 def test_operate_disorder_supercell(tmp_path: Path) -> None:
     from molcrys_kit.io import read_extxyz
 

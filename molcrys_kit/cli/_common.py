@@ -34,6 +34,13 @@ INDEPENDENT_ASSEMBLIES = click.option(
 )
 
 
+def count_partial_occupancies(occupancies: Iterable[float]) -> int:
+    """Return the number of sites with subunit occupancy."""
+    from ..constants.config import PARTIAL_OCCUPANCY_TOLERANCE
+
+    return sum(1 for occupancy in occupancies if occupancy < 1.0 - PARTIAL_OCCUPANCY_TOLERANCE)
+
+
 def require_ase(operation: str) -> None:
     """Fail explicitly only when the selected operation needs unavailable ASE."""
     try:

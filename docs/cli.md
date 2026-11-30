@@ -192,6 +192,10 @@ mck operate disorder-supercell structure.cif -o supercell.cif \
   --replica-index 0 --replica-index 1 --replica-index 2 --replica-index 3
 ```
 
+`mck operate disorder` reports replicas that retain partial occupancy.
+When using `--report`, read each replica's `remaining_partial_occupancy_sites`
+count. A fully occupied result has a count of zero.
+
 `--coupled` is the legacy group lock described in
 [Disorder integrity](disorder-integrity.md); it is not a parent-group filter.
 Use `--report` / `--symmetry-consistent` for parent

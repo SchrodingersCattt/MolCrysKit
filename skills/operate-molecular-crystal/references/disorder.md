@@ -17,6 +17,10 @@ keeps a replica only when its completed audit closes. An unassessed cell is
 not kept and is not reported as a proved failure. A positive `--count`
 limits the beam before that filter; `--report` still runs the audit.
 
+Check `remaining_partial_occupancy_sites` in each replica's JSON report.
+If the count is positive, inspect the deposited alternatives before using
+the structure as a fully occupied model.
+
 `--strict-formula` needs a verified, parseable `_chemical_formula_moiety` and
 `_cell_formula_units_Z`. A successful match does not prove protonation,
 charge, or connectivity. Never silently pick a favourable disorder model.

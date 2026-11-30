@@ -125,6 +125,10 @@ class CifCase:
 
 CASES: list[CifCase] = [
     CifCase(
+        "synthetic-methyl-rotor", "synthetic_methyl_rotor.cif", 5,
+        expected_element_totals={"C": 1, "Cl": 1, "H": 3}, minimum_random_replicas=1,
+    ),
+    CifCase(
         "synthetic-bonded-assemblies", "synthetic_bonded_assemblies.cif", 2,
         expected_element_totals={"C": 2},
     ),
@@ -642,6 +646,16 @@ def _assert_matches_optimal(case: CifCase, crystal, context: str) -> None:
 # ---------------------------------------------------------------------------
 # Targeted formula assertions (catch silent topology drift)
 # ---------------------------------------------------------------------------
+
+
+def test_synthetic_methyl_rotor_topology(cif_data_dir: str):
+    from molcrys_kit.constants.config import KEY_OCCUPANCY
+
+    path = os.path.join(cif_data_dir, "synthetic_methyl_rotor.cif")
+    crystal, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 5
+    assert formulas == Counter({"C1Cl1H3": 1})
+    assert Counter(crystal.to_ase().arrays[KEY_OCCUPANCY]) == Counter({1.0: 2, 0.5: 3})
 
 
 def test_forward_methane_i43m_topology(cif_data_dir: str):

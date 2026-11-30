@@ -11,11 +11,13 @@ import click
 from molcrys_kit.constants.config import (
     DEFAULT_NANOCLUSTER_BATCH_SIZE,
     DEFAULT_SHAPE_BATCH_SIZE,
+    KEY_OCCUPANCY,
 )
 
 from ._common import (
     INDEPENDENT_ASSEMBLIES,
     STRICT_FORMULA,
+    count_partial_occupancies,
     echo_paths,
     load_crystal,
     rows_to_json,
@@ -142,20 +144,28 @@ def disorder(
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     crystals = [item[0] if isinstance(item, tuple) else item for item in replicas]
+    partial_counts = [
+        count_partial_occupancies(crystal.to_ase().arrays.get(KEY_OCCUPANCY, ()))
+        for crystal in crystals
+    ]
+    for index, partial_count in enumerate(partial_counts, 1):
+        if partial_count:
+            click.echo(f"Warning: Replica {index} still contains {partial_count} "
+                       "partial-occupancy sites. Inspect the source alternatives before using it as "
+                       "a fully occupied model.", err=True)
     if report_path is not None:
         rows = []
-        for index, crystal in enumerate(crystals):
+        for index, (crystal, partial_count) in enumerate(zip(crystals, partial_counts)):
             provenance = crystal.disorder_provenance
             if provenance is None:
-                rows.append({"replica_index": index, "symmetry_audit": None})
-                continue
-            if hasattr(provenance, "to_dict"):
+                payload = {"symmetry_audit": None}
+            elif hasattr(provenance, "to_dict"):
                 payload = provenance.to_dict()
             elif isinstance(provenance, dict):
                 payload = dict(provenance)
             else:
                 payload = {"repr": str(provenance)}
-            rows.append({"replica_index": index, **payload})
+            rows.append({"replica_index": index, **payload, "remaining_partial_occupancy_sites": partial_count})
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(json.dumps(rows, indent=2), encoding="utf-8")
         click.echo(f"Wrote {report_path}")
