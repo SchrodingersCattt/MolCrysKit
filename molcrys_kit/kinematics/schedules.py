@@ -92,3 +92,25 @@ class ObservableSchedule:
             ) / sine
         radius = (1.0 - local) * norm_first + local * norm_second
         return radius * direction
+
+
+@dataclass(frozen=True)
+class CompositeSchedule:
+    """Schedule several observables together, each with its own path shape."""
+
+    observable: Any
+    schedules: Sequence[ObservableSchedule]
+
+    def __post_init__(self) -> None:
+        schedules = tuple(self.schedules)
+        items = tuple(getattr(self.observable, "observables", ()))
+        if len(schedules) != len(items) or not schedules:
+            raise KinematicError("composite schedules must match their observables")
+        if any(
+            schedule.observable is not item for schedule, item in zip(schedules, items)
+        ):
+            raise KinematicError("each schedule must use the corresponding observable")
+        object.__setattr__(self, "schedules", schedules)
+
+    def value(self, progress: float) -> np.ndarray:
+        return np.concatenate([schedule.value(progress) for schedule in self.schedules])

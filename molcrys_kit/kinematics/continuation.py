@@ -115,6 +115,8 @@ class ContinuationPath:
     source: str = "constrained_sampled"
     branch_policy: str = "shortest"
     approximate: bool = False
+    actual_endpoints: Mapping[str, np.ndarray] = field(default_factory=dict)
+    endpoint_residuals: Mapping[str, float] = field(default_factory=dict)
     provenance: Mapping[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -128,6 +130,14 @@ class ContinuationPath:
         object.__setattr__(
             self, "approximate", _path_is_approximate(self.model, self.approximate)
         )
+        if _path_is_approximate(self.model):
+            from ._path_metadata import approximate_endpoints
+
+            actual, residuals = approximate_endpoints(
+                self.model, self.states, values, progress_tolerance=0.0
+            )
+            object.__setattr__(self, "actual_endpoints", actual)
+            object.__setattr__(self, "endpoint_residuals", residuals)
 
     @property
     def n_frames(self) -> int:

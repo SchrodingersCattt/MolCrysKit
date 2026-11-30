@@ -153,6 +153,7 @@ class PathValidationReport:
             "accepted": self.accepted,
             "status": self.status,
             "certificate": self.certificate,
+            "endpoint_scope": self.provenance.get("endpoint_scope", "unspecified"),
             "n_frames": self.n_frames,
             "failures": [check.name for check in self.failures],
             "checks": [
@@ -1702,6 +1703,15 @@ def validate_kinematic_path(
     )
     provenance = {
         "certificate": "sampled",
+        "endpoint_scope": (
+            "complete_structure"
+            if getattr(model, "pair_targets", None)
+            and getattr(model, "pair_lattices", None)
+            and getattr(model, "pair_pbc", None)
+            else "observable_targets"
+            if scheduled is not None
+            else "unspecified"
+        ),
         "tolerance_classes": asdict(resolved_tolerances),
         "requested_checks": list(requested),
         "reported_checks": [check.name for check in check_tuple],

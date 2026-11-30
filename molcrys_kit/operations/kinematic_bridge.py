@@ -187,6 +187,9 @@ def _frame_info(path: "KinematicPath", index: int, lam: float) -> dict[str, Any]
         _FRAME_INFO_BRANCH: str(getattr(path, "branch_policy", "unknown")),
         _FRAME_INFO_APPROXIMATE: approximate,
     }
+    scope = (getattr(path, "provenance", {}) or {}).get("endpoint_scope")
+    if scope:
+        info["kinematic_endpoint_scope"] = str(scope)
     if approximate:
         info["kinematic_endpoint_residuals"] = dict(
             getattr(path, "endpoint_residuals", {}) or {}

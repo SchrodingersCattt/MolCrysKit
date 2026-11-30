@@ -96,36 +96,11 @@ class KinematicPath:
         approximate = _path_is_approximate(self.model, self.approximate)
         object.__setattr__(self, "approximate", approximate)
         if _path_is_approximate(self.model):
-            from ..kinematics.inverse import _position_displacements
+            from ..kinematics._path_metadata import approximate_endpoints
 
-            actual = {}
-            residuals = {}
-            targets = getattr(self.model, "pair_targets", {})
-            for name, index, progress in (("initial", 0, 0.0), ("final", -1, 1.0)):
-                try:
-                    achieved = np.asarray(
-                        self.model.forward(self.states[index]), dtype=float
-                    )
-                    if not np.isfinite(achieved).all():
-                        continue
-                    actual[name] = achieved.copy()
-                    target = targets.get(name)
-                    if (
-                        target is not None
-                        and abs(float(lambdas[index]) - progress) <= LAMBDA_TOLERANCE
-                    ):
-                        displacement = _position_displacements(
-                            self.model,
-                            self.states[index],
-                            achieved,
-                            np.asarray(target, dtype=float),
-                        )
-                        residuals[name] = float(
-                            np.linalg.norm(displacement, axis=1).max()
-                        )
-                except (KinematicError, ValueError, np.linalg.LinAlgError):
-                    # Invalid states remain available for independent path validation.
-                    continue
+            actual, residuals = approximate_endpoints(
+                self.model, self.states, lambdas, progress_tolerance=LAMBDA_TOLERANCE
+            )
             object.__setattr__(self, "actual_endpoints", actual)
             object.__setattr__(self, "endpoint_residuals", residuals)
 
