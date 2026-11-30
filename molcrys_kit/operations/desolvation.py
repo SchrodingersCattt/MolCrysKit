@@ -2,7 +2,7 @@
 Desolvation (solvent removal) module for molecular crystals.
 
 This module provides functionality for removing common solvents from molecular crystals.
-Only explicit removal mode is supported, where the user specifies what to remove by name or formula.
+Explicit targets can be species IDs, solvent names, or formulas.
 """
 
 from typing import List
@@ -15,7 +15,7 @@ class Desolvator:
     """
     A class to handle desolvation (removal of solvents) from molecular crystals.
     
-    Only supports explicit mode where the user specifies what to remove by Name or Formula.
+    Explicit targets can be species IDs, solvent names, or formulas.
     """
 
     @staticmethod
@@ -28,8 +28,8 @@ class Desolvator:
         crystal : MolecularCrystal
             The molecular crystal to desolvate.
         targets : List[str]
-            A list of strings. Each string can be a Name (e.g., "Water", "DMF") 
-            OR a Formula (e.g., "H2O", "C3H7NO").
+            Exact species IDs (e.g., "H2O_1"), solvent names (e.g., "Water"),
+            or formulas (e.g., "H2O"). A name or formula can match multiple species.
 
         Returns
         -------
@@ -41,19 +41,18 @@ class Desolvator:
         ValueError
             If the resulting crystal is empty after desolvation.
         """
-        # Parse targets to build a set of "target formulas" and "target heavy formulas"
-        target_formulas = set()
+        target_selectors = set()
         target_heavy_formulas = set()
 
         for target in targets:
             # Check if target matches a key in COMMON_SOLVENTS
             if target in COMMON_SOLVENTS:
                 solvent_info = COMMON_SOLVENTS[target]
-                target_formulas.add(solvent_info["formula"])
+                target_selectors.add(solvent_info["formula"])
                 target_heavy_formulas.add(solvent_info["heavy_formula"])
             else:
-                # Treat the target string directly as a formula to remove
-                target_formulas.add(target)
+                # Match literal targets against either the species ID or formula.
+                target_selectors.add(target)
 
         # Identify species to remove based on stoichiometry analysis
         analyzer = StoichiometryAnalyzer(crystal)
@@ -63,12 +62,11 @@ class Desolvator:
         
         for species_id, molecule_indices in analyzer.species_map.items():
             # Extract formula from species ID (before the underscore and number)
-            formula_parts = species_id.split("_")
-            formula = "_".join(formula_parts[:-1])
+            formula = species_id.rsplit("_", 1)[0]
             
             # Check if this formula matches any target
             should_remove = (
-                formula in target_formulas or 
+                species_id in target_selectors or formula in target_selectors or
                 (formula in target_heavy_formulas and 'H' not in formula)  # Heavy formula match requires no hydrogen
             )
             
@@ -103,8 +101,8 @@ def remove_solvents(crystal: MolecularCrystal, targets: List[str]) -> MolecularC
     crystal : MolecularCrystal
         The molecular crystal to desolvate.
     targets : List[str]
-        A list of strings. Each string can be a Name (e.g., "Water", "DMF") 
-        OR a Formula (e.g., "H2O", "C3H7NO").
+        Exact species IDs (e.g., "H2O_1"), solvent names (e.g., "Water"),
+        or formulas (e.g., "H2O"). A name or formula can match multiple species.
 
     Returns
     -------

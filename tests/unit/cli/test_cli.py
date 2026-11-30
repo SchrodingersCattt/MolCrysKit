@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 
 import pytest
+from ase import Atoms
+from ase.io import write
 from click.testing import CliRunner
 
 from molcrys_kit.cli import main
@@ -38,6 +40,31 @@ def test_cli_root_help() -> None:
     assert "io" in result.output
     assert "operate" in result.output
     assert "analyze" in result.output
+
+
+@pytest.mark.parametrize("matches", [True, False])
+def test_desolvate_uses_inventory_species_id(tmp_path: Path, matches: bool) -> None:
+    source = tmp_path / "hydrate.cif"
+    dry = tmp_path / "dry.cif"
+    write(source, Atoms("COOHH", positions=[
+        (1, 1, 1), (2.2, 1, 1), (7, 7, 7), (7.96, 7, 7), (7, 7.96, 7),
+    ], cell=[12, 12, 12], pbc=True))
+    runner = CliRunner()
+    inventory = runner.invoke(main, ["io", "molecules", str(source), "--json"])
+    assert inventory.exit_code == 0, inventory.output
+    rows = json.loads(inventory.output)
+    target = next(row["species_id"] for row in rows if row["formula"] == "H2O")
+    if not matches:
+        target += "9"
+
+    result = runner.invoke(main, ["operate", "desolvate", str(source), "-o", str(dry), "--targets", target])
+
+    assert result.exit_code == 0, result.output
+    assert f"Removed {int(matches)} molecule(s)." in result.output
+    assert ("Warning: no molecules matched --targets" in result.stderr) is not matches
+    actual = runner.invoke(main, ["io", "molecules", str(dry), "--json"])
+    assert actual.exit_code == 0, actual.output
+    assert sorted(row["formula"] for row in json.loads(actual.output)) == (["CO"] if matches else ["CO", "H2O"])
 
 
 @pytest.mark.parametrize(

@@ -377,6 +377,16 @@ class TestDesolvation:
         result = remove_solvents(crystal_with_water, ["H2O"])
         assert len(result.molecules) < len(crystal_with_water.molecules)
 
+    def test_remove_by_species_id_preserves_other_species_with_same_formula(self, cubic_lattice_10):
+        ethanol = CrystalMolecule(Atoms("CCO", positions=[[0, 0, 0], [1.5, 0, 0], [2.9, 0, 0]]))
+        ether = CrystalMolecule(Atoms("COC", positions=[[4, 5, 5], [5.4, 5, 5], [6.8, 5, 5]]))
+        crystal = MolecularCrystal(cubic_lattice_10, [ethanol, ether])
+
+        result = remove_solvents(crystal, ["C2O_2"])
+
+        assert len(result.molecules) == 1
+        np.testing.assert_allclose(result.molecules[0].get_positions(), ethanol.get_positions())
+
     def test_empty_result_raises(self, cubic_lattice_10):
         water = CrystalMolecule(
             Atoms("OHH", positions=[[0, 0, 0], [0.96, 0, 0], [0, 0.96, 0]])

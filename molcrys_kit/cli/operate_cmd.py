@@ -930,13 +930,18 @@ def vacancy(input: Path, output: Path, species: tuple[tuple[str, str], ...], see
 @click.command()
 @click.argument("input", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("-o", "--output", required=True, type=click.Path(dir_okay=False, path_type=Path))
-@click.option("--targets", multiple=True, required=True, help="Solvent species identifiers to remove; repeatable.")
+@click.option("--targets", multiple=True, required=True, help="Exact species ID, solvent name or formula; repeatable.")
 def desolvate(input: Path, output: Path, targets: tuple[str, ...]) -> None:
     """Remove solvent species from a crystal."""
     from molcrys_kit.operations import remove_solvents
 
-    result = remove_solvents(load_crystal(input), list(targets))
+    crystal = load_crystal(input)
+    result = remove_solvents(crystal, list(targets))
     write_structure(result, output)
+    removed = len(crystal.molecules) - len(result.molecules)
+    if not removed:
+        click.echo("Warning: no molecules matched --targets. Check the IDs with mck io molecules.", err=True)
+    click.echo(f"Removed {removed} molecule(s).")
     click.echo(f"Wrote {output}")
 
 
