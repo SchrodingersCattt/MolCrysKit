@@ -185,6 +185,7 @@ class KinematicModel:
     warnings: tuple[str, ...] = ()
     closure_edges: tuple[tuple[str, str], ...] = ()
     pair_targets: Mapping[str, np.ndarray] = field(default_factory=dict)
+    pair_mapping: Mapping[str, str] = field(default_factory=dict)
 
     # -- construction -------------------------------------------------
     @classmethod
@@ -242,8 +243,20 @@ class KinematicModel:
         policy) the model is a ``bounded_flexibility`` model; with
         ``flexibility="approximate"`` the pair is represented by the best rigid
         fit and the model is labelled ``bounded_approximation``.
+
+        Guarantee: ``pair_targets["initial"]`` and ``pair_targets["final"]`` are
+        both in ``model.atom_ids`` order - each endpoint's mapped positions are
+        permuted into the model's flat atom order with the resolved pairing, so
+        a stored endpoint can be compared with forward kinematics directly. The
+        pairing itself is stored in ``pair_mapping`` (the explicit ``mapping=``
+        when supplied, otherwise the resolution the decomposition derived), and
+        ``fit_state(target, mapping=None)`` reuses it for either endpoint.
         """
-        from .decomposition import build_decomposition, structure_view
+        from .decomposition import (
+            _resolve_pair_mapping,
+            build_decomposition,
+            structure_view,
+        )
 
         view = structure_view(initial)
         target_view = structure_view(final)
@@ -266,15 +279,36 @@ class KinematicModel:
             policy = EndpointPolicy.BOUNDED_FLEXIBILITY
         else:
             policy = EndpointPolicy.STRICT_RIGID
+        if result.mapping:
+            resolved_pair = dict(result.mapping)
+        else:
+            # The decomposition did not see the second endpoint (the approximate
+            # path), so the pairing is resolved here with the same rules - and an
+            # explicit caller mapping is validated instead of trusted.
+            resolved_pair, _ = _resolve_pair_mapping(
+                view, target_view, mapping, warnings=[]
+            )
+        missing = [atom_id for atom_id in view.atom_ids if atom_id not in resolved_pair]
+        if missing:  # pragma: no cover - both resolvers cover every model atom
+            raise KinematicModelError(
+                f"the pair mapping does not cover atoms {missing[:3]}"
+            )
+        pair_targets = {
+            "initial": view.positions.copy(),
+            "final": np.asarray(
+                [
+                    target_view.positions[target_view.index(resolved_pair[atom_id])]
+                    for atom_id in view.atom_ids
+                ],
+                dtype=float,
+            ),
+        }
         model = cls.from_decomposition(
             view,
             result,
             endpoint_policy=policy,
-            pair_targets={
-                "initial": view.positions.copy(),
-                "final": target_view.positions.copy(),
-            },
-            pair_mapping=dict(mapping) if mapping is not None else dict(result.mapping),
+            pair_targets=pair_targets,
+            pair_mapping=resolved_pair,
         )
         return model
 
@@ -290,7 +324,12 @@ class KinematicModel:
         pair_targets: Mapping[str, np.ndarray] | None = None,
         pair_mapping: Mapping[str, str] | None = None,
     ) -> "KinematicModel":
-        """Assemble and validate a model from a decomposition result."""
+        """Assemble and validate a model from a decomposition result.
+
+        ``pair_mapping`` records the resolved model-to-target pairing of a pair
+        build; it is stored on the model (and summarised in ``provenance``) so a
+        later fit can reuse it instead of re-deriving one.
+        """
         bodies = tuple(result.bodies)
         joints = tuple(result.joints)
         modes = tuple(result.modes)
@@ -331,8 +370,14 @@ class KinematicModel:
             cell=cell_slot,
         )
         provenance: dict[str, Any] = dict(result.provenance)
-        if pair_mapping is not None:
-            provenance["pair_mapping_size"] = len(pair_mapping)
+        stored_pair_mapping = (
+            {}
+            if not pair_mapping
+            else {str(source): str(target) for source, target in pair_mapping.items()}
+        )
+        if stored_pair_mapping:
+            provenance["pair_mapping_size"] = len(stored_pair_mapping)
+            provenance["pair_mapping"] = dict(stored_pair_mapping)
         model = cls(
             view=view,
             bodies=bodies,
@@ -348,6 +393,7 @@ class KinematicModel:
                 key: np.asarray(value, dtype=float)
                 for key, value in (pair_targets or {}).items()
             },
+            pair_mapping=stored_pair_mapping,
         )
         model.validate()
         if reference_state is not None:

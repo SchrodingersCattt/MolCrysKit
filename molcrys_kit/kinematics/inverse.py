@@ -17,10 +17,31 @@ Hierarchical strategy (see ``docs/kinematics.md``, section 6):
 5. optionally refine the whole vector with a constrained nonlinear least
    squares step, then verify reconstruction residuals independently.
 
+Two further stages complete the endpoint contract:
+
+* **cell stage.** When the model declares a cell slot and the target carries a
+  lattice, the strain is fitted in closed form through
+  :meth:`~molcrys_kit.kinematics.coordinates.CellChart.strain_from_lattice`
+  *before* the positional stages, so every fractional root translation is
+  interpreted in the fitted cell. A lattice the strain chart cannot represent
+  (a cell rotation, or a strain beyond ``max_strain``) is a typed
+  ``FitStatus.UNSUPPORTED_TARGET`` refusal that names the gauge refusal and the
+  achieved positional residual; the lattice is never silently ignored. When the
+  model has no cell slot, a target lattice that differs from the model's fixed
+  lattice is recorded in the diagnostics and the fit stays positional.
+* **constraint projection.** When hard constraints are still violated after the
+  unconstrained fit, a bounded projection stage runs up to
+  :data:`_CONSTRAINT_PROJECTION_OUTER` relinearisations with at most
+  :data:`_CONSTRAINT_PROJECTION_INNER` damped least-squares steps each, moving
+  along the model tangent space to minimise the tolerance-weighted constraint
+  violation. Satisfaction is still decided by an independent evaluation
+  afterwards: a projection never proves that a state is feasible, and a fit
+  whose position drifts out of tolerance is reported as such.
+
 The result always reports per-body residuals, the global worst atom
-displacement, the achieved local displacements and a typed reason. ``strict``
-refuses a fit whose worst residual exceeds the tolerance; refusing is a
-successful outcome, not an error path.
+displacement, the achieved local displacements, the dimensionless cell residual
+and a typed reason. ``strict`` refuses a fit whose worst residual exceeds the
+tolerance; refusing is a successful outcome, not an error path.
 """
 
 from __future__ import annotations
@@ -31,9 +52,44 @@ from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 import numpy as np
 
+from ..constants.config import KINEMATICS_POSITION_TOL_A
 from .coordinates import KinematicState
 from .errors import EndpointRepresentationError, KinematicError
 from .model import EndpointPolicy
+
+#: Tolerance of the dimensionless cell residual
+#: ``||L(q) - L_target||_F / ||L_ref||_F`` of one fit. ``tolerances.py`` carries
+#: the named tolerance classes of the layer, so the cell tolerance is derived
+#: here from the absolute position tolerance instead of adding a class there:
+#: the same number is read as a *relative* cell tolerance, i.e. a lattice whose
+#: relative mismatch equals the position tolerance class is refused. Over a
+#: reference lattice of norm ``|L|`` the accepted mismatch can displace an atom
+#: by at most ``CELL_STRAIN_REL_TOL * |L|``, which is the honest bound the fit
+#: reports next to the achieved value.
+CELL_STRAIN_REL_TOL = KINEMATICS_POSITION_TOL_A
+
+#: Relinearisation budget of the constrained projection stage. A reachable
+#: configuration usually needs a handful of relinearisations (the ring-closure
+#: fixture of the tests converges in ~23); a configuration the local projection
+#: cannot reach is reported after this budget instead of being claimed solved.
+_CONSTRAINT_PROJECTION_OUTER = 30
+
+#: Damped least-squares steps allowed inside one relinearisation.
+_CONSTRAINT_PROJECTION_INNER = 50
+
+#: Line-search scales tried inside one inner step, largest first.
+_CONSTRAINT_PROJECTION_SCALES = (1.0, 0.5, 0.25, 0.125, 0.0625)
+
+#: Safety cap on the 2-norm of one projection step. The tangent space mixes
+#: radians and Angstrom, so this is a documented bound on a single step rather
+#: than a metric claim.
+_CONSTRAINT_PROJECTION_STEP_CAP = 0.5
+
+#: Band the whole-vector refinement may move the cell strain in. The cell stage
+#: fits the strain in closed form, so the positional refinement keeps the fitted
+#: lattice: the band is far below :data:`CELL_STRAIN_REL_TOL` and wide enough to
+#: stay strictly inside the solver's bound margin.
+_CELL_REFINEMENT_BAND = 1e-9
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .constraints import KinematicConstraint
@@ -60,7 +116,10 @@ class FitResiduals:
     displacement matrix. ``local_displacement_A`` is the achieved amplitude of
     each declared local mode (Angstrom) and ``attachment_A`` the largest change
     of a joint anchor length in the target, which a joint that preserves bond
-    lengths cannot represent.
+    lengths cannot represent. ``cell_strain_residual`` is the dimensionless
+    lattice mismatch ``||L(q) - L_target||_F / ||L_ref||_F``; it stays ``0.0``
+    when no target lattice was supplied and when the model has no cell slot,
+    because then the achieved lattice *is* the model's declared fixed lattice.
     """
 
     per_body_A: Mapping[str, float] = field(default_factory=dict)
@@ -70,18 +129,22 @@ class FitResiduals:
     global_A: float = 0.0
     local_displacement_A: Mapping[str, float] = field(default_factory=dict)
     attachment_A: float = 0.0
+    cell_strain_residual: float = 0.0
 
     def summary(self) -> str:
         """One-line report with the worst body and the global residual."""
         worst_body = max(
             self.per_body_A.items(), key=lambda item: item[1], default=("n/a", 0.0)
         )
-        return (
+        text = (
             f"max atom {self.max_atom_A:.3e} A, rms {self.rms_A:.3e} A, "
             f"global {self.global_A:.3e} A, worst body {worst_body[0]} "
             f"({worst_body[1]:.3e} A), max local displacement "
             f"{max(self.local_displacement_A.values(), default=0.0):.3e} A"
         )
+        if self.cell_strain_residual > 0.0:
+            text += f", cell residual {self.cell_strain_residual:.3e} (relative)"
+        return text
 
 
 @dataclass(frozen=True, eq=False)
@@ -137,19 +200,34 @@ class FitResult:
 
 @dataclass(frozen=True)
 class _Target:
-    """Normalised target: ids, positions and element symbols in id order."""
+    """Normalised target: ids, positions, symbols and any declared cell.
+
+    ``lattice``/``pbc`` are only filled for a structure target that really
+    carries a cell (a ``MolecularCrystal``, or an ASE ``Atoms`` whose ``pbc``
+    and ``cell`` describe one). The explicit ``(atom_ids, positions)`` pair form
+    carries positions only, so it records ``lattice=None`` and the fit keeps the
+    model's lattice.
+    """
 
     ids: tuple[str, ...]
     positions: np.ndarray
     symbols: tuple[str, ...]
     explicit_pairs: bool = False
+    lattice: np.ndarray | None = None
+    pbc: tuple[bool, bool, bool] | None = None
+
+    @property
+    def has_cell(self) -> bool:
+        """True when the target declares a usable lattice."""
+        return self.lattice is not None
 
 
 def _target_data(target: Any) -> _Target:
     """Normalise every accepted target shape into a :class:`_Target`.
 
     The ``(atom_ids, positions)`` form is an explicit pairing *by model atom
-    id*, so it carries no independent symbol information and needs no mapping.
+    id*, so it carries no independent symbol information and no cell: the fit is
+    positional and the model keeps its own lattice.
     """
     if (
         isinstance(target, (tuple, list))
@@ -182,10 +260,19 @@ def _target_data(target: Any) -> _Target:
             "targets must be a MolecularCrystal, CrystalMolecule, ASE Atoms or "
             f"an (atom_ids, positions) pair: {error}"
         ) from None
+    lattice = None
+    pbc: tuple[bool, bool, bool] | None = None
+    if view.lattice is not None:
+        candidate = np.asarray(view.lattice, dtype=float)
+        if candidate.shape == (3, 3) and abs(float(np.linalg.det(candidate))) > 1e-12:
+            lattice = candidate
+            pbc = tuple(bool(value) for value in view.pbc)  # type: ignore[assignment]
     return _Target(
         ids=tuple(view.atom_ids),
         positions=np.asarray(view.positions, dtype=float),
         symbols=tuple(view.symbols),
+        lattice=lattice,
+        pbc=pbc,
     )
 
 
@@ -194,7 +281,15 @@ def _resolve_mapping(
     data: _Target,
     explicit: Mapping[str, str] | None,
 ) -> tuple[dict[str, str], dict[str, Any]]:
-    """Resolve the model-to-target atom mapping of a normalised target."""
+    """Resolve the model-to-target atom mapping of a normalised target.
+
+    Every path ends in the same verification: the resolution must be a
+    bijection onto the target atoms the model covers (no target atom used twice,
+    no model atom left unresolved) and, whenever the target carries element
+    symbols, every mapped pair must agree on the element. An explicit mapping is
+    validated exactly like a derived one, so a caller can never pair two
+    different elements or silently drop a model atom.
+    """
     index = {atom_id: position for position, atom_id in enumerate(data.ids)}
     resolved: dict[str, str] = {}
     used: set[str] = set()
@@ -229,50 +324,81 @@ def _resolve_mapping(
                     "an explicit (atom_ids, positions) target must list every "
                     f"model atom; missing {atom_id!r}"
                 )
+            if atom_id in used:
+                raise KinematicError(
+                    f"atom mapping maps two model atoms onto {atom_id!r}"
+                )
             resolved[atom_id] = atom_id
             used.add(atom_id)
-        return resolved, {
-            "method": "explicit",
-            "explicit_entries": len(resolved),
-            "size": len(resolved),
-        }
-
-    by_id = [atom_id for atom_id in missing if atom_id in index]
-    if by_id and len(by_id) != len(missing):
-        raise KinematicError(
-            "the target carries stable ids for only part of the model atoms "
-            f"({len(by_id)} of {len(missing)}); pass a structure whose components "
-            "match the model, or an explicit mapping"
-        )
-    if missing:
-        if by_id:
-            for atom_id in missing:
-                resolved[atom_id] = atom_id
-                used.add(atom_id)
-            methods.append("atom_id")
-        else:
-            remaining = [atom_id for atom_id in data.ids if atom_id not in used]
-            if len(remaining) != len(missing):
-                raise KinematicError(
-                    f"cannot resolve a one-to-one mapping: {len(missing)} model "
-                    f"atoms against {len(remaining)} available target atoms"
-                )
-            symbols = dict(zip(data.ids, data.symbols))
-            model_symbols = dict(zip(model.atom_ids, model.view.symbols))
-            for atom_id, destination in zip(missing, remaining):
-                if model_symbols[atom_id] != symbols[destination]:
+        methods.append("explicit")
+        explicit_entries = len(resolved)
+    else:
+        by_id = [
+            atom_id for atom_id in missing if atom_id in index and atom_id not in used
+        ]
+        if by_id and len(by_id) != len(missing):
+            raise KinematicError(
+                "the target carries stable ids for only part of the model atoms "
+                f"({len(by_id)} of {len(missing)}); pass a structure whose components "
+                "match the model, or an explicit mapping"
+            )
+        if missing:
+            if by_id:
+                for atom_id in missing:
+                    resolved[atom_id] = atom_id
+                    used.add(atom_id)
+                methods.append("atom_id")
+            else:
+                remaining = [atom_id for atom_id in data.ids if atom_id not in used]
+                if len(remaining) != len(missing):
                     raise KinematicError(
-                        f"element mismatch: model atom {model_symbols[atom_id]}"
-                        f"{atom_id} would map to {symbols[destination]}{destination}"
+                        f"cannot resolve a one-to-one mapping: {len(missing)} model "
+                        f"atoms against {len(remaining)} available target atoms"
                     )
-            for atom_id, destination in zip(missing, remaining):
-                resolved[atom_id] = destination
-                used.add(destination)
-            methods.append("order")
+                symbols = dict(zip(data.ids, data.symbols))
+                model_symbols = dict(zip(model.atom_ids, model.view.symbols))
+                for atom_id, destination in zip(missing, remaining):
+                    if model_symbols[atom_id] != symbols[destination]:
+                        raise KinematicError(
+                            f"element mismatch: model atom {model_symbols[atom_id]}"
+                            f"{atom_id} would map to {symbols[destination]}{destination}"
+                        )
+                for atom_id, destination in zip(missing, remaining):
+                    resolved[atom_id] = destination
+                    used.add(destination)
+                methods.append("order")
+        explicit_entries = len(explicit) if explicit is not None else 0
 
+    unresolved = [atom_id for atom_id in model.atom_ids if atom_id not in resolved]
+    if unresolved:
+        raise KinematicError(
+            "the atom mapping does not cover the model: "
+            f"{len(unresolved)} atoms unresolved, e.g. {unresolved[:3]}"
+        )
+    if len(set(resolved.values())) != len(resolved):
+        duplicated = sorted(
+            destination
+            for destination in set(resolved.values())
+            if list(resolved.values()).count(destination) > 1
+        )
+        raise KinematicError(
+            f"atom mapping is not one-to-one; reused target atoms {duplicated[:3]}"
+        )
+    if not data.explicit_pairs:
+        # The pair form carries no independent symbols, so the check applies to
+        # every mapping the target can verify: derived *and* explicit.
+        target_symbols = dict(zip(data.ids, data.symbols))
+        model_symbols = dict(zip(model.atom_ids, model.view.symbols))
+        for atom_id in model.atom_ids:
+            destination = resolved[atom_id]
+            if model_symbols[atom_id] != target_symbols[destination]:
+                raise KinematicError(
+                    f"element mismatch: model atom {model_symbols[atom_id]}"
+                    f"{atom_id} would map to {target_symbols[destination]}{destination}"
+                )
     info = {
         "method": "+".join(dict.fromkeys(methods)) or "none",
-        "explicit_entries": len(explicit) if explicit is not None else 0,
+        "explicit_entries": explicit_entries,
         "size": len(resolved),
     }
     return resolved, info
@@ -288,11 +414,44 @@ def resolve_atom_mapping(
     Explicit mappings win and are validated (unknown sources, duplicates and
     missing atoms are typed errors). Without an explicit mapping, atoms are
     matched by stable ``mck_atom_id``; a target without stable ids is matched by
-    order and the choice is recorded in the fit diagnostics. Element mismatch
-    is refused, never silently reordered.
+    order and the choice is recorded in the fit diagnostics. Every resolution is
+    then verified with the same rules: it must be a bijection onto the target
+    atoms the model covers (no target atom used twice, no model atom left
+    unresolved) and, whenever the target carries element symbols, every mapped
+    pair must agree on the element. Element mismatch is refused on every path -
+    including an explicit mapping - never silently reordered.
     """
     resolved, _ = _resolve_mapping(model, _target_data(target), mapping)
     return resolved
+
+
+def _pair_mapping_for(
+    model: "KinematicModel",
+    data: _Target,
+    mapping: Mapping[str, str] | None,
+) -> tuple[Mapping[str, str] | None, bool]:
+    """Choose the mapping to resolve, reusing a stored pair pairing when it fits.
+
+    ``KinematicModel.from_structure_pair`` records the pairing it resolved in
+    ``model.pair_mapping``. Passing ``mapping=None`` reuses that pairing whenever
+    it is authoritative for the target at hand - it covers every model atom and
+    every target id it names is present in the target - so refitting one of the
+    pair endpoints reproduces the pairing the model was built with instead of
+    re-deriving one from the target's own order. The reuse is recorded as
+    ``mapping_source="pair"`` in the fit diagnostics, and an explicit ``mapping``
+    always wins.
+    """
+    if mapping is not None:
+        return mapping, False
+    stored = getattr(model, "pair_mapping", None)
+    if not stored:
+        return None, False
+    if {str(source) for source in stored} != set(model.atom_ids):
+        return None, False
+    targets = {atom_id for atom_id in data.ids}
+    if not all(str(destination) in targets for destination in stored.values()):
+        return None, False
+    return stored, True
 
 
 #: Coarse samples of a torsion objective over one full revolution.
@@ -524,6 +683,17 @@ def _bounded_slots(
 
     :func:`~molcrys_kit.kinematics.forward.apply_tangent` adds the step to the
     stored value, so a declared absolute bound becomes ``bound - current``.
+
+    Two gauge bounds keep the refinement honest:
+
+    * the cell slot is confined to :data:`_CELL_REFINEMENT_BAND`, because the
+      cell stage fits the strain in closed form before the positional stages and
+      a refinement that traded the fitted lattice against positional error would
+      break that contract;
+    * a periodic root's unwrapped fractional translation is confined to half a
+      cell around its lifted value: a whole-cell step is a gauge move that
+      leaves the structure identical, so the refinement must never silently
+      change the image branch the hierarchical fit selected.
     """
     from .forward import tangent_size, tangent_slices
 
@@ -531,6 +701,16 @@ def _bounded_slots(
     lower = np.full(size, -np.inf, dtype=float)
     upper = np.full(size, np.inf, dtype=float)
     slices = tangent_slices(model)
+    if model.layout.cell is not None:
+        block = slices["cell"]
+        lower[block] = -_CELL_REFINEMENT_BAND
+        upper[block] = _CELL_REFINEMENT_BAND
+    for slot in model.layout.roots:
+        if not slot.periodic:
+            continue
+        block = slices[f"root:{slot.body_id}"]
+        lower[block.start + 3 : block.start + 6] = -0.5
+        upper[block.start + 3 : block.start + 6] = 0.5
     for slot in model.layout.joints:
         if slot.bounds is None:
             continue
@@ -790,10 +970,43 @@ def _attachment_residual(model: "KinematicModel", target: np.ndarray) -> float:
     return worst
 
 
+def _relative_lattice_residual(
+    current: np.ndarray | None, target: np.ndarray | None, reference: np.ndarray | None
+) -> float:
+    """Dimensionless lattice mismatch ``||L - L_target||_F / ||L_ref||_F``."""
+    if current is None or target is None or reference is None:
+        return 0.0
+    denominator = float(np.linalg.norm(np.asarray(reference, dtype=float)))
+    if denominator <= 0.0:  # pragma: no cover - a chart needs a real lattice
+        return 0.0
+    difference = np.asarray(current, dtype=float) - np.asarray(target, dtype=float)
+    return float(np.linalg.norm(difference) / denominator)
+
+
+def _cell_strain_residual(
+    model: "KinematicModel", state: KinematicState, target_lattice: np.ndarray | None
+) -> float:
+    """Relative lattice residual of a state, or ``0.0`` without a cell target.
+
+    The residual is only meaningful when the model has a cell slot *and* the
+    target declared a lattice; a fixed-cell model always reports ``0.0`` because
+    its achieved lattice is its declared reference lattice.
+    """
+    if target_lattice is None or model.layout.cell is None:
+        return 0.0
+    from .forward import current_lattice
+
+    return _relative_lattice_residual(
+        current_lattice(model, state), target_lattice, model.view.lattice
+    )
+
+
 def _residual_report(
     model: "KinematicModel",
     state: KinematicState,
     target: np.ndarray,
+    *,
+    target_lattice: np.ndarray | None = None,
 ) -> tuple[np.ndarray, FitResiduals]:
     """Reconstruct a state and report every residual independently."""
     from .forward import evaluate_positions
@@ -817,6 +1030,7 @@ def _residual_report(
         global_A=float(np.linalg.norm(difference)),
         local_displacement_A=_local_displacements(model, state),
         attachment_A=_attachment_residual(model, target),
+        cell_strain_residual=_cell_strain_residual(model, state, target_lattice),
     )
     return reconstructed, residuals
 
@@ -824,13 +1038,17 @@ def _residual_report(
 def _position_displacements(
     model: "KinematicModel", reconstructed: np.ndarray, target: np.ndarray
 ) -> np.ndarray:
-    """Per-atom displacement in Angstrom, periodic axes taken modulo the cell.
+    """Per-atom displacement in Angstrom under the model's declared pbc.
 
-    For a periodic model the target and the reconstruction live on a torus: a
-    target written in the next cell describes the same structure. The residual
-    is therefore measured with the minimum-image displacement, which is a metric
-    choice and never a correction - the returned state is untouched. The choice
-    is recorded in the fit diagnostics.
+    The residual admits a legal lattice translation **on periodic axes only**
+    and preserves the full error on non-periodic axes: a fully periodic model
+    compares structures on the torus, while a slab or a polymer compares the
+    non-periodic directions exactly. The computation delegates to
+    :func:`~molcrys_kit.utils.lattice_mic.minimum_image_cartesian`, the
+    authoritative partial-pbc kernel, so skewed triclinic cells get the true
+    minimum image instead of a fractional rounding. The metric choice is
+    recorded in the fit diagnostics and is never a correction: the returned
+    state is untouched.
     """
     difference = np.asarray(reconstructed, dtype=float) - np.asarray(
         target, dtype=float
@@ -841,14 +1059,16 @@ def _position_displacements(
     periodic = np.asarray(model.view.pbc, dtype=bool)
     if not bool(periodic.any()):
         return difference
-    lattice = np.asarray(lattice, dtype=float)
-    fractional = difference @ np.linalg.inv(lattice)
-    if bool(periodic.all()):
-        from ..utils.geometry import minimum_image_vector
+    from ..utils.lattice_mic import minimum_image_cartesian
 
-        return np.asarray(minimum_image_vector(fractional, lattice), dtype=float)
-    fractional[:, ~periodic] = 0.0
-    return (fractional - np.round(fractional)) @ lattice
+    lattice = np.asarray(lattice, dtype=float)
+    return np.asarray(
+        [
+            minimum_image_cartesian(row, lattice, periodic)
+            for row in np.atleast_2d(difference)
+        ],
+        dtype=float,
+    )
 
 
 def _max_atom_residual(
@@ -880,30 +1100,216 @@ def _coerce_endpoint_policy(
         ) from None
 
 
+def _cap_constraint_step(step: np.ndarray) -> np.ndarray:
+    """Limit one projection step's 2-norm to the documented safety cap."""
+    norm = float(np.linalg.norm(step))
+    if norm <= _CONSTRAINT_PROJECTION_STEP_CAP or norm <= 0.0:
+        return step
+    return step * (_CONSTRAINT_PROJECTION_STEP_CAP / norm)
+
+
+def _constraint_projection_system(
+    model: "KinematicModel",
+    state: KinematicState,
+    constraints: Sequence[Any],
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Tolerance-weighted active rows of the hard constraints at one state.
+
+    Returns ``(weighted_residuals, weighted_jacobian)`` for the equality
+    residuals plus the *violated* inequality rows (the active set, mapped to
+    equality form ``g = 0``), each row scaled by ``1 / tolerance`` so the mixed
+    Angstrom and radian units of one residual set are compared in the units
+    their declarations define. ``None`` means no row is violated or the
+    declaration is diagnostic only.
+    """
+    from .constraints import ConstraintKind, constraint_jacobian, evaluate_constraint
+
+    residual_blocks: list[np.ndarray] = []
+    jacobian_blocks: list[np.ndarray] = []
+    for constraint in constraints:
+        kind = getattr(constraint, "kind", None)
+        if kind is ConstraintKind.DIAGNOSTIC:
+            continue
+        report = evaluate_constraint(model, state, constraint)
+        values = np.asarray(report.residuals, dtype=float)
+        tolerances = np.asarray(report.tolerances, dtype=float)
+        weights = np.where(tolerances > 0.0, 1.0 / np.maximum(tolerances, 1e-300), 1.0)
+        if kind is ConstraintKind.EQUALITY:
+            active = np.ones(values.shape[0], dtype=bool)
+        else:
+            active = np.asarray(report.violations(), dtype=float) > 0.0
+        if not bool(active.any()):
+            continue
+        jacobian = np.asarray(
+            constraint_jacobian(model, state, constraint), dtype=float
+        )
+        residual_blocks.append(weights[active] * values[active])
+        jacobian_blocks.append(weights[active][:, None] * jacobian[active, :])
+    if not residual_blocks:
+        return None
+    return np.concatenate(residual_blocks), np.vstack(jacobian_blocks)
+
+
+def _worst_weighted_violation(
+    model: "KinematicModel",
+    state: KinematicState,
+    constraints: Sequence[Any],
+) -> float:
+    """Largest violation ``|residual| / tolerance`` of the hard constraints."""
+    system = _constraint_projection_system(model, state, constraints)
+    if system is None or system[0].size == 0:
+        return 0.0
+    return float(np.max(np.abs(system[0])))
+
+
+def _project_onto_constraints(
+    model: "KinematicModel",
+    state: KinematicState,
+    constraints: Sequence[Any],
+) -> tuple[KinematicState, dict[str, Any]]:
+    """Project a fitted state onto the declared hard-constraint set.
+
+    Stage 2 of the constrained fit: a bounded Gauss-Newton projection in the
+    model tangent space. Each outer iteration re-linearises the hard equalities
+    (and the violated inequality rows, i.e. the active set mapped to equality
+    form ``g = 0``) through
+    :func:`~molcrys_kit.kinematics.constraints.constraint_jacobian` - analytic
+    where the constraint provides derivatives and central differences otherwise
+    - and takes a damped least-squares step that minimises the
+    tolerance-weighted violation, with an inner line search that only accepts a
+    step which genuinely reduces it. The loop is capped at
+    :data:`_CONSTRAINT_PROJECTION_OUTER` relinearisations with up to
+    :data:`_CONSTRAINT_PROJECTION_INNER` inner steps each, and every step is
+    capped at :data:`_CONSTRAINT_PROJECTION_STEP_CAP`.
+
+    The projection is a *proposal*: the caller re-evaluates the constraints
+    independently afterwards. The returned report says whether it ran, how many
+    iterations it used and how far it reduced the violation (a linear
+    convergence ratio), so a failed projection is never dressed up as a
+    solution. Bounded slots are clipped onto their declared box afterwards and
+    the clipped slots are reported. A constraint without analytic derivatives
+    goes through the central-difference fallback of
+    :func:`~molcrys_kit.kinematics.constraints.constraint_jacobian`, which costs
+    ``2 * tangent_size`` extra forward evaluations per relinearisation; both
+    counts are reported so that cost is visible to the caller.
+    """
+    from .coordinates import clip_state
+    from .forward import apply_tangent, tangent_size
+
+    size = tangent_size(model)
+    start_worst = _worst_weighted_violation(model, state, constraints)
+    outer = 0
+    inner = 0
+    converged = False
+    for _ in range(_CONSTRAINT_PROJECTION_OUTER):
+        system = _constraint_projection_system(model, state, constraints)
+        if system is None:
+            converged = True
+            break
+        residual, jacobian = system
+        worst = float(np.max(np.abs(residual))) if residual.size else 0.0
+        if worst <= 1.0:
+            converged = True
+            break
+        outer += 1
+        accepted = False
+        damping = 1e-10 * max(1.0, float(np.dot(residual, residual)))
+        while inner < _CONSTRAINT_PROJECTION_INNER * outer and not accepted:
+            inner += 1
+            augmented = np.vstack(
+                [jacobian, np.sqrt(damping) * np.eye(size, dtype=float)]
+            )
+            right_hand_side = np.concatenate([-residual, np.zeros(size, dtype=float)])
+            try:
+                step, *_ = np.linalg.lstsq(augmented, right_hand_side, rcond=None)
+            except np.linalg.LinAlgError:  # pragma: no cover - defensive
+                break
+            step = _cap_constraint_step(np.asarray(step, dtype=float))
+            if float(np.linalg.norm(step)) <= 0.0:
+                break
+            for scale in _CONSTRAINT_PROJECTION_SCALES:
+                candidate = apply_tangent(model, state, step, scale=scale)
+                trial = _constraint_projection_system(model, candidate, constraints)
+                trial_worst = 0.0 if trial is None else float(np.max(np.abs(trial[0])))
+                if trial_worst <= 1.0 or trial_worst < worst * (1.0 - 1e-9):
+                    state = candidate
+                    accepted = True
+                    break
+            if not accepted:
+                damping *= 10.0
+                if damping > 1e12:
+                    break
+    clipped: tuple[str, ...] = ()
+    if outer > 0:
+        state, clipped = clip_state(state, model.layout)
+    end_worst = _worst_weighted_violation(model, state, constraints)
+    ratio = end_worst / start_worst if start_worst > 0.0 else 0.0
+    return state, {
+        "attempted": True,
+        "outer_iterations": int(outer),
+        "inner_steps": int(inner),
+        "tangent_size": int(size),
+        "worst_violation_start": float(start_worst),
+        "worst_violation_end": float(end_worst),
+        "linear_convergence_ratio": float(ratio),
+        "linear_converged": bool(converged or end_worst <= 1.0),
+        "clipped_slots": tuple(clipped),
+    }
+
+
 def _status_for(
     residuals: FitResiduals,
     reports: Sequence[Any],
     tolerance: float,
     *,
     policy: EndpointPolicy,
+    cell_tolerance: float = CELL_STRAIN_REL_TOL,
+    projection: Mapping[str, Any] | None = None,
 ) -> tuple[FitStatus, str]:
-    """Typed status and reason of one fit."""
+    """Typed status and reason of one fit.
+
+    Precedence: a violated hard constraint wins, then an endpoint whose
+    positional *and* cell residuals are both inside their tolerances, then a
+    declared ``bounded_approximation`` policy, and finally an honest
+    ``RESIDUAL_EXCEEDS_TOLERANCE``. A constraint projection never upgrades a
+    status: the reports passed here were evaluated independently on the final
+    state.
+    """
     violated = [
         report for report in reports if getattr(report, "violated", lambda: False)()
     ]
     worst = max(
         residuals.per_body_A.items(), key=lambda item: item[1], default=("", 0.0)
     )
+    projection_note = ""
+    if projection is not None and projection.get("attempted"):
+        projection_note = (
+            f"; constrained projection ran {projection['outer_iterations']} outer "
+            f"iteration(s) and {projection['inner_steps']} inner step(s), worst "
+            f"tolerance-weighted violation {projection['worst_violation_start']:.3e} "
+            f"-> {projection['worst_violation_end']:.3e} (ratio "
+            f"{projection['linear_convergence_ratio']:.3e}, "
+            f"linear_converged={projection['linear_converged']})"
+        )
     if violated:
         details = "; ".join(report.summary() for report in violated)
         return (
             FitStatus.INFEASIBLE_CONSTRAINTS,
-            f"hard constraints are violated after fitting: {details}",
+            f"hard constraints are violated after fitting: {details}{projection_note}",
         )
-    if residuals.max_atom_A <= tolerance:
+    position_ok = residuals.max_atom_A <= tolerance
+    cell_ok = residuals.cell_strain_residual <= cell_tolerance
+    if position_ok and cell_ok:
         return (
             FitStatus.REPRESENTABLE,
-            f"worst body {worst[0]} = {worst[1]:.3e} A within {tolerance:.1e} A",
+            f"worst body {worst[0]} = {worst[1]:.3e} A within {tolerance:.1e} A"
+            + (
+                f", cell residual {residuals.cell_strain_residual:.3e} within "
+                f"{cell_tolerance:.1e} (relative)"
+                if residuals.cell_strain_residual > 0.0
+                else ""
+            )
+            + projection_note,
         )
     if policy is EndpointPolicy.BOUNDED_APPROXIMATION:
         # Only a model that *declares* bounded approximation may report an
@@ -913,13 +1319,30 @@ def _status_for(
             FitStatus.APPROXIMATE,
             f"bounded approximation: the result is approximate; worst body "
             f"{worst[0]} = {worst[1]:.3e} A against the original target "
-            f"(tolerance {tolerance:.1e} A)",
+            f"(tolerance {tolerance:.1e} A)"
+            + (
+                f", cell residual {residuals.cell_strain_residual:.3e} "
+                f"(tolerance {cell_tolerance:.1e}, relative)"
+                if not cell_ok
+                else ""
+            )
+            + projection_note,
         )
-    return (
-        FitStatus.RESIDUAL_EXCEEDS_TOLERANCE,
-        f"worst body {worst[0]} = {worst[1]:.3e} A exceeds the "
-        f"{tolerance:.1e} A tolerance",
-    )
+    if not position_ok:
+        reason = (
+            f"worst body {worst[0]} = {worst[1]:.3e} A exceeds the "
+            f"{tolerance:.1e} A tolerance"
+        )
+    else:
+        # The positions are inside tolerance but the lattice is not: the model
+        # cannot reach the target cell, and saying otherwise would claim a cell
+        # match the fit never achieved.
+        reason = (
+            f"the reconstructed lattice differs from the target by "
+            f"{residuals.cell_strain_residual:.3e} (relative, tolerance "
+            f"{cell_tolerance:.1e})"
+        )
+    return FitStatus.RESIDUAL_EXCEEDS_TOLERANCE, reason + projection_note
 
 
 def _unsupported_result(
@@ -930,9 +1353,22 @@ def _unsupported_result(
     tolerance: float,
     mapping: Mapping[str, str],
     reason: str,
+    *,
+    target_lattice: np.ndarray | None = None,
+    diagnostics: Mapping[str, Any] | None = None,
 ) -> FitResult:
     """Typed refusal for a target that cannot be aligned at all."""
-    reconstructed, residuals = _residual_report(model, state, target)
+    reconstructed, residuals = _residual_report(
+        model, state, target, target_lattice=target_lattice
+    )
+    payload: dict[str, Any] = {
+        "mapping_source": "resolved",
+        "mapping_size": len(mapping),
+        "iterations": 0,
+        "refined": False,
+    }
+    if diagnostics:
+        payload.update(diagnostics)
     return FitResult(
         model=model,
         state=state,
@@ -944,13 +1380,124 @@ def _unsupported_result(
         mapping=dict(mapping),
         constraint_reports=(),
         reason=reason,
-        diagnostics={
-            "mapping_source": "resolved",
-            "mapping_size": len(mapping),
-            "iterations": 0,
-            "refined": False,
-        },
+        diagnostics=payload,
     )
+
+
+def _pbc_conflict(model: "KinematicModel", data: _Target) -> tuple[int, ...]:
+    """Axes where the model is periodic but the target declares no periodicity.
+
+    A periodic model cannot represent a non-periodic endpoint: its positions are
+    read modulo the cell, so a slab/half-space claim on an axis the model treats
+    as a torus is outside the model's scope. The reverse case (a non-periodic
+    model against a periodic target) is *supported*: periodicity is a label the
+    target carries and the model does not, and the fit compares the declared
+    positions pointwise under the model's own metric. That asymmetry is
+    deliberate and recorded in the fit diagnostics.
+    """
+    if data.pbc is None:
+        return ()
+    model_pbc = tuple(bool(value) for value in model.view.pbc)
+    return tuple(
+        axis for axis in range(3) if model_pbc[axis] and not bool(data.pbc[axis])
+    )
+
+
+def _cell_stage(
+    model: "KinematicModel", data: _Target, base: KinematicState
+) -> tuple[KinematicState, dict[str, Any], str | None]:
+    """Fit the declared cell slot before the positional stages.
+
+    Returns ``(state, diagnostics, refusal)``. ``refusal`` is a fully worded
+    reason when the target cell cannot be represented; the caller then reports
+    ``FitStatus.UNSUPPORTED_TARGET`` after the positional fit, so the refusal
+    carries the achieved positional residual instead of hiding it.
+    """
+    stage: dict[str, Any] = {
+        "model_cell_slot": model.layout.cell is not None,
+        "target_cell_supplied": data.has_cell,
+        "pbc": {
+            "model": tuple(bool(value) for value in model.view.pbc),
+            "target": data.pbc,
+        },
+        "fitted": False,
+        "strain": None,
+        "strain_residual": 0.0,
+        "strain_residual_tolerance": float(CELL_STRAIN_REL_TOL),
+        "note": None,
+    }
+    if data.pbc is None:
+        stage["note"] = (
+            "the target carries no cell information (an explicit (atom_ids, "
+            "positions) pair, or a structure without a usable lattice); the fit "
+            "is positional and the model keeps its own lattice"
+        )
+    if model.layout.cell is None:
+        if data.has_cell:
+            reference = model.view.lattice
+            if reference is None:
+                stage["reference_mismatch_rel"] = None
+                stage["note"] = (
+                    "the model declares no lattice (it is non-periodic), so the "
+                    "target's cell is a label the model does not represent; the fit "
+                    "is positional and never claims a cell match"
+                )
+            else:
+                mismatch = _relative_lattice_residual(
+                    reference, data.lattice, reference
+                )
+                stage["reference_mismatch_rel"] = float(mismatch)
+                if mismatch > CELL_STRAIN_REL_TOL:
+                    stage["note"] = (
+                        "the model has no cell slot: its lattice is fixed at the "
+                        f"reference lattice, which differs from the target by "
+                        f"{mismatch:.3e} (relative, tolerance "
+                        f"{CELL_STRAIN_REL_TOL:.1e}). The fit is positional only and "
+                        "never claims a cell match"
+                    )
+        return base, stage, None
+
+    chart = model.cell_chart
+    if chart is None:  # pragma: no cover - layout and chart are created together
+        return base, stage, None
+    if not data.has_cell:
+        return base, stage, None
+    try:
+        strain = np.asarray(chart.strain_from_lattice(data.lattice), dtype=float)
+    except (ValueError, np.linalg.LinAlgError) as error:
+        return (
+            base,
+            stage,
+            (
+                "the target lattice cannot be represented by the model's cell chart: "
+                f"{error}. The strain chart removes the cell-rotation gauge by "
+                "construction, so a rotated target cell is outside the model's scope"
+            ),
+        )
+    norm = float(np.linalg.norm(strain))
+    stage["strain"] = [float(value) for value in strain]
+    stage["strain_norm"] = norm
+    if norm > float(chart.max_strain):
+        return (
+            base,
+            stage,
+            (
+                f"the target lattice needs a strain of |s| = {norm:.6e}, beyond the "
+                f"model's declared max_strain = {float(chart.max_strain):.6e}; the "
+                "bounded cell chart cannot reach it"
+            ),
+        )
+    block = model.layout.slice_for("cell")
+    values = base.as_array()
+    values[block] = strain
+    stage["fitted"] = True
+    state = KinematicState(values)
+    stage["strain_residual"] = _cell_strain_residual(model, state, data.lattice)
+    stage["note"] = (
+        "the cell stage fitted the lattice in closed form before the positional "
+        "stages, so fractional root translations are interpreted in the fitted cell"
+    )
+    return state, stage, None
 
 
 def fit_state(
@@ -973,6 +1520,30 @@ def fit_state(
     refuses a residual above ``tolerance`` (default: the model's
     ``fit_position_A`` class) instead of returning a silently corrected state.
 
+    Endpoint contract (see ``docs/kinematics.md`` sections 6 and 7):
+
+    * positions are fitted by the hierarchical stages and verified
+      independently; a periodic model measures them with the exact minimum
+      image on its periodic axes and keeps the full error on non-periodic axes;
+    * when the model declares a cell slot and the target carries a lattice, the
+      strain is fitted in closed form *before* the positional stages and the
+      dimensionless cell residual is reported next to the positional one
+      (``FitResiduals.cell_strain_residual``, gated by
+      :data:`CELL_STRAIN_REL_TOL`). A lattice the chart refuses - a cell
+      rotation, or a strain beyond ``max_strain`` - and a pbc mismatch on an
+      axis the model treats as periodic are typed
+      ``FitStatus.UNSUPPORTED_TARGET`` refusals that name the reason and the
+      achieved positional residual. A model without a cell slot keeps its fixed
+      lattice: a differing target cell is recorded in the diagnostics and never
+      reported as matched;
+    * when hard constraints are still violated after the unconstrained fit, a
+      bounded projection stage (see :func:`_project_onto_constraints`) moves
+      along the tangent space to reduce the tolerance-weighted violation, and
+      the constraints are re-evaluated independently on the final state. A
+      satisfied constraint that costs positional accuracy is reported as
+      ``FitStatus.RESIDUAL_EXCEEDS_TOLERANCE``, and a projection that cannot
+      reach the declared tolerances stays ``FitStatus.INFEASIBLE_CONSTRAINTS``.
+
     The returned :class:`FitResult` always contains the fitted state, the
     reconstructed positions, the full residual report and a typed status; an
     invalid constraint set produces ``FitStatus.INFEASIBLE_CONSTRAINTS`` with
@@ -981,7 +1552,11 @@ def fit_state(
     from .constraints import constraint_residuals
 
     data = _target_data(target)
-    resolved, info = _resolve_mapping(model, data, mapping)
+    effective_mapping, pair_reused = _pair_mapping_for(model, data, mapping)
+    resolved, info = _resolve_mapping(model, data, effective_mapping)
+    if pair_reused:
+        info["pair_mapping_reused"] = True
+        info["method"] = "pair"
     position_of = {
         atom_id: data.positions[index] for index, atom_id in enumerate(data.ids)
     }
@@ -1017,11 +1592,30 @@ def fit_state(
             "target coordinates are not finite; the endpoint cannot be aligned",
         )
 
+    # 0. pbc scope check, then the cell stage. A periodic model cannot represent
+    #    an endpoint that declares one of its torus axes non-periodic, and a
+    #    lattice the strain chart refuses is never silently ignored.
+    conflict = _pbc_conflict(model, data)
+    if conflict:
+        return _unsupported_result(
+            model,
+            base,
+            target_positions,
+            resolved_policy,
+            used_tolerance,
+            resolved,
+            "the target declares non-periodic pbc on axis "
+            f"{list(conflict)} while the model is periodic there; a periodic "
+            "model cannot represent a non-periodic endpoint",
+            target_lattice=data.lattice,
+            diagnostics={"pbc_conflict_axes": conflict},
+        )
+    state, cell_stage, cell_refusal = _cell_stage(model, data, base)
+
     # 1. hierarchical initial fit: root poses, then joints root-to-leaf, then
     #    bounded local modes. Parent geometry is never blended with the child.
     #    A flexible model needs a second sweep because a local mode changes the
     #    body template the root pose was fitted against.
-    state = base
     subtree = _subtree_indices(model)
     ordered = _body_order(model)
     joint_deltas: dict[str, float] = {}
@@ -1052,7 +1646,9 @@ def fit_state(
     # 2. optional whole-vector refinement, then independent verification. The
     #    refinement is only kept when it actually improves the residual, so a
     #    converged hierarchical fit keeps its own (lifted) branch instead of
-    #    drifting along a gauge direction.
+    #    drifting along a gauge direction. It is positional: the cell fitted in
+    #    stage 0 is held fixed so the lattice is never traded against positional
+    #    error.
     iterations = 0
     refined = False
     refinement_accepted = False
@@ -1071,11 +1667,33 @@ def fit_state(
         if refinement_accepted:
             state = candidate
 
-    reconstructed, residuals = _residual_report(model, state, target_positions)
+    # 3. constrained projection stage, then the final independent verification.
     reports = constraint_residuals(model, state, constraints)
-    status, reason = _status_for(
-        residuals, reports, used_tolerance, policy=resolved_policy
+    projection: dict[str, Any] | None = None
+    if constraints and any(report.violated() for report in reports):
+        state, projection = _project_onto_constraints(model, state, constraints)
+        reports = constraint_residuals(model, state, constraints)
+
+    reconstructed, residuals = _residual_report(
+        model, state, target_positions, target_lattice=data.lattice
     )
+    status, reason = _status_for(
+        residuals,
+        reports,
+        used_tolerance,
+        policy=resolved_policy,
+        projection=projection,
+    )
+    if cell_refusal is not None:
+        # The lattice is never silently ignored: keep the achieved positional
+        # residual in the report and refuse the cell part explicitly.
+        status = FitStatus.UNSUPPORTED_TARGET
+        reason = (
+            f"{cell_refusal}; the achieved positional residual is "
+            f"{residuals.max_atom_A:.3e} A (tolerance {used_tolerance:.1e} A) and "
+            f"the cell residual is {residuals.cell_strain_residual:.3e} (relative, "
+            f"tolerance {CELL_STRAIN_REL_TOL:.1e})"
+        )
     joint_values = {
         joint.joint_id: float(
             state.values[model.layout.slice_for(f"joint:{joint.joint_id}")][0]
@@ -1089,6 +1707,7 @@ def fit_state(
         ]
         for mode in model.modes
     }
+    cell_stage["strain_residual"] = float(residuals.cell_strain_residual)
     diagnostics = {
         "mapping_source": info["method"],
         "mapping_info": dict(info),
@@ -1103,7 +1722,32 @@ def fit_state(
         "body_order": tuple(ordered),
         "tolerance_A": used_tolerance,
         "residual_metric": ("minimum_image" if model.view.is_periodic else "cartesian"),
+        "cell": cell_stage,
+        "cell_strain_residual": float(residuals.cell_strain_residual),
+        "cell_strain_residual_tolerance": float(CELL_STRAIN_REL_TOL),
     }
+    if cell_refusal is not None:
+        diagnostics["cell_refusal"] = cell_refusal
+    if constraints:
+        diagnostics["constraint_projection"] = (
+            dict(projection)
+            if projection is not None
+            else {
+                "attempted": False,
+                "outer_iterations": 0,
+                "inner_steps": 0,
+                "tangent_size": 0,
+                "worst_violation_start": 0.0,
+                "worst_violation_end": 0.0,
+                "linear_convergence_ratio": 0.0,
+                "linear_converged": True,
+                "clipped_slots": (),
+                "note": (
+                    "stage 1 already satisfied every hard constraint; no "
+                    "projection was needed"
+                ),
+            }
+        )
     return FitResult(
         model=model,
         state=state,
@@ -1146,6 +1790,7 @@ def endpoint_representation_error(result: FitResult) -> KinematicError:
 
 
 __all__ = [
+    "CELL_STRAIN_REL_TOL",
     "FitResiduals",
     "FitResult",
     "FitStatus",

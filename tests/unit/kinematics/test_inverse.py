@@ -504,19 +504,30 @@ def test_satisfied_constraints_are_reported_next_to_the_fit():
     assert result.accepted is True
 
 
-def test_violated_constraints_make_the_fit_infeasible():
+def test_reachable_constraint_is_projected_and_the_price_is_reported():
+    """Obsolete expectation, updated for the constrained-projection stage.
+
+    This case used to assert ``INFEASIBLE_CONSTRAINTS``: the fit only *verified*
+    the anchor and never tried to satisfy it, so a target that is reachable on
+    the hinge manifold was reported as infeasible. The anchor is reachable, so
+    the constrained fit now projects onto it and reports the positional price
+    (``RESIDUAL_EXCEEDS_TOLERANCE``) instead of refusing.
+    """
     model, target = hinge_target(0.5)
     moved_atom = model.atom_ids[-1]
     constraint = FixedAtomsConstraint(atom_ids=(moved_atom,), tolerance=1e-6)
     result = fit_state(model, Atoms("C4", positions=target), constraints=(constraint,))
 
-    assert result.status is FitStatus.INFEASIBLE_CONSTRAINTS
+    assert result.status is FitStatus.RESIDUAL_EXCEEDS_TOLERANCE
     assert result.accepted is False
-    assert result.constraint_reports[0].violated() is True
-    assert "violated" in result.reason
-    # The state is still the unconstrained best fit: the constraint is verified,
-    # never enforced by a hidden penalty.
-    assert result.residuals.max_atom_A <= model.tolerances.fit_position_A
+    assert result.constraint_reports[0].violated() is False
+    assert result.diagnostics["constraint_projection"]["attempted"] is True
+    assert result.residuals.max_atom_A > model.tolerances.fit_position_A
+    # The unconstrained fit of the same target is still exact: the projection
+    # moved off it deliberately, and the achieved residuals report both sides.
+    unconstrained = fit_state(model, Atoms("C4", positions=target))
+    assert unconstrained.residuals.max_atom_A <= model.tolerances.fit_position_A
+    assert unconstrained.status is FitStatus.REPRESENTABLE
 
 
 def test_distance_constraint_violation_is_reported_with_units():
