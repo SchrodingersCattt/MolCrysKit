@@ -1833,11 +1833,16 @@ def optimize_kinematic_states(
                 rebuilt.append(state)
         return tuple(rebuilt)
 
-    hard = tuple(
-        item
-        for item in resolved_constraints
-        if item.kind in (ConstraintKind.EQUALITY, ConstraintKind.INEQUALITY)
+    reference_reports = constraint_residuals(
+        model, state_tuple[0], resolved_constraints
     )
+    classified = tuple(zip(resolved_constraints, reference_reports, strict=True))
+    hard_pairs = tuple(
+        (item, report)
+        for item, report in classified
+        if report.kind in (ConstraintKind.EQUALITY, ConstraintKind.INEQUALITY)
+    )
+    hard = tuple(item for item, _report in hard_pairs)
     frozen_states = tuple(
         state for index, state in enumerate(state_tuple) if index not in free_set
     )
@@ -1871,13 +1876,10 @@ def optimize_kinematic_states(
                 constraint_reports=reports,
                 reason="frozen_frame_violates_hard_constraint",
             )
-    constraint_sizes = [
-        report.size for report in constraint_residuals(model, state_tuple[0], hard)
-    ]
     equality_parts = [
-        np.full(size_i, item.kind is ConstraintKind.EQUALITY, dtype=bool)
+        np.full(report.size, report.kind is ConstraintKind.EQUALITY, dtype=bool)
         for _index in free
-        for item, size_i in zip(hard, constraint_sizes, strict=True)
+        for _item, report in hard_pairs
     ]
     equality_mask = (
         np.concatenate(equality_parts) if equality_parts else np.zeros(0, dtype=bool)

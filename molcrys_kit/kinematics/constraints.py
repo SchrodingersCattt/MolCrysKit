@@ -57,29 +57,41 @@ class ConstraintResidual:
     labels: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
+        try:
+            kind = ConstraintKind(self.kind)
+        except (TypeError, ValueError) as exc:
+            raise ConstraintError(
+                f"constraint {self.name!r} has unsupported kind {self.kind!r}"
+            ) from exc
         residuals = np.array(self.residuals, dtype=float, copy=True)
         residuals.setflags(write=False)
+        units = tuple(self.units)
+        labels = tuple(self.labels)
+        tolerances = np.asarray(tuple(self.tolerances), dtype=float)
+        object.__setattr__(self, "kind", kind)
         object.__setattr__(self, "residuals", residuals)
-        if len(self.units) != residuals.size:
+        object.__setattr__(self, "units", units)
+        object.__setattr__(self, "labels", labels)
+        if len(units) != residuals.size:
             raise ConstraintError(
-                f"constraint {self.name!r} declares {len(self.units)} units for "
+                f"constraint {self.name!r} declares {len(units)} units for "
                 f"{residuals.size} residuals"
             )
-        if len(self.tolerances) != residuals.size:
+        if tolerances.shape != (residuals.size,):
             raise ConstraintError(
-                f"constraint {self.name!r} declares {len(self.tolerances)} "
+                f"constraint {self.name!r} declares {tolerances.size} "
                 f"tolerances for {residuals.size} residuals"
             )
         if not np.isfinite(residuals).all():
             raise ConstraintError(f"constraint {self.name!r} has non-finite residuals")
-        tolerances = np.asarray(self.tolerances, dtype=float)
         if not np.isfinite(tolerances).all() or np.any(tolerances < 0.0):
             raise ConstraintError(
                 f"constraint {self.name!r} tolerances must be finite and non-negative"
             )
-        if self.labels and len(self.labels) != residuals.size:
+        object.__setattr__(self, "tolerances", tuple(float(x) for x in tolerances))
+        if labels and len(labels) != residuals.size:
             raise ConstraintError(
-                f"constraint {self.name!r} declares {len(self.labels)} labels for "
+                f"constraint {self.name!r} declares {len(labels)} labels for "
                 f"{residuals.size} residuals"
             )
 
