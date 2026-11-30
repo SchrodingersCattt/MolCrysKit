@@ -125,6 +125,13 @@ class CifCase:
 
 CASES: list[CifCase] = [
     CifCase(
+        "synthetic-sf4-seesaw",
+        "synthetic_sf4_seesaw.cif",
+        5,
+        expected_element_totals={"F": 4, "S": 1},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
         "synthetic-bonded-assemblies", "synthetic_bonded_assemblies.cif", 2,
         expected_element_totals={"C": 2},
     ),
@@ -642,6 +649,21 @@ def _assert_matches_optimal(case: CifCase, crystal, context: str) -> None:
 # ---------------------------------------------------------------------------
 # Targeted formula assertions (catch silent topology drift)
 # ---------------------------------------------------------------------------
+
+
+def test_synthetic_sf4_seesaw_topology(cif_data_dir: str):
+    """The four fluorine vertices of the resolved molecule form a seesaw."""
+    from molcrys_kit.analysis.shape import classify_shell
+
+    path = os.path.join(cif_data_dir, "synthetic_sf4_seesaw.cif")
+    crystal, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 5
+    assert formulas == Counter({"F4S1": 1})
+    molecule = crystal.molecules[0]
+    positions = np.asarray(molecule.get_positions())
+    symbols = np.asarray(molecule.get_chemical_symbols())
+    result = classify_shell(positions[symbols == "F"], center=positions[symbols == "S"][0])
+    assert result["primary_label"] == "seesaw"
 
 
 def test_forward_methane_i43m_topology(cif_data_dir: str):

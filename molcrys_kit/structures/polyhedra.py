@@ -44,10 +44,13 @@ def _array(points: Iterable[Iterable[float]]) -> np.ndarray:
     return arr
 
 
-def _normalize_points(points: Iterable[Iterable[float]]) -> np.ndarray:
-    """Center points at origin and project onto unit sphere."""
+def _normalize_points(
+    points: Iterable[Iterable[float]], *, center_at_centroid: bool = True
+) -> np.ndarray:
+    """Project onto the unit sphere about the centroid or supplied origin."""
     arr = np.array(list(points), dtype=float)
-    arr -= arr.mean(axis=0)
+    if center_at_centroid:
+        arr -= arr.mean(axis=0)
     norms = np.linalg.norm(arr, axis=1)
     nonzero = norms > 1e-8
     if np.any(nonzero):
@@ -342,6 +345,7 @@ def _register(
     *,
     point_group: str = "?",
     category: str = "other",
+    center_at_centroid: bool = True,
     dual_of: Optional[str] = None,
     capped_from: Optional[Tuple[str, int]] = None,
     ambo_of: Tuple[str, ...] = (),
@@ -355,7 +359,7 @@ def _register(
     """
     if any(existing.name == name for existing in _REGISTRY):
         raise ValueError(f"Polyhedron {name!r} is already registered")
-    verts = _normalize_points(raw_vertices)
+    verts = _normalize_points(raw_vertices, center_at_centroid=center_at_centroid)
     topology = _polyhedron_topology_signature(verts)
     _REGISTRY.append(
         IdealPolyhedron(
@@ -394,6 +398,17 @@ _register(
     [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]],
     point_group="D4h",
     category="other",
+)
+
+
+# Remove one equatorial vertex from a trigonal bipyramid. Retain
+# the coordination centre so the axial pair remains antiparallel.
+_register(
+    "seesaw",
+    4,
+    _bipyramid(3)[1:],
+    point_group="C2v",
+    center_at_centroid=False,
 )
 
 

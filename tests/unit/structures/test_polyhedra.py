@@ -31,7 +31,7 @@ from molcrys_kit.structures.polyhedra import (
 from molcrys_kit.analysis.packing_shell import angular_rmsd_vs_ideals
 
 EXPECTED_POLYHEDRA = {
-    4: {"tetrahedron", "square_planar"},
+    4: {"tetrahedron", "square_planar", "seesaw"},
     5: {"trigonal_bipyramid", "square_pyramid"},
     6: {"octahedron", "trigonal_prism"},
     7: {"pentagonal_bipyramid", "capped_octahedron"},

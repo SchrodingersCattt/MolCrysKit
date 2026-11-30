@@ -51,6 +51,23 @@ def _rotation(seed=7):
     return q
 
 
+def test_seesaw_matches_about_the_coordination_center():
+    from molcrys_kit.analysis.packing_shell import angular_rmsd_vs_ideals
+
+    directions = np.array(
+        [[1, 0, 0], [-0.5, np.sqrt(3) / 2, 0], [0, 0, 1], [0, 0, -1]]
+    )
+    center = np.array([2.0, -1.0, 0.5])
+    coordinates = directions[[2, 0, 3, 1]] @ _rotation() + center
+
+    angles = angular_rmsd_vs_ideals(coordinates, center=center)
+    assert angles["best_match"]["name"] == "seesaw"
+    assert angles["best_match"]["angular_rmsd"] == pytest.approx(0.0, abs=1e-6)
+    result = classify_shell(coordinates, center=center)
+    assert result["primary_label"] == "seesaw"
+    assert result["cshm_value"] == pytest.approx(0.0, abs=1e-8)
+
+
 def test_self_cshm_is_zero_for_registered_ideals():
     for poly in list_polyhedra():
         result = cshm(poly.vertices, poly.vertices, n_random_inits=1)
