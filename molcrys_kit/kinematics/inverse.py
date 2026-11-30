@@ -14,8 +14,8 @@ Hierarchical strategy (see ``docs/kinematics.md``, section 6):
    coordinates;
 4. fit bounded local modes by constrained least squares inside their declared
    bounds;
-5. optionally refine the whole vector with a constrained nonlinear least
-   squares step, then verify reconstruction residuals independently.
+5. use the shared task-space IK solver for optional positional refinement and
+   hard constraints, then verify reconstruction residuals independently.
 
 Two further stages complete the endpoint contract:
 
@@ -29,14 +29,10 @@ Two further stages complete the endpoint contract:
   achieved positional residual; the lattice is never silently ignored. When the
   model has no cell slot, a differing target lattice is refused. Explicit
   ``(atom_ids, positions)`` targets request a positional-only fit.
-* **constraint projection.** When hard constraints are still violated after the
-  unconstrained fit, a bounded projection stage runs up to
-  :data:`_CONSTRAINT_PROJECTION_OUTER` relinearisations with at most
-  :data:`_CONSTRAINT_PROJECTION_INNER` damped least-squares steps each, moving
-  along the model tangent space to minimise the tolerance-weighted constraint
-  violation. Satisfaction is still decided by an independent evaluation
-  afterwards: a projection never proves that a state is feasible, and a fit
-  whose position drifts out of tolerance is reported as such.
+* **constrained refinement.** The mapped Cartesian target is a soft task and
+  the model and problem constraints remain hard. The shared IK solver handles
+  both, with the fitted cell frozen. Independent verification decides whether
+  the returned state represents the endpoint.
 
 The result always reports per-body residuals, the global worst atom
 displacement, the achieved local displacements, the dimensionless cell residual
@@ -68,29 +64,6 @@ from ._mapping import validate_endpoint_mapping
 #: by at most ``CELL_STRAIN_REL_TOL * |L|``, which is the honest bound the fit
 #: reports next to the achieved value.
 CELL_STRAIN_REL_TOL = KINEMATICS_POSITION_TOL_A
-
-#: Relinearisation budget of the constrained projection stage. A reachable
-#: configuration usually needs a handful of relinearisations (the ring-closure
-#: fixture of the tests converges in ~23); a configuration the local projection
-#: cannot reach is reported after this budget instead of being claimed solved.
-_CONSTRAINT_PROJECTION_OUTER = 30
-
-#: Damped least-squares steps allowed inside one relinearisation.
-_CONSTRAINT_PROJECTION_INNER = 50
-
-#: Line-search scales tried inside one inner step, largest first.
-_CONSTRAINT_PROJECTION_SCALES = (1.0, 0.5, 0.25, 0.125, 0.0625)
-
-#: Safety cap on the 2-norm of one projection step. The tangent space mixes
-#: radians and Angstrom, so this is a documented bound on a single step rather
-#: than a metric claim.
-_CONSTRAINT_PROJECTION_STEP_CAP = 0.5
-
-#: Band the whole-vector refinement may move the cell strain in. The cell stage
-#: fits the strain in closed form, so the positional refinement keeps the fitted
-#: lattice: the band is far below :data:`CELL_STRAIN_REL_TOL` and wide enough to
-#: stay strictly inside the solver's bound margin.
-_CELL_REFINEMENT_BAND = 1e-9
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from .constraints import KinematicConstraint
@@ -688,54 +661,6 @@ def _fit_torsion(
     return _apply_joint_tangent(model, state, joint, lifted - reference)
 
 
-def _bounded_slots(
-    model: "KinematicModel", state: KinematicState
-) -> tuple[np.ndarray, np.ndarray]:
-    """Box bounds of a tangent *step* around ``state``.
-
-    :func:`~molcrys_kit.kinematics.forward.apply_tangent` adds the step to the
-    stored value, so a declared absolute bound becomes ``bound - current``.
-
-    Two gauge bounds keep the refinement honest:
-
-    * the cell slot is confined to :data:`_CELL_REFINEMENT_BAND`, because the
-      cell stage fits the strain in closed form before the positional stages and
-      a refinement that traded the fitted lattice against positional error would
-      break that contract;
-    * a periodic root's unwrapped fractional translation is confined to half a
-      cell around its lifted value: a whole-cell step is a gauge move that
-      leaves the structure identical, so the refinement must never silently
-      change the image branch the hierarchical fit selected.
-    """
-    from .forward import tangent_size, tangent_slices
-    from ._feasibility import declared_bounds
-
-    size = tangent_size(model)
-    lower = np.full(size, -np.inf, dtype=float)
-    upper = np.full(size, np.inf, dtype=float)
-    slices = tangent_slices(model)
-    if model.layout.cell is not None:
-        block = slices["cell"]
-        lower[block] = -_CELL_REFINEMENT_BAND
-        upper[block] = _CELL_REFINEMENT_BAND
-    for slot in model.layout.roots:
-        if not slot.periodic:
-            continue
-        block = slices[f"root:{slot.body_id}"]
-        for axis, periodic in enumerate(model.pbc):
-            if periodic:
-                lower[block.start + 3 + axis] = -0.5
-                upper[block.start + 3 + axis] = 0.5
-    for key, (low, high) in declared_bounds(model).items():
-        if key == "cell":
-            continue
-        block = slices[key]
-        current = state.values[model.layout.slice_for(key)]
-        lower[block] = low - current
-        upper[block] = high - current
-    return lower, upper
-
-
 def _box_least_squares(
     design: np.ndarray,
     target: np.ndarray,
@@ -876,62 +801,306 @@ def _fit_modes(
     return state
 
 
-def _refine_state(
+class _PositionFitObservable:
+    """Mapped Cartesian endpoint residual on the current state lattice.
+
+    The flattened observation carries lattice entries alongside atom positions
+    so the observable's residual can apply MIC without a mutable state cache.
+    Cell tangent coordinates are frozen by the endpoint adapter, so the
+    residual JVP never trades the fitted lattice against positional error.
+    """
+
+    def __init__(self, atom_ids: Sequence[str], pbc: Sequence[bool]):
+        self.atom_ids = tuple(atom_ids)
+        self.pbc = tuple(bool(value) for value in pbc)
+        self.units = ("A",) * (3 * len(self.atom_ids))
+
+    def value(self, geometry: Any) -> np.ndarray:
+        lattice = np.zeros((3, 3)) if geometry.lattice is None else geometry.lattice
+        return np.concatenate(
+            (
+                np.asarray(geometry.positions).reshape(-1),
+                np.asarray(lattice).reshape(-1),
+            )
+        )
+
+    def residual(self, value: np.ndarray, target: np.ndarray) -> np.ndarray:
+        from ..utils.lattice_mic import minimum_image_cartesian
+
+        count = len(self.atom_ids)
+        data = np.asarray(value, dtype=float)
+        difference = data[: 3 * count].reshape(count, 3) - np.asarray(target).reshape(
+            count, 3
+        )
+        if any(self.pbc):
+            lattice = data[3 * count :].reshape(3, 3)
+            difference = np.asarray(
+                [minimum_image_cartesian(row, lattice, self.pbc) for row in difference]
+            )
+        return difference.reshape(-1)
+
+    def jvp(self, geometry: Any, tangent: Any) -> np.ndarray:
+        lattice = np.zeros((3, 3)) if tangent.lattice is None else tangent.lattice
+        return np.concatenate(
+            (np.asarray(tangent.positions).reshape(-1), np.asarray(lattice).reshape(-1))
+        )
+
+
+def _constraint_worst_ratio(reports: Sequence[Any]) -> float:
+    """Largest tolerance-scaled hard residual, without differentiating it."""
+    from .constraints import ConstraintKind
+
+    worst = 0.0
+    for report in reports:
+        if report.kind is ConstraintKind.DIAGNOSTIC or not report.size:
+            continue
+        tolerances = np.asarray(report.tolerances, dtype=float)
+        divisor = np.where(tolerances > 0.0, tolerances, 1.0)
+        values = (
+            np.abs(report.residuals)
+            if report.kind is ConstraintKind.EQUALITY
+            else np.maximum(-report.residuals, 0.0)
+        )
+        worst = max(worst, float(np.max(values / divisor)))
+    return worst
+
+
+def _unified_fit_stage(
     model: "KinematicModel",
     state: KinematicState,
     target: np.ndarray,
+    constraints: Sequence[Any],
     *,
     max_iterations: int,
-    strict: bool,
-) -> tuple[KinematicState, int, bool]:
-    """Whole-vector refinement with a bounded nonlinear least-squares solve."""
-    from scipy.optimize import least_squares
+    refine: bool,
+    tolerance: float,
+) -> tuple[KinematicState, dict[str, Any], dict[str, Any] | None]:
+    """Use shared IK for hard-constraint feasibility and positional fitting."""
+    from ._feasibility import state_bound_violations
+    from .constraints import ConstraintKind, constraint_jacobian, constraint_residuals
+    from .forward import tangent_size, tangent_slices
+    from .solver import IKProblem, IKStatus, solve_kinematic_ik
+    from .tasks import ObservableTarget
 
-    from .forward import apply_tangent, evaluate_positions, tangent_size
+    before_reports = constraint_residuals(model, state, constraints)
+    needs_projection = any(report.violated() for report in before_reports)
+    clipped_slots: tuple[str, ...] = ()
+    if (refine or needs_projection) and not state_bound_violations(model, state):
+        from .coordinates import clip_state
 
-    if max_iterations <= 0:
-        return state, 0, False
-    size = tangent_size(model)
-    lower, upper = _bounded_slots(model, state)
-
-    def residual(step: np.ndarray) -> np.ndarray:
-        candidate = apply_tangent(model, state, step)
-        moved = evaluate_positions(model, candidate)
-        return _position_displacements(model, candidate, moved, target).reshape(-1)
-
-    tolerances = (
-        {"xtol": 1e-14, "ftol": 1e-14, "gtol": 1e-14}
-        if strict
-        else {"xtol": 1e-9, "ftol": 1e-9, "gtol": 1e-9}
-    )
-    # ``least_squares`` needs a strictly interior start; a coordinate that sits
-    # exactly on its bound gets a negligible inward nudge instead of being
-    # pushed past the bound.
-    margin = 1e-10 * np.maximum(1.0, np.maximum(np.abs(lower), np.abs(upper)))
-    start = np.zeros(size, dtype=float)
-    low = np.isfinite(lower)
-    high = np.isfinite(upper)
-    start[low] = np.maximum(start[low], lower[low] + margin[low])
-    start[high] = np.minimum(start[high], upper[high] - margin[high])
-    try:
-        solution = least_squares(
-            residual,
-            start,
-            bounds=(lower, upper),
-            max_nfev=int(max_iterations),
-            method="trf",
-            **tolerances,
+        clipped_state, clipped_slots = clip_state(state, model.layout)
+        if clipped_slots:
+            state = clipped_state
+            before_reports = constraint_residuals(model, state, constraints)
+            needs_projection = any(report.violated() for report in before_reports)
+    before_worst = _constraint_worst_ratio(before_reports)
+    active = np.ones(tangent_size(model), dtype=bool)
+    if model.layout.cell is not None:
+        active[tangent_slices(model)["cell"]] = False
+    active_indices = np.flatnonzero(active)
+    budget = max(0, int(max_iterations))
+    iterations = 0
+    stage_results = []
+    chosen = state
+    chosen_reports = before_reports
+    if needs_projection:
+        # Restrict the first feasibility solve to coordinates with a nonzero
+        # hard-constraint derivative. This avoids moving arbitrary gauge/root
+        # directions when, for example, only a torsion changes a distance.
+        try:
+            matrices = [
+                constraint_jacobian(model, state, constraint)
+                for constraint, report in zip(constraints, before_reports)
+                if report.kind is not ConstraintKind.DIAGNOSTIC and report.size
+            ]
+            derivative = np.vstack(matrices)[:, active_indices]
+            norms = np.linalg.norm(derivative, axis=0)
+            cutoff = (
+                np.finfo(float).eps
+                * max(derivative.shape)
+                * max(1.0, float(np.max(norms)))
+            )
+            sensitive = active_indices[norms > cutoff]
+        except (ValueError, np.linalg.LinAlgError, KinematicError):
+            sensitive = active_indices
+        if not len(sensitive):
+            sensitive = active_indices
+        result = solve_kinematic_ik(
+            IKProblem(
+                model,
+                state,
+                constraints=constraints,
+                active_dofs=tuple(sensitive),
+                max_iterations=budget,
+            )
         )
-    except (ValueError, np.linalg.LinAlgError):
-        # A failed refinement is reported as "no refinement", never as a
-        # converged state: the caller still sees the hierarchy state and its
-        # true residuals.
-        return state, 0, False
-    return (
-        apply_tangent(model, state, np.asarray(solution.x, dtype=float)),
-        int(solution.nfev),
-        True,
+        stage_results.append(("constraints", result))
+        iterations += result.iterations
+        candidate_reports = constraint_residuals(model, result.state, constraints)
+        if not state_bound_violations(model, result.state) and _constraint_worst_ratio(
+            candidate_reports
+        ) < before_worst * (1.0 - np.sqrt(np.finfo(float).eps)):
+            chosen, chosen_reports = result.state, candidate_reports
+    projection = None
+    end_worst = _constraint_worst_ratio(chosen_reports)
+    if needs_projection:
+        projection = {
+            "attempted": True,
+            "outer_iterations": 1,
+            "inner_steps": int(stage_results[0][1].iterations),
+            "tangent_size": tangent_size(model),
+            "worst_violation_start": before_worst,
+            "worst_violation_end": end_worst,
+            "linear_convergence_ratio": end_worst / before_worst
+            if before_worst
+            else 0.0,
+            "linear_converged": not any(report.violated() for report in chosen_reports),
+            "clipped_slots": clipped_slots,
+            "backend": "solve_kinematic_ik",
+            "legacy_fields_note": "outer_iterations counts unified solver invocations; inner_steps is its reported iteration count; linear_converged denotes independently verified hard-constraint satisfaction",
+        }
+    refined = False
+    refinement_accepted = False
+    objective_converged = False
+    current_position = _max_atom_residual(model, chosen, target)
+    precision = max(
+        np.finfo(float).eps, min(float(tolerance), model.tolerances.rigid_position_A)
     )
+    hard_ok = not any(report.violated() for report in chosen_reports)
+    if refine and hard_ok and current_position > precision and iterations < budget:
+        observable = _PositionFitObservable(model.atom_ids, model.pbc)
+        position_is_hard = not needs_projection
+        if needs_projection:
+            tasks = ()
+            objectives = (
+                ObservableTarget(
+                    observable,
+                    np.asarray(target).reshape(-1),
+                    mode="soft",
+                    name="mapped_endpoint_positions",
+                ),
+            )
+        else:
+            tasks = (
+                ObservableTarget(
+                    observable,
+                    np.asarray(target).reshape(-1),
+                    tolerance=precision / np.sqrt(3.0),
+                    name="mapped_endpoint_positions",
+                ),
+            )
+            objectives = ()
+        result = solve_kinematic_ik(
+            IKProblem(
+                model,
+                chosen,
+                tasks=tasks,
+                objectives=objectives,
+                constraints=constraints if needs_projection else (),
+                active_dofs=tuple(active_indices),
+                max_iterations=budget - iterations,
+            )
+        )
+        stage_results.append(("positions", result))
+        iterations += result.iterations
+        refined = result.iterations > 0
+        candidate_reports = constraint_residuals(model, result.state, constraints)
+        candidate_position = _max_atom_residual(model, result.state, target)
+        if (
+            not needs_projection
+            and constraints
+            and any(report.violated() for report in candidate_reports)
+            and iterations < budget
+        ):
+            # The unconstrained positional proposal is never accepted if it
+            # violates caller constraints; retry the shared solver with those
+            # constraints hard and positions as a soft objective.
+            result = solve_kinematic_ik(
+                IKProblem(
+                    model,
+                    chosen,
+                    objectives=(
+                        ObservableTarget(
+                            observable,
+                            np.asarray(target).reshape(-1),
+                            mode="soft",
+                            name="mapped_endpoint_positions",
+                        ),
+                    ),
+                    constraints=constraints,
+                    active_dofs=tuple(active_indices),
+                    max_iterations=budget - iterations,
+                )
+            )
+            stage_results.append(("constrained_positions", result))
+            iterations += result.iterations
+            refined = refined or result.iterations > 0
+            position_is_hard = False
+            candidate_reports = constraint_residuals(model, result.state, constraints)
+            candidate_position = _max_atom_residual(model, result.state, target)
+        candidate_valid = not state_bound_violations(model, result.state) and not any(
+            report.violated() for report in candidate_reports
+        )
+        if candidate_valid and candidate_position < current_position:
+            chosen = result.state
+            refinement_accepted = True
+        objective_converged = candidate_valid and (
+            result.accepted
+            or (
+                position_is_hard
+                and result.status is IKStatus.TARGET_NOT_REACHED
+                and result.message == IKStatus.TARGET_NOT_REACHED.value
+                and candidate_position
+                <= current_position
+                + np.finfo(float).eps
+                * max(
+                    1.0,
+                    float(np.linalg.norm(model.positions)),
+                    float(np.linalg.norm(target)),
+                )
+                * len(model.atom_ids)
+            )
+        )
+    elif refine and hard_ok and current_position <= precision:
+        objective_converged = True
+    last = stage_results[-1][1] if stage_results else None
+    budget_prevented_refinement = (
+        refine
+        and hard_ok
+        and current_position > precision
+        and iterations >= budget
+        and not any(
+            name in {"positions", "constrained_positions"} for name, _ in stage_results
+        )
+    )
+    info = {
+        "iterations": int(iterations),
+        "refined": bool(refined),
+        "refinement_accepted": bool(refinement_accepted),
+        "unified_ik_status": (
+            IKStatus.BUDGET_EXHAUSTED.value
+            if budget_prevented_refinement
+            else last.status.value
+            if last is not None
+            else "not_needed"
+        ),
+        "unified_ik_accepted": bool(objective_converged),
+        "unified_ik_message": (
+            "iteration budget exhausted before positional refinement"
+            if budget_prevented_refinement
+            else last.message
+            if last is not None
+            else "positional refinement disabled"
+            if not refine
+            else "endpoint already within numerical tolerance"
+        ),
+        "unified_ik_stages": tuple(name for name, _ in stage_results),
+        "unified_ik_initial_roundoff_clipped_slots": clipped_slots,
+        "unified_ik_evaluation_counts": {
+            name: dict(item.evaluation_counts) for name, item in stage_results
+        },
+    }
+    return chosen, info, projection
 
 
 def _local_displacements(
@@ -1107,166 +1276,6 @@ def _coerce_endpoint_policy(
         ) from None
 
 
-def _cap_constraint_step(step: np.ndarray) -> np.ndarray:
-    """Limit one projection step's 2-norm to the documented safety cap."""
-    norm = float(np.linalg.norm(step))
-    if norm <= _CONSTRAINT_PROJECTION_STEP_CAP or norm <= 0.0:
-        return step
-    return step * (_CONSTRAINT_PROJECTION_STEP_CAP / norm)
-
-
-def _constraint_projection_system(
-    model: "KinematicModel",
-    state: KinematicState,
-    constraints: Sequence[Any],
-) -> tuple[np.ndarray, np.ndarray] | None:
-    """Tolerance-weighted active rows of the hard constraints at one state.
-
-    Returns ``(weighted_residuals, weighted_jacobian)`` for the equality
-    residuals plus the *violated* inequality rows (the active set, mapped to
-    equality form ``g = 0``), each row scaled by ``1 / tolerance`` so the mixed
-    Angstrom and radian units of one residual set are compared in the units
-    their declarations define. ``None`` means no row is violated or the
-    declaration is diagnostic only.
-    """
-    from .constraints import ConstraintKind, constraint_jacobian, evaluate_constraint
-
-    residual_blocks: list[np.ndarray] = []
-    jacobian_blocks: list[np.ndarray] = []
-    for constraint in constraints:
-        kind = getattr(constraint, "kind", None)
-        if kind is ConstraintKind.DIAGNOSTIC:
-            continue
-        report = evaluate_constraint(model, state, constraint)
-        values = np.asarray(report.residuals, dtype=float)
-        tolerances = np.asarray(report.tolerances, dtype=float)
-        weights = np.where(tolerances > 0.0, 1.0 / np.maximum(tolerances, 1e-300), 1.0)
-        if kind is ConstraintKind.EQUALITY:
-            active = np.ones(values.shape[0], dtype=bool)
-        else:
-            active = np.asarray(report.violations(), dtype=float) > 0.0
-        if not bool(active.any()):
-            continue
-        jacobian = np.asarray(
-            constraint_jacobian(model, state, constraint), dtype=float
-        )
-        residual_blocks.append(weights[active] * values[active])
-        jacobian_blocks.append(weights[active][:, None] * jacobian[active, :])
-    if not residual_blocks:
-        return None
-    return np.concatenate(residual_blocks), np.vstack(jacobian_blocks)
-
-
-def _worst_weighted_violation(
-    model: "KinematicModel",
-    state: KinematicState,
-    constraints: Sequence[Any],
-) -> float:
-    """Largest violation ``|residual| / tolerance`` of the hard constraints."""
-    system = _constraint_projection_system(model, state, constraints)
-    if system is None or system[0].size == 0:
-        return 0.0
-    return float(np.max(np.abs(system[0])))
-
-
-def _project_onto_constraints(
-    model: "KinematicModel",
-    state: KinematicState,
-    constraints: Sequence[Any],
-) -> tuple[KinematicState, dict[str, Any]]:
-    """Project a fitted state onto the declared hard-constraint set.
-
-    Stage 2 of the constrained fit: a bounded Gauss-Newton projection in the
-    model tangent space. Each outer iteration re-linearises the hard equalities
-    (and the violated inequality rows, i.e. the active set mapped to equality
-    form ``g = 0``) through
-    :func:`~molcrys_kit.kinematics.constraints.constraint_jacobian` - analytic
-    where the constraint provides derivatives and central differences otherwise
-    - and takes a damped least-squares step that minimises the
-    tolerance-weighted violation, with an inner line search that only accepts a
-    step which genuinely reduces it. The loop is capped at
-    :data:`_CONSTRAINT_PROJECTION_OUTER` relinearisations with up to
-    :data:`_CONSTRAINT_PROJECTION_INNER` inner steps each, and every step is
-    capped at :data:`_CONSTRAINT_PROJECTION_STEP_CAP`.
-
-    The projection is a *proposal*: the caller re-evaluates the constraints
-    independently afterwards. The returned report says whether it ran, how many
-    iterations it used and how far it reduced the violation (a linear
-    convergence ratio), so a failed projection is never dressed up as a
-    solution. Bounded slots are clipped onto their declared box afterwards and
-    the clipped slots are reported. A constraint without analytic derivatives
-    goes through the central-difference fallback of
-    :func:`~molcrys_kit.kinematics.constraints.constraint_jacobian`, which costs
-    ``2 * tangent_size`` extra forward evaluations per relinearisation; both
-    counts are reported so that cost is visible to the caller.
-    """
-    from .coordinates import clip_state
-    from .forward import apply_tangent, tangent_size
-    from ._feasibility import state_bound_violations
-
-    size = tangent_size(model)
-    start_worst = _worst_weighted_violation(model, state, constraints)
-    outer = 0
-    inner = 0
-    converged = False
-    for _ in range(_CONSTRAINT_PROJECTION_OUTER):
-        system = _constraint_projection_system(model, state, constraints)
-        if system is None:
-            converged = True
-            break
-        residual, jacobian = system
-        worst = float(np.max(np.abs(residual))) if residual.size else 0.0
-        if worst <= 1.0:
-            converged = True
-            break
-        outer += 1
-        accepted = False
-        damping = 1e-10 * max(1.0, float(np.dot(residual, residual)))
-        while inner < _CONSTRAINT_PROJECTION_INNER * outer and not accepted:
-            inner += 1
-            augmented = np.vstack(
-                [jacobian, np.sqrt(damping) * np.eye(size, dtype=float)]
-            )
-            right_hand_side = np.concatenate([-residual, np.zeros(size, dtype=float)])
-            try:
-                step, *_ = np.linalg.lstsq(augmented, right_hand_side, rcond=None)
-            except np.linalg.LinAlgError:  # pragma: no cover - defensive
-                break
-            step = _cap_constraint_step(np.asarray(step, dtype=float))
-            if float(np.linalg.norm(step)) <= 0.0:
-                break
-            for scale in _CONSTRAINT_PROJECTION_SCALES:
-                candidate = apply_tangent(model, state, step, scale=scale)
-                if state_bound_violations(model, candidate):
-                    continue
-                trial = _constraint_projection_system(model, candidate, constraints)
-                trial_worst = 0.0 if trial is None else float(np.max(np.abs(trial[0])))
-                if trial_worst <= 1.0 or trial_worst < worst * (1.0 - 1e-9):
-                    state = candidate
-                    accepted = True
-                    break
-            if not accepted:
-                damping *= 10.0
-                if damping > 1e12:
-                    break
-    clipped: tuple[str, ...] = ()
-    if outer > 0:
-        state, clipped = clip_state(state, model.layout)
-    end_worst = _worst_weighted_violation(model, state, constraints)
-    ratio = end_worst / start_worst if start_worst > 0.0 else 0.0
-    return state, {
-        "attempted": True,
-        "outer_iterations": int(outer),
-        "inner_steps": int(inner),
-        "tangent_size": int(size),
-        "worst_violation_start": float(start_worst),
-        "worst_violation_end": float(end_worst),
-        "linear_convergence_ratio": float(ratio),
-        "linear_converged": bool(converged or end_worst <= 1.0),
-        "clipped_slots": tuple(clipped),
-    }
-
-
 def _status_for(
     residuals: FitResiduals,
     reports: Sequence[Any],
@@ -1301,6 +1310,12 @@ def _status_for(
             f"{projection['linear_convergence_ratio']:.3e}, "
             f"linear_converged={projection['linear_converged']})"
         )
+        if projection.get("backend") == "solve_kinematic_ik":
+            projection_note += (
+                "; legacy outer_iterations counts shared-solver invocations, "
+                "inner_steps is the solver-reported count, and linear_converged "
+                "means independently verified hard-constraint satisfaction"
+            )
     if violated:
         details = "; ".join(report.summary() for report in violated)
         return (
@@ -1538,10 +1553,8 @@ def fit_state(
       achieved positional residual. A model without a cell slot refuses a
       differing complete target lattice. An explicit pair requests positions
       only and returns ``POSITIONALLY_REPRESENTABLE`` on an exact fit;
-    * when hard constraints are still violated after the unconstrained fit, a
-      bounded projection stage (see :func:`_project_onto_constraints`) moves
-      along the tangent space to reduce the tolerance-weighted violation, and
-      the constraints are re-evaluated independently on the final state. A
+    * the shared task-space IK solver minimizes the position residual subject
+      to hard constraints, which are re-evaluated independently. A
       satisfied constraint that costs positional accuracy is reported as
       ``FitStatus.RESIDUAL_EXCEEDS_TOLERANCE``, and a projection that cannot
       reach the declared tolerances stays ``FitStatus.INFEASIBLE_CONSTRAINTS``.
@@ -1645,39 +1658,21 @@ def fit_state(
         if model.modes:
             state = _fit_modes(model, state, target_positions)
 
-    # 2. optional whole-vector refinement, then independent verification. The
-    #    refinement is only kept when it actually improves the residual, so a
-    #    converged hierarchical fit keeps its own (lifted) branch instead of
-    #    drifting along a gauge direction. It is positional: the cell fitted in
-    #    stage 0 is held fixed so the lattice is never traded against positional
-    #    error.
-    iterations = 0
-    refined = False
-    refinement_accepted = False
-    if refine:
-        from ._feasibility import state_bound_violations
+    # 2. One shared task-space solver handles positional refinement and the
+    #    hard constraints together. The fitted cell is excluded from its active
+    #    tangent so it cannot be traded against position or constraint residuals.
+    state, solve_info, projection = _unified_fit_stage(
+        model,
+        state,
+        target_positions,
+        constraints,
+        max_iterations=max_iterations,
+        refine=refine,
+        tolerance=used_tolerance,
+    )
 
-        before = _max_atom_residual(model, state, target_positions)
-        candidate, iterations, refined = _refine_state(
-            model,
-            state,
-            target_positions,
-            max_iterations=max_iterations,
-            strict=strict,
-        )
-        refinement_accepted = (
-            not state_bound_violations(model, candidate)
-            and _max_atom_residual(model, candidate, target_positions) < before
-        )
-        if refinement_accepted:
-            state = candidate
-
-    # 3. constrained projection stage, then the final independent verification.
+    # 3. Independently reconstruct the selected state and all hard constraints.
     reports = constraint_residuals(model, state, constraints)
-    projection: dict[str, Any] | None = None
-    if constraints and any(report.violated() for report in reports):
-        state, projection = _project_onto_constraints(model, state, constraints)
-        reports = constraint_residuals(model, state, constraints)
 
     reconstructed, residuals = _residual_report(
         model, state, target_positions, target_lattice=data.lattice
@@ -1693,6 +1688,14 @@ def fit_state(
         status = FitStatus.POSITIONALLY_REPRESENTABLE
         reason = (
             "positional-only target; no cell, PBC or chemistry was verified; " + reason
+        )
+    if status is FitStatus.APPROXIMATE and not solve_info.get(
+        "unified_ik_accepted", False
+    ):
+        status = FitStatus.RESIDUAL_EXCEEDS_TOLERANCE
+        reason = (
+            "the approximate positional objective did not converge in the shared "
+            f"solver ({solve_info['unified_ik_status']}); {reason}"
         )
     if cell_refusal is not None:
         # The lattice is never silently ignored: keep the achieved positional
@@ -1735,9 +1738,7 @@ def fit_state(
         "joint_subtree_displacement_A": joint_deltas,
         "mode_values": mode_values,
         "hierarchical_sweeps": int(sweeps),
-        "iterations": int(iterations),
-        "refined": bool(refined),
-        "refinement_accepted": bool(refinement_accepted),
+        **solve_info,
         "strict": bool(strict),
         "body_order": tuple(ordered),
         "tolerance_A": used_tolerance,
