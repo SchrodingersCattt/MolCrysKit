@@ -68,6 +68,100 @@ split molecular components, so it does not claim that the reactant's
 `molecule_index` partition remains chemically valid. That input partition is
 retained only as the `reactant_molecule_index` provenance array.
 
+## Kinematic Paths for Rigid and Articulated Structures
+
+A kinematic model records *how* a structure may move: which atoms form rigid
+bodies, which joints connect them, which bounded local modes are declared and
+whether the cell is allowed to strain. Build one model from two mapped
+endpoints, fit both endpoints into that same model, interpolate on the
+coordinate charts and validate the result. The conventions, coordinate layout
+and tolerance classes are documented in [Kinematics: conventions and
+contracts](kinematics.md).
+
+```python
+from molcrys_kit.analysis import describe_trajectory, validate_kinematic_path
+from molcrys_kit.kinematics import (
+  KinematicModel,
+  PathValidationError,
+)
+from molcrys_kit.operations import interpolate_kinematic
+
+model = KinematicModel.from_structure_pair(
+  initial,
+  final,
+  mapping=mapping,  # model atom id -> final atom id
+)
+start = model.fit(initial, strict=True)   # FitResult, never snapped
+stop = model.fit(final, strict=True)
+path = interpolate_kinematic(model, start.state, stop.state, n_images=21)
+
+report = validate_kinematic_path(path)
+if not report.accepted:
+  raise PathValidationError(report)
+print(report.summary())
+
+images = path.to_ase_images()             # list[ase.Atoms]
+frames = path.to_crystal_frames()         # list[MolecularCrystal]
+description = describe_trajectory(model, frames)
+print(description.summary())
+```
+
+`strict=True` accepts a fit only when the declared model reconstructs the
+target inside the tolerance; it does not require every body to be rigid.
+Three endpoint contracts are available. `strict_rigid` keeps fixed local
+templates and refuses a target it cannot reconstruct. `bounded_flexibility`
+adds one pair-derived bounded shape mode per body whose local template changes
+between the endpoints, with `eta` in the declared bounds.
+`bounded_approximation` is opt-in: it accepts a rigid best fit, labels the
+result approximate and reports the actual reconstructed endpoints and the
+residuals against the original targets. Call `FitResult.require_representable`
+when a refusal must raise `EndpointRepresentationError` instead of returning a
+reported residual.
+
+Tolerances stay in named classes and are never collapsed into one number:
+`rigid_position_A` for analytic rigid targets, `position_A` for general
+forward-kinematics agreement, `fit_position_A` for endpoint acceptance,
+`constraint_position_A` and `constraint_angle_rad` for hard constraints, and
+`reconstruction_position_A` for flexible-body reconstruction. Every report
+prints the achieved value next to the tolerance it was compared with.
+
+The adapters are the only place where ASE objects appear. `path.to_ase_images`
+works for molecule and crystal models; `path.to_crystal_frames` requires a
+crystal model and a `MolecularCrystal` template. Both preserve atom ids,
+element order, the molecule partition, cell and pbc; they drop stale fractional
+arrays, cached calculator results and coordinate-derived bond records, and they
+record the path source, progress value and frame index in `Atoms.info` or
+crystal metadata. Pass `template=` to control the payload and cell of the
+frames; a template whose atom count differs from the model raises
+`KinematicError`. `states_from_crystal_frames` fits an existing trajectory into
+one existing model, so every frame is described with the same ownership and
+charts and carries its own residual.
+
+Describe a trajectory with `describe_trajectory`, which accepts model states or
+external structures. It reports lifted joint values, bounded mode values, cell
+strain, root poses with their lattice image shifts, the achieved fit residual
+and the largest change of every slot between consecutive frames.
+`compare_kinematic_paths` compares two paths over compatible models: it reports
+model compatibility, the maximum per-sample Cartesian deviation and the sample
+where it occurs, endpoint agreement, and the declared objective terms when an
+objective is supplied. A different branch is reported as a positional
+divergence and is not labelled invalid.
+
+Read the validation report literally. Clearance and contact checks certify the
+sampled frames only; they never prove continuous clearance. A rejected or
+missing path never proves that no path exists. These are geometric paths: they
+make no claim about mechanisms, transition states, barriers, dynamics or
+free energies. A local shape mode is a geometric allowance, not a chemical
+certification, and a cut ring is reported through its explicit closure
+constraint rather than through a ring solver.
+
+The direct interpolation above is sufficient for the core workflow. An
+optional fixed-topology trajectory optimizer is separately callable through
+`optimize_kinematic_path`; it is not required to build, validate or export a
+kinematic path. See `examples/kinematic_path_example.py` for a deterministic,
+offline script that builds a pair-based model, fits both endpoints,
+interpolates, validates and prints the report.
+
 ## Extended XYZ Dataset Bundles
 
 MolCrysKit can write molecular-crystal datasets as multi-frame ASE Extended XYZ

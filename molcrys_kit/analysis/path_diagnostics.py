@@ -31,15 +31,17 @@ import numpy as np
 
 from ..constants.config import KINEMATICS_CONTACT_MIN_SEPARATION_A
 from ..kinematics.constraints import constraint_residuals
-from ..kinematics.coordinates import KinematicState
-from ..kinematics.errors import KinematicError
+from ..kinematics.coordinates import KinematicState, root_rotation, root_translation
+from ..kinematics.errors import EndpointRepresentationError, KinematicError
 from ..kinematics.forward import body_transforms
+from ..kinematics.inverse import fit_state
 from ..kinematics.model import EndpointPolicy
 from ..kinematics.tolerances import DEFAULT_TOLERANCES, KinematicTolerances
 from ..utils.geometry import minimum_image_vector
 from ..utils.lattice_mic import minimum_image_cartesian, periodic_mask
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from ..kinematics.inverse import FitResult
     from ..kinematics.model import KinematicModel
 
 #: Check severities. Only ``hard`` checks can reject a path.
@@ -1429,6 +1431,142 @@ def validate_kinematic_path(
     )
 
 
+def _rotation_change_rad(first: np.ndarray, second: np.ndarray) -> float:
+    """Geodesic angle between two proper rotations, in radians."""
+    relative = np.asarray(first, dtype=float).T @ np.asarray(second, dtype=float)
+    cosine = 0.5 * (float(np.trace(relative)) - 1.0)
+    return float(np.arccos(np.clip(cosine, -1.0, 1.0)))
+
+
+def _trajectory_states(
+    model: "KinematicModel",
+    frames: Sequence[Any],
+    *,
+    mapping: Mapping[str, str] | None,
+    tolerance: float | None,
+    strict: bool,
+) -> tuple[list[KinematicState], list["FitResult | None"]]:
+    """Resolve every frame to a state; fit structures, never re-fit states."""
+    states: list[KinematicState] = []
+    results: list["FitResult | None"] = []
+    for index, frame in enumerate(frames):
+        if isinstance(frame, KinematicState):
+            values = np.asarray(frame.values, dtype=float)
+            if values.shape != (model.layout.size,):
+                raise KinematicError(
+                    f"frame {index} carries {values.shape} coordinates; the model "
+                    f"layout expects ({model.layout.size},)"
+                )
+            states.append(frame)
+            results.append(None)
+            continue
+        result = fit_state(
+            model,
+            frame,
+            mapping=mapping,
+            strict=bool(strict),
+            tolerance=tolerance,
+        )
+        if strict and not result.accepted:
+            raise EndpointRepresentationError(result)
+        states.append(result.state)
+        results.append(result)
+    return states, results
+
+
+def _describe_frame(
+    model: "KinematicModel",
+    index: int,
+    lam: float,
+    state: KinematicState,
+    images: Mapping[str, tuple[int, int, int]],
+    residual: float | None,
+) -> FrameDescription:
+    """Describe one state in lifted coordinates, poses and image shifts."""
+    layout = model.layout
+    root_poses: dict[str, tuple[np.ndarray, np.ndarray, tuple[int, int, int]]] = {}
+    for slot in layout.roots:
+        body_id = slot.body_id
+        root_poses[body_id] = (
+            np.array(root_rotation(state, layout, body_id), dtype=float),
+            np.array(
+                root_translation(state, layout, body_id, lattice=model.lattice),
+                dtype=float,
+            ),
+            tuple(images.get(body_id, (0, 0, 0))),
+        )
+    joint_values = {
+        slot.joint_id: float(
+            state.values[layout.slice_for(f"joint:{slot.joint_id}")][0]
+        )
+        for slot in layout.joints
+    }
+    mode_values = {
+        slot.mode_id: np.array(
+            state.values[layout.slice_for(f"mode:{slot.mode_id}")], dtype=float
+        )
+        for slot in layout.local_modes
+    }
+    cell_strain = (
+        None
+        if layout.cell is None
+        else np.array(state.values[layout.slice_for("cell")], dtype=float)
+    )
+    return FrameDescription(
+        index=int(index),
+        lam=float(lam),
+        root_poses=root_poses,
+        joint_values=joint_values,
+        mode_values=mode_values,
+        cell_strain=cell_strain,
+        fit_residual_A=residual,
+        image_shift={body_id: shift for body_id, shift in images.items()},
+    )
+
+
+def _trajectory_continuity(
+    frames: Sequence[FrameDescription],
+) -> dict[str, float]:
+    """Largest change of every slot between consecutive described frames."""
+    maxima: dict[str, float] = {}
+    for left, right in zip(frames[:-1], frames[1:]):
+        for body_id, (rotation, translation, shift) in left.root_poses.items():
+            other_rotation, other_translation, other_shift = right.root_poses[body_id]
+            key = f"root:{body_id}:rotation_rad"
+            maxima[key] = max(
+                maxima.get(key, 0.0),
+                _rotation_change_rad(rotation, other_rotation),
+            )
+            key = f"root:{body_id}:translation_A"
+            maxima[key] = max(
+                maxima.get(key, 0.0),
+                float(np.linalg.norm(other_translation - translation)),
+            )
+            key = f"root:{body_id}:image_shift"
+            maxima[key] = max(
+                maxima.get(key, 0.0),
+                float(max(abs(int(b) - int(a)) for a, b in zip(shift, other_shift))),
+            )
+        for joint_id, value in left.joint_values.items():
+            key = f"joint:{joint_id}"
+            maxima[key] = max(
+                maxima.get(key, 0.0), abs(right.joint_values[joint_id] - value)
+            )
+        for mode_id, value in left.mode_values.items():
+            key = f"mode:{mode_id}"
+            delta = np.abs(np.asarray(right.mode_values[mode_id]) - np.asarray(value))
+            maxima[key] = max(
+                maxima.get(key, 0.0), float(delta.max()) if delta.size else 0.0
+            )
+        if left.cell_strain is not None and right.cell_strain is not None:
+            delta = np.abs(np.asarray(right.cell_strain) - np.asarray(left.cell_strain))
+            maxima["cell:strain"] = max(
+                maxima.get("cell:strain", 0.0),
+                float(delta.max()) if delta.size else 0.0,
+            )
+    return maxima
+
+
 def describe_trajectory(
     model: "KinematicModel",
     frames: Iterable[Any],
@@ -1439,15 +1577,148 @@ def describe_trajectory(
 ) -> TrajectoryDescription:
     """Describe a trajectory in kinematic coordinates.
 
-    Each interior/external frame is fitted into the model; the description
-    reports lifted joint values, bounded mode values, cell strain, root poses,
-    image shifts and the achieved fit residual. A frame that cannot be
-    represented within tolerance is reported with its residual and status
-    (``strict=True`` raises instead of downgrading silently).
+    Each external frame is fitted into the model; the description reports
+    lifted joint values, bounded mode values, cell strain, root poses with
+    their lattice image shifts, and the achieved fit residual. A supplied
+    :class:`~molcrys_kit.kinematics.coordinates.KinematicState` is described
+    without fitting (``fit_residual_A`` is ``None``): its representability was
+    established by whoever produced it, not by this report.
+
+    ``lam`` is the uniform position of the frame in the supplied order; this
+    report never infers a physical progress. ``continuity`` holds the largest
+    change of every slot between consecutive frames, keyed
+    ``root:<id>:rotation_rad`` (radians), ``root:<id>:translation_A``
+    (Angstrom), ``root:<id>:image_shift`` (lattice translations, largest
+    axis), ``joint:<id>`` (radians for angular joints), ``mode:<id>``
+    (Angstrom) and ``cell:strain`` (dimensionless).
+
+    A frame the model refuses is reported with its residual and the status
+    ``"partially_unrepresentable"``; ``strict=True`` raises
+    :class:`~molcrys_kit.kinematics.errors.EndpointRepresentationError`
+    instead of downgrading silently.
     """
-    raise NotImplementedError(
-        "M5: trajectory description is implemented in milestone M5"
+    if getattr(model, "layout", None) is None:
+        raise KinematicError("describe_trajectory requires a kinematic model")
+    sequence = tuple(frames)
+    if not sequence:
+        raise KinematicError("describe_trajectory needs at least one frame")
+    used_tolerance = float(
+        model.tolerances.fit_position_A if tolerance is None else tolerance
     )
+    states, results = _trajectory_states(
+        model,
+        sequence,
+        mapping=mapping,
+        tolerance=used_tolerance,
+        strict=bool(strict),
+    )
+    count = len(states)
+    descriptions: list[FrameDescription] = []
+    for index, state in enumerate(states):
+        images = dict(nearest_image_report(state, model))
+        result = results[index]
+        descriptions.append(
+            _describe_frame(
+                model,
+                index,
+                0.0 if count == 1 else index / (count - 1),
+                state,
+                images,
+                None if result is None else float(result.residuals.max_atom_A),
+            )
+        )
+    refused = [
+        index
+        for index, result in enumerate(results)
+        if result is not None
+        and (not result.accepted or result.residuals.max_atom_A > used_tolerance)
+    ]
+    if refused:
+        status = (
+            f"partially_unrepresentable ({len(refused)}/{count} frames over "
+            f"tolerance {used_tolerance:.1e} A)"
+        )
+    else:
+        status = "described"
+    finite_residuals = [
+        frame.fit_residual_A
+        for frame in descriptions
+        if frame.fit_residual_A is not None
+    ]
+    return TrajectoryDescription(
+        model=model,
+        frames=tuple(descriptions),
+        status=status,
+        max_fit_residual_A=float(max(finite_residuals, default=0.0)),
+        continuity=_trajectory_continuity(descriptions),
+    )
+
+
+def _model_mismatches(
+    reference_model: "KinematicModel",
+    candidate_model: "KinematicModel",
+) -> list[str]:
+    """Differences that make a positional comparison meaningless."""
+    mismatches: list[str] = []
+    if reference_model.layout.size != candidate_model.layout.size:
+        mismatches.append(
+            f"layout sizes {reference_model.layout.size} != "
+            f"{candidate_model.layout.size}"
+        )
+    if tuple(reference_model.atom_ids) != tuple(candidate_model.atom_ids):
+        mismatches.append("atom ids differ")
+    if reference_model.endpoint_policy != candidate_model.endpoint_policy:
+        mismatches.append(
+            f"endpoint policies {reference_model.endpoint_policy.value!r} != "
+            f"{candidate_model.endpoint_policy.value!r}"
+        )
+    return mismatches
+
+
+def _candidate_on_reference_lambdas(
+    candidate: Any,
+    states: Sequence[KinematicState],
+    lambdas: np.ndarray,
+    reference_lambdas: np.ndarray,
+) -> tuple[Sequence[KinematicState] | None, str]:
+    """Evaluate the candidate at the reference progress values when possible."""
+    evaluate = getattr(candidate, "evaluate", None)
+    if callable(evaluate):
+        try:
+            aligned = tuple(evaluate(float(value)) for value in reference_lambdas)
+        except KinematicError as exc:
+            return None, f"candidate evaluation failed ({exc})"
+        return aligned, (
+            "candidate evaluated at the reference lambdas (like-for-like sampling)"
+        )
+    if lambdas.size == reference_lambdas.size and np.allclose(
+        lambdas, reference_lambdas, rtol=0.0, atol=1e-12
+    ):
+        return tuple(states), "stored samples share the reference lambdas"
+    return None, (
+        "the candidate exposes no continuous evaluation and its lambdas differ "
+        "from the reference, so no like-for-like sampling exists"
+    )
+
+
+def _objective_text(
+    model: "KinematicModel",
+    states: Sequence[KinematicState],
+    objective: Any,
+) -> str:
+    """Declared objective terms of one path, or why they are unavailable."""
+    try:
+        from ..kinematics.optimize import objective_breakdown
+
+        breakdown = objective_breakdown(model, states, objective)
+        terms = ", ".join(
+            f"{str(key)} = {float(value):.6e}" for key, value in dict(breakdown).items()
+        )
+    except NotImplementedError as exc:
+        return f"objective breakdown unavailable on this build ({exc})"
+    except Exception as exc:  # noqa: BLE001 - reported, never raised
+        return f"objective breakdown failed ({type(exc).__name__}: {exc})"
+    return f"objective terms: {terms}"
 
 
 def compare_kinematic_paths(
@@ -1459,12 +1730,217 @@ def compare_kinematic_paths(
 ) -> PathComparison:
     """Compare two paths for the same model.
 
-    Non-unique paths are compared by physical validity and by the declared
-    objective, never by demanding an identical branch: endpoint agreement,
-    per-sample deviation, validity of both paths and objective values are
-    reported separately.
+    Non-unique paths are compared by physical position and by the declared
+    objective, never by demanding an identical branch. The report carries the
+    model compatibility, the maximum per-sample Cartesian deviation and its
+    sample, the endpoint agreement, and one check per comparison. When the
+    candidate is continuous it is evaluated at the reference lambdas, so the
+    comparison is like-for-like regardless of the stored sampling.
+
+    A different branch is reported as a positional divergence; it is never
+    labelled invalid here, because this comparison does not validate either
+    path. The deviation and endpoint checks are hard because a Cartesian
+    difference is a physical discrepancy between the two paths, not a branch
+    label; ``compatible`` never depends on them. ``compatible`` means only that
+    layout size, atom ids and the declared endpoint policy agree, so a
+    positional comparison is meaningful.
     """
-    raise NotImplementedError("M5: path comparison is implemented in milestone M5")
+    reference_model, reference_states, reference_lambdas = _path_parts(reference)
+    candidate_model, candidate_states, candidate_lambdas = _path_parts(candidate)
+    resolved = tolerances if tolerances is not None else DEFAULT_TOLERANCES
+    if not isinstance(resolved, KinematicTolerances):
+        raise KinematicError(
+            "tolerances must be a KinematicTolerances instance, got "
+            f"{type(resolved).__name__}"
+        )
+    mismatches = _model_mismatches(reference_model, candidate_model)
+    compatible = not mismatches
+    checks: list[PathCheck] = [
+        PathCheck(
+            name="model_compatibility",
+            kind=CHECK_KIND_HARD,
+            passed=compatible,
+            worst_value=float(len(mismatches)),
+            units="count",
+            tolerance=0.0,
+            sample_index=None,
+            detail=(
+                "same layout size, atom ids and endpoint policy"
+                if compatible
+                else "not comparable: " + "; ".join(mismatches)
+            ),
+        )
+    ]
+
+    aligned_states: Sequence[KinematicState] | None = None
+    sampling = "not evaluated"
+    if compatible:
+        aligned_states, sampling = _candidate_on_reference_lambdas(
+            candidate,
+            candidate_states,
+            candidate_lambdas,
+            reference_lambdas,
+        )
+
+    if aligned_states is not None:
+        deviations: list[float] = []
+        worst_atom = ""
+        worst_value = -1.0
+        for left_state, right_state in zip(reference_states, aligned_states):
+            left = np.asarray(reference_model.forward(left_state), dtype=float)
+            right = np.asarray(candidate_model.forward(right_state), dtype=float)
+            if left.shape != right.shape:
+                deviations.append(float("nan"))
+                continue
+            per_atom = np.abs(left - right).max(axis=1)
+            deviations.append(float(per_atom.max()))
+            if per_atom.size:
+                offset = int(np.argmax(per_atom))
+                if float(per_atom[offset]) > worst_value:
+                    worst_value = float(per_atom[offset])
+                    worst_atom = str(reference_model.view.atom_ids[offset])
+        finite = [value for value in deviations if np.isfinite(value)]
+        if finite and len(finite) == len(deviations):
+            max_deviation = max(finite)
+            sample_index: int | None = int(np.argmax(np.asarray(deviations)))
+            detail = (
+                f"{sampling}; max per-sample Cartesian deviation over "
+                f"{len(deviations)} samples"
+            )
+            if worst_atom:
+                detail += f"; worst atom {worst_atom}"
+        else:
+            max_deviation = float("nan")
+            sample_index = None
+            detail = f"{sampling}; deviation unavailable for a non-finite sample"
+        checks.append(
+            PathCheck(
+                name="sample_deviation",
+                kind=CHECK_KIND_HARD,
+                passed=bool(
+                    np.isfinite(max_deviation)
+                    and max_deviation <= resolved.fit_position_A
+                ),
+                worst_value=max_deviation,
+                units="A",
+                tolerance=resolved.fit_position_A,
+                sample_index=sample_index,
+                detail=detail,
+            )
+        )
+        endpoint_gaps: list[float] = []
+        for index in (0, -1):
+            left = np.asarray(
+                reference_model.forward(reference_states[index]), dtype=float
+            )
+            right = np.asarray(
+                candidate_model.forward(aligned_states[index]), dtype=float
+            )
+            if left.shape != right.shape:
+                endpoint_gaps.append(float("nan"))
+                continue
+            endpoint_gaps.append(float(np.abs(left - right).max()))
+        finite_gaps = [value for value in endpoint_gaps if np.isfinite(value)]
+        endpoint_agreement = (
+            max(finite_gaps) if len(finite_gaps) == len(endpoint_gaps) else float("nan")
+        )
+        if np.isfinite(endpoint_agreement):
+            endpoint_index = (
+                0
+                if endpoint_gaps[0] >= endpoint_gaps[-1]
+                else len(reference_states) - 1
+            )
+        else:
+            endpoint_index = None
+        checks.append(
+            PathCheck(
+                name="endpoint_agreement",
+                kind=CHECK_KIND_HARD,
+                passed=bool(
+                    np.isfinite(endpoint_agreement)
+                    and endpoint_agreement <= resolved.fit_position_A
+                ),
+                worst_value=endpoint_agreement,
+                units="A",
+                tolerance=resolved.fit_position_A,
+                sample_index=endpoint_index,
+                detail=(
+                    f"stored endpoints compared as Cartesian structures "
+                    f"(start {endpoint_gaps[0]:.3e} A, stop "
+                    f"{endpoint_gaps[-1]:.3e} A)"
+                    if np.isfinite(endpoint_agreement)
+                    else "endpoints are not comparable"
+                ),
+            )
+        )
+    else:
+        max_deviation = float("nan")
+        endpoint_agreement = float("nan")
+        sample_index = None
+        reason = "not comparable: " + "; ".join(mismatches) if mismatches else sampling
+        for name in ("sample_deviation", "endpoint_agreement"):
+            checks.append(
+                PathCheck(
+                    name=name,
+                    kind=CHECK_KIND_HARD,
+                    passed=False,
+                    worst_value=float("nan"),
+                    units="A",
+                    tolerance=resolved.fit_position_A,
+                    sample_index=None,
+                    detail=reason,
+                )
+            )
+
+    objective_note = ""
+    if objective is not None:
+        reference_text = _objective_text(reference_model, reference_states, objective)
+        candidate_text = _objective_text(
+            candidate_model,
+            aligned_states if aligned_states is not None else candidate_states,
+            objective,
+        )
+        objective_note = f"; reference {reference_text}; candidate {candidate_text}"
+        checks.append(
+            PathCheck(
+                name="objective_comparison",
+                kind=CHECK_KIND_DIAGNOSTIC,
+                passed=True,
+                worst_value=0.0,
+                units="objective",
+                tolerance=None,
+                sample_index=None,
+                detail=(
+                    f"reference {reference_text}; candidate {candidate_text}; "
+                    "declared objective terms describe a trade-off and are not "
+                    "validity"
+                ),
+            )
+        )
+
+    if compatible:
+        message = (
+            "models are compatible (same layout size, atom ids and endpoint "
+            f"policy); {sampling}; max deviation {max_deviation:.3e} A"
+            + (f" at sample {sample_index}" if sample_index is not None else "")
+            + f"; endpoint agreement {endpoint_agreement:.3e} A"
+        )
+    else:
+        message = "models are incompatible (" + "; ".join(mismatches) + ")"
+    message += (
+        "; a positional difference is a reported divergence, not an invalidity, "
+        "and neither path is validated by this comparison"
+    )
+    if objective_note:
+        message += objective_note
+    return PathComparison(
+        compatible=compatible,
+        max_deviation_A=float(max_deviation),
+        endpoint_agreement_A=float(endpoint_agreement),
+        sample_index=sample_index,
+        checks=tuple(checks),
+        message=message,
+    )
 
 
 def _fail(message: str) -> KinematicError:
