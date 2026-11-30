@@ -119,5 +119,11 @@ These are geometry operations, not electronic-state predictions. Validate
 contacts before using a path to initialize a separate NEB or string
 calculation.
 
+The typical CLI product is a multi-frame ExtXYZ path. Follow the
+multi-frame protocol in [verification](./verification.md): check every
+frame with commands that already read all ExtXYZ frames, then inspect
+adjacent-frame continuity in Python. A last-frame `mck analyze summary`
+does not verify the whole path.
+
 ---
 → Return to [verification](./verification.md) after completing the edit.

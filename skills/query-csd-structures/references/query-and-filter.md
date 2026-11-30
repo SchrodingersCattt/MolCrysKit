@@ -6,7 +6,7 @@ Read this when the user needs more than exact-refcode retrieval.
 
 Before executing a search, define:
 
-- CSD version and retrieval date;
+- CSD database version (not only the CCDC Python API version) and retrieval date;
 - query type and all parameters;
 - inclusion/exclusion filters;
 - treatment of disorder, errors, polymers, organometallics, and 3D coordinates;

@@ -1,6 +1,30 @@
 # Verify the Written Structure
 
-Run after an operation, not as a repeated preflight:
+Run after an operation, not as a repeated preflight. Choose the protocol
+that matches the product. Do not invent an output file for a read-only
+inspection, and do not treat a last-frame check as evidence that a whole
+path or ensemble passed.
+
+## Which commands see every frame
+
+Shared `load_crystal()` returns only the last frame of a multi-frame ExtXYZ
+file. The existing CLI therefore splits as follows:
+
+| Command | Multi-frame ExtXYZ | CIF / POSCAR |
+|---|---|---|
+| `mck analyze sanity-check` | every frame | the single structure |
+| `mck analyze cell-integrity` | every frame | the single structure |
+| `mck analyze summary` | last frame only | the single structure |
+| `mck io info`, `mck io molecules` | last frame only | the single structure |
+
+There is no CLI command that checks adjacent-frame continuity (overlaps,
+bad periodic mapping, or implausible cell changes between neighbours).
+
+## Product types
+
+### Single structure
+
+Use the written file:
 
 ```bash
 mck analyze summary output.cif --json
@@ -10,6 +34,62 @@ mck analyze sanity-check output.cif --json -o output.sanity.json
 Also run `mck io molecules output.cif --json` when component identity or count
 is part of the operation. After a cell change, run
 `mck analyze cell-integrity output.cif --json`.
+
+### Multi-frame path
+
+The typical CLI interpolate product is a multi-frame ExtXYZ file
+(`path.extxyz`). Verify every frame, then inspect adjacent-frame continuity.
+`mck analyze sanity-check` and `mck analyze cell-integrity` already read every
+ExtXYZ frame; use those, not `mck analyze summary`:
+
+```bash
+mck analyze sanity-check path.extxyz --json -o path.sanity.json
+mck analyze cell-integrity path.extxyz --json
+```
+
+Confirm the JSON `n_frames` value against the expected image count. Do not
+cite `mck analyze summary path.extxyz` or `mck io info` as a path-wide
+result; both see only the last frame.
+
+There is no existing all-frame continuity or adjacent-frame command. After
+the per-frame checks, load every frame in Python and inspect adjacent pairs
+for overlaps, periodic-mapping jumps, atom-order changes, and implausible
+cell changes:
+
+```python
+from molcrys_kit.io import read_extxyz
+
+frames = read_extxyz("path.extxyz", index=":")
+if not isinstance(frames, list):
+    frames = [frames]
+# Compare each frames[i] with frames[i + 1]. A passing sanity-check on
+# every isolated frame does not prove continuity between neighbours.
+```
+
+### Disorder ensemble
+
+`mck operate disorder` writes one ExtXYZ file containing every replica, or a
+numbered CIF/POSCAR set (`stem_replica0.cif`, `stem_replica1.cif`, ...).
+For an ExtXYZ ensemble, use the same all-frame `sanity-check` and
+`cell-integrity` commands as a path and confirm `n_frames`. For a numbered
+file set, run those commands on each replica file; the CLI does not discover
+sibling replica files automatically. A last-frame or first-file check is not
+a check of the ensemble.
+
+### Periodic bundle
+
+Validate the structure together with the authoritative sidecar:
+
+```bash
+mck validate-periodic-bundle bundle/structure.cif --json
+```
+
+### Read-only inspection
+
+Inspect the original input with `mck io info` as documented on the inspect
+page. Do not invent an output file to satisfy this protocol.
+
+## Invariants
 
 Check the invariant that matches the edit:
 

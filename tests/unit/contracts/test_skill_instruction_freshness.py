@@ -123,12 +123,17 @@ def test_skill_runtime_recovery_uses_current_lower_bound() -> None:
     version = _citation_version()
     runtime_files = sorted(SKILLS_ROOT.glob("*/references/runtime.md"))
     assert runtime_files, "No skill runtime recovery pages found"
-    expected = f'python -m pip install --upgrade "molcrys-kit[desktop]>={version}"'
+    expected = f'python -m pip install "molcrys-kit[desktop]>={version}"'
     for path in runtime_files:
         text = path.read_text(encoding="utf-8")
         assert expected in text, (
             f"{path} must recover with a current lower bound, not an exact "
             f"older pin; expected {expected}"
+        )
+        lowered = text.lower()
+        assert "only if" in lowered or "only when" in lowered, (
+            f"{path} must install or upgrade only when the package is missing "
+            "or below the cited lower bound"
         )
         for match in _PIP_SPEC_RE.finditer(text):
             assert match.group("op") == ">=", (
@@ -139,7 +144,11 @@ def test_skill_runtime_recovery_uses_current_lower_bound() -> None:
                 f"{path} recovery bound {match.group('version')} does not "
                 f"match CITATION.cff {version}"
             )
-            assert "--upgrade" in match.group("flags") or "--upgrade" in text
+            flags = match.group("flags") or ""
+            assert "--upgrade" not in flags and "pip install --upgrade" not in text, (
+                f"{path} must not tell agents to --upgrade on every recovery: "
+                f"{match.group(0)}"
+            )
 
 
 def test_current_guidance_has_no_stale_molcrys_kit_pins() -> None:
@@ -269,9 +278,12 @@ def test_csd_exact_refcode_path_is_documented_on_the_entrypoint() -> None:
         encoding="utf-8"
     )
     assert "scripts/demo_csd_disorder_workflow.py" in text
-    assert (
-        "Do not\nread the environment" in text or "Do not read the environment" in text
-    )
+    assert "csd_database_version" in text
+    assert "database version" in text.lower()
+    assert "Do not read the query page first" in text
+    assert "Provenance is still required" in text
+    collapsed = " ".join(text.split())
+    assert "Do not read the environment, query, or provenance pages first" not in collapsed
     export = (
         SKILLS_ROOT / "query-csd-structures" / "references" / "export-and-handoff.md"
     ).read_text(encoding="utf-8")
@@ -281,6 +293,25 @@ def test_csd_exact_refcode_path_is_documented_on_the_entrypoint() -> None:
     assert "analyze-molecular-crystal" in export
     assert "operate-molecular-crystal" in export
     assert "provenance and licensing" in export.lower()
+
+
+def test_operate_verification_distinguishes_product_types() -> None:
+    text = (
+        SKILLS_ROOT / "operate-molecular-crystal" / "references" / "verification.md"
+    ).read_text(encoding="utf-8")
+    assert "mck analyze sanity-check" in text
+    assert "mck analyze cell-integrity" in text
+    assert "last frame only" in text
+    assert "every frame" in text
+    assert "adjacent-frame" in text
+    assert "read_extxyz" in text
+    assert "mck validate-periodic-bundle" in text
+    assert "Do not invent an output file" in text or "do not invent an output file" in text
+    interpolate = (
+        SKILLS_ROOT / "operate-molecular-crystal" / "references" / "interpolate.md"
+    ).read_text(encoding="utf-8")
+    assert "verification.md" in interpolate
+    assert "last-frame" in interpolate or "last frame" in interpolate
 
 
 def test_inspect_route_documents_io_info_and_disorder_policy() -> None:

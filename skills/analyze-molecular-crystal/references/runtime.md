@@ -3,12 +3,18 @@
 Read only after `mck` is missing or a documented command reports a
 version/capability error.
 
-Install or upgrade to at least the current cited MolCrysKit release. Use a
-lower bound, not an exact pin, so a working newer install is not downgraded.
-Keep the bound in sync with the package version cited in `CITATION.cff`:
+Check the installed package before changing the environment. Install or
+upgrade only if MolCrysKit is missing or older than the current cited
+release. Use a lower bound, not an exact pin, so a working newer install
+is not downgraded. Keep the bound in sync with the package version cited
+in `CITATION.cff`. Do not install or upgrade when the installed version
+already meets that bound, and do not upgrade merely because a command
+failed for some other reason.
 
 ```bash
-python -m pip install --upgrade "molcrys-kit[desktop]>=0.9.1"
+python -c "import molcrys_kit; print(molcrys_kit.__version__)"
+# Only if missing or older than the bound:
+python -m pip install "molcrys-kit[desktop]>=0.9.1"
 mck --version
 ```
 

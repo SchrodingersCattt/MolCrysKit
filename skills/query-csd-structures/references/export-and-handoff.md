@@ -33,6 +33,12 @@ csd_export/
 
 It exports only. It does not resolve disorder, add hydrogen, or analyze structures.
 
+The retrieval manifest always includes `csd_database_version` (the installed CSD
+database version from `ccdc.io.csd_version(return_current_version=True)`, or
+`unknown` if that API cannot report it) in addition to `ccdc_api_version`.
+Keep the manifest with the CIF files. The API version is not a substitute for
+the database version.
+
 The exporter records `_space_group_IT_number` and the CCDC setting when the API
 exposes them. CCDC 3.6/3.7 does not expose a Hall symbol through `Crystal`, so
 the CIF contains an explicit `?` for `_space_group_name_Hall` instead of an
