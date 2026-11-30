@@ -2,9 +2,16 @@
 
 Adapters are the only place where ASE objects appear: the kinematic core stays
 free of ASE, calculators and workflow-specific imports. Every adapter preserves
-stable atom ids, element order, cell/pbc, source mapping and explicit
-image/branch provenance, and invalidates coordinate-dependent caches instead of
-attaching stale endpoint chemistry to an intermediate configuration.
+stable atom ids, element order, source mapping and explicit image/branch
+provenance, and invalidates coordinate-dependent caches instead of attaching
+stale endpoint chemistry to an intermediate configuration.
+
+Every exported frame carries the *cell of its own state*: positions are
+evaluated on the state lattice (forward kinematics, including a bounded
+cell-strain slot), so the frame cell, its ``pbc`` and the cell of every
+molecule are taken from the same state (``current_lattice``) rather than from
+the template. A model without a lattice (a molecule) keeps the template cell,
+and a fixed-cell model reports its reference cell at every sample.
 """
 
 from __future__ import annotations
@@ -22,6 +29,7 @@ from ..constants.config import (
     KEY_IMAGE_SHIFT,
 )
 from ..kinematics.errors import EndpointRepresentationError, KinematicError
+from ..kinematics.forward import current_lattice
 from ..kinematics.inverse import fit_state
 from ._path_core import (
     copy_crystal_with_molecule_positions,
@@ -31,6 +39,7 @@ from ._path_core import (
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ase import Atoms
 
+    from ..kinematics.coordinates import KinematicState
     from ..kinematics.inverse import FitResult
     from ..kinematics.model import KinematicModel
     from ..structures.crystal import MolecularCrystal
@@ -50,6 +59,13 @@ _STALE_FRAME_ARRAYS = (
     KEY_FRAC_Z,
     KEY_IMAGE_SHIFT,
 )
+
+#: Largest tolerated deviation of an exported frame cell from the state
+#: lattice the model reports for that frame. Angstrom, entrywise.
+FRAME_CELL_TOLERANCE_A = 1e-10
+
+#: Position tolerance of the exported-frame consistency check. Angstrom.
+FRAME_POSITION_TOLERANCE_A = 1e-8
 
 
 def _model_of(path: "KinematicPath") -> "KinematicModel":
@@ -128,6 +144,37 @@ def _aligned_to_model_order(model: "KinematicModel", template: "Atoms") -> "Atom
     return aligned
 
 
+def _frame_cell(
+    model: "KinematicModel",
+    state: "KinematicState",
+    *,
+    template_cell: np.ndarray | None = None,
+    template_pbc: Sequence[bool] = (False, False, False),
+) -> tuple[np.ndarray | None, tuple[bool, bool, bool]]:
+    """Cell and pbc of one materialised frame.
+
+    The cell of a frame is the **state** lattice
+    (:func:`~molcrys_kit.kinematics.forward.current_lattice`) together with the
+    model's pbc, so a frame whose coordinates were evaluated on a strained cell
+    also carries that cell and the exported structure stays internally
+    consistent. A model without a lattice (a molecule) has no state lattice and
+    falls back to the template cell and pbc - the non-periodic box of the input
+    structure. The returned cell is always a fresh array; mutating it never
+    touches the model.
+    """
+    lattice = current_lattice(model, state)
+    if lattice is None:
+        cell = (
+            None
+            if template_cell is None
+            else np.array(
+                np.asarray(template_cell, dtype=float), dtype=float, copy=True
+            )
+        )
+        return cell, tuple(bool(value) for value in template_pbc)
+    return lattice, tuple(bool(value) for value in model.pbc)
+
+
 def _frame_info(path: "KinematicPath", index: int, lam: float) -> dict[str, Any]:
     """Provenance recorded on every materialised frame."""
     return {
@@ -152,7 +199,14 @@ def path_to_ase_images(
     sample is rebuilt through the shared frame materialisation helper, so
     coordinate-dependent arrays (``frac_*``, ``image_shift``), cached
     calculator results and coordinate-derived bond records are dropped instead
-    of being attached to an intermediate configuration. Each frame records
+    of being attached to an intermediate configuration.
+
+    Each frame carries the **cell and pbc of its own state**
+    (:func:`~molcrys_kit.kinematics.forward.current_lattice`), not the template
+    cell: a frame evaluated on a strained cell must not be exported with the
+    reference cell. For a model without a lattice (a molecule) the template
+    cell and pbc are preserved, and a fixed-cell model reports exactly the
+    reference cell at every sample. Each frame records
     ``kinematic_frame_index``, ``kinematic_lambda``, ``kinematic_path_source``,
     ``kinematic_branch_policy`` and ``kinematic_approximate`` in ``info``.
     """
@@ -167,14 +221,19 @@ def path_to_ase_images(
     images: list[Atoms] = []
     for index, (state, lam) in enumerate(zip(states, lambdas)):
         positions = np.asarray(model.forward(state), dtype=float)
-        images.append(
-            materialize_atoms_frame(
-                resolved,
-                positions,
-                info_updates=_frame_info(path, index, float(lam)),
-                drop_arrays=_STALE_FRAME_ARRAYS,
-            )
+        frame = materialize_atoms_frame(
+            resolved,
+            positions,
+            info_updates=_frame_info(path, index, float(lam)),
+            drop_arrays=_STALE_FRAME_ARRAYS,
         )
+        cell, pbc = _frame_cell(
+            model, state, template_cell=resolved.cell, template_pbc=resolved.pbc
+        )
+        if cell is not None:
+            frame.cell = cell
+        frame.pbc = pbc
+        images.append(frame)
     return images
 
 
@@ -225,49 +284,102 @@ def _molecule_index_map(
 def _verify_crystal_frame(
     frame: "MolecularCrystal",
     template: "MolecularCrystal",
+    model: "KinematicModel",
+    state: "KinematicState",
     positions: np.ndarray,
     mapping: Sequence[np.ndarray],
 ) -> None:
-    """Check that one rebuilt frame kept identity, cell, pbc and geometry."""
-    if len(frame.molecules) != len(template.molecules):
-        raise KinematicError("rebuilt crystal frame lost a molecule")
-    if not np.array_equal(
-        np.asarray(frame.lattice, dtype=float),
-        np.asarray(template.lattice, dtype=float),
-    ):
-        raise KinematicError("rebuilt crystal frame changed the cell")
-    if tuple(bool(value) for value in frame.pbc) != tuple(
-        bool(value) for value in template.pbc
-    ):
-        raise KinematicError("rebuilt crystal frame changed the pbc")
+    """Check one rebuilt frame against what the model reports for its state.
+
+    Verified: the molecule partition, stable atom ids, the forward-kinematics
+    positions in model atom order, the model pbc, and ``frame.lattice`` (and
+    the cell of every molecule) equal to the **state** lattice
+    (:func:`~molcrys_kit.kinematics.forward.current_lattice`, entrywise within
+    :data:`FRAME_CELL_TOLERANCE_A`). The template cell is therefore never
+    accepted as the cell of a strained frame, and a tampered or stale cell is
+    refused instead of being exported.
+    """
+    if len(frame.molecules) != len(model.view.components):
+        raise KinematicError(
+            f"rebuilt crystal frame has {len(frame.molecules)} molecules; the "
+            f"model owns {len(model.view.components)} components"
+        )
+    expected_lattice = current_lattice(model, state)
+    cell = np.asarray(frame.lattice, dtype=float)
+    if expected_lattice is not None:
+        deviation = (
+            float(np.abs(cell - expected_lattice).max())
+            if cell.shape == (3, 3)
+            else float("inf")
+        )
+        if deviation > FRAME_CELL_TOLERANCE_A:
+            raise KinematicError(
+                "rebuilt crystal frame cell does not match the state lattice: max "
+                f"entry deviation {deviation:.3e} A (tolerance "
+                f"{FRAME_CELL_TOLERANCE_A:.1e} A)"
+            )
+    expected_pbc = tuple(bool(value) for value in model.pbc)
+    if tuple(bool(value) for value in frame.pbc) != expected_pbc:
+        raise KinematicError(
+            "rebuilt crystal frame changed the pbc: "
+            f"{tuple(bool(value) for value in frame.pbc)} != {expected_pbc}"
+        )
     for molecule_index, indices in enumerate(mapping):
         molecule = frame.molecules[molecule_index]
         source = template.molecules[molecule_index]
-        if not np.array_equal(
-            np.asarray(molecule.arrays[KEY_ATOM_ID]),
-            np.asarray(source.arrays[KEY_ATOM_ID]),
-        ):
+        identifiers = np.asarray(molecule.arrays[KEY_ATOM_ID])
+        if not np.array_equal(identifiers, np.asarray(source.arrays[KEY_ATOM_ID])):
             raise KinematicError(
                 f"rebuilt crystal frame molecule {molecule_index} changed its atom ids"
             )
-        if not np.allclose(molecule.get_positions(), positions[indices], atol=1e-8):
+        component = model.view.components[molecule_index]
+        if {str(value) for value in identifiers} != set(component.atom_ids):
+            raise KinematicError(
+                f"rebuilt crystal frame molecule {molecule_index} no longer holds the "
+                "atom ids of its model component"
+            )
+        if not np.allclose(
+            molecule.get_positions(),
+            positions[indices],
+            atol=FRAME_POSITION_TOLERANCE_A,
+        ):
             raise KinematicError(
                 f"rebuilt crystal frame molecule {molecule_index} does not reproduce "
                 "the forward-kinematics positions"
             )
+        if expected_lattice is not None:
+            molecule_cell = np.asarray(molecule.cell, dtype=float)
+            molecule_deviation = (
+                float(np.abs(molecule_cell - expected_lattice).max())
+                if molecule_cell.shape == (3, 3)
+                else float("inf")
+            )
+            if molecule_deviation > FRAME_CELL_TOLERANCE_A:
+                raise KinematicError(
+                    f"rebuilt crystal frame molecule {molecule_index} carries a "
+                    "different cell than its frame: max entry deviation "
+                    f"{molecule_deviation:.3e} A"
+                )
 
 
 def _invalidate_molecule_payloads(frame: "MolecularCrystal") -> None:
-    """Clear per-molecule bond payloads built at the reference geometry.
+    """Clear payloads that describe another geometry or another cell.
 
-    The molecule partition and atom ids stay; bond records and cached graphs
-    are coordinate-derived, so an intermediate frame rebuilds them from its own
-    positions instead of carrying endpoint distances into the path.
+    The molecule partition and atom ids stay; bond records, cached graphs, CIF
+    fractional arrays and per-atom lattice-image shifts are all derived from a
+    geometry *and* a cell, so an intermediate frame rebuilds them from its own
+    positions and its own cell instead of carrying endpoint distances and
+    template-cell images into the path.
     """
     for molecule in frame.molecules:
         molecule.info.pop("bond_records", None)
         if getattr(molecule, "_graph", None) is not None:
             molecule._graph = None
+        for key in _STALE_FRAME_ARRAYS:
+            if key in molecule.arrays:
+                del molecule.arrays[key]
+    for key in _STALE_FRAME_ARRAYS:
+        frame.extra_arrays.pop(key, None)
 
 
 def crystal_frames_from_path(
@@ -280,12 +392,20 @@ def crystal_frames_from_path(
     A ``MolecularCrystal`` template is required (default:
     ``path.model.structure``). Flat forward-kinematics positions are split per
     molecule by stable ``atom_id`` and rebuilt through the shared crystal copy
-    helper, so molecule partition, atom ids, cell, pbc and metadata are
-    preserved while stale fractional arrays and cached results are invalidated.
-    Per-molecule bond records and cached bond graphs are cleared as well: they
-    were built at the reference geometry and would describe the endpoints, not
-    the intermediate frame. Each frame is verified against the template and the
-    model before it is returned and records its provenance in ``metadata``.
+    helper, so molecule partition, atom ids, pbc and metadata are preserved
+    while stale fractional arrays and cached results are invalidated.
+    Per-molecule bond records, cached bond graphs and per-atom lattice-image
+    shifts are cleared as well: they were built at the reference geometry and
+    cell and would describe the endpoints, not the intermediate frame.
+
+    Each frame is then given the **cell of its own state**
+    (:func:`~molcrys_kit.kinematics.forward.current_lattice`): ``frame.lattice``
+    and the cell of every molecule are set from the state lattice, so a frame
+    evaluated on a strained cell is exported with that cell and never with the
+    template cell. A model without a lattice keeps the template cell. Each
+    frame is verified against the state expectation - atom ids, molecule
+    partition, positions, pbc and cell - before it is returned, and records its
+    provenance in ``metadata``.
     """
     from ..structures.crystal import MolecularCrystal
 
@@ -312,9 +432,18 @@ def crystal_frames_from_path(
             for molecule_index, indices in enumerate(mapping)
         }
         frame = copy_crystal_with_molecule_positions(template, positions_by_molecule)
+        cell, pbc = _frame_cell(
+            model, state, template_cell=template.lattice, template_pbc=template.pbc
+        )
+        if cell is not None:
+            frame.lattice = cell
+            frame.pbc = pbc
+            for molecule in frame.molecules:
+                molecule.set_cell(np.array(cell, dtype=float, copy=True))
+                molecule.set_pbc(pbc)
         _invalidate_molecule_payloads(frame)
         frame.metadata.update(_frame_info(path, index, float(lam)))
-        _verify_crystal_frame(frame, template, positions, mapping)
+        _verify_crystal_frame(frame, template, model, state, positions, mapping)
         frames.append(frame)
     return frames
 

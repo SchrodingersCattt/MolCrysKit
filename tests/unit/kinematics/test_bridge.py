@@ -22,7 +22,9 @@ from molcrys_kit.kinematics import (
     KinematicError,
     KinematicModel,
     KinematicState,
+    current_lattice,
 )
+from molcrys_kit.kinematics.decomposition import CellPolicy
 from molcrys_kit.operations.kinematic_bridge import (
     crystal_frames_from_path,
     path_to_ase_images,
@@ -312,6 +314,162 @@ def test_crystal_frames_molecule_count_mismatch_raises():
     )
     with pytest.raises(KinematicError, match="molecules"):
         crystal_frames_from_path(path, template=template)
+
+
+# ── exported frames carry the cell of their own state ────────────────
+
+
+def variable_cell_model() -> KinematicModel:
+    """Two molecules in a 20 A cell with a bounded cell-strain slot."""
+    molecule = zigzag()
+    crystal = MolecularCrystal(
+        np.diag([CELL_A, CELL_A, CELL_A]),
+        [
+            Atoms("C4", positions=molecule),
+            Atoms(
+                "C4", positions=molecule + np.array([MOLECULE_SEPARATION_A, 0.0, 0.0])
+            ),
+        ],
+        pbc=(True, True, True),
+    )
+    return KinematicModel.from_structure(
+        crystal,
+        decomposition=DecompositionPolicy(rotatable_policy="none"),
+        cell=CellPolicy(max_strain=0.05),
+    )
+
+
+def strained_path(model: KinematicModel, *, strain: float = 0.02, n_images: int = 5):
+    """Translate one root and strain the cell along a direct path."""
+    start = model.reference_state()
+    values = start.as_array()
+    block = root_block(model)
+    values[block.start + 4 : block.start + 7] += np.array([0.05, 0.0, 0.0])
+    values[model.layout.slice_for("cell")] = [strain, 0.0, 0.0, 0.0, 0.0, 0.0]
+    stop = model.state_from_array(values)
+    return interpolate_kinematic(model, start, stop, n_images=n_images)
+
+
+def test_ase_images_export_the_state_cell_of_a_strained_path():
+    model = variable_cell_model()
+    path = strained_path(model)
+    template = model.structure.to_ase()
+    reference_cell = np.asarray(model.structure.lattice, dtype=float)
+    images = path_to_ase_images(path, template=template)
+    assert len(images) == path.n_frames
+    for image, state in zip(images, path.states):
+        lattice = current_lattice(model, state)
+        assert np.allclose(np.asarray(image.cell), lattice, atol=1e-12)
+        assert np.array_equal(np.asarray(image.pbc), np.asarray(model.pbc))
+        assert np.array_equal(image.numbers, template.numbers)
+        assert image.get_chemical_symbols() == template.get_chemical_symbols()
+        assert tuple(image.arrays[KEY_ATOM_ID]) == model.atom_ids
+        assert np.allclose(image.get_positions(), model.forward(state), atol=1e-12)
+    # The path really strains the cell, so the last frame is not the template cell.
+    assert np.allclose(np.asarray(images[0].cell), reference_cell, atol=1e-12)
+    assert not np.allclose(np.asarray(images[-1].cell), reference_cell)
+    assert np.asarray(images[-1].cell)[0, 0] == pytest.approx(
+        CELL_A * np.exp(0.02), abs=1e-9
+    )
+
+
+def test_crystal_frames_export_the_state_cell_and_stay_consistent():
+    model = variable_cell_model()
+    path = strained_path(model)
+    template = model.structure
+    frames = crystal_frames_from_path(path, template=template)
+    assert len(frames) == path.n_frames
+    for frame, state in zip(frames, path.states):
+        lattice = current_lattice(model, state)
+        assert np.allclose(np.asarray(frame.lattice), lattice, atol=1e-12)
+        assert tuple(frame.pbc) == tuple(model.pbc)
+        assert len(frame.molecules) == len(template.molecules)
+        for molecule, source in zip(frame.molecules, template.molecules):
+            assert np.allclose(np.asarray(molecule.cell), lattice, atol=1e-12)
+            assert tuple(bool(value) for value in molecule.pbc) == tuple(model.pbc)
+            assert np.array_equal(
+                np.asarray(molecule.arrays[KEY_ATOM_ID]),
+                np.asarray(source.arrays[KEY_ATOM_ID]),
+            )
+    assert not np.allclose(np.asarray(frames[-1].lattice), np.asarray(template.lattice))
+    # The flattened frame agrees with its own lattice and strained positions.
+    flat = frames[-1].to_ase()
+    assert np.allclose(np.asarray(flat.cell), np.asarray(frames[-1].lattice))
+    assert np.allclose(flat.get_positions(), model.forward(path.stop), atol=1e-10)
+
+
+def test_adapters_report_the_same_state_cell_for_every_frame():
+    model = variable_cell_model()
+    path = strained_path(model)
+    images = path_to_ase_images(path)
+    frames = crystal_frames_from_path(path)
+    assert len(images) == len(frames) == path.n_frames
+    for image, frame, state in zip(images, frames, path.states):
+        assert np.allclose(
+            np.asarray(image.cell), np.asarray(frame.lattice), atol=1e-12
+        )
+        assert np.allclose(
+            np.asarray(image.cell), current_lattice(model, state), atol=1e-12
+        )
+
+
+def test_crystal_frame_verification_rejects_a_tampered_frame_cell(monkeypatch):
+    """A frame cell that is not the state lattice is refused, not exported."""
+    import molcrys_kit.operations.kinematic_bridge as bridge
+
+    model = variable_cell_model()
+    path = strained_path(model)
+    original = bridge._frame_cell
+
+    def stale_frame_cell(
+        model_, state, *, template_cell=None, template_pbc=(False, False, False)
+    ):
+        cell, pbc = original(
+            model_, state, template_cell=template_cell, template_pbc=template_pbc
+        )
+        if cell is not None:
+            cell = np.asarray(cell, dtype=float) * 1.05
+        return cell, pbc
+
+    monkeypatch.setattr(bridge, "_frame_cell", stale_frame_cell)
+    with pytest.raises(KinematicError, match="cell does not match the state lattice"):
+        crystal_frames_from_path(path)
+
+
+def test_crystal_frames_drop_stale_fractional_and_image_arrays():
+    model = periodic_model()
+    path = translated_path(model)
+    template = model.structure
+    count = len(template.molecules[0])
+    template.molecules[0].set_array("frac_x", np.full(count, 0.5))
+    template.molecules[0].set_array("image_shift", np.ones((count, 3), dtype=int))
+    frames = crystal_frames_from_path(path, template=template)
+    for frame in frames:
+        for molecule in frame.molecules:
+            for key in ("frac_x", "frac_y", "frac_z", "image_shift"):
+                assert key not in molecule.arrays
+    # The template keeps its own payload; only the exported frames are cleaned.
+    assert "frac_x" in template.molecules[0].arrays
+    assert "image_shift" in template.molecules[0].arrays
+
+
+def test_fixed_cell_export_keeps_the_template_cell_exactly():
+    """Backward compatibility: no cell slot means the reference cell."""
+    model = periodic_model()
+    path = translated_path(model)
+    template = model.structure
+    ase_template = template.to_ase()
+    for state in path.states:
+        assert np.array_equal(current_lattice(model, state), np.asarray(model.lattice))
+    for image in path_to_ase_images(path):
+        assert np.array_equal(np.asarray(image.cell), np.asarray(ase_template.cell))
+        assert np.array_equal(np.asarray(image.pbc), np.asarray(ase_template.pbc))
+    for frame in crystal_frames_from_path(path):
+        assert np.array_equal(np.asarray(frame.lattice), np.asarray(template.lattice))
+        for molecule in frame.molecules:
+            assert np.array_equal(
+                np.asarray(molecule.cell), np.asarray(template.lattice)
+            )
 
 
 # ── fitting frames back into the model ───────────────────────────────
