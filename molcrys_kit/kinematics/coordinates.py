@@ -573,8 +573,8 @@ def interpolate_states(
     for slot in layout.joints:
         block = layout.slice_for(f"joint:{slot.joint_id}")
         result[block] = interpolate_scalar(
-            start.values[block],
-            stop.values[block],
+            float(start.values[block][0]),
+            float(stop.values[block][0]),
             fraction,
             period=slot.period,
         )
