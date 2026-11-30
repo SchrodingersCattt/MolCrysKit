@@ -410,6 +410,17 @@ class FlexibilityPolicy:
     whose internal geometry must be preserved: the component of the mode basis
     that would rigidly distort such a group is projected out before the mode is
     declared.
+
+    ``freeze_joint_anchors`` (default ``True``) keeps every joint frame at its
+    reference attachment geometry. The parent-side pivot atom and the
+    child-side anchor atom of each joint are attachment atoms: their mode
+    displacement is projected out of the mode basis of the body that owns
+    them, and a declared mode whose only content was that displacement is
+    refused with
+    :class:`~molcrys_kit.kinematics.errors.DecompositionError`. Set it to
+    ``False`` to keep the declared displacement; the joint frame then no longer
+    follows the deformed anchor, which is recorded in the provenance and in one
+    warning per affected joint.
     """
 
     mode: str = "bounded_shape"
@@ -418,6 +429,7 @@ class FlexibilityPolicy:
     protected_atom_groups: tuple[tuple[str, ...], ...] = ()
     free_basis: Mapping[str, np.ndarray] | None = None
     free_bounds: tuple[float, float] | None = None
+    freeze_joint_anchors: bool = True
 
     def __post_init__(self) -> None:
         if self.mode not in {"bounded_shape", "free"}:
@@ -574,6 +586,7 @@ def build_decomposition(
     modes: list[LocalModeSpec] = []
     pair_info: dict[str, Any] = {}
     protected_notes: list[dict[str, Any]] = []
+    joint_anchor_report: dict[str, Any] | None = None
     if pair is not None:
         mapping, pair_info = _resolve_pair_mapping(
             view, pair, pair_mapping, warnings=warnings
@@ -596,6 +609,16 @@ def build_decomposition(
                 "kinematics: flexibility requested without a pair; no bounded "
                 "shape mode can be derived"
             )
+    if flexibility is not None:
+        # Anchor freezing runs last: it must not be undone by an earlier
+        # projection, and it applies to pair-derived and free modes alike.
+        modes, joint_anchor_report = _freeze_joint_anchor_modes(
+            joints,
+            bodies,
+            modes,
+            freeze=flexibility.freeze_joint_anchors,
+            warnings=warnings,
+        )
 
     cell_chart = None
     if cell is not None and cell.enabled:
@@ -628,6 +651,8 @@ def build_decomposition(
             "protected_projections": protected_notes,
         }
     )
+    if joint_anchor_report is not None:
+        provenance["joint_anchors"] = joint_anchor_report
 
     return DecompositionResult(
         bodies=tuple(bodies),
@@ -647,6 +672,12 @@ def build_decomposition(
 
 #: Below this local-template residual a pair-derived body is treated as rigid.
 _PAIR_LOCAL_DISPLACEMENT_TOL_A = 1e-8
+
+#: Attachment-atom displacement below this magnitude counts as zero. It is a
+#: numerical floor, not a chemical acceptance bound: anchor projection removes
+#: every component above it, and a mode that loses all of its content to the
+#: projection is refused (see ``_freeze_joint_anchor_modes``).
+_JOINT_ANCHOR_DISPLACEMENT_TOL_A = 1e-8
 
 #: Bond orders within this tolerance of 1.0 count as typed single bonds.
 _SINGLE_BOND_ORDER_TOLERANCE = 1e-3
@@ -1609,6 +1640,223 @@ def _free_modes(
             )
         )
     return modes
+
+
+def _joint_anchor_sites(
+    joints: Sequence[JointSpec],
+    bodies: Sequence[BodySpec],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Return the attachment atoms that define every joint frame.
+
+    ``JointSpec.chemical_anchor`` records ``(parent_atom_id, child_atom_id)``
+    for decomposition joints and for ``force_joints`` overrides alike, because
+    both are created by the same joint builder. Only a hand-built joint without
+    an anchor pair has none; such a joint is reported as skipped instead of
+    being guessed at, and so is an anchor atom that is not owned by the body the
+    joint names. One site is returned per (joint, side) in joint order, so the
+    report is deterministic.
+    """
+    templated = {
+        body.body_id: {atom_id: index for index, atom_id in enumerate(body.atom_ids)}
+        for body in bodies
+    }
+    sites: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for joint in joints:
+        anchor = joint.chemical_anchor
+        if anchor is None or len(anchor) != 2:
+            skipped.append(
+                {
+                    "joint": joint.joint_id,
+                    "reason": "no chemical anchor pair; nothing to freeze",
+                }
+            )
+            continue
+        parent_atom, child_atom = anchor
+        for role, atom_id, body_id in (
+            ("parent", parent_atom, joint.parent_body_id),
+            ("child", child_atom, joint.child_body_id),
+        ):
+            index = templated.get(body_id, {}).get(atom_id)
+            if index is None:
+                skipped.append(
+                    {
+                        "joint": joint.joint_id,
+                        "role": role,
+                        "atom": str(atom_id),
+                        "reason": (
+                            f"anchor atom is not owned by body {body_id!r}; the "
+                            "attachment geometry cannot be projected"
+                        ),
+                    }
+                )
+                continue
+            sites.append(
+                {
+                    "joint": joint.joint_id,
+                    "role": role,
+                    "atom": str(atom_id),
+                    "body": body_id,
+                    "index": index,
+                }
+            )
+    return sites, skipped
+
+
+def _freeze_joint_anchor_modes(
+    joints: Sequence[JointSpec],
+    bodies: Sequence[BodySpec],
+    modes: Sequence[LocalModeSpec],
+    *,
+    freeze: bool,
+    warnings: list[str],
+) -> tuple[list[LocalModeSpec], dict[str, Any]]:
+    """Couple the declared mode bases to the frozen joint attachment geometry.
+
+    A joint frame is only valid while its attachment atoms stay at the reference
+    attachment geometry: the frame is composed from the reference pivot and axis
+    and the child's anchor atom has to stay on the joint's rotation circle. An
+    internal displacement of the anchor atom is not representable by a frozen
+    joint frame, so it is removed from the mode and the resulting endpoint
+    residual is reported honestly by the fit instead of silently distorting the
+    anchor bond. This is the *freeze* resolution chosen by
+    ``docs/kinematics.md`` section 3; a state-dependent attachment
+    reconstruction does not exist in this model.
+
+    Every attachment atom (the parent-side pivot atom and the child-side anchor
+    atom of each joint) owned by a body is projected out of that body's mode
+    bases. A lone atom has no internal geometry, so the projected subspace is
+    its full three-dimensional displacement and the numerical approach is the
+    one :func:`_project_protected_groups` uses for a one-atom group.
+
+    The projection runs after the protected-group projection, so a protected
+    group that contains an attachment atom cannot reintroduce the anchor
+    displacement.
+
+    Refusal rule (``freeze=True`` only): a mode whose whole content is
+    attachment displacement has no usable coordinate once the anchor is frozen.
+    Such a mode is structurally inconsistent rather than merely imprecise, so it
+    raises :class:`DecompositionError`; there is deliberately no magnitude
+    threshold for "acceptable" anchor motion. A mode that keeps content away
+    from the anchors is accepted and its larger endpoint residual is reported by
+    the fit.
+
+    With ``freeze=False`` nothing is removed: the modes are returned unchanged,
+    the anchor displacement magnitudes are recorded in the provenance, one
+    warning per affected joint says that its frame no longer follows the
+    deformed anchor, and no refusal is raised.
+    """
+    sites, skipped = _joint_anchor_sites(joints, bodies)
+    sites_by_body: dict[str, list[dict[str, Any]]] = {}
+    for site in sites:
+        sites_by_body.setdefault(site["body"], []).append(site)
+
+    projections: list[dict[str, Any]] = []
+    projected: list[LocalModeSpec] = []
+    for mode in modes:
+        body_sites = sites_by_body.get(mode.body_id, ())
+        if not body_sites:
+            projected.append(mode)
+            continue
+        basis = np.array(mode.basis, dtype=float, copy=True)
+        before = float(np.abs(basis).max()) if basis.size else 0.0
+        entries: list[dict[str, Any]] = []
+        for site in body_sites:
+            index = site["index"]
+            per_coordinate = np.linalg.norm(basis[:, index, :], axis=1)
+            magnitude = float(per_coordinate.max()) if per_coordinate.size else 0.0
+            entries.append(
+                {
+                    "mode": mode.mode_id,
+                    "body": mode.body_id,
+                    "joint": site["joint"],
+                    "role": site["role"],
+                    "atom": site["atom"],
+                    "anchor_displacement_A": magnitude,
+                    "displacement_per_coordinate_A": [
+                        float(value) for value in per_coordinate
+                    ],
+                    "removed_norm_A": magnitude if freeze else 0.0,
+                    "frozen": bool(freeze),
+                }
+            )
+            projections.append(entries[-1])
+            if freeze and magnitude > _JOINT_ANCHOR_DISPLACEMENT_TOL_A:
+                warnings.append(
+                    f"kinematics: mode {mode.mode_id!r} on body "
+                    f"{mode.body_id!r} moves joint {site['joint']!r} "
+                    f"{site['role']} anchor atom {site['atom']!r} by "
+                    f"{magnitude:.3e} A; the displacement was projected out so "
+                    "the frozen joint frame keeps its reference attachment "
+                    "geometry"
+                )
+            if freeze:
+                basis[:, index, :] = 0.0
+        after = float(np.abs(basis).max()) if basis.size else 0.0
+        if (
+            freeze
+            and before > _JOINT_ANCHOR_DISPLACEMENT_TOL_A
+            and after <= _JOINT_ANCHOR_DISPLACEMENT_TOL_A
+        ):
+            worst = entries[
+                int(np.argmax([e["anchor_displacement_A"] for e in entries]))
+            ]
+            raise DecompositionError(
+                f"mode {mode.mode_id!r} on body {mode.body_id!r} consists only "
+                f"of the displacement of joint {worst['joint']!r} "
+                f"{worst['role']} anchor atom {worst['atom']!r} "
+                f"({worst['anchor_displacement_A']:.6g} A); projecting the "
+                "frozen attachment geometry leaves no usable mode content, so "
+                "the joint frame cannot stay consistent with the deformed body. "
+                "Declare a flexible coordinate that leaves the anchor atom "
+                "fixed, or set FlexibilityPolicy.freeze_joint_anchors=False to "
+                "keep the unprojected mode explicitly."
+            )
+        if freeze:
+            projected.append(
+                LocalModeSpec(
+                    mode_id=mode.mode_id,
+                    body_id=mode.body_id,
+                    basis=basis,
+                    kind=mode.kind,
+                    bounds=mode.bounds,
+                    provenance=mode.provenance,
+                )
+            )
+        else:
+            projected.append(mode)
+
+    if not freeze:
+        affected: dict[str, dict[str, Any]] = {}
+        for entry in projections:
+            if entry["anchor_displacement_A"] <= _JOINT_ANCHOR_DISPLACEMENT_TOL_A:
+                continue
+            current = affected.get(entry["joint"])
+            if current is None or (
+                entry["anchor_displacement_A"] > current["anchor_displacement_A"]
+            ):
+                affected[entry["joint"]] = entry
+        for joint in joints:
+            entry = affected.get(joint.joint_id)
+            if entry is None:
+                continue
+            warnings.append(
+                f"kinematics: joint {joint.joint_id!r} frame does not follow the "
+                f"deformed {entry['role']} anchor atom {entry['atom']!r} "
+                f"(mode {entry['mode']!r}, "
+                f"{entry['anchor_displacement_A']:.3e} A); a state-dependent "
+                "attachment reconstruction is not implemented because "
+                "FlexibilityPolicy.freeze_joint_anchors is False"
+            )
+
+    report = {
+        "freeze": bool(freeze),
+        "tolerance_A": _JOINT_ANCHOR_DISPLACEMENT_TOL_A,
+        "sites": sites,
+        "skipped": skipped,
+        "projections": projections,
+    }
+    return projected, report
 
 
 __all__ = [
