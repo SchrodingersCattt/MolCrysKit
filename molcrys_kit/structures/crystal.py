@@ -506,6 +506,10 @@ class MolecularCrystal:
             New crystal representing the supercell.  The raw CIF
             `formula_moiety` metadata is not propagated because the repeated
             cell no longer has the same asymmetric-unit formula context.
+            Finite chemical graphs are copied with remapped atom IDs and
+            embeddings when their bond-image geometry can be verified. Graphs
+            that cannot be transferred without guessing are removed and
+            recorded in ``metadata['molcrys_supercell_chemistry']``.
         """
 
         # Create new lattice vectors
@@ -521,12 +525,13 @@ class MolecularCrystal:
         periodic = np.asarray(self.pbc, dtype=bool)
 
         new_molecules = []
+        chemistry_copies = []
         for i, j, k in itertools.product(range(n1), range(n2), range(n3)):
             # Translation vector for this cell
             translation = np.array([float(i), float(j), float(k)])
 
             # Copy all molecules and translate them
-            for molecule in self.molecules:
+            for molecule_index, molecule in enumerate(self.molecules):
                 # Create a copy of the ASE Atoms object
                 new_atoms = molecule.copy()
                 new_atoms.info.pop("atom_indices", None)
@@ -534,6 +539,7 @@ class MolecularCrystal:
                 new_atoms.info.pop("bond_pairs", None)
                 # Apply translation
                 new_atoms.positions += np.dot(translation, self.lattice)
+                new_atoms.set_cell(new_lattice, scale_atoms=False)
                 supercell_fractional = new_atoms.positions @ inverse_new_lattice
                 image_shifts = np.zeros((len(new_atoms), 3), dtype=int)
                 image_shifts[:, periodic] = np.floor(
@@ -543,8 +549,15 @@ class MolecularCrystal:
                 # Supercell lattice differs from the original; frac coords are stale.
                 _strip_stale_frac_arrays(new_atoms)
                 new_molecules.append(new_atoms)
+                chemistry_copies.append(
+                    (molecule_index, np.dot(translation, self.lattice))
+                )
 
-        return MolecularCrystal(new_lattice, new_molecules, self.pbc)
+        result = MolecularCrystal(new_lattice, new_molecules, self.pbc)
+        from ._supercell_chemistry import attach_supercell_chemistry
+
+        attach_supercell_chemistry(self, result, chemistry_copies, (n1, n2, n3))
+        return result
 
     def fractional_to_cartesian(self, coords: np.ndarray) -> np.ndarray:
         """

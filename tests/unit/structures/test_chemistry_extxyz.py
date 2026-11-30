@@ -361,3 +361,233 @@ def test_molecule_and_crystal_graph_disagreement_is_rejected():
     molecule.chemical_entity = replace(entity, atoms=(wrong_atom, *entity.atoms[1:]))
     with pytest.raises(ValueError, match="molecule and crystal chemistry disagree"):
         crystal.to_ase()
+
+
+def _crossing_typed_crystal(*, source_records, image_shift=1, has_embedding=True):
+    """One finite bond represented across a source-cell boundary."""
+    from molcrys_kit.constants.config import KEY_FRAC_X, KEY_FRAC_Y, KEY_FRAC_Z
+    from molcrys_kit.structures.molecule import CrystalMolecule
+
+    lattice = np.eye(3) * 10.0
+    left = np.array([9.25, 5.0, 5.0])
+    if source_records:
+        right = np.array([10.75, 5.0, 5.0])
+    else:
+        right = left + np.array([1.5 - 10.0 * image_shift, 0.0, 0.0])
+    atoms = Atoms("CC", positions=[left, right], cell=lattice, pbc=True)
+    molecule = CrystalMolecule(atoms, check_pbc=False)
+    crystal = MolecularCrystal(lattice, [molecule])
+    molecule = crystal.molecules[0]
+    ids = tuple(map(str, molecule.arrays[KEY_ATOM_ID]))
+    if source_records:
+        molecule.set_array(KEY_FRAC_X, np.array([0.925, 0.075]))
+        molecule.set_array(KEY_FRAC_Y, np.array([0.5, 0.5]))
+        molecule.set_array(KEY_FRAC_Z, np.array([0.5, 0.5]))
+        molecule.info["atom_indices"] = [0, 1]
+        molecule.info["bond_records"] = [
+            {
+                "left": 0,
+                "right": 1,
+                "right_image_shift": [1, 0, 0],
+                "vector": [1.5, 0.0, 0.0],
+            }
+        ]
+    embedding = None
+    if has_embedding:
+        embedding = Embedding(
+            coordinates_A=tuple(
+                (atom_id, tuple(map(float, point)))
+                for atom_id, point in zip(ids, molecule.positions)
+            ),
+            cell_A=tuple(tuple(map(float, row)) for row in lattice),
+        )
+    entity = FiniteChemicalEntity(
+        entity_id="crossing",
+        atoms=tuple(ChemicalAtom(atom_id=atom_id, element="C") for atom_id in ids),
+        bonds=(
+            ChemicalBond(
+                ids[0],
+                ids[1],
+                order=1.0,
+                kind=BondKind.COVALENT,
+                atom2_image_shift=(image_shift, 0, 0),
+            ),
+        ),
+        embedding=embedding,
+        status=InferenceStatus.CONFIRMED,
+    )
+    molecule.chemical_entity = entity
+    crystal._set_chemistry(
+        CrystalChemistry(
+            components=(entity,),
+            atom_ids_by_global_index=ids,
+            status=InferenceStatus.CONFIRMED,
+        )
+    )
+    return crystal
+
+
+def test_typed_supercell_remaps_every_graph_and_rebuilds_embedding():
+    crystal = _typed_crystal()
+    supercell = crystal.get_supercell(2, 1, 1)
+    assert (
+        supercell.metadata["molcrys_supercell_chemistry"]["finite_graphs"] == "complete"
+    )
+    assert len(supercell.chemistry.components) == len(supercell.molecules) == 4
+    all_ids = []
+    for molecule, entity in zip(supercell.molecules, supercell.chemistry.components):
+        assert molecule.chemical_entity is entity
+        assert tuple(atom.atom_id for atom in entity.atoms) == tuple(
+            molecule.arrays[KEY_ATOM_ID]
+        )
+        np.testing.assert_allclose(entity.embedding.cell_A, supercell.lattice)
+        np.testing.assert_allclose(molecule.cell.array, supercell.lattice)
+        for atom, position in zip(entity.atoms, molecule.positions):
+            np.testing.assert_allclose(
+                entity.embedding.position(atom.atom_id), position
+            )
+        all_ids.extend(atom.atom_id for atom in entity.atoms)
+    assert len(set(all_ids)) == len(all_ids)
+    restored = MolecularCrystal.from_ase_atoms(_extxyz(supercell.to_ase()))
+    assert len(restored.chemistry.components) == 4
+    for molecule in (restored.molecules[0], restored.molecules[2]):
+        graph = molecule.chemical_entity
+        assert graph.atoms[0].stereochemistry == "R"
+        assert [
+            (bond.order, bond.stereochemistry)
+            for bond in graph.bonds
+            if bond.order == 2
+        ] == [(2.0, "Z")]
+
+
+def test_supercell_rebases_wrapped_source_bond_images_using_provenance():
+    crystal = _crossing_typed_crystal(source_records=True)
+    original = crystal.molecules[0].chemical_entity
+    assert np.linalg.norm(
+        original.embedding.vector(
+            original.atoms[0].atom_id,
+            original.atoms[1].atom_id,
+            original.bonds[0].atom2_image_shift,
+        )
+    ) == pytest.approx(11.5)
+    supercell = crystal.get_supercell(2, 1, 1)
+    assert (
+        supercell.metadata["molcrys_supercell_chemistry"]["finite_graphs"] == "complete"
+    )
+    for molecule in supercell.molecules:
+        entity = molecule.chemical_entity
+        bond = entity.bonds[0]
+        assert bond.atom2_image_shift == (0, 0, 0)
+        assert np.linalg.norm(
+            entity.embedding.vector(
+                bond.atom1_id, bond.atom2_id, bond.atom2_image_shift
+            )
+        ) == pytest.approx(1.5)
+    restored = MolecularCrystal.from_ase_atoms(_extxyz(supercell.to_ase()))
+    assert all(
+        m.chemical_entity.bonds[0].atom2_image_shift == (0, 0, 0)
+        for m in restored.molecules
+    )
+
+
+def test_supercell_preserves_representable_nonzero_bond_image_vector():
+    crystal = _crossing_typed_crystal(source_records=False, image_shift=2)
+    source_entity = crystal.molecules[0].chemical_entity
+    source_bond = source_entity.bonds[0]
+    source_vector = source_entity.embedding.vector(
+        source_bond.atom1_id, source_bond.atom2_id, source_bond.atom2_image_shift
+    )
+    supercell = crystal.get_supercell(2, 1, 1)
+    for molecule in supercell.molecules:
+        entity = molecule.chemical_entity
+        bond = entity.bonds[0]
+        assert bond.atom2_image_shift == (1, 0, 0)
+        np.testing.assert_allclose(
+            entity.embedding.vector(
+                bond.atom1_id, bond.atom2_id, bond.atom2_image_shift
+            ),
+            source_vector,
+        )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["nondivisible", "missing_embedding", "bad_source_images", "bad_bond_vector"],
+)
+def test_supercell_records_unprovable_chemistry_instead_of_copying_it(case):
+    crystal = _crossing_typed_crystal(
+        source_records=case in {"bad_source_images", "bad_bond_vector"},
+        image_shift=1,
+        has_embedding=case != "missing_embedding",
+    )
+    if case == "bad_source_images":
+        crystal.molecules[0].arrays["frac_x"][1] = 0.07
+    if case == "bad_bond_vector":
+        crystal.molecules[0].info["bond_records"][0]["vector"] = [2.5, 0.0, 0.0]
+    supercell = crystal.get_supercell(2, 1, 1)
+    retention = supercell.metadata["molcrys_supercell_chemistry"]
+    assert retention["finite_graphs"] == "partial"
+    assert len(retention["unavailable"]) == 2
+    assert all(entry["reason"] for entry in retention["unavailable"])
+    assert all(molecule.chemical_entity is None for molecule in supercell.molecules)
+    assert supercell.chemistry is None
+    restored = MolecularCrystal.from_ase_atoms(_extxyz(supercell.to_ase()))
+    assert (
+        restored.metadata["molcrys_supercell_chemistry"]["finite_graphs"] == "partial"
+    )
+    assert restored.chemistry is None
+
+
+def test_disorder_cif_supercell_keeps_finite_typed_graphs_and_images():
+    from molcrys_kit.io.cif import read_mol_crystal
+
+    path = Path(__file__).resolve().parents[2] / "data/cif/DAP-4.cif"
+    crystal = read_mol_crystal(str(path))
+    assert any(
+        any(bond.atom2_image_shift != (0, 0, 0) for bond in mol.chemical_entity.bonds)
+        for mol in crystal.molecules
+    )
+    supercell = crystal.get_supercell(2, 1, 1)
+    assert (
+        supercell.metadata["molcrys_supercell_chemistry"]["finite_graphs"] == "complete"
+    )
+    assert len(supercell.chemistry.components) == len(supercell.molecules)
+    rebuilt = MolecularCrystal.from_ase_atoms(_extxyz(supercell.to_ase()))
+    assert len(rebuilt.chemistry.components) == len(supercell.molecules)
+
+
+def test_supercell_does_not_claim_unmatched_crystal_components_were_preserved():
+    crystal = _typed_crystal()
+    extraneous = FiniteChemicalEntity(
+        entity_id="unmatched",
+        atoms=(ChemicalAtom("unknown", "C"),),
+        bonds=(),
+    )
+    crystal._set_chemistry(
+        replace(
+            crystal.chemistry, components=(*crystal.chemistry.components, extraneous)
+        )
+    )
+    supercell = crystal.get_supercell(2, 1, 1)
+    report = supercell.metadata["molcrys_supercell_chemistry"]
+    assert report["finite_graphs"] == "partial"
+    assert all("partition" in entry["reason"] for entry in report["unavailable"])
+    assert all(molecule.chemical_entity is None for molecule in supercell.molecules)
+    assert supercell.chemistry is None
+
+
+def test_supercell_checks_crystal_level_atom_order():
+    crystal = _typed_crystal()
+    crystal._set_chemistry(
+        replace(
+            crystal.chemistry,
+            atom_ids_by_global_index=tuple(
+                reversed(crystal.chemistry.atom_ids_by_global_index)
+            ),
+        )
+    )
+    supercell = crystal.get_supercell(2, 1, 1)
+    assert (
+        supercell.metadata["molcrys_supercell_chemistry"]["finite_graphs"] == "partial"
+    )
+    assert all(molecule.chemical_entity is None for molecule in supercell.molecules)
