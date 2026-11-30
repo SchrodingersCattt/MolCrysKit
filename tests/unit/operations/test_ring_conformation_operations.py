@@ -45,6 +45,73 @@ def bonds(positions: np.ndarray, n: int) -> np.ndarray:
     return np.linalg.norm(np.roll(points, -1, axis=0) - points, axis=1)
 
 
+@pytest.mark.parametrize(
+    "policy_name", ["fixed", "scheduled", "bounded", "bounded_default"]
+)
+def test_bond_diagnostics_use_the_policy_target_with_signed_closure(policy_name):
+    from molcrys_kit.operations.ring_conformation import _verify
+
+    source = ring_structure(5)
+    reference_lengths = bonds(source.positions, 5)
+    target_lengths = reference_lengths + np.array([0.03, -0.02, 0.04, -0.05, 0.10])
+    if policy_name == "fixed":
+        policy = RingPolicy(range(5), angle_policy="free")
+        target_lengths = reference_lengths
+    else:
+        bounds = tuple((length - 0.2, length + 0.2) for length in reference_lengths)
+        policy = RingPolicy(
+            range(5),
+            bond_policy="bounded" if policy_name.startswith("bounded") else "scheduled",
+            bond_bounds_A=bounds,
+            bond_targets_A=target_lengths if policy_name == "bounded" else None,
+            angle_policy="free",
+        )
+        if policy_name == "bounded_default":
+            target_lengths = reference_lengths
+    ring = build_ring_model(source, policy)
+    original = ring.model.reference_state()
+    values = original.as_array()
+    values[ring.model.layout.slice_for(f"mode:{ring.mode_id}").start] += 0.08
+    state = original.replace_values(values)
+    positions = ring.model.forward(state)
+    cp = ring.observable.value(GeometrySnapshot.from_state(ring.model, state))
+    report = _verify(
+        ring,
+        state,
+        cp,
+        constraints=(),
+        cp_tolerance=1e-6,
+        target_bonds=target_lengths if policy_name == "scheduled" else None,
+    )
+    deviations = bonds(positions, 5) - target_lengths
+    assert report.bond_length_rms_deviation_A == pytest.approx(
+        np.sqrt(np.mean(deviations**2)), abs=1e-12
+    )
+    assert report.closure_residual_A == pytest.approx(deviations[-1], abs=1e-12)
+    assert report.bond_length_rms_deviation_A > 1e-4
+    assert abs(report.closure_residual_A) > 1e-4
+    if policy_name in {"scheduled", "bounded"}:
+        assert report.closure_residual_A < 0.0
+    if policy_name.startswith("bounded"):
+        assert report.passed
+        assert report.max_bond_error_A == 0.0
+
+
+def test_legacy_ring_verification_remains_constructible_and_exportable():
+    from molcrys_kit.operations.kinematic_path import path_from_states
+    from molcrys_kit.operations.ring_conformation import RingVerification, _frames
+
+    legacy = RingVerification(True, 0.0, 0.0, None, (), {}, ())
+    assert legacy.bond_length_rms_deviation_A is None
+    assert legacy.closure_residual_A is None
+    ring = build_ring_model(ring_structure(5), RingPolicy(range(5)))
+    state = ring.model.reference_state()
+    path = path_from_states(ring.model, (state, state))
+    frames = _frames(path, (legacy, legacy))
+    assert "kinematic_ring_bond_length_rms_deviation_A" not in frames[0].info
+    assert "kinematic_ring_closure_residual_A" not in frames[0].info
+
+
 @pytest.mark.parametrize("n", [5, 6, 7])
 def test_set_ring_cp_amplitudes_preserves_all_bonds_and_input(n):
     source = ring_structure(n)
@@ -461,6 +528,12 @@ def test_periodic_crystal_export_keeps_cell_pbc_and_endpoint_scope():
     np.testing.assert_allclose(result.structure.lattice, crystal.lattice)
     assert result.structure.pbc == crystal.pbc
     assert result.structure.metadata["kinematic_endpoint_scope"] == "observable_targets"
+    assert result.structure.metadata[
+        "kinematic_ring_bond_length_rms_deviation_A"
+    ] == pytest.approx(result.verification.bond_length_rms_deviation_A, abs=1e-12)
+    assert result.structure.metadata[
+        "kinematic_ring_closure_residual_A"
+    ] == pytest.approx(result.verification.closure_residual_A, abs=1e-12)
 
 
 def test_periodic_full_endpoint_accepts_a_whole_cell_image_and_records_scope():
@@ -612,6 +685,51 @@ def test_failure_reports_and_unsupported_bond_policies_are_explicit():
         )
 
 
+def test_failed_solve_retains_evaluable_bond_diagnostics(monkeypatch):
+    from molcrys_kit.kinematics.observables import DegenerateObservableError
+    import molcrys_kit.operations.ring_conformation as operation
+
+    source = ring_structure(5)
+    reference_lengths = bonds(source.positions, 5)
+    targets = reference_lengths + np.array([0.03, -0.02, 0.04, -0.05, 0.10])
+    bounds = tuple((length - 0.2, length + 0.2) for length in reference_lengths)
+    policy = RingPolicy(range(5), bond_policy="scheduled", bond_bounds_A=bounds)
+    kwargs = {
+        "target_cp": reference_cp(source, 5),
+        "policy": policy,
+        "bond_targets_A": targets,
+        "max_iterations": 0,
+        "return_result": True,
+    }
+    result = operation.set_ring_conformation(source, range(5), **kwargs)
+    assert not result.solver.accepted and not result.accepted
+    assert result.structure is None and result.verification is not None
+    deviations = reference_lengths - targets
+    assert result.verification.bond_length_rms_deviation_A == pytest.approx(
+        np.sqrt(np.mean(deviations**2)), abs=1e-12
+    )
+    assert result.verification.closure_residual_A == pytest.approx(
+        deviations[-1], abs=1e-12
+    )
+
+    def unavailable(*args, **kwargs):
+        raise DegenerateObservableError("undefined observation")
+
+    monkeypatch.setattr(operation, "_verify", unavailable)
+    unavailable_result = operation.set_ring_conformation(source, range(5), **kwargs)
+    assert unavailable_result.verification is None
+    assert unavailable_result.structure is None and not unavailable_result.accepted
+    assert unavailable_result.solver.status == result.solver.status
+    assert unavailable_result.solver.message == result.solver.message
+
+    def unexpected(*args, **kwargs):
+        raise RuntimeError("unexpected test error")
+
+    monkeypatch.setattr(operation, "_verify", unexpected)
+    with pytest.raises(RuntimeError, match="unexpected test error"):
+        operation.set_ring_conformation(source, range(5), **kwargs)
+
+
 def test_set_rejects_severe_overlap_even_if_ik_and_graph_exclusion_pass():
     import networkx as nx
 
@@ -683,6 +801,16 @@ def test_scheduled_bonds_are_hard_targets_for_every_full_endpoint_sample():
         )
         assert frame.info["kinematic_ring_bond_policy"] == "scheduled"
         assert verification.bond_policy == "scheduled" and verification.passed
+        deviations = bonds(frame.positions, 6) - expected
+        assert verification.bond_length_rms_deviation_A == pytest.approx(
+            np.sqrt(np.mean(deviations**2)), abs=1e-12
+        )
+        assert verification.closure_residual_A == pytest.approx(
+            deviations[-1], abs=1e-12
+        )
+        assert frame.info["kinematic_ring_closure_residual_A"] == pytest.approx(
+            deviations[-1], abs=1e-12
+        )
     stream = StringIO()
     write(stream, result.frames, format="extxyz")
     stream.seek(0)
@@ -798,6 +926,10 @@ def test_bounded_bonds_apply_bounds_and_soft_stretch_regularization():
 
 
 def test_bounded_path_accepts_a_distinct_full_endpoint_within_bond_bounds():
+    from io import StringIO
+
+    from ase.io import read, write
+
     source = ring_structure(5)
     target = source.copy()
     target.positions[:, :2] *= 1.01
@@ -822,6 +954,34 @@ def test_bounded_path_accepts_a_distinct_full_endpoint_within_bond_bounds():
         assert np.all(actual <= np.asarray(bounds)[:, 1] + 1e-6)
         assert verification.bond_policy == "bounded" and verification.passed
         assert frame.info["kinematic_ring_bond_policy"] == "bounded"
+        deviations = actual - initial
+        expected_rms = np.sqrt(np.mean(deviations**2))
+        assert verification.bond_length_rms_deviation_A == pytest.approx(
+            expected_rms, abs=1e-12
+        )
+        assert verification.closure_residual_A == pytest.approx(
+            deviations[-1], abs=1e-12
+        )
+        assert verification.max_bond_error_A == 0.0
+        assert frame.info[
+            "kinematic_ring_bond_length_rms_deviation_A"
+        ] == pytest.approx(expected_rms, abs=1e-12)
+        assert frame.info["kinematic_ring_closure_residual_A"] == pytest.approx(
+            deviations[-1], abs=1e-12
+        )
+    assert result.verifications[-1].bond_length_rms_deviation_A > 0.01
+    assert result.verifications[-1].closure_residual_A > 0.01
+    stream = StringIO()
+    write(stream, result.frames, format="extxyz")
+    stream.seek(0)
+    images = read(stream, index=":", format="extxyz")
+    for image, verification in zip(images, result.verifications):
+        assert image.info[
+            "kinematic_ring_bond_length_rms_deviation_A"
+        ] == pytest.approx(verification.bond_length_rms_deviation_A, abs=1e-12)
+        assert image.info["kinematic_ring_closure_residual_A"] == pytest.approx(
+            verification.closure_residual_A, abs=1e-12
+        )
 
 
 def test_bounded_policy_defaults_are_preserved_without_double_weighting():

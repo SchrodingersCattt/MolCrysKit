@@ -67,6 +67,14 @@ class RingVerification:
 
     ``max_bond_error_A`` is the maximum deviation from the fixed or scheduled
     targets, or the maximum excess outside declared bounds for bounded bonds.
+    ``bond_length_rms_deviation_A`` is the RMS actual-minus-target bond length,
+    and ``closure_residual_A`` is the signed actual-minus-target length of the
+    final edge from the last declared ring atom back to the first. Both are in
+    angstroms. Fixed bonds use their reference lengths, scheduled bonds use the
+    current sample's hard targets, and bounded bonds use their soft targets
+    (reference lengths by default). For bounded bonds, deviations from soft
+    targets do not imply that a hard bound is violated. The optional fields are
+    ``None`` in legacy manually constructed reports without these measurements.
     """
 
     passed: bool
@@ -77,6 +85,8 @@ class RingVerification:
     stereo_measurements: Mapping[str, Mapping[str, Any]]
     bound_violations: tuple[Any, ...]
     bond_policy: str = "fixed"
+    bond_length_rms_deviation_A: float | None = None
+    closure_residual_A: float | None = None
 
 
 @dataclass(frozen=True)
@@ -292,12 +302,19 @@ def _verify(
     points = positions[indices]
     lengths = np.linalg.norm(np.roll(points, -1, axis=0) - points, axis=1)
     if ring.policy.bond_policy == "fixed":
-        bond_error = float(np.max(np.abs(lengths - ring.bond_lengths_A)))
+        target_lengths = ring.bond_lengths_A
+        bond_error = float(np.max(np.abs(lengths - target_lengths)))
     elif ring.policy.bond_policy == "scheduled":
         if target_bonds is None:
             raise KinematicError("scheduled bond verification requires target lengths")
-        bond_error = float(np.max(np.abs(lengths - target_bonds)))
+        target_lengths = target_bonds
+        bond_error = float(np.max(np.abs(lengths - target_lengths)))
     else:
+        target_lengths = (
+            ring.bond_lengths_A
+            if ring.policy.bond_targets_A is None
+            else np.asarray(ring.policy.bond_targets_A, dtype=float)
+        )
         bond_bounds = np.asarray(ring.policy.bond_bounds_A, dtype=float)
         bond_error = float(
             np.max(
@@ -309,6 +326,9 @@ def _verify(
                 )
             )
         )
+    bond_deviations = lengths - target_lengths
+    bond_rms = float(np.sqrt(np.mean(np.square(bond_deviations))))
+    closure_residual = float(bond_deviations[-1])
     snapshot = GeometrySnapshot.from_state(model, state)
     cp_error = float(
         np.max(
@@ -359,6 +379,8 @@ def _verify(
         stereo,
         bounds,
         ring.policy.bond_policy,
+        bond_length_rms_deviation_A=bond_rms,
+        closure_residual_A=closure_residual,
     )
 
 
@@ -482,6 +504,12 @@ def _frames(
         for field in ("stereochemistry_verified", "reference_atom_cip_checks"):
             if field in model_provenance:
                 metadata[f"kinematic_{field}"] = deepcopy(model_provenance[field])
+        if verifications:
+            verification = verifications[index]
+            for field in ("bond_length_rms_deviation_A", "closure_residual_A"):
+                value = getattr(verification, field)
+                if value is not None:
+                    metadata[f"kinematic_ring_{field}"] = float(value)
         if verifications and verifications[index].stereo_measurements:
             metadata["kinematic_stereo_signs_verified"] = True
             metadata["kinematic_stereo_measurements"] = dict(
@@ -554,7 +582,9 @@ def set_ring_conformation(
     For bounded bonds, ``bond_targets_A`` and ``bond_weight`` override the
     corresponding policy defaults when supplied.
     ``return_result=True`` returns diagnostics even on numerical failure;
-    otherwise a failed solve or verification raises ``RingConformationSolveError``.
+    when the failed state's geometry remains evaluable, its independent ring
+    verification is included without marking the solve accepted. Otherwise,
+    a failed solve or verification raises ``RingConformationSolveError``.
     """
     from ..analysis.path_diagnostics import validate_kinematic_path
 
@@ -589,7 +619,7 @@ def set_ring_conformation(
     )
     solved = solve_kinematic_ik(problem)
     verification = validation = structure = None
-    if solved.accepted:
+    try:
         verification = _verify(
             ring,
             solved.state,
@@ -598,6 +628,12 @@ def set_ring_conformation(
             cp_tolerance=tolerance,
             target_bonds=bonds if ring.policy.bond_policy == "scheduled" else None,
         )
+    except (KinematicError, np.linalg.LinAlgError):
+        # A failed solve may leave a geometry whose observables are undefined.
+        # Preserve that solver failure; unexpected exceptions still propagate.
+        if solved.accepted:
+            raise
+    if solved.accepted:
         provenance = {
             "endpoint_scope": "observable_targets",
             "ring_bond_policy": ring.policy.bond_policy,

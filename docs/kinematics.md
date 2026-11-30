@@ -268,6 +268,23 @@ The bond policy is explicit:
 * `bounded`: every bond stays within declared bounds and has a soft stretch
   objective. Angles also have a default soft objective unless disabled.
 
+The [ring operations](api.md) return `RingVerification` reports when called
+with `return_result=True`: `verification` for a single structure and one entry
+in `verifications` per stored path sample. In angstroms,
+`bond_length_rms_deviation_A` is the RMS of `actual_length - target_length`
+over all ring edges; `closure_residual_A` is that signed difference for the
+edge from the last declared ring atom back to the first. Fixed targets are the
+reference lengths; scheduled targets are the hard targets for that sample;
+bounded targets are the declared soft lengths, defaulting to the reference
+lengths. Bounded deviations from soft targets can be nonzero within the hard
+bounds: `max_bond_error_A` instead measures the largest bound excess in that
+policy and remains the quantity used for the bond acceptance check. The ring
+operations' verified frame exports retain these measurements as
+`kinematic_ring_bond_length_rms_deviation_A` and
+`kinematic_ring_closure_residual_A`. A failed single-target solve retains its
+independent report when its last state remains geometrically evaluable; the
+failure remains unaccepted and does not produce a structure.
+
 `GeometryObservable` supplies values, residuals and derivatives for atom
 positions, distances, angles, dihedrals, signed volumes and Cremer–Pople (CP)
 coordinates. `ObservableTarget` selects hard, soft or diagnostic semantics;
