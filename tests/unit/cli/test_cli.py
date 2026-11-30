@@ -41,6 +41,23 @@ def test_cli_root_help() -> None:
 
 
 @pytest.mark.parametrize(
+    "command, expected",
+    [
+        (["io", "info", str(PETN)], "Number of molecules"),
+        (["analyze", "sanity-check", str(PETN), "--json"], '"n_frames": 1'),
+    ],
+)
+def test_geometry_report_uses_cif_without_bond_order_inference(monkeypatch, command, expected):
+    def unexpected_inference(*args, **kwargs):
+        raise AssertionError("A geometry report started bond-order inference")
+
+    monkeypatch.setattr("molcrys_kit.chemistry.infer_chemistry", unexpected_inference)
+    result = CliRunner().invoke(main, command)
+    assert result.exit_code == 0, result.exception
+    assert expected in result.output
+
+
+@pytest.mark.parametrize(
     ("format_name", "structure_name"),
     ((None, "structure.cif"), ("extxyz", "structure.extxyz")),
 )

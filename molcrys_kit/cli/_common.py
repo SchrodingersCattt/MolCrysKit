@@ -53,6 +53,7 @@ def load_crystal(
     bond_scale: float = 1.0,
     strict_formula: bool = False,
     independent_assemblies: bool = False,
+    attach_chemistry: bool = True,
 ) -> MolecularCrystal:
     """Load a MolecularCrystal from a supported structure file.
 
@@ -60,6 +61,7 @@ def load_crystal(
     disorder resolution. Both default to false. They apply only when
     ``resolve_disorder`` is true, so callers that omit them keep legacy
     coupling, geometry heuristics, and soft formula filtering.
+    Geometry-only CIF commands can omit the inferred chemistry snapshot.
     """
     from molcrys_kit.io import read_mol_crystal
 
@@ -84,6 +86,7 @@ def load_crystal(
         try:
             return read_mol_crystal(
                 str(file_path),
+                attach_chemistry=attach_chemistry,
                 resolve_disorder=resolve_disorder,
                 bond_scale=bond_scale,
                 strict_formula=strict_formula,
