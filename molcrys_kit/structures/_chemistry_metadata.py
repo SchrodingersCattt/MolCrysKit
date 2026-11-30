@@ -1,0 +1,341 @@
+"""Versioned finite chemical graph metadata for ASE/ExtXYZ structures.
+
+MCK-LN1 transports identity, atom and bond attributes, and inference status;
+its graph-only use here intentionally drops coordinate embeddings and source
+provenance. It does not serialize executable objects. Every decoded graph is
+validated against the target atoms and their molecule partition before use.
+"""
+
+from __future__ import annotations
+
+from dataclasses import replace
+import json
+from typing import Any
+
+import numpy as np
+
+from ..chemistry.line_notation import from_line_notation, to_line_notation
+from ..chemistry.models import (
+    CrystalChemistry,
+    Evidence,
+    EvidenceSource,
+    FiniteChemicalEntity,
+    InferenceStatus,
+)
+from ..constants.config import KEY_ATOM_ID
+
+CHEMISTRY_INFO_KEY = "_molcrys_finite_chemistry_v1"
+CHEMISTRY_RETENTION_KEY = "molcrys_chemistry_retention"
+_NOT_PRESERVED = (
+    "embedding",
+    "source_evidence",
+    "source_warnings",
+    "crystal_alternatives",
+)
+
+
+def _fail(message: str) -> None:
+    raise ValueError(f"finite chemistry metadata: {message}")
+
+
+def _atom_partition(atoms: Any) -> tuple[tuple[str, ...], tuple[dict[str, str], ...]]:
+    raw_ids = atoms.arrays.get(KEY_ATOM_ID)
+    if raw_ids is None or np.asarray(raw_ids).shape != (len(atoms),):
+        _fail("a one-dimensional stable atom ID array is required")
+    if any(not isinstance(value, (str, np.str_)) or not value for value in raw_ids):
+        _fail("atom IDs must be nonempty strings")
+    ids = tuple(str(value) for value in raw_ids)
+    if len(set(ids)) != len(ids):
+        _fail("duplicate atom IDs")
+    indices = atoms.arrays.get("molecule_index")
+    if indices is None or np.asarray(indices).shape != (len(atoms),):
+        _fail("a molecule_index array is required")
+    values = np.asarray(indices)
+    if not np.issubdtype(values.dtype, np.integer) or len(values) == 0:
+        _fail("molecule_index must contain nonempty integer indices")
+    labels = sorted(set(int(value) for value in values))
+    if labels != list(range(len(labels))):
+        _fail("molecule_index must cover contiguous nonnegative components")
+    symbols = atoms.get_chemical_symbols()
+    groups = tuple(
+        {ids[i]: symbols[i] for i in np.flatnonzero(values == label)}
+        for label in labels
+    )
+    return ids, groups
+
+
+def _check_graph(entity: FiniteChemicalEntity, expected: dict[str, str]) -> None:
+    if not entity.atoms:
+        _fail("an empty chemical graph is not supported")
+    graph_ids = [atom.atom_id for atom in entity.atoms]
+    if any(not isinstance(value, str) or not value for value in graph_ids):
+        _fail("graph atom IDs must be nonempty strings")
+    if len(set(graph_ids)) != len(graph_ids):
+        _fail("duplicate graph atom IDs")
+    if set(graph_ids) != set(expected):
+        _fail("graph atom IDs do not match the molecule partition")
+    for atom in entity.atoms:
+        if atom.element != expected[atom.atom_id]:
+            _fail(f"element mismatch for atom ID {atom.atom_id!r}")
+    for bond in entity.bonds:
+        if bond.atom1_id not in expected or bond.atom2_id not in expected:
+            _fail("a bond references an unknown atom ID")
+        if bond.order is not None and not np.isfinite(bond.order):
+            _fail("bond order must be finite")
+
+
+def _graph_only(entity: FiniteChemicalEntity) -> FiniteChemicalEntity:
+    """Remove fields that MCK-LN1 deliberately does not represent."""
+    return replace(
+        entity,
+        atoms=tuple(replace(atom, evidence=()) for atom in entity.atoms),
+        bonds=tuple(replace(bond, evidence=()) for bond in entity.bonds),
+        embedding=None,
+        evidence=(),
+        warnings=(),
+    )
+
+
+def _relabel_graph(
+    entity: FiniteChemicalEntity, replacement_ids: tuple[str, ...]
+) -> FiniteChemicalEntity:
+    if len(replacement_ids) != len(entity.atoms) or len(set(replacement_ids)) != len(
+        replacement_ids
+    ):
+        _fail("graph identity mapping must be a bijection")
+    lookup = {
+        atom.atom_id: replacement
+        for atom, replacement in zip(entity.atoms, replacement_ids)
+    }
+    if len(lookup) != len(entity.atoms):
+        _fail("duplicate graph atom IDs")
+    try:
+        return replace(
+            entity,
+            atoms=tuple(
+                replace(atom, atom_id=lookup[atom.atom_id]) for atom in entity.atoms
+            ),
+            bonds=tuple(
+                replace(
+                    bond,
+                    atom1_id=lookup[bond.atom1_id],
+                    atom2_id=lookup[bond.atom2_id],
+                )
+                for bond in entity.bonds
+            ),
+        )
+    except KeyError as exc:
+        raise ValueError(
+            "finite chemistry metadata: bond references an unknown ID"
+        ) from exc
+
+
+def _decode_notation(value: Any) -> FiniteChemicalEntity:
+    if not isinstance(value, str) or not value.startswith("MCK-LN1|"):
+        _fail("each component requires a nonempty MCK-LN1 graph")
+    try:
+        entity = from_line_notation(value, dialect="mck-ln")
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
+        raise ValueError("finite chemistry metadata: invalid MCK-LN1 graph") from exc
+    if not isinstance(entity, FiniteChemicalEntity) or entity.embedding is not None:
+        _fail("only finite, embedding-free MCK-LN1 graphs are supported")
+    return entity
+
+
+def _object_without_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            _fail(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _unsupported(reason: str) -> str:
+    return json.dumps({"version": 1, "status": "unsupported", "reason": reason})
+
+
+def encode_finite_chemistry(crystal: Any, atoms: Any) -> str | None:
+    """Encode complete finite graphs, or an explicit non-roundtrippable marker."""
+    chemistry = crystal.chemistry
+    molecule_entities = tuple(
+        molecule.chemical_entity for molecule in crystal.molecules
+    )
+    if chemistry is None and all(entity is None for entity in molecule_entities):
+        return None
+    if any(
+        entity is not None and not isinstance(entity, FiniteChemicalEntity)
+        for entity in molecule_entities
+    ):
+        return _unsupported("a molecule has a non-finite chemical entity")
+    if chemistry is not None and any(
+        not isinstance(component, FiniteChemicalEntity)
+        for component in chemistry.components
+    ):
+        return _unsupported("crystal chemistry contains a non-finite component")
+
+    flat_ids, groups = _atom_partition(atoms)
+    if len(groups) != len(crystal.molecules):
+        _fail("the exported molecule partition is inconsistent")
+    for molecule, group in zip(crystal.molecules, groups):
+        ids = molecule.arrays.get(KEY_ATOM_ID)
+        if (
+            ids is None
+            or np.asarray(ids).shape != (len(molecule),)
+            or any(not isinstance(value, (str, np.str_)) or not value for value in ids)
+        ):
+            _fail("invalid molecule atom IDs")
+        expected = dict(zip(map(str, ids), molecule.get_chemical_symbols()))
+        if len(expected) != len(molecule) or expected != group:
+            _fail("flat atoms do not match the source molecule partition")
+
+    components: list[FiniteChemicalEntity | None] = [None] * len(groups)
+    if chemistry is not None:
+        if tuple(chemistry.atom_ids_by_global_index) != flat_ids:
+            _fail("crystal chemistry atom order does not match the flat structure")
+        for entity in chemistry.components:
+            entity_ids = {atom.atom_id for atom in entity.atoms}
+            matches = [i for i, group in enumerate(groups) if entity_ids == set(group)]
+            if len(matches) != 1:
+                _fail("crystal chemistry component does not match a molecule")
+            index = matches[0]
+            if components[index] is not None:
+                _fail("duplicate crystal chemistry component")
+            _check_graph(entity, groups[index])
+            components[index] = entity
+        if any(entity is None for entity in components):
+            return _unsupported("crystal chemistry does not cover every molecule")
+
+    for index, entity in enumerate(molecule_entities):
+        if entity is None:
+            continue
+        _check_graph(entity, groups[index])
+        if components[index] is not None and _graph_only(
+            components[index]
+        ) != _graph_only(entity):
+            _fail("molecule and crystal chemistry disagree")
+        components[index] = entity
+    if not components or any(entity is None for entity in components):
+        return _unsupported("finite chemistry is not available for every molecule")
+
+    records = []
+    for index, entity in enumerate(components):
+        graph = _graph_only(entity)
+        ids = tuple(atom.atom_id for atom in graph.atoms)
+        # MCK-LN1 uses '~' as an atom-field delimiter but its current writer
+        # does not escape '~' in arbitrary stable IDs. Use local aliases only
+        # inside the notation and retain the original IDs in the JSON record.
+        aliases = tuple(f"a{number}" for number in range(len(ids)))
+        aliased = _relabel_graph(graph, aliases)
+        value = to_line_notation(aliased, dialect="mck-ln").value
+        if _graph_only(_decode_notation(value)) != aliased:
+            _fail("the graph cannot be represented faithfully by MCK-LN1")
+        records.append({"molecule_index": index, "atom_ids": ids, "graph": value})
+    return json.dumps(
+        {
+            "version": 1,
+            "status": "complete_finite_graphs",
+            "format": "MCK-LN1",
+            "crystal_status": chemistry.status.value if chemistry is not None else None,
+            "components": records,
+            "not_preserved": list(_NOT_PRESERVED),
+        },
+        separators=(",", ":"),
+    )
+
+
+def decode_finite_chemistry(atoms: Any, raw: Any) -> tuple:
+    """Validate and decode complete finite graphs before making a crystal."""
+    if not isinstance(raw, str) or not raw.strip():
+        _fail("payload must be a nonempty JSON string")
+    try:
+        payload = json.loads(raw, object_pairs_hook=_object_without_duplicate_keys)
+    except (ValueError, TypeError) as exc:
+        raise ValueError("finite chemistry metadata: invalid JSON payload") from exc
+    if (
+        not isinstance(payload, dict)
+        or type(payload.get("version")) is not int
+        or payload["version"] != 1
+    ):
+        _fail("unsupported or missing metadata version")
+    if payload.get("status") == "unsupported":
+        _fail(
+            f"cannot restore unsupported chemistry: {payload.get('reason', 'unknown reason')}"
+        )
+    if (
+        payload.get("status") != "complete_finite_graphs"
+        or payload.get("format") != "MCK-LN1"
+    ):
+        _fail("unsupported or missing graph format")
+    if payload.get("not_preserved") != list(_NOT_PRESERVED):
+        _fail("missing or invalid retention declaration")
+    if "crystal_status" not in payload:
+        _fail("missing crystal chemistry status declaration")
+    crystal_status = payload["crystal_status"]
+    if crystal_status is not None:
+        try:
+            crystal_status = InferenceStatus(crystal_status)
+        except (ValueError, TypeError) as exc:
+            raise ValueError(
+                "finite chemistry metadata: invalid crystal status"
+            ) from exc
+    flat_ids, groups = _atom_partition(atoms)
+    records = payload.get("components")
+    if not isinstance(records, list) or len(records) != len(groups) or not records:
+        _fail("components must cover every molecule")
+    entities: list[FiniteChemicalEntity | None] = [None] * len(groups)
+    for record in records:
+        if not isinstance(record, dict):
+            _fail("component record must be an object")
+        index = record.get("molecule_index")
+        if type(index) is not int or not 0 <= index < len(groups):
+            _fail("component index is invalid")
+        if entities[index] is not None:
+            _fail("duplicate component index")
+        aliased = _decode_notation(record.get("graph"))
+        if tuple(atom.atom_id for atom in aliased.atoms) != tuple(
+            f"a{number}" for number in range(len(aliased.atoms))
+        ):
+            _fail("MCK-LN1 graph aliases are invalid")
+        original_ids = record.get("atom_ids")
+        if not isinstance(original_ids, list) or any(
+            not isinstance(atom_id, str) or not atom_id for atom_id in original_ids
+        ):
+            _fail("component atom IDs must be a nonempty string list")
+        entity = _relabel_graph(aliased, tuple(original_ids))
+        _check_graph(entity, groups[index])
+        entities[index] = entity
+    if any(entity is None for entity in entities):
+        _fail("components must cover every molecule")
+    return flat_ids, tuple(entities), crystal_status
+
+
+def attach_finite_chemistry(crystal: Any, decoded: tuple) -> None:
+    """Attach previously validated graph metadata and disclose fidelity."""
+    flat_ids, entities, crystal_status = decoded
+    if len(crystal.molecules) != len(entities):
+        _fail("reconstructed molecule partition changed")
+    for molecule, entity in zip(crystal.molecules, entities):
+        molecule.chemical_entity = entity
+    crystal.metadata[CHEMISTRY_RETENTION_KEY] = {
+        "format": "MCK-LN1 finite graphs",
+        "not_preserved": list(_NOT_PRESERVED),
+    }
+    if crystal_status is not None:
+        evidence = Evidence(
+            source=EvidenceSource.LINE_NOTATION,
+            method="ASE/ExtXYZ MCK-LN1 finite graph import",
+            detail="Original evidence and embedding were not retained.",
+        )
+        crystal._set_chemistry(
+            CrystalChemistry(
+                components=entities,
+                atom_ids_by_global_index=flat_ids,
+                status=crystal_status,
+                evidence=(evidence,),
+                warnings=(
+                    "ASE/ExtXYZ preserved finite chemical graphs only; source evidence, "
+                    "warnings, alternatives and embeddings were not retained.",
+                ),
+            )
+        )

@@ -1386,6 +1386,11 @@ class MolecularCrystal:
 
         All standard disorder metadata arrays (``occupancy``, ``disorder_group``,
         ``assembly``, ``label``) are propagated to the flat Atoms.
+        Fully annotated finite chemical graphs are stored as versioned
+        MCK-LN1 metadata. This preserves atom and bond identities, bond orders
+        and stereo labels, but not source evidence, warnings, alternatives or
+        coordinate embeddings. Unsupported or partial chemistry is marked so
+        that :meth:`from_ase_atoms` refuses a misleading round trip.
 
         Returns
         -------
@@ -1513,6 +1518,13 @@ class MolecularCrystal:
 
         # --- crystal-level info ---
         atoms.info.update(self.metadata)
+        from ._chemistry_metadata import CHEMISTRY_INFO_KEY, encode_finite_chemistry
+
+        if CHEMISTRY_INFO_KEY in atoms.info:
+            raise ValueError(f"reserved chemistry metadata key {CHEMISTRY_INFO_KEY!r}")
+        chemistry_payload = encode_finite_chemistry(self, atoms)
+        if chemistry_payload is not None:
+            atoms.info[CHEMISTRY_INFO_KEY] = chemistry_payload
         if self.formula_moiety is not None:
             atoms.info["formula_moiety"] = self.formula_moiety
         if self.disorder_provenance is not None:
@@ -1575,6 +1587,11 @@ class MolecularCrystal:
         :meth:`from_ase` (graph-based molecule identification) if the array
         is missing.
 
+        Versioned finite-graph metadata from :meth:`to_ase` is validated
+        against stable IDs, elements and the molecule partition before it is
+        attached. Malformed, unsupported or inconsistent chemistry raises a
+        ``ValueError``. The input ASE object is not modified.
+
         Parameters
         ----------
         atoms : Atoms
@@ -1584,6 +1601,17 @@ class MolecularCrystal:
         -------
         MolecularCrystal
         """
+        from ._chemistry_metadata import (
+            CHEMISTRY_INFO_KEY,
+            attach_finite_chemistry,
+            decode_finite_chemistry,
+        )
+
+        chemistry_payload = atoms.info.get(CHEMISTRY_INFO_KEY)
+        decoded_chemistry = None
+        if CHEMISTRY_INFO_KEY in atoms.info:
+            decoded_chemistry = decode_finite_chemistry(atoms, chemistry_payload)
+
         mol_idx = atoms.arrays.get("molecule_index")
         if mol_idx is None:
             return cls.from_ase(atoms, bond_scale=bond_scale)
@@ -1591,14 +1619,6 @@ class MolecularCrystal:
         from ..constants.config import (
             KEY_OCCUPANCY, KEY_DISORDER_GROUP, KEY_ASSEMBLY,
         )
-
-        # Desanitise string arrays: "." placeholder → "" (see to_ase)
-        asm_arr = atoms.arrays.get(KEY_ASSEMBLY)
-        if asm_arr is not None:
-            atoms.set_array(
-                KEY_ASSEMBLY,
-                np.array([("" if v == "." else v) for v in asm_arr]),
-            )
 
         n_mol = int(mol_idx.max()) + 1
         base_keys = {"numbers", "positions"}
@@ -1612,11 +1632,20 @@ class MolecularCrystal:
             mask = mol_idx == i
             indices = np.where(mask)[0]
             sub_atoms = atoms[indices]
+            # Normalize only the private slice: callers may reuse the source
+            # ASE object for a subsequent ExtXYZ write.
+            asm_arr = sub_atoms.arrays.get(KEY_ASSEMBLY)
+            if asm_arr is not None:
+                sub_atoms.set_array(
+                    KEY_ASSEMBLY,
+                    np.array([("" if value == "." else value) for value in asm_arr]),
+                )
             mol = CrystalMolecule(sub_atoms, crystal=None, check_pbc=False)
             mol.info["atom_indices"] = indices.tolist()
             molecules.append(mol)
 
         info = dict(atoms.info)
+        info.pop(CHEMISTRY_INFO_KEY, None)
         serialized_bonds = info.pop(_BOND_RECORDS_INFO_KEY, ())
         valid_globals = [
             set(int(index) for index in molecule.info["atom_indices"])
@@ -1683,9 +1712,15 @@ class MolecularCrystal:
             calc_results=calc_results,
             metadata=info,
             extra_arrays={
-                key: np.asarray(atoms.arrays[key]).copy()
+                key: (
+                    np.array([("" if value == "." else value) for value in atoms.arrays[key]])
+                    if key == KEY_ASSEMBLY
+                    else np.asarray(atoms.arrays[key]).copy()
+                )
                 for key in preserved_array_keys
                 if key not in {"molecule_index", KEY_OCCUPANCY, KEY_DISORDER_GROUP}
             },
         )
+        if decoded_chemistry is not None:
+            attach_finite_chemistry(crystal, decoded_chemistry)
         return crystal
