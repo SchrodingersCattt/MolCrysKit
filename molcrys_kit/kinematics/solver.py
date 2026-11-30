@@ -20,7 +20,11 @@ import numpy as np
 
 from ..constants.config import KINEMATICS_POSITION_TOL_A
 from ..utils.geometry import _left_jacobian_so3
-from ._feasibility import declared_bounds, state_bound_violations
+from ._feasibility import (
+    declared_bounds,
+    merge_model_constraints,
+    state_bound_violations,
+)
 from .constraints import ConstraintKind, constraint_jacobian, constraint_residuals
 from .coordinates import KinematicState
 from .errors import KinematicError
@@ -142,11 +146,7 @@ def _broadcast(value: np.ndarray, size: int, label: str) -> np.ndarray:
 
 
 def _merge_constraints(model: KinematicModel, extra: Sequence[Any]) -> tuple[Any, ...]:
-    result = list(getattr(model, "invariants", ()) or ())
-    for constraint in extra:
-        if not any(constraint is item for item in result):
-            result.append(constraint)
-    return tuple(result)
+    return merge_model_constraints(model, extra)
 
 
 def _active_indices(problem: IKProblem) -> np.ndarray:
@@ -641,11 +641,12 @@ def solve_kinematic_ik(problem: IKProblem) -> IKResult:
         status = IKStatus.SOLVER_FAILED
     else:
         status = IKStatus.CONVERGED
-    objectives = {
-        report.name: report.objective
-        for report in task_reports
-        if report.mode == "soft"
-    }
+    objectives: dict[str, float] = {}
+    for report in task_reports:
+        if report.mode == "soft":
+            objectives[report.name] = (
+                objectives.get(report.name, 0.0) + report.objective
+            )
     return IKResult(
         model,
         state,

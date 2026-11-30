@@ -1,0 +1,106 @@
+"""Generic continuation corrects and independently checks new samples."""
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+from ase import Atoms
+
+from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
+from molcrys_kit.kinematics import KinematicModel, tangent_slices
+from molcrys_kit.kinematics.continuation import (
+    ContinuationPath,
+    plan_kinematic_continuation,
+    resample_continuation,
+)
+from molcrys_kit.kinematics.observables import AtomPosition
+from molcrys_kit.kinematics.errors import KinematicError
+from molcrys_kit.kinematics.schedules import ObservableSchedule
+from molcrys_kit.kinematics.solver import IKProblem, solve_kinematic_ik
+from molcrys_kit.kinematics.tasks import ObservableTarget
+from molcrys_kit.operations.kinematic_path import resample_kinematic_path
+
+
+def position_problem(*, frozen=False):
+    model = KinematicModel.from_structure(Atoms("C", positions=[[1.0, 0.0, 0.0]]))
+    observable = AtomPosition(model.atom_ids[0])
+    root = tangent_slices(model)[f"root:{model.layout.roots[0].body_id}"]
+    active = () if frozen else tuple(range(root.start + 3, root.start + 6))
+    task = ObservableTarget(observable, [1.0, 0.0, 0.0], tolerance=1e-8, mode="hard")
+    problem = IKProblem(
+        model, model.reference_state(), tasks=(task,), active_dofs=active
+    )
+    schedule = ObservableSchedule(
+        observable, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], method="arc"
+    )
+    return problem, schedule
+
+
+def test_predictor_corrector_and_queries_reach_each_scheduled_target():
+    problem, schedule = position_problem()
+    result = plan_kinematic_continuation(problem, schedule, n_images=3)
+    assert result.accepted and result.path is not None
+    path = result.path
+    assert path.n_frames == 3
+    assert path.provenance["certificate"] == "sampled"
+    for index, value in enumerate(path.lambdas):
+        assert np.allclose(
+            path.model.forward(path.states[index])[0], schedule.value(value), atol=1e-8
+        )
+    off_grid = path.evaluate(0.25)
+    assert np.allclose(path.model.forward(off_grid)[0], schedule.value(0.25), atol=1e-8)
+    report = validate_kinematic_path(path)
+    assert report.accepted and report.check("scheduled_targets").passed
+
+
+def test_resampling_corrects_new_nodes_and_can_request_exact_image_count():
+    problem, schedule = position_problem()
+    path = plan_kinematic_continuation(problem, schedule, n_images=5).path
+    assert path is not None
+    exact = resample_kinematic_path(path, n_images=4, preserve_knots=False)
+    assert isinstance(exact, ContinuationPath)
+    assert exact.n_frames == 4
+    assert exact.provenance["requested_frame_count"] == 4
+    for state, progress in zip(exact.states, exact.lambdas):
+        assert np.allclose(
+            exact.model.forward(state)[0], schedule.value(progress), atol=1e-8
+        )
+    preserved = resample_continuation(path, n_images=4, preserve_knots=True)
+    assert preserved.n_frames == 7
+    assert preserved.provenance["stored_frame_count"] == 7
+
+
+def test_independent_validation_does_not_trust_cached_solver_reports():
+    problem, schedule = position_problem()
+    path = plan_kinematic_continuation(problem, schedule, n_images=3).path
+    assert path is not None
+    corrupted = replace(path, states=(path.states[0], path.states[0], path.states[2]))
+    report = validate_kinematic_path(corrupted)
+    assert not report.accepted
+    assert not report.check("scheduled_targets").passed
+    with pytest.raises(KinematicError, match="differs from its solver report"):
+        resample_continuation(corrupted, n_images=3)
+
+
+def test_unreachable_scheduled_target_returns_a_typed_incomplete_result():
+    problem, schedule = position_problem(frozen=True)
+    result = plan_kinematic_continuation(problem, schedule, n_images=3)
+    assert not result.accepted
+    assert result.path is None
+    assert result.failed_index == 1
+    assert len(result.reports) == 2
+    assert result.reports[-1].status.value in {"target_not_reached", "budget_exhausted"}
+
+
+def test_soft_objective_totals_include_all_tasks_with_the_same_name():
+    problem, schedule = position_problem()
+    observable = schedule.observable
+    targets = (
+        ObservableTarget(observable, [1.0, 0.0, 0.0], mode="soft", name="same"),
+        ObservableTarget(observable, [-1.0, 0.0, 0.0], mode="soft", name="same"),
+    )
+    result = solve_kinematic_ik(replace(problem, tasks=(), objectives=targets))
+    assert result.accepted
+    assert result.objective_values["same"] == pytest.approx(
+        sum(report.objective for report in result.task_reports)
+    )

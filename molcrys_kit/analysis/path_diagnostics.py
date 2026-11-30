@@ -80,6 +80,7 @@ _HARD_CHECK_NAMES = (
     "identity_preservation",
     "continuity",
     "constraint_satisfaction",
+    "scheduled_targets",
     "periodic_contact",
     "endpoints",
     "endpoint_cell",
@@ -969,6 +970,89 @@ def _check_constraint_satisfaction(
     )
 
 
+def _check_scheduled_targets(
+    path: Any,
+    model: "KinematicModel",
+    states: Sequence[KinematicState],
+    lambdas: np.ndarray,
+) -> PathCheck:
+    """Independently evaluate a continuation's scheduled observable at every sample."""
+    schedule = getattr(path, "schedule", None)
+    problem = getattr(path, "problem", None)
+    selected = getattr(path, "task_index", None)
+    if schedule is None or problem is None or selected is None:
+        return PathCheck(
+            "scheduled_targets",
+            CHECK_KIND_DIAGNOSTIC,
+            True,
+            0.0,
+            "dimensionless",
+            None,
+            detail="no scheduled observable task supplied",
+        )
+    from ..kinematics.observables import GeometrySnapshot
+
+    task = tuple(problem.tasks)[selected]
+    hard = task.mode == "hard"
+    kind = CHECK_KIND_HARD if hard else CHECK_KIND_DIAGNOSTIC
+    worst = -float("inf")
+    worst_value = 0.0
+    worst_tolerance = 0.0
+    worst_index = None
+    failures = []
+    for index, (state, progress) in enumerate(zip(states, lambdas)):
+        try:
+            geometry = GeometrySnapshot.from_state(model, state)
+            value = np.asarray(
+                schedule.observable.value(geometry), dtype=float
+            ).reshape(-1)
+            target = np.asarray(schedule.value(float(progress)), dtype=float).reshape(
+                -1
+            )
+            residual = np.abs(
+                np.asarray(
+                    schedule.observable.residual(value, target), dtype=float
+                ).reshape(-1)
+            )
+            tolerance = np.broadcast_to(
+                np.asarray(task.tolerance, dtype=float).reshape(-1), residual.shape
+            )
+            if not np.isfinite(residual).all() or not np.isfinite(tolerance).all():
+                raise ValueError("non-finite residual or tolerance")
+            excess = residual - tolerance
+            component = int(np.argmax(excess))
+            if excess[component] > worst:
+                worst = float(excess[component])
+                worst_value = float(residual[component])
+                worst_tolerance = float(tolerance[component])
+                worst_index = index
+            if np.any(excess > 0.0):
+                failures.append(f"sample {index} exceeds its task tolerance")
+        except Exception as exc:  # noqa: BLE001 - validation must report failures
+            failures.append(f"sample {index} could not be checked: {exc}")
+    units = getattr(schedule.observable, "units", ("observable units",))
+    unit = (
+        str(units[0])
+        if units and all(item == units[0] for item in units)
+        else "observable units"
+    )
+    detail = (
+        "; ".join(failures[:3])
+        if failures
+        else f"scheduled target re-evaluated at {len(states)} samples"
+    )
+    return PathCheck(
+        "scheduled_targets",
+        kind,
+        not failures if hard else True,
+        worst_value,
+        unit,
+        worst_tolerance if hard else None,
+        worst_index,
+        detail,
+    )
+
+
 def _check_periodic_contact(
     model: "KinematicModel",
     states: Sequence[KinematicState],
@@ -1556,6 +1640,9 @@ def validate_kinematic_path(
         "constraint_satisfaction": lambda: _check_constraint_satisfaction(
             model, states, merged_constraints
         ),
+        "scheduled_targets": lambda: _check_scheduled_targets(
+            path, model, states, lambdas
+        ),
         "periodic_contact": lambda: _check_periodic_contact(
             model, states, positions, threshold, exclusion, screen_source
         ),
@@ -1586,6 +1673,16 @@ def validate_kinematic_path(
     required = set(_HARD_CHECK_NAMES)
     if not merged_constraints:
         required.discard("constraint_satisfaction")
+    scheduled = getattr(path, "schedule", None)
+    problem = getattr(path, "problem", None)
+    selected = getattr(path, "task_index", None)
+    if (
+        scheduled is None
+        or problem is None
+        or selected is None
+        or tuple(problem.tasks)[selected].mode != "hard"
+    ):
+        required.discard("scheduled_targets")
     if not getattr(model, "pair_targets", None):
         required.discard("endpoints")
     if not getattr(model, "pair_lattices", None) and not getattr(

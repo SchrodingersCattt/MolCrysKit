@@ -142,6 +142,12 @@ class ContinuationPath:
             raise KinematicError("continuation query must be finite and within [0, 1]")
         index = int(np.searchsorted(self.lambdas, progress))
         if index < len(self.lambdas) and self.lambdas[index] == progress:
+            if not np.array_equal(
+                self.states[index].values, self.reports[index].state.values
+            ):
+                raise KinematicError(
+                    "stored continuation state differs from its solver report"
+                )
             return self.reports[index]
         left, right = index - 1, index
         fraction = (progress - self.lambdas[left]) / (
