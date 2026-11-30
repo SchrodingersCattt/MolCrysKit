@@ -9,6 +9,7 @@ from ase import Atoms
 from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
 from molcrys_kit.kinematics import FixedAtomsConstraint, KinematicModel, tangent_slices
 from molcrys_kit.kinematics.continuation import (
+    ContinuationError,
     ContinuationPath,
     plan_kinematic_continuation,
     resample_continuation,
@@ -187,6 +188,66 @@ def test_problem_snapshots_caller_lists_and_cached_nodes_recheck_model_invariant
     with pytest.raises(KinematicError, match="violates a hard constraint"):
         path.evaluate(1.0)
     assert not validate_kinematic_path(path).accepted
+
+
+@pytest.mark.parametrize("source", ["model", "problem", "path"])
+def test_off_grid_and_resampling_enforce_every_carried_hard_constraint(source):
+    problem, original = position_problem()
+    schedule = ObservableSchedule(
+        original.observable,
+        original.start,
+        original.start,
+        waypoints=(original.stop,),
+    )
+    path = plan_kinematic_continuation(problem, schedule, n_images=2).path
+    assert path is not None
+    anchor = FixedAtomsConstraint(atom_ids=(problem.model.atom_ids[0],), tolerance=1e-7)
+    if source == "model":
+        problem.model.invariants = (anchor,)
+    elif source == "problem":
+        path = replace(path, problem=replace(problem, constraints=(anchor,)))
+    else:
+        path = replace(path, constraints=(anchor,))
+
+    # Both cached endpoints are valid; the scheduled waypoint is incompatible.
+    assert path.evaluate_result(0.0).accepted
+    assert path.evaluate_result(1.0).accepted
+    assert not path.evaluate_result(0.5).accepted
+    with pytest.raises(ContinuationError):
+        path.evaluate(0.5)
+    with pytest.raises(ContinuationError):
+        resample_continuation(path, n_images=3)
+    with pytest.raises(ContinuationError):
+        resample_kinematic_path(path, n_images=3)
+
+
+def test_cached_nodes_recheck_constraints_carried_by_the_path():
+    problem, schedule = position_problem()
+    path = plan_kinematic_continuation(problem, schedule, n_images=2).path
+    assert path is not None
+    wrong_anchor = FixedAtomsConstraint(
+        atom_ids=(problem.model.atom_ids[0],),
+        tolerance=1e-7,
+        targets=np.array([[10.0, 0.0, 0.0]]),
+    )
+    path = replace(path, constraints=(wrong_anchor,))
+    with pytest.raises(KinematicError, match="violates a hard constraint"):
+        path.evaluate_result(0.0)
+    with pytest.raises(KinematicError, match="violates a hard constraint"):
+        resample_continuation(path, n_images=3)
+
+
+def test_continuation_snapshots_the_caller_constraint_list():
+    problem, schedule = position_problem()
+    original = plan_kinematic_continuation(problem, schedule, n_images=2).path
+    assert original is not None
+    constraints = []
+    path = replace(original, constraints=constraints)
+    constraints.append(
+        FixedAtomsConstraint(atom_ids=(problem.model.atom_ids[0],), tolerance=1e-7)
+    )
+    assert path.constraints == ()
+    assert path.evaluate_result(0.5).accepted
 
 
 def test_soft_objective_totals_include_all_tasks_with_the_same_name():

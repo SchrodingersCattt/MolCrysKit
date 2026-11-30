@@ -75,10 +75,10 @@ def _problem_at(
     return replace(problem, initial_state=initial, tasks=tuple(tasks))
 
 
-def _constraints(problem: "IKProblem") -> tuple[Any, ...]:
+def _constraints(problem: "IKProblem", *additional: Sequence[Any]) -> tuple[Any, ...]:
     from ._feasibility import merge_model_constraints
 
-    return merge_model_constraints(problem.model, problem.constraints)
+    return merge_model_constraints(problem.model, problem.constraints, *additional)
 
 
 def _verify_stored(path: "ContinuationPath", index: int) -> None:
@@ -200,6 +200,7 @@ class ContinuationPath:
         object.__setattr__(self, "lambdas", values)
         object.__setattr__(self, "states", tuple(self.states))
         object.__setattr__(self, "reports", tuple(self.reports))
+        object.__setattr__(self, "constraints", tuple(self.constraints))
         object.__setattr__(
             self, "approximate", _path_is_approximate(self.model, self.approximate)
         )
@@ -244,9 +245,13 @@ class ContinuationPath:
             fraction,
             branch_policy=self.branch_policy,
         )
-        return solve_kinematic_ik(
-            _problem_at(self.problem, self.schedule, self.task_index, progress, guess)
+        corrected = _problem_at(
+            self.problem, self.schedule, self.task_index, progress, guess
         )
+        corrected = replace(
+            corrected, constraints=_constraints(corrected, self.constraints)
+        )
+        return solve_kinematic_ik(corrected)
 
     def evaluate(self, progress: float) -> KinematicState:
         """Return an independently checked sample or raise a typed failure."""
