@@ -1,0 +1,379 @@
+"""Validate and lift mapped finite target structures on periodic lattices."""
+
+from __future__ import annotations
+
+from collections import deque
+from typing import Any, Mapping, Sequence
+
+import numpy as np
+
+from ..constants import (
+    DEFAULT_NEIGHBOR_CUTOFF,
+    METAL_NON_METAL_THRESHOLD_FACTOR,
+    METAL_THRESHOLD_FACTOR,
+    NON_METAL_THRESHOLD_FACTOR,
+    get_atomic_radius,
+    has_atomic_radius,
+    is_metal_element,
+)
+from ..constants.config import (
+    CHEMISTRY_PERCEPTION_CONFIG,
+    KEY_FORMAL_CHARGE,
+    KEY_FORMAL_CHARGE_KNOWN,
+    KEY_ISOTOPE,
+)
+from ..structures.connectivity import classify_bond_role
+from ..utils.lattice_mic import minimum_image_cartesian
+from .errors import KinematicError
+
+
+def _known(value: Any) -> bool:
+    return value is not None and str(
+        getattr(value, "value", value)
+    ).strip().lower() not in {"", "?", "unknown", "unspecified"}
+
+
+def _bond_fields(bond: Any) -> dict[str, Any]:
+    kind = getattr(getattr(bond, "kind", None), "value", getattr(bond, "kind", None))
+    kind = kind if _known(kind) else None
+    order = getattr(bond, "order", None)
+    aromatic = getattr(bond, "aromatic", None)
+    # False is a known declaration only with a known covalent bond order.
+    aromatic = (
+        True
+        if aromatic is True
+        else False
+        if aromatic is False and kind == "covalent" and order is not None
+        else None
+    )
+    stereo = getattr(bond, "stereochemistry", None)
+    return {
+        "kind": kind,
+        "order": order,
+        "aromatic": aromatic,
+        "stereochemistry": stereo if _known(stereo) else None,
+    }
+
+
+def _merge_fields(
+    existing: dict[str, Any], incoming: Mapping[str, Any], label: str
+) -> None:
+    for name, value in incoming.items():
+        if not _known(value):
+            continue
+        previous = existing.get(name)
+        if _known(previous):
+            equal = (
+                np.isclose(
+                    float(previous),
+                    float(value),
+                    atol=CHEMISTRY_PERCEPTION_CONFIG["BOND_ORDER_INTEGRAL_TOLERANCE"],
+                    rtol=0,
+                )
+                if name == "order"
+                else previous == value
+            )
+            if not equal:
+                raise KinematicError(f"conflicting {label} {name}")
+        else:
+            existing[name] = value
+
+
+def _declared_graph(
+    view: Any,
+) -> tuple[dict[str, dict[str, Any]], dict[frozenset[str], dict[str, Any]], set[str]]:
+    """Read explicit chemistry, including the validated ASE/ExtXYZ envelope."""
+    from ..structures._chemistry_metadata import (
+        CHEMISTRY_INFO_KEY,
+        decode_finite_chemistry,
+    )
+
+    entities = []
+    structure = view.structure
+    info = getattr(structure, "info", {})
+    if CHEMISTRY_INFO_KEY in info:
+        try:
+            _ids, decoded, _status = decode_finite_chemistry(
+                structure, info[CHEMISTRY_INFO_KEY]
+            )
+        except (ValueError, TypeError) as error:
+            raise KinematicError(
+                f"invalid target finite chemistry metadata: {error}"
+            ) from error
+        entities.extend(decoded)
+    chemistry = getattr(structure, "chemistry", None)
+    if chemistry is not None:
+        entities.extend(getattr(chemistry, "components", ()) or ())
+    for component in view.components:
+        entity = getattr(component.source, "chemical_entity", None)
+        if entity is not None and not any(entity is other for other in entities):
+            entities.append(entity)
+    atoms: dict[str, dict[str, Any]] = {}
+    bonds: dict[frozenset[str], dict[str, Any]] = {}
+    graph_atoms: set[str] = set()
+    allowed = set(view.atom_ids)
+    for entity in entities:
+        entity_atoms = tuple(getattr(entity, "atoms", ()) or ())
+        ids = {str(atom.atom_id) for atom in entity_atoms}
+        if not ids.issubset(allowed):
+            raise KinematicError(
+                "declared chemical graph references atoms outside the structure"
+            )
+        graph_atoms.update(ids)
+        for atom in entity_atoms:
+            identity = str(atom.atom_id)
+            fields = {
+                "element": getattr(atom, "element", None),
+                "isotope": getattr(atom, "isotope", None),
+                "formal_charge": getattr(atom, "formal_charge", None),
+                "stereochemistry": getattr(atom, "stereochemistry", None),
+            }
+            _merge_fields(atoms.setdefault(identity, {}), fields, f"atom {identity}")
+        for bond in getattr(entity, "bonds", ()) or ():
+            key = frozenset((str(bond.atom1_id), str(bond.atom2_id)))
+            if len(key) != 2 or not key.issubset(ids):
+                raise KinematicError(
+                    "declared finite chemical bond has invalid endpoints"
+                )
+            _merge_fields(bonds.setdefault(key, {}), _bond_fields(bond), "bond")
+    for component in view.components:
+        arrays = getattr(component.source, "arrays", {})
+        for key in (KEY_ISOTOPE, KEY_FORMAL_CHARGE, KEY_FORMAL_CHARGE_KNOWN):
+            if key in arrays and np.asarray(arrays[key]).shape != (component.n_atoms,):
+                raise KinematicError(
+                    f"declared {key} array must contain one value per atom"
+                )
+        for index, atom_id in enumerate(component.atom_ids):
+            fields = {}
+            if KEY_ISOTOPE in arrays:
+                isotope = int(arrays[KEY_ISOTOPE][index])
+                if isotope > 0:
+                    fields["isotope"] = isotope
+            if KEY_FORMAL_CHARGE in arrays:
+                known = KEY_FORMAL_CHARGE_KNOWN not in arrays or bool(
+                    arrays[KEY_FORMAL_CHARGE_KNOWN][index]
+                )
+                if known:
+                    fields["formal_charge"] = int(arrays[KEY_FORMAL_CHARGE][index])
+            if fields:
+                _merge_fields(atoms.setdefault(atom_id, {}), fields, f"atom {atom_id}")
+    return atoms, bonds, graph_atoms
+
+
+def _partition(view: Any) -> tuple[frozenset[str], ...]:
+    structure = view.structure
+    arrays = getattr(structure, "arrays", {})
+    if "molecule_index" in arrays:
+        labels = np.asarray(arrays["molecule_index"])
+        if (
+            labels.shape != (view.n_atoms,)
+            or not np.issubdtype(labels.dtype, np.integer)
+            or np.any(labels < 0)
+        ):
+            raise KinematicError(
+                "molecule_index must be a non-negative integer for every atom"
+            )
+        return tuple(
+            frozenset(view.atom_ids[i] for i in np.flatnonzero(labels == label))
+            for label in sorted(set(int(x) for x in labels))
+        )
+    return tuple(frozenset(component.atom_ids) for component in view.components)
+
+
+def _covalent(kind: Any) -> bool:
+    return not _known(kind) or kind == "covalent"
+
+
+def _source_edges(
+    view: Any,
+    graph_atoms: set[str],
+    bonds: Mapping[frozenset[str], Mapping[str, Any]],
+) -> set[frozenset[str]]:
+    from .decomposition import _component_graph
+
+    edges: set[frozenset[str]] = set()
+    for component in view.components:
+        graph = _component_graph(
+            view, component, require_finite=False, allow_image_shifts=True
+        )
+        for first, second in graph.edges():
+            edges.add(
+                frozenset(
+                    (component.atom_ids[int(first)], component.atom_ids[int(second)])
+                )
+            )
+    # When both atoms have declared chemistry, its complete graph is authoritative.
+    edges = {edge for edge in edges if not edge.issubset(graph_atoms)}
+    edges.update(
+        edge for edge, attributes in bonds.items() if _covalent(attributes.get("kind"))
+    )
+    return edges
+
+
+def validate_declared_target(
+    model: Any, target_view: Any, mapping: Mapping[str, str]
+) -> tuple[dict[str, dict[str, Any]], dict[frozenset[str], dict[str, Any]], set[str]]:
+    """Validate explicit molecule, atom and bond identities without guessing missing labels."""
+    source_atoms, source_bonds, source_graph_atoms = _declared_graph(model.view)
+    target_atoms, target_bonds, target_graph_atoms = _declared_graph(target_view)
+    source_groups = {
+        frozenset(mapping[atom] for atom in group) for group in _partition(model.view)
+    }
+    target_groups = set(_partition(target_view))
+    # A bare ASE Atoms without molecule_index has no declared partition.
+    target_arrays = getattr(target_view.structure, "arrays", None)
+    if target_arrays is None or "molecule_index" in target_arrays:
+        if source_groups != target_groups:
+            raise KinematicError(
+                "mapped molecule_index partition differs from the model"
+            )
+    for source, destination in mapping.items():
+        if source in source_atoms and destination in target_atoms:
+            _merge_fields(
+                dict(source_atoms[source]),
+                target_atoms[destination],
+                f"mapped atom {source}-{destination}",
+            )
+    reverse = {destination: source for source, destination in mapping.items()}
+    for edge, attributes in source_bonds.items():
+        mapped = frozenset(mapping[atom] for atom in edge)
+        if mapped.issubset(target_graph_atoms) and mapped not in target_bonds:
+            raise KinematicError(
+                "mapped endpoint declared bond topology is incompatible"
+            )
+        if mapped in target_bonds:
+            _merge_fields(dict(attributes), target_bonds[mapped], "mapped bond")
+    for edge in target_bonds:
+        source_edge = frozenset(reverse[atom] for atom in edge)
+        if source_edge.issubset(source_graph_atoms) and source_edge not in source_bonds:
+            raise KinematicError(
+                "mapped endpoint declared bond topology is incompatible"
+            )
+    return target_atoms, target_bonds, target_graph_atoms
+
+
+def validate_periodic_target_graph(
+    model: Any,
+    target_view: Any,
+    mapping: Mapping[str, str],
+    lattice: np.ndarray,
+    pbc: Sequence[bool],
+) -> None:
+    """Compare reference edges against all target pairs under exact MIC."""
+    _source_atoms, source_bonds, source_graph_atoms = _declared_graph(model.view)
+    _target_atoms, target_bonds, target_graph_atoms = validate_declared_target(
+        model, target_view, mapping
+    )
+    expected = _source_edges(model.view, source_graph_atoms, source_bonds)
+    index = target_view.index_of
+    symbols = model.view.symbols
+    positions = np.asarray(
+        [target_view.positions[index[mapping[atom]]] for atom in model.atom_ids]
+    )
+    observed: set[frozenset[str]] = set()
+    for first in range(len(model.atom_ids)):
+        for second in range(first + 1, len(model.atom_ids)):
+            source_pair = frozenset((model.atom_ids[first], model.atom_ids[second]))
+            target_pair = frozenset(
+                (mapping[model.atom_ids[first]], mapping[model.atom_ids[second]])
+            )
+            if target_pair.issubset(target_graph_atoms):
+                edge = target_bonds.get(target_pair)
+                if edge is not None and _covalent(edge.get("kind")):
+                    observed.add(source_pair)
+                continue
+            distance = float(
+                np.linalg.norm(
+                    minimum_image_cartesian(
+                        positions[second] - positions[first], lattice, pbc
+                    )
+                )
+            )
+            symbols_pair = (symbols[first], symbols[second])
+            metal = tuple(is_metal_element(symbol) for symbol in symbols_pair)
+            radii = tuple(
+                get_atomic_radius(symbol) if has_atomic_radius(symbol) else 0.5
+                for symbol in symbols_pair
+            )
+            factor = (
+                METAL_THRESHOLD_FACTOR
+                if all(metal)
+                else METAL_NON_METAL_THRESHOLD_FACTOR
+                if any(metal)
+                else NON_METAL_THRESHOLD_FACTOR
+            )
+            if (
+                distance < DEFAULT_NEIGHBOR_CUTOFF
+                and distance < sum(radii) * factor
+                and classify_bond_role(*symbols_pair, distance) == "covalent"
+            ):
+                observed.add(source_pair)
+    if expected != observed:
+        raise KinematicError(
+            "mapped endpoint covalent topology is incompatible under periodic images"
+        )
+
+
+def lift_target_geometry(
+    model: Any,
+    target_positions: np.ndarray,
+    lattice: np.ndarray | None,
+    pbc: Sequence[bool],
+    tolerance: float,
+) -> np.ndarray:
+    """Lift every finite target component, checking all graph-cycle windings.
+
+    Coordinates are in model atom order. Each component's common image is
+    chosen nearest to the reference anchor; no input array is modified.
+    """
+    coordinates = np.asarray(target_positions, dtype=float)
+    if (
+        coordinates.shape != (len(model.atom_ids), 3)
+        or not np.isfinite(coordinates).all()
+    ):
+        raise KinematicError("target positions must be finite and in model atom order")
+    if not any(pbc):
+        return coordinates.copy()
+    if lattice is None:
+        raise KinematicError("periodic target lifting requires a lattice")
+    _source_atoms, source_bonds, source_graph_atoms = _declared_graph(model.view)
+    edges = _source_edges(model.view, source_graph_atoms, source_bonds)
+    index_of = model.view.index_of
+    adjacency = {index: [] for index in range(len(model.atom_ids))}
+    for edge in edges:
+        if len(edge) != 2:
+            raise KinematicError("target lifting does not support self-image bonds")
+        first, second = sorted(index_of[atom] for atom in edge)
+        adjacency[first].append(second)
+        adjacency[second].append(first)
+    lifted = np.empty_like(coordinates)
+    visited: set[int] = set()
+    closure_tol = max(float(tolerance), model.tolerances.position_A) * max(
+        1, len(model.atom_ids)
+    )
+    for root in range(len(model.atom_ids)):
+        if root in visited:
+            continue
+        reference = np.asarray(model.positions[root], dtype=float)
+        lifted[root] = reference + minimum_image_cartesian(
+            coordinates[root] - reference, lattice, pbc
+        )
+        visited.add(root)
+        queue = deque([root])
+        while queue:
+            first = queue.popleft()
+            for second in sorted(adjacency[first]):
+                vector = minimum_image_cartesian(
+                    coordinates[second] - coordinates[first], lattice, pbc
+                )
+                candidate = lifted[first] + vector
+                if second in visited:
+                    if float(np.linalg.norm(candidate - lifted[second])) > closure_tol:
+                        raise KinematicError(
+                            "target covalent graph has nonzero periodic winding or inconsistent image closure"
+                        )
+                else:
+                    lifted[second] = candidate
+                    visited.add(second)
+                    queue.append(second)
+    return lifted

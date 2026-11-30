@@ -363,6 +363,15 @@ def _resolve_mapping(
         raise KinematicError(
             f"atom mapping is not one-to-one; reused target atoms {duplicated[:3]}"
         )
+    periodic_target = (
+        not data.explicit_pairs
+        and data.view is not None
+        and data.lattice is not None
+        and data.pbc is not None
+        and any(data.pbc)
+        and tuple(data.pbc) == tuple(model.pbc)
+        and np.isfinite(data.positions).all()
+    )
     validate_endpoint_mapping(
         model.atom_ids,
         data.ids,
@@ -370,9 +379,29 @@ def _resolve_mapping(
         data.symbols,
         resolved,
         positional_only=data.explicit_pairs,
-        source_view=model.view,
-        target_view=data.view,
+        source_view=None if periodic_target else model.view,
+        target_view=None if periodic_target else data.view,
     )
+    if not data.explicit_pairs and data.view is not None:
+        from ._target_lifting import (
+            validate_declared_target,
+            validate_periodic_target_graph,
+            lift_target_geometry,
+        )
+
+        if periodic_target:
+            validate_periodic_target_graph(
+                model, data.view, resolved, data.lattice, data.pbc
+            )
+            lookup = {atom_id: index for index, atom_id in enumerate(data.ids)}
+            mapped = np.asarray(
+                [data.positions[lookup[resolved[atom]]] for atom in model.atom_ids]
+            )
+            lift_target_geometry(
+                model, mapped, data.lattice, data.pbc, model.tolerances.fit_position_A
+            )
+        else:
+            validate_declared_target(model, data.view, resolved)
     info = {
         "method": "+".join(dict.fromkeys(methods)) or "none",
         "explicit_entries": explicit_entries,
@@ -804,25 +833,27 @@ def _fit_modes(
 class _PositionFitObservable:
     """Mapped Cartesian endpoint residual on the current state lattice.
 
-    The flattened observation carries lattice entries alongside atom positions
-    so the observable's residual can apply MIC without a mutable state cache.
-    Cell tangent coordinates are frozen by the endpoint adapter, so the
-    residual JVP never trades the fitted lattice against positional error.
+    The endpoint adapter freezes the cell tangent before solving; the captured
+    current lattice is therefore exactly L(q) for every trial state. This keeps
+    the observable value and target both 3N-dimensional while retaining the
+    same full/partial-PBC MIC semantics as independent endpoint validation.
     """
 
-    def __init__(self, atom_ids: Sequence[str], pbc: Sequence[bool]):
+    def __init__(
+        self,
+        atom_ids: Sequence[str],
+        pbc: Sequence[bool],
+        lattice: np.ndarray | None = None,
+    ):
         self.atom_ids = tuple(atom_ids)
         self.pbc = tuple(bool(value) for value in pbc)
+        self.lattice = (
+            None if lattice is None else np.array(lattice, dtype=float, copy=True)
+        )
         self.units = ("A",) * (3 * len(self.atom_ids))
 
     def value(self, geometry: Any) -> np.ndarray:
-        lattice = np.zeros((3, 3)) if geometry.lattice is None else geometry.lattice
-        return np.concatenate(
-            (
-                np.asarray(geometry.positions).reshape(-1),
-                np.asarray(lattice).reshape(-1),
-            )
-        )
+        return np.asarray(geometry.positions).reshape(-1)
 
     def residual(self, value: np.ndarray, target: np.ndarray) -> np.ndarray:
         from ..utils.lattice_mic import minimum_image_cartesian
@@ -833,17 +864,111 @@ class _PositionFitObservable:
             count, 3
         )
         if any(self.pbc):
-            lattice = data[3 * count :].reshape(3, 3)
+            if self.lattice is None:
+                raise KinematicError(
+                    "periodic endpoint fitting requires the state lattice"
+                )
             difference = np.asarray(
-                [minimum_image_cartesian(row, lattice, self.pbc) for row in difference]
+                [
+                    minimum_image_cartesian(row, self.lattice, self.pbc)
+                    for row in difference
+                ]
             )
         return difference.reshape(-1)
 
     def jvp(self, geometry: Any, tangent: Any) -> np.ndarray:
-        lattice = np.zeros((3, 3)) if tangent.lattice is None else tangent.lattice
-        return np.concatenate(
-            (np.asarray(tangent.positions).reshape(-1), np.asarray(lattice).reshape(-1))
+        return np.asarray(tangent.positions).reshape(-1)
+
+    def vjp(self, geometry: Any, cotangent: np.ndarray) -> Any:
+        from .observables import GeometryTangent
+
+        positions = np.asarray(cotangent, dtype=float).reshape(len(self.atom_ids), 3)
+        lattice = None if geometry.lattice is None else np.zeros((3, 3), dtype=float)
+        return GeometryTangent(positions, lattice)
+
+
+def _lift_ring_target(
+    model: "KinematicModel", state: KinematicState, target: np.ndarray, tolerance: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """Lift the target component graph and return ordered ring edge vectors."""
+    from ._target_lifting import lift_target_geometry
+    from .forward import current_lattice
+
+    ring = tuple(model.provenance.get("ring_atoms", ()))
+    if len(ring) < 3 or len(set(ring)) != len(ring):
+        raise KinematicError("scheduled ring has invalid atom metadata")
+    try:
+        indices = [model.view.index(atom) for atom in ring]
+    except KeyError as error:
+        raise KinematicError("scheduled ring references an unknown atom") from error
+    lifted = lift_target_geometry(
+        model, target, current_lattice(model, state), model.pbc, tolerance
+    )
+    positions = lifted[indices]
+    vectors = np.roll(positions, -1, axis=0) - positions
+    return lifted, vectors
+
+
+def _scheduled_bond_contract(
+    model: "KinematicModel", state: KinematicState, target: np.ndarray, tolerance: float
+) -> tuple[tuple[Any, ...], tuple[Any, ...]]:
+    """Build and independently verify each scheduled ring bond of a full target."""
+    if model.provenance.get("ring_bond_policy") != "scheduled":
+        return (), ()
+    from .constraints import DistanceConstraint
+    from .observables import AtomDistance
+    from .tasks import ObservableTarget
+
+    ring = tuple(model.provenance.get("ring_atoms", ()))
+    _, vectors = _lift_ring_target(model, state, target, tolerance)
+    lengths = np.linalg.norm(vectors, axis=1)
+    if not np.isfinite(lengths).all() or np.any(lengths <= 0):
+        raise KinematicError("scheduled endpoint has a degenerate ring bond")
+    bond_invariants = {
+        frozenset((item.atom_id_a, item.atom_id_b)): item
+        for item in model.invariants
+        if isinstance(item, DistanceConstraint) and not any(item.image_shift)
+    }
+    tasks = []
+    checks = []
+    for index, source in enumerate(ring):
+        target_atom = ring[(index + 1) % len(ring)]
+        invariant = bond_invariants.get(frozenset((source, target_atom)))
+        bond_tolerance = (
+            float(invariant.tolerance)
+            if invariant is not None
+            else model.tolerances.constraint_position_A
         )
+        if invariant is not None and invariant.bounds is not None:
+            low, high = invariant.bounds
+            # Both the scheduled target and the interval have an independent
+            # hard tolerance; their feasible intervals must intersect.
+            if (
+                lengths[index] < low - 2 * bond_tolerance
+                or lengths[index] > high + 2 * bond_tolerance
+            ):
+                raise KinematicError(
+                    f"scheduled target bond {source}-{target_atom} lies outside its declared bounds"
+                )
+        name = f"scheduled_target_bond_{index}"
+        tasks.append(
+            ObservableTarget(
+                AtomDistance(source, target_atom),
+                [lengths[index]],
+                tolerance=bond_tolerance,
+                name=name,
+            )
+        )
+        checks.append(
+            DistanceConstraint(
+                source,
+                target_atom,
+                tolerance=bond_tolerance,
+                target=float(lengths[index]),
+                name=name,
+            )
+        )
+    return tuple(tasks), tuple(checks)
 
 
 def _constraint_worst_ratio(reports: Sequence[Any]) -> float:
@@ -874,11 +999,13 @@ def _unified_fit_stage(
     max_iterations: int,
     refine: bool,
     tolerance: float,
+    policy: EndpointPolicy,
+    scheduled_tasks: Sequence[Any] = (),
 ) -> tuple[KinematicState, dict[str, Any], dict[str, Any] | None]:
     """Use shared IK for hard-constraint feasibility and positional fitting."""
     from ._feasibility import state_bound_violations
     from .constraints import ConstraintKind, constraint_jacobian, constraint_residuals
-    from .forward import tangent_size, tangent_slices
+    from .forward import current_lattice, tangent_size, tangent_slices
     from .solver import IKProblem, IKStatus, solve_kinematic_ik
     from .tasks import ObservableTarget
 
@@ -899,6 +1026,23 @@ def _unified_fit_stage(
         active[tangent_slices(model)["cell"]] = False
     active_indices = np.flatnonzero(active)
     budget = max(0, int(max_iterations))
+    require_hard_positions = (
+        policy is not EndpointPolicy.BOUNDED_APPROXIMATION
+        and bool(getattr(model, "default_objectives", ()) or scheduled_tasks)
+    )
+    position_observable = _PositionFitObservable(
+        model.atom_ids, model.pbc, current_lattice(model, state)
+    )
+    position_target = np.asarray(target).reshape(-1)
+    precision = max(
+        np.finfo(float).eps, min(float(tolerance), model.tolerances.rigid_position_A)
+    )
+    position_task = ObservableTarget(
+        position_observable,
+        position_target,
+        tolerance=precision / np.sqrt(3.0),
+        name="mapped_endpoint_positions",
+    )
     iterations = 0
     stage_results = []
     chosen = state
@@ -929,6 +1073,8 @@ def _unified_fit_stage(
             IKProblem(
                 model,
                 state,
+                tasks=((position_task,) if require_hard_positions else ())
+                + tuple(scheduled_tasks),
                 constraints=constraints,
                 active_dofs=tuple(sensitive),
                 max_iterations=budget,
@@ -963,15 +1109,18 @@ def _unified_fit_stage(
     refinement_accepted = False
     objective_converged = False
     current_position = _max_atom_residual(model, chosen, target)
-    precision = max(
-        np.finfo(float).eps, min(float(tolerance), model.tolerances.rigid_position_A)
-    )
     hard_ok = not any(report.violated() for report in chosen_reports)
-    if refine and hard_ok and current_position > precision and iterations < budget:
-        observable = _PositionFitObservable(model.atom_ids, model.pbc)
-        position_is_hard = not needs_projection
-        if needs_projection:
-            tasks = ()
+    must_run_objectives = bool(getattr(model, "default_objectives", ()))
+    if (
+        refine
+        and hard_ok
+        and (current_position > precision or must_run_objectives)
+        and iterations < budget
+    ):
+        observable = position_observable
+        position_is_hard = not needs_projection or require_hard_positions
+        if not position_is_hard:
+            tasks = tuple(scheduled_tasks)
             objectives = (
                 ObservableTarget(
                     observable,
@@ -981,14 +1130,7 @@ def _unified_fit_stage(
                 ),
             )
         else:
-            tasks = (
-                ObservableTarget(
-                    observable,
-                    np.asarray(target).reshape(-1),
-                    tolerance=precision / np.sqrt(3.0),
-                    name="mapped_endpoint_positions",
-                ),
-            )
+            tasks = (position_task,) + tuple(scheduled_tasks)
             objectives = ()
         result = solve_kinematic_ik(
             IKProblem(
@@ -996,7 +1138,9 @@ def _unified_fit_stage(
                 chosen,
                 tasks=tasks,
                 objectives=objectives,
-                constraints=constraints if needs_projection else (),
+                constraints=constraints
+                if needs_projection or require_hard_positions
+                else (),
                 active_dofs=tuple(active_indices),
                 max_iterations=budget - iterations,
             )
@@ -1008,6 +1152,7 @@ def _unified_fit_stage(
         candidate_position = _max_atom_residual(model, result.state, target)
         if (
             not needs_projection
+            and not require_hard_positions
             and constraints
             and any(report.violated() for report in candidate_reports)
             and iterations < budget
@@ -1061,13 +1206,15 @@ def _unified_fit_stage(
                 * len(model.atom_ids)
             )
         )
-    elif refine and hard_ok and current_position <= precision:
+    elif (
+        refine and hard_ok and current_position <= precision and not must_run_objectives
+    ):
         objective_converged = True
     last = stage_results[-1][1] if stage_results else None
     budget_prevented_refinement = (
         refine
         and hard_ok
-        and current_position > precision
+        and (current_position > precision or must_run_objectives)
         and iterations >= budget
         and not any(
             name in {"positions", "constrained_positions"} for name, _ in stage_results
@@ -1627,6 +1774,34 @@ def fit_state(
         )
     state, cell_stage, cell_refusal = _cell_stage(model, data, base)
 
+    try:
+        if model.provenance.get("ring_atoms") and any(model.pbc):
+            from ._target_lifting import lift_target_geometry
+            from .forward import current_lattice
+
+            target_positions = lift_target_geometry(
+                model,
+                target_positions,
+                current_lattice(model, state),
+                model.pbc,
+                used_tolerance,
+            )
+        scheduled_tasks, scheduled_checks = _scheduled_bond_contract(
+            model, state, target_positions, used_tolerance
+        )
+    except (KinematicError, ValueError, np.linalg.LinAlgError) as error:
+        return _unsupported_result(
+            model,
+            state,
+            target_positions,
+            resolved_policy,
+            used_tolerance,
+            resolved,
+            f"cannot establish scheduled endpoint bond targets: {error}",
+            target_lattice=data.lattice,
+        )
+    constraints = (*constraints, *scheduled_checks)
+
     # 1. hierarchical initial fit: root poses, then joints root-to-leaf, then
     #    bounded local modes. Parent geometry is never blended with the child.
     #    A flexible model needs a second sweep because a local mode changes the
@@ -1669,6 +1844,8 @@ def fit_state(
         max_iterations=max_iterations,
         refine=refine,
         tolerance=used_tolerance,
+        policy=resolved_policy,
+        scheduled_tasks=scheduled_tasks,
     )
 
     # 3. Independently reconstruct the selected state and all hard constraints.
@@ -1746,6 +1923,7 @@ def fit_state(
         "cell": cell_stage,
         "cell_strain_residual": float(residuals.cell_strain_residual),
         "cell_strain_residual_tolerance": float(CELL_STRAIN_REL_TOL),
+        "scheduled_bond_target_count": len(scheduled_tasks),
     }
     if cell_refusal is not None:
         diagnostics["cell_refusal"] = cell_refusal

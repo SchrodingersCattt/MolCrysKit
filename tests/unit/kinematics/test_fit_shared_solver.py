@@ -109,7 +109,9 @@ def test_endpoint_observable_uses_current_lattice_for_partial_pbc_and_jvp():
     target = np.array([[1.2, 2.0, 3.0]])
     positions = target + lattice[0] + np.array([0.2, 0.1, 2.0])
     geometry = GeometrySnapshot(("a",), positions, lattice, (True, False, False))
-    observable = _PositionFitObservable(geometry.atom_ids, geometry.pbc)
+    observable = _PositionFitObservable(
+        geometry.atom_ids, geometry.pbc, geometry.lattice
+    )
     residual = observable.residual(observable.value(geometry), target.reshape(-1))
     expected = minimum_image_cartesian(positions[0] - target[0], lattice, geometry.pbc)
     assert np.allclose(residual, expected)
@@ -123,6 +125,11 @@ def test_endpoint_observable_uses_current_lattice_for_partial_pbc_and_jvp():
         - observable.residual(value - epsilon * step, target.reshape(-1))
     ) / (2 * epsilon)
     assert np.allclose(numerical, tangent.positions.reshape(-1), atol=1e-8)
+    cotangent = np.array([0.1, -0.4, 0.8])
+    pulled = observable.vjp(geometry, cotangent)
+    assert np.dot(observable.jvp(geometry, tangent), cotangent) == pytest.approx(
+        np.sum(tangent.positions * pulled.positions)
+    )
 
 
 def test_approximate_fit_with_exhausted_budget_is_not_claimed_converged():
