@@ -14,10 +14,9 @@ Semantics are fixed by ``docs/kinematics.md`` (section 7):
   bounded cell-strain slot keeps one periodic distance convention:
   ``d = ||x_j(q) - x_i(q) + m @ L(q)||``.
 
-Ring-specific solvers stay in #118. This module provides the generic protocol
-plus the minimal closure set (one length, two angles, one chirality
-diagnostic); fused, spiro and bridged systems that the declared set cannot
-solve are refused rather than approximated.
+This module provides the generic protocol and the minimal cut-bond closure set
+(one length, two angles, one chirality diagnostic). The flexible-ring builder
+instead constrains the complete cycle and uses the general task solver.
 """
 
 from __future__ import annotations

@@ -7,9 +7,9 @@ records its rationale, and overrides are honoured explicitly.
 
 Default policy highlights (see ``docs/kinematics.md``):
 
-* rings stay rigid unless the caller cuts a ring bond explicitly (ring closure
-  then needs an explicit closure constraint, and #118 owns ring-specific
-  solvers);
+* ordinary decomposition keeps rings rigid unless the caller cuts a ring bond
+  and declares its closure constraint; ``RingPolicy`` instead builds supported
+  flexible single rings with constraints on the complete cycle;
 * a terminal body (a single atom attached by one bond) never receives a
   rotation joint: the axis passes through the atom, so the coordinate would be
   null;
