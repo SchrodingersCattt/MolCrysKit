@@ -125,6 +125,13 @@ class CifCase:
 
 CASES: list[CifCase] = [
     CifCase(
+        "synthetic-substituted-heterocycle",
+        "synthetic_substituted_heterocycle.cif",
+        8,
+        expected_element_totals={"C": 5, "N": 1, "F": 1, "H": 1},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
         "kinematic-symmetry-metric",
         "kinematic_symmetry_metric.cif",
         2,
@@ -656,6 +663,42 @@ def _assert_matches_optimal(case: CifCase, crystal, context: str) -> None:
 # ---------------------------------------------------------------------------
 # Targeted formula assertions (catch silent topology drift)
 # ---------------------------------------------------------------------------
+
+
+def test_synthetic_substituted_heterocycle_topology(cif_data_dir: str):
+    """A constructed crystal retains formula, cycle invariants and identity."""
+    from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
+    from molcrys_kit.kinematics import constraint_residuals
+    from molcrys_kit.kinematics.ring import RingPolicy, build_ring_model
+    from molcrys_kit.operations.kinematic_bridge import crystal_frames_from_path
+    from molcrys_kit.operations.kinematic_path import interpolate_kinematic
+
+    crystal, n_atoms, defects, formulas = _resolve(
+        os.path.join(cif_data_dir, "synthetic_substituted_heterocycle.cif")
+    )
+    assert n_atoms == 8
+    assert defects == 0
+    assert formulas == Counter({"C5F1H1N1": 1})
+    assert crystal.pbc == (True, True, True)
+    ring = build_ring_model(crystal, RingPolicy(range(6), stereo_centers=(0,)))
+    model = ring.model
+    reference = model.reference_state()
+    assert (
+        len([item for item in model.invariants if item.name.startswith("ring_bond_")])
+        == 6
+    )
+    assert not any(
+        item.violated()
+        for item in constraint_residuals(model, reference, model.invariants)
+    )
+    assert np.allclose(model.forward(reference), model.view.positions, atol=1e-12)
+    path = interpolate_kinematic(model, reference, reference, n_images=2)
+    assert validate_kinematic_path(path).accepted
+    frames = crystal_frames_from_path(path)
+    for frame in frames:
+        assert frame.pbc == crystal.pbc
+        assert np.allclose(frame.lattice, crystal.lattice, atol=1e-12)
+        assert tuple(frame.to_ase().arrays["mck_atom_id"]) == model.atom_ids
 
 
 def test_kinematic_symmetry_metric_topology(cif_data_dir: str):
