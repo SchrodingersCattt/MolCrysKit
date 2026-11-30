@@ -49,6 +49,7 @@ class ComponentView:
     symbols: tuple[str, ...]
     positions: np.ndarray
     global_indices: tuple[int, ...]
+    finite_graph_rank: int | None = None
 
     def __post_init__(self) -> None:
         positions = np.array(self.positions, dtype=float, copy=True)
@@ -170,6 +171,7 @@ class StructureView:
                     ),
                     positions=self.positions_of(keep),
                     global_indices=globals_keep,
+                    finite_graph_rank=component.finite_graph_rank,
                 )
             )
         if not components:
@@ -285,14 +287,24 @@ def structure_view(structure: Any) -> StructureView:
     lattice = (
         cell if any(pbc_values) and abs(float(np.linalg.det(cell))) > 1e-12 else None
     )
-    component = ComponentView(
-        index=0,
-        source=atoms,
-        atom_ids=atom_ids,
-        symbols=symbols,
-        positions=positions,
-        global_indices=tuple(range(len(atom_ids))),
-    )
+    from ..structures._chemistry_metadata import CHEMISTRY_INFO_KEY
+
+    info = getattr(atoms, "info", {})
+    if CHEMISTRY_INFO_KEY in info:
+        components = _annotated_ase_components(
+            atoms, atom_ids, symbols, positions, pbc_values
+        )
+    else:
+        components = (
+            ComponentView(
+                index=0,
+                source=atoms,
+                atom_ids=atom_ids,
+                symbols=symbols,
+                positions=positions,
+                global_indices=tuple(range(len(atom_ids))),
+            ),
+        )
     return StructureView(
         structure=structure,
         atom_ids=atom_ids,
@@ -300,9 +312,93 @@ def structure_view(structure: Any) -> StructureView:
         positions=positions,
         lattice=lattice,
         pbc=pbc_values,  # type: ignore[arg-type]
-        components=(component,),
+        components=components,
         index_of={atom_id: i for i, atom_id in enumerate(atom_ids)},
     )
+
+
+def _annotated_ase_components(
+    atoms: Any,
+    atom_ids: tuple[str, ...],
+    symbols: tuple[str, ...],
+    positions: np.ndarray,
+    pbc: tuple[bool, ...],
+) -> tuple[ComponentView, ...]:
+    """Decode explicit finite graphs without replacing the caller's ASE object.
+
+    Each component owns a private slice with an explicitly supplied graph; no
+    distance-based bond perception is used when chemistry metadata is present.
+    Invalid envelopes and graph features this simple representation cannot
+    preserve are refused rather than treated as an untyped ASE structure.
+    """
+    import networkx as nx
+    from ase import Atoms
+
+    from ..chemistry.models import BondKind
+    from ..chemistry.topology import analyze_periodic_topology
+    from ..structures._chemistry_metadata import (
+        CHEMISTRY_INFO_KEY,
+        decode_finite_chemistry,
+    )
+    from ..structures.molecule import CrystalMolecule
+
+    if not isinstance(atoms, Atoms):
+        raise KinematicError(
+            "finite chemistry metadata requires an ASE Atoms structure"
+        )
+    try:
+        decoded_ids, entities, _ = decode_finite_chemistry(
+            atoms, atoms.info[CHEMISTRY_INFO_KEY]
+        )
+    except (ValueError, TypeError) as exc:
+        raise KinematicError(f"invalid finite chemistry metadata: {exc}") from exc
+    if tuple(atom_ids) != tuple(decoded_ids):
+        raise KinematicError("finite chemistry atom IDs do not match the ASE structure")
+    labels = np.asarray(atoms.arrays["molecule_index"])
+    components = []
+    for index, entity in enumerate(entities):
+        global_indices = tuple(int(value) for value in np.flatnonzero(labels == index))
+        local_ids = tuple(atom_ids[value] for value in global_indices)
+        local_symbols = tuple(symbols[value] for value in global_indices)
+        local_index = {atom_id: i for i, atom_id in enumerate(local_ids)}
+        graph = nx.Graph()
+        graph.add_nodes_from(range(len(local_ids)))
+        for bond in entity.bonds:
+            left, right = local_index[bond.atom1_id], local_index[bond.atom2_id]
+            shift = tuple(bond.atom2_image_shift)
+            if left == right or graph.has_edge(left, right):
+                raise UnsupportedStructureError(
+                    "finite chemistry graph has self or parallel bonds that cannot be represented"
+                )
+            if any(value and not periodic for value, periodic in zip(shift, pbc)):
+                raise KinematicError(
+                    "finite chemistry bond image uses a nonperiodic axis"
+                )
+            role = None if bond.kind is BondKind.UNKNOWN else bond.kind.value
+            graph.add_edge(left, right, role=role, image_shift=shift)
+        if not nx.is_connected(graph):
+            raise KinematicError("finite chemistry graph does not connect its molecule")
+        if analyze_periodic_topology(local_ids, entity.bonds, periodic_axes=pbc).rank:
+            raise UnsupportedStructureError(
+                "finite chemistry graph has periodic winding"
+            )
+        graph.graph["_molcrys_geometry_inferred"] = False
+        molecule = CrystalMolecule(
+            atoms[list(global_indices)], check_pbc=False, chemical_entity=entity
+        )
+        molecule._graph = graph
+        components.append(
+            ComponentView(
+                index=index,
+                source=molecule,
+                atom_ids=local_ids,
+                symbols=local_symbols,
+                positions=positions[list(global_indices)],
+                global_indices=global_indices,
+                finite_graph_rank=0,
+            )
+        )
+    return tuple(components)
 
 
 def _graph_from_geometry(component: ComponentView):
@@ -854,9 +950,9 @@ def _component_graph(
 ) -> Any:
     """Return the covalent subgraph of one component as a simple graph.
 
-    ``allow_image_shifts`` keeps bonds that cross a cell face: for a component
-    accepted as translation-symmetric those are the wrapping bonds of one finite
-    molecule, so dropping them would silently open its rings.
+    ``allow_image_shifts`` keeps bonds that cross a cell face. A component
+    decoded from a validated finite chemistry envelope may also retain such
+    bonds after its exact periodic rank has been checked to be zero.
     """
     import networkx as nx
 
@@ -893,6 +989,7 @@ def _component_graph(
             shift is not None
             and any(int(value) != 0 for value in shift)
             and not allow_image_shifts
+            and component.finite_graph_rank != 0
         ):
             if require_finite:
                 raise UnsupportedStructureError(

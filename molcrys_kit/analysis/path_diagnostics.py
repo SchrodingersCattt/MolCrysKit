@@ -425,8 +425,21 @@ def _reconstructed_view(
 
     from ..constants.config import KEY_ATOM_ID
     from ..kinematics.decomposition import structure_view
+    from ..structures._chemistry_metadata import CHEMISTRY_INFO_KEY
 
     lattice = current_lattice(model, state)
+    template = model.view.structure
+    if isinstance(template, Atoms) and CHEMISTRY_INFO_KEY in template.info:
+        # Preserve the explicit ASE partition and flat order: the components
+        # can be interleaved, whereas a temporary MolecularCrystal groups its
+        # molecules in component order. ``structure_view`` independently
+        # revalidates the metadata, IDs, elements and graph on this copy.
+        atoms = template.copy()
+        atoms.set_positions(positions)
+        if lattice is not None:
+            atoms.set_cell(lattice, scale_atoms=False)
+        atoms.set_pbc(model.pbc)
+        return structure_view(atoms)
     if lattice is None:
         atoms = Atoms(symbols=list(model.view.symbols), positions=positions)
         atoms.set_array(KEY_ATOM_ID, np.asarray(model.view.atom_ids, dtype=str))
