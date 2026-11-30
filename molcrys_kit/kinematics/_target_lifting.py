@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from numbers import Integral
+from types import SimpleNamespace
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -152,6 +153,71 @@ def _declared_graph(
                     "declared bond image shift uses a nonperiodic axis"
                 )
             _merge_fields(bonds.setdefault(key, {}), _bond_fields(bond), "bond")
+    # A user-supplied NetworkX graph is a topology declaration. The ordinary
+    # CrystalMolecule cache is inferred from raw nonperiodic positions, so it
+    # must instead be recomputed using the target's current lattice and PBC.
+    for component in view.components:
+        ids = component.atom_ids
+        if set(ids).issubset(graph_atoms):
+            continue
+        graph = getattr(component.source, "_graph", None)
+        if graph is None:
+            getter = getattr(component.source, "get_graph", None)
+            graph = getter() if callable(getter) else None
+        if graph is None or graph.graph.get("_molcrys_geometry_inferred", False):
+            continue
+        graph_atoms.update(ids)
+        for node, fields in graph.nodes(data=True):
+            index = int(node)
+            if index < 0 or index >= len(ids):
+                raise KinematicError("declared graph has an invalid atom index")
+            atom_fields = {
+                "element": fields.get("element", fields.get("symbol")),
+                "isotope": fields.get("isotope"),
+                "formal_charge": fields.get("formal_charge"),
+                "stereochemistry": fields.get("stereochemistry"),
+            }
+            _merge_fields(atoms.setdefault(ids[index], {}), atom_fields, "graph atom")
+        for left, right, fields in graph.edges(data=True):
+            left, right = int(left), int(right)
+            if left == right or min(left, right) < 0 or max(left, right) >= len(ids):
+                raise KinematicError("declared graph has an invalid bond endpoint")
+            kind = fields.get("kind", fields.get("role"))
+            if kind is None and fields.get("distance") is not None:
+                kind = classify_bond_role(
+                    component.symbols[left],
+                    component.symbols[right],
+                    float(fields["distance"]),
+                )
+            kind_value = getattr(kind, "value", kind)
+            if _known(kind_value) and kind_value != "covalent":
+                continue
+            shift = fields.get("image_shift")
+            if shift is not None and (
+                len(shift) != 3
+                or any(not isinstance(value, Integral) for value in shift)
+                or any(
+                    value and not periodic for value, periodic in zip(shift, view.pbc)
+                )
+            ):
+                raise KinematicError("declared graph bond has an invalid image shift")
+            bond = SimpleNamespace(
+                atom1_id=ids[left],
+                atom2_id=ids[right],
+                kind=kind,
+                order=fields.get("order"),
+                aromatic=fields.get("aromatic"),
+                stereochemistry=fields.get("stereochemistry"),
+                atom2_image_shift=shift if shift is not None else (0, 0, 0),
+            )
+            bond_fields = _bond_fields(bond)
+            if shift is None:
+                bond_fields["image_shift"] = None
+            _merge_fields(
+                bonds.setdefault(frozenset((ids[left], ids[right])), {}),
+                bond_fields,
+                "graph bond",
+            )
     for component in view.components:
         arrays = getattr(component.source, "arrays", {})
         for key in (KEY_ISOTOPE, KEY_FORMAL_CHARGE, KEY_FORMAL_CHARGE_KNOWN):
@@ -286,10 +352,12 @@ def validate_declared_target(
         if mapped not in target_bonds:
             continue
         first, second = sorted(edge)
-        source_shift = np.asarray(source_bond.get("image_shift", (0, 0, 0)), dtype=int)
-        target_shift = np.asarray(
-            target_bonds[mapped].get("image_shift", (0, 0, 0)), dtype=int
-        )
+        source_shift = source_bond.get("image_shift")
+        target_shift = target_bonds[mapped].get("image_shift")
+        if source_shift is None or target_shift is None:
+            continue
+        source_shift = np.asarray(source_shift, dtype=int)
+        target_shift = np.asarray(target_shift, dtype=int)
         if mapping[first] > mapping[second]:
             target_shift = -target_shift
         difference = target_shift - source_shift

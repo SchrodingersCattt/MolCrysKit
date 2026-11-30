@@ -4,6 +4,7 @@ from dataclasses import replace
 from io import StringIO
 
 import numpy as np
+import networkx as nx
 import pytest
 from ase import Atoms
 from ase.io import read, write
@@ -29,6 +30,7 @@ from molcrys_kit.kinematics import (
 from molcrys_kit.kinematics.errors import KinematicError
 from molcrys_kit.kinematics._target_lifting import lift_target_geometry
 from molcrys_kit.structures.crystal import MolecularCrystal
+from molcrys_kit.structures.molecule import CrystalMolecule
 
 
 def typed_crystal(
@@ -375,3 +377,51 @@ def test_explicit_alias_mapping_compares_chemistry_in_mapped_order():
         mapping=mapping,
         decomposition=DecompositionPolicy(rotatable_policy="none"),
     )
+
+
+def test_graph_copy_preserves_inferred_marker_and_replacement_is_explicit():
+    initial = CrystalMolecule(
+        Atoms("C3", positions=[[0, 0, 0], [1.4, 0, 0], [2.8, 0, 0]])
+    )
+    initial.get_graph()
+    copied = initial.copy()
+    assert copied.get_graph().graph["_molcrys_geometry_inferred"] is True
+    # A stale inferred cache does not hide a broken target bond.
+    copied.positions[2, 0] = 5.0
+    with pytest.raises(KinematicError, match="topology"):
+        KinematicModel.from_structure_pair(initial, copied)
+    # Replacing the graph discards the inference marker and declares topology.
+    copied._graph = nx.Graph([(0, 1), (1, 2)])
+    assert "_molcrys_geometry_inferred" not in copied.get_graph().graph
+    assert KinematicModel.from_structure_pair(initial, copied)
+    copied._graph = nx.Graph([(0, 1), (0, 2)])
+    with pytest.raises(KinematicError, match="topology"):
+        KinematicModel.from_structure_pair(initial, copied)
+
+
+def test_periodic_cached_graph_is_reinferred_with_target_mic():
+    atoms = Atoms(
+        "C3",
+        positions=[[1, 1, 1], [2.4, 1, 1], [3.8, 1, 1]],
+        cell=[10, 10, 10],
+        pbc=[True, False, False],
+    )
+    initial = CrystalMolecule(atoms, check_pbc=False)
+    target = initial.copy()
+    target.positions[1] += [10, 0, 0]
+    assert len(target.build_graph().edges) == 0
+    assert target.get_graph().graph["_molcrys_geometry_inferred"] is True
+    model = KinematicModel.from_structure(initial)
+    assert len(resolve_atom_mapping(model, target)) == 3
+    assert KinematicModel.from_structure_pair(initial, target)
+
+
+def test_explicit_non_covalent_graph_roles_are_filtered_from_topology():
+    atoms = Atoms("C3", positions=[[0, 0, 0], [1.4, 0, 0], [2.8, 0, 0]])
+    initial, target = CrystalMolecule(atoms), CrystalMolecule(atoms)
+    initial._graph = nx.Graph()
+    initial._graph.add_edge(0, 1, role="covalent")
+    initial._graph.add_edge(1, 2, role="metallic")
+    target._graph = nx.Graph()
+    target._graph.add_edge(0, 1, role="covalent")
+    assert KinematicModel.from_structure_pair(initial, target)
