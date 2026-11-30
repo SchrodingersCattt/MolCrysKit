@@ -161,16 +161,23 @@ pbc, fits the strain chart (rotations and strains beyond `max_strain` are typed
 refusals) and reports `cell_strain_residual` next to the positional residual;
 an endpoint is accepted only when both are inside tolerance.
 
-Rings need one caveat that the report states plainly. Cutting one ring bond
-turns the pucker into a kinematic degree of freedom and
-`ring_closure_constraints` supplies the minimal closure set (the cut-bond
-length and the two adjacent bond angles). At a symmetric planar reference those
-three residuals are first-order flat, so a pucker is genuinely second-order and
-the fit honestly reports `INFEASIBLE_CONSTRAINTS` instead of snapping the ring
-shut; a ring-specific solver remains tracked in #118, and an explicit flexible
-coordinate is the supported way to make a ring mobile today. Contact screening
-and periodic constraints always use the **state** lattice, so an image
-condition stays physically meaningful while the cell strains.
+For an isolated five-, six- or seven-membered ring, `RingPolicy` builds a
+flexible body and a constraint for every ring bond. The general observable IK
+solver can follow Cremer–Pople (CP) targets or other geometric targets while
+transporting attached branches. Fixed bonds, explicitly scheduled bond lengths
+and bounded bond lengths are separate policies. Unsupported fused, spiro and
+bridged systems produce typed refusals. Contact screening and periodic
+constraints use the **state** lattice.
+
+`set_ring_conformation` returns a new structure for a CP target;
+`interpolate_ring_conformation` follows a schedule and validates each stored
+sample. Pass a second complete structure when exact mapped endpoints are
+required. With a CP target alone, the result records the narrower
+`observable_targets` endpoint scope. The solver is local and may fail to find a
+feasible solution; the path certificate covers the sampled frames only. See
+`examples/constrained_ring_example.py` for an executable example and
+[Kinematics: conventions and contracts](kinematics.md) for the bond, attachment
+and stereochemistry contracts.
 
 The direct interpolation above is sufficient for the core workflow. An
 optional fixed-topology trajectory optimizer is separately callable through

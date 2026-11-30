@@ -120,12 +120,16 @@ K_j(l)     = Trans(axis_j * l)           o (I, c_child^ref - c_parent^ref)
 
 `phi_i` is zero for a strict rigid body. Flexible bodies declare an explicit
 reconstruction map `phi_i(eta_b)`; a Cartesian residual is never added
-implicitly. Temporary attachment geometry (a joint axis or pivot that would
-move when a flexible body deforms) is **frozen** by the model: the model
-validates that attachment points stay inside the declared tolerance, and a
-model whose attachments cannot stay consistent is refused at construction
-time rather than silently interpolated. A per-body coordinate blend with
-inconsistent child attachments is not a supported model.
+implicitly. `BodyGeometry` supplies rigid, linear-mode and Cartesian charts.
+The Cartesian chart removes the six local rigid translation and rotation
+directions at a non-degenerate reference geometry. It is a local gauge, not a
+guarantee that every large deformation has a unique parameterisation.
+
+Attachment frames are evaluated from the current body geometry. A three-atom
+frame transports a child branch with its changing parent; an additional joint
+may describe a permitted rotation about the attachment. Degenerate frame anchors
+and inconsistent ownership are refused. The forward derivatives include the
+motion of the attachments.
 
 `f_K` is single valued: templates never depend on path progress. Evaluating
 the same state always returns the same positions, whether that state came from
@@ -133,9 +137,9 @@ a fit, an interpolation or an optimizer.
 
 ## 4. Derivatives and metric
 
-`jvp` and `vjp` are the only required derivative surfaces. The Jacobian may be
-materialized explicitly for tests and diagnostics, but solvers must not require
-a dense global Jacobian.
+`jvp` and `vjp` are the derivative interfaces for bodies and observables. The
+current SciPy constrained solver assembles the task and constraint Jacobians
+for its active degrees of freedom; it is not a sparse large-system solver.
 
 ```
 d X_i / d theta_j = axis_world x (X_i - pivot_world)      # rotational joints
@@ -221,11 +225,10 @@ diagnostics         reported, never enforced
 * Hard constraints are verified independently on accepted samples; optimizer
   success or a small penalty value is never accepted as constraint
   satisfaction.
-* Ring closure: `RingClosureConstraint` covers the minimal closure set of a
-  cut ring bond (one length, two adjacent angles) plus a chirality diagnostic.
-  Full ring-specific solvers remain #118's responsibility; fused, spiro and
-  bridged systems that this constraint set cannot solve are refused, not
-  approximated.
+* `RingClosureConstraint` remains available for a cut-bond representation.
+  The flexible-ring builder instead uses a gauge-fixed Cartesian body and
+  explicitly constrains all ring bonds; it uses the same task solver as other
+  geometry problems. Fused, spiro and bridged rings are refused by this builder.
 * Crystallographic coupling accepts a verifiable fractional affine operation
   and checks both the selected atom-pair maps and the state-lattice metric:
   `W.T @ (L @ L.T) @ W = L @ L.T`. Independent metric residuals carry units
@@ -241,13 +244,44 @@ diagnostics         reported, never enforced
 * Constraints carry `units` and finite non-negative tolerances; residuals must
   be finite. Mixed units are reported per residual rather than in one norm.
 
+## 7.1 Flexible monocyclic rings and general geometry tasks
+
+`RingPolicy` builds a model for one ordered five-, six- or seven-membered
+cycle. Every ring atom has one owner. Three-atom attachment frames transport
+connected branches, with fixed joints for known non-single bonds and, by
+default, bonds whose order is unknown. Callers may explicitly permit an
+untyped attachment joint. Declared atom and supported bond stereochemistry are
+preserved as geometric invariants relative to the reference geometry. The
+tetrahedral test uses the chemistry module's scale-independent degeneracy
+threshold; with four explicit ligands it conservatively checks each possible
+anchor. The double-bond guard checks every available explicit ligand pair.
+When a complete typed graph permits a coordinate-derived reference R/S
+assignment, a definite conflict with the declared label is refused; unresolved
+cases are marked indeterminate. These checks do not recompute CIP assignments
+for later frames.
+
+The bond policy is explicit:
+
+* `fixed`: every ring bond remains at its reference length.
+* `scheduled`: every bond has declared bounds and an independently verified
+  hard target at each scheduled sample.
+* `bounded`: every bond stays within declared bounds and has a soft stretch
+  objective. Angles also have a default soft objective unless disabled.
+
+`GeometryObservable` supplies values, residuals and derivatives for atom
+positions, distances, angles, dihedrals, signed volumes and Cremer–Pople (CP)
+coordinates. `ObservableTarget` selects hard, soft or diagnostic semantics;
+`IKProblem` combines these with model invariants and optional constraints.
+`solve_kinematic_ik` reports both solver status and independently checked
+residuals. The same solver handles non-ring observables and CP targets. It is a
+local numerical method: failure to converge does not prove infeasibility.
+
 ## 8. Continuous paths
 
-A path is `q: [0, 1] -> Q` with exact mapped endpoints (or an explicitly
-labelled approximate result). A list of independently optimized Cartesian
-frames is not a continuous path. `KinematicPath` stores the model, the sampled
-states, their parameters and provenance (direct / resampled / optimized,
-branch and embedding choices).
+`KinematicPath` stores the model, sampled states, parameters and provenance
+(direct / resampled / optimized, branch and embedding choices). Complete
+structure endpoints and observable-only targets have different acceptance
+scopes; a CP target alone does not certify the rest of a structure.
 
 Paths built for a bounded-approximation model are labelled approximate at
 construction and retain reconstructed endpoint coordinates and maximum-atom
@@ -259,6 +293,15 @@ The direct planner interpolates each slot on its own chart - `SO(3)` geodesic
 for rotations, linear interpolation of lifted torsion values, linear unwrapped
 fractional translations, linear strain - and evaluates `f_K`. Resampling is
 reproducible and never introduces a branch change.
+
+`plan_kinematic_continuation` follows an observable schedule with a predictor
+and constrained correction. Each stored sample is checked against every hard
+task and model invariant. Evaluation and resampling between stored nodes solve
+again instead of treating an interpolated prediction as constraint preserving.
+These are sampled certificates; they do not prove continuity, clearance or
+constraint satisfaction at every unsampled point. The existing M4 trajectory
+optimizer does not enforce changing per-sample targets and therefore refuses
+continuation paths rather than discarding their schedules.
 
 `validate_kinematic_path` reports, per check, the worst value, units,
 tolerance and the sample where it occurred. Certificates are honest: sampling
@@ -274,6 +317,8 @@ complete validation. Periodic contact screening includes self-images and other
 images of bonded atoms; bond-graph exclusions apply to the zero image only.
 It re-enumerates images on each sampled state's lattice, independent of the
 optimizer's frozen list.
+The validator separately screens severe atomic overlaps, including atom pairs
+excluded from the ordinary non-bonded contact check by graph distance.
 
 The optional optimizer's contact energy is the squared hinge
 `max(0, contact_min_separation_A - d)^2` per atom/image pair. It is monotone
@@ -317,8 +362,16 @@ guards these rules.
   forced/forbidden overrides, flexibility bounds, and the reference structure
   identity.
 * Coordinate-dependent caches are invalidated by adapters that materialise
-  structures; stale endpoint chemistry is never attached to an intermediate
-  configuration.
+  structures. Typed chemistry retained by crystal-frame adapters is associated
+  with the current frame's coordinates, and reference stereochemistry is not
+  presented as a newly verified assignment. Export metadata records the
+  certificate and endpoint scope; revalidation requires the model.
+* ASE/ExtXYZ round trips can preserve a complete finite typed chemical graph,
+  including stable atom IDs and declared atom/bond stereochemistry. The
+  graph-only representation does not retain source evidence, alternatives or
+  embeddings. Partial or non-finite chemistry is explicitly marked as
+  unsupported for graph reconstruction instead of being silently treated as a
+  complete typed graph.
 * Kinematic edges are parameterisations, not chemical assertions. The chemical
   graph stays authoritative.
 
@@ -331,6 +384,8 @@ guards these rules.
 * universal deformation tolerances for flexible bodies;
 * improper-operation symmetries expressed as proper rotations;
 * arbitrary non-positive-determinant cell updates.
+* fused, spiro and bridged ring models, and cycles outside the five- to
+  seven-membered scope of `RingPolicy`.
 
 ## 12. Milestone map
 

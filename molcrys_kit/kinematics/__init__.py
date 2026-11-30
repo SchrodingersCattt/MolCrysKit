@@ -126,8 +126,87 @@ from .optimize import (
     optimize_kinematic_states,
 )
 from .tolerances import DEFAULT_TOLERANCES, KinematicTolerances
+from .attachments import (
+    AttachmentFrame,
+    FixedAttachmentFrame,
+    ThreeAtomAttachmentFrame,
+    TwoAtomAttachmentFrame,
+)
+from .body_geometry import (
+    BodyGeometry,
+    CartesianGeometry,
+    LinearModeGeometry,
+    RigidGeometry,
+)
+from .composite_observable import CompositeObservable
+from .continuation import (
+    ContinuationError,
+    ContinuationPath,
+    ContinuationResult,
+    plan_kinematic_continuation,
+    resample_continuation,
+)
+from .observable_constraints import ObservableConstraint
+from .observables import (
+    AtomDistance,
+    AtomPosition,
+    BondAngle,
+    CremerPopleObservable,
+    DegenerateObservableError,
+    DihedralAngle,
+    GeometryObservable,
+    GeometrySnapshot,
+    GeometryTangent,
+    ObservableError,
+    SignedVolume,
+)
+from .ring import RingModel, RingPolicy, build_ring_model
+from .schedules import CompositeSchedule, ObservableSchedule
+from .solver import IKProblem, IKResult, IKStatus, solve_kinematic_ik
+from .tasks import ObservableTarget, TaskReport
+from .joint_constraints import FixedJointConstraint
+from .transformed_observable import CosineObservable
 
 __all__ = [
+    "AttachmentFrame",
+    "AtomDistance",
+    "AtomPosition",
+    "BodyGeometry",
+    "BondAngle",
+    "CartesianGeometry",
+    "CompositeObservable",
+    "CompositeSchedule",
+    "CosineObservable",
+    "ContinuationError",
+    "ContinuationPath",
+    "ContinuationResult",
+    "CremerPopleObservable",
+    "DegenerateObservableError",
+    "DihedralAngle",
+    "FixedAttachmentFrame",
+    "FixedJointConstraint",
+    "GeometryObservable",
+    "GeometrySnapshot",
+    "GeometryTangent",
+    "IKProblem",
+    "IKResult",
+    "IKStatus",
+    "LinearModeGeometry",
+    "ObservableConstraint",
+    "ObservableError",
+    "ObservableSchedule",
+    "ObservableTarget",
+    "RigidGeometry",
+    "RingModel",
+    "RingPolicy",
+    "SignedVolume",
+    "TaskReport",
+    "ThreeAtomAttachmentFrame",
+    "TwoAtomAttachmentFrame",
+    "build_ring_model",
+    "plan_kinematic_continuation",
+    "resample_continuation",
+    "solve_kinematic_ik",
     "ANGULAR_PERIOD",
     "STRAIN_GENERATORS",
     "BodySpec",

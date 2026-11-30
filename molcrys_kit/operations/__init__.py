@@ -141,6 +141,15 @@ from .kinematic_bridge import (
     positions_for_state,
     states_from_crystal_frames,
 )
+from .ring_conformation import (
+    RingConformationResult,
+    RingConformationSolveError,
+    RingEndpointMismatchError,
+    RingInterpolationResult,
+    RingVerification,
+    interpolate_ring_conformation,
+    set_ring_conformation,
+)
 
 from .forward import (
     AverageAtomSite,
@@ -344,4 +353,11 @@ __all__ = [
     "path_to_ase_images",
     "positions_for_state",
     "states_from_crystal_frames",
+    "RingConformationResult",
+    "RingConformationSolveError",
+    "RingEndpointMismatchError",
+    "RingInterpolationResult",
+    "RingVerification",
+    "interpolate_ring_conformation",
+    "set_ring_conformation",
 ]
