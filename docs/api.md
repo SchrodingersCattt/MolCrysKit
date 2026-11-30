@@ -75,6 +75,12 @@
 | Composable path restraints | `PathRestraint`, `DistanceCoordinate`, `AngleCoordinate`, `SignedVolumeCoordinate`, `SignedPlaneDistanceCoordinate`, `LinearCombinationCoordinate` | user-defined coordinate targets and weights | generic soft objectives for path refiners | [Path coordinates](path-coordinates.md) |
 | Build periodic fragment chains | `build_periodic_chains` | templates, connection rules, cell, and closure | `PeriodicBundle` | [Periodic chains](periodic-chains.md) |
 | Validate periodic bundle | `validate_periodic_bundle` | bundle structure and sidecar metadata | integrity, graph, and periodic-distance report | [Periodic chains](periodic-chains.md) |
+| Build a kinematic model | `KinematicModel.from_structure`, `KinematicModel.from_structure_pair` | structure or mapped endpoint pair | rigid or bounded-flexibility model | [Kinematics](kinematics.md) |
+| Fit generalized coordinates | `fit_state`, `KinematicModel.fit` | model + target structure | `FitResult` with residuals and typed status | [Kinematics](kinematics.md) |
+| Generate kinematic path | `interpolate_kinematic` | model + two states | `KinematicPath` | [Kinematics](kinematics.md) |
+| Validate a kinematic path | `validate_kinematic_path` | path + tolerances | `PathValidationReport` | [Kinematics](kinematics.md) |
+| Optimize a kinematic path (optional) | `optimize_kinematic_path` | path + objective + budget | `KinematicOptimizationResult` | [Kinematics](kinematics.md) |
+| Describe an existing trajectory | `describe_trajectory` | model + frames | joint/mode/cell coordinates and fit residuals | [Kinematics](kinematics.md) |
 
 ## Module Index
 
@@ -147,6 +153,7 @@ Structure-changing workflows. Prefer functional helpers for simple tasks and cla
 - Reactive paths: `RigidGroup`, `BondChange`, `FreeAtomArc`, `ReactivePathConfig`, `ReactivePathResult`, `interpolate_reactive_path`, `write_reactive_path`
 - Path composition: `PathLayer`, `ComposedPathResult`, `compose_path_images`; see [path coordinates](path-coordinates.md).
 - Composable path coordinates: `PathCoordinate`, `DistanceCoordinate`, `AngleCoordinate`, `SignedVolumeCoordinate`, `SignedPlaneDistanceCoordinate`, `LinearCombinationCoordinate`, `PathRestraint`; see [path coordinates](path-coordinates.md).
+- Kinematic paths: `KinematicPath`, `KinematicOptimizationResult`, `interpolate_kinematic`, `resample_kinematic_path`, `optimize_kinematic_path`, `path_from_states`, `path_to_ase_images`, `crystal_frames_from_path`, `states_from_crystal_frames`, `positions_for_state`; see [kinematics contracts](kinematics.md).
 - Geometry-only IDPP refinement: `IDPPRefinementResult`, `refine_idpp_path`; see [IDPP refinement](idpp-refinement.md).
 - Periodic geometric paths: `PeriodicPathCandidate`, `PeriodicPathConfig`, `PeriodicPathError`, `PeriodicPathResult`, `interpolate_periodic_paths`
 - Forward construction: `MolecularTemplate`, `MolecularPose`, `ForwardConstructionContext`, `CrystalConstructionContext`, `prepare_construction_context`, `prepare_context_from_cif`, `SiteSymmetryAnalysis`, `analyze_molecular_pose`, `analyze_site_symmetry`, `construct_molecular_crystal`, `build_molecular_crystal`, `build_symmetry_complete_crystal`, `MolecularAlternative`, `AverageAtomSite`, `StatisticalDisorderModel`, `construct_statistical_disorder`, `build_orientational_disorder`, `select_ordered_realization`, `read_statistical_disorder_companion`, `intermolecular_contacts`, `PeriodicBondRecord`, `DISORDER_COMPANION_SCHEMA`, `DISORDER_CONSTRAINT_SCHEMA`, `ConstructionValidationError`, `InvalidOrientationError`, `InvalidSymmetryError`, `IncompatibleSiteError`, `IncompatibleChemistryError`, `DisorderCompanionLossError`
@@ -182,6 +189,7 @@ Analysis workflows and selected re-exports. Interaction-specific exports are lis
 - Periodic bundle validation: `validate_periodic_bundle`
 - Site symmetry: `SiteSymmetryAnalysis`, `analyze_molecular_pose`, `analyze_site_symmetry`
 - Structure summary: `summarize_structure`
+- Kinematic path diagnostics: `PathValidationReport`, `PathCheck`, `PathComparison`, `TrajectoryDescription`, `FrameDescription`, `CHECK_KIND_HARD`, `CHECK_KIND_DIAGNOSTIC`, `validate_kinematic_path`, `describe_trajectory`, `compare_kinematic_paths`, `nearest_image_report`; see [kinematics contracts](kinematics.md).
 
 ### `mck.analysis.volume`
 Van der Waals volume estimation and solvent-accessible boundary computation.
@@ -213,6 +221,18 @@ Weak-interaction detection plus continuous scoring. Raw detectors return records
 - Base/local identity: `AtomRef`, `RingRef`, `BaseInteraction`, `build_crystal_atom_offsets`, `AtomLocalGeometry`, `LocalGeometry`, `LocalGeometryCache`, `RingGeometry`, `ChemicalIdentity`, `ChemicalIdentityCache`. `RingGeometry.cycle_atom_indices` preserves a deterministic edge-connected traversal for rendering.
 - Detectors: `HydrogenBond`, `HydrogenBondCriteria`, `find_hydrogen_bonds`, `HalogenBond`, `HalogenBondCriteria`, `find_halogen_bonds`, `PiStacking`, `PiStackingCriteria`, `PiStackingSubtype`, `find_pi_stacking`, `find_pi_stacks`, `CHPiInteraction`, `CHPiInteractionCriteria`, `find_ch_pi`, `find_ch_pi_interactions`, `HHContact`, `HHContactCriteria`, `find_h_h_contacts`, `get_bonding_threshold`
 - Scoring/profile: `InteractionProfile`, `InteractionScoreSummary`, `interaction_profile`, `ScoringParams`, `DEFAULT_SCORING_PARAMS`, `composite_score`, `gaussian_kernel`, `lorentzian_kernel`, `normalized_vdw_distance`, `scaled_cutoff`, `vdw_radius_sum`
+
+### `mck.kinematics`
+Geometry-only kinematic intermediate representation: how a structure is allowed to move. Conventions, tolerance classes, endpoint policies, constraint semantics and the supported scope are recorded in [kinematics contracts](kinematics.md).
+
+- Model: `KinematicModel`, `BodySpec`, `JointSpec`, `JointKind`, `LocalModeSpec`, `EndpointPolicy`, `KinematicTolerances`, `DEFAULT_TOLERANCES`
+- Decomposition and structure views: `DecompositionPolicy`, `DecompositionResult`, `FlexibilityPolicy`, `CellPolicy`, `StructureView`, `ComponentView`, `structure_view`, `build_decomposition`
+- Charts and state: `CoordinateLayout`, `KinematicState`, `RootSlot`, `JointSlot`, `LocalModeSlot`, `CellSlot`, `CellChart`, `BranchPolicy`, `ANGULAR_PERIOD`, `STRAIN_GENERATORS`, `build_layout`, `clip_state`, `coerce_branch_policy`, `interpolate_states`, `interpolate_rotation`, `interpolate_scalar`, `lift_angle`, `wrap_angle`, `replace_root_pose`, `root_rotation`, `root_slot`, `root_translation`
+- Forward kinematics and tangent derivatives: `evaluate_positions`, `body_transforms`, `JointFrame`, `joint_world_frame`, `jvp`, `vjp`, `materialize_jacobian`, `apply_tangent`, `tangent_size`, `tangent_slices`, `finite_difference_positions`, `local_mode_displacements`, `validate_state`
+- Constraints: `KinematicConstraint`, `ConstraintKind`, `ConstraintResidual`, `FixedAtomsConstraint`, `DistanceConstraint`, `RingClosureConstraint`, `SymmetryCouplingConstraint`, `evaluate_constraint`, `constraint_residuals`, `constraint_jacobian`, `constraints_satisfied`, `ring_closure_constraints`
+- Endpoint fitting: `FitResult`, `FitResiduals`, `FitStatus`, `fit_state`, `fit_reference`, `resolve_atom_mapping`, `require_endpoints`
+- Optional trajectory optimisation (M4, separately callable): `TrajectoryObjective`, `SolverBudget`, `SolverStatus`, `OptimizationResult`, `optimize_kinematic_states`, `interval_increments`, `deformation_energy`, `contact_energy`, `objective_breakdown`
+- Errors: `KinematicError`, `KinematicModelError`, `DecompositionError`, `UnsupportedStructureError`, `EndpointRepresentationError`, `ConstraintError`, `PathValidationError`
 
 ### `mck.constants`
 Element data and bond-detection thresholds.

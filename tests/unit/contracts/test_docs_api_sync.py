@@ -33,6 +33,7 @@ PACKAGES: dict[str, str] = {
     "molcrys_kit.periodic": "mck.periodic",
     "molcrys_kit.nets": "mck.nets",
     "molcrys_kit.utils": "mck.utils",
+    "molcrys_kit.kinematics": "mck.kinematics",
 }
 
 # Symbols expected to be in __all__ (or top-level module exports) but

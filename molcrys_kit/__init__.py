@@ -142,6 +142,17 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "smiles_to_iupac": (".chemistry", "smiles_to_iupac"),
     "classify_entity_relationship": (".chemistry", "classify_entity_relationship"),
     "to_line_notation": (".chemistry", "to_line_notation"),
+    # kinematics
+    "KinematicModel": (".kinematics", "KinematicModel"),
+    "KinematicState": (".kinematics", "KinematicState"),
+    "KinematicTolerances": (".kinematics", "KinematicTolerances"),
+    "EndpointPolicy": (".kinematics", "EndpointPolicy"),
+    "EndpointRepresentationError": (".kinematics", "EndpointRepresentationError"),
+    "KinematicError": (".kinematics", "KinematicError"),
+    "UnsupportedStructureError": (".kinematics", "UnsupportedStructureError"),
+    "evaluate_positions": (".kinematics", "evaluate_positions"),
+    "interpolate_states": (".kinematics", "interpolate_states"),
+    "fit_state": (".kinematics", "fit_state"),
     # periodic quotient graph
     "PeriodicQuotientGraph": (".periodic", "PeriodicQuotientGraph"),
     "adapt_periodic_graph": (".periodic", "adapt_periodic_graph"),
@@ -184,6 +195,7 @@ def __getattr__(name: str):
         "constants",
         "periodic",
         "nets",
+        "kinematics",
     }
     if name in _SUBPACKAGES:
         import importlib
@@ -288,6 +300,17 @@ __all__ = [
     "analyze_periodic_net_system",
     "build_periodic_site_graph",
     "decompose_periodic_nets",
+    # kinematics
+    "KinematicModel",
+    "KinematicState",
+    "KinematicTolerances",
+    "EndpointPolicy",
+    "EndpointRepresentationError",
+    "KinematicError",
+    "UnsupportedStructureError",
+    "evaluate_positions",
+    "interpolate_states",
+    "fit_state",
     # Backward compatibility
     "Molecule",
 ]
