@@ -238,9 +238,17 @@ def structure_view(structure: Any) -> StructureView:
         regime = None
         report = None
         try:
-            from ..structures.connectivity import build_connectivity_report
+            getter = getattr(structure, "get_connectivity_report", None)
+            if callable(getter):
+                report = getter()
+            else:  # pragma: no cover - MolecularCrystal always exposes the getter
+                from ..structures.connectivity import build_connectivity_report
 
-            report = build_connectivity_report(structure)
+                report = build_connectivity_report(
+                    structure.get_bond_records(),
+                    len(molecules),
+                    tuple(bool(value) for value in structure.pbc),
+                )
             regime = getattr(report, "regime", None)
         except Exception:  # pragma: no cover - diagnostics must never block a view
             regime = None
@@ -298,12 +306,26 @@ def structure_view(structure: Any) -> StructureView:
 
 
 def _graph_from_geometry(component: ComponentView):
-    """Build a component graph from covalent bonding thresholds."""
+    """Build a component graph from covalent bonding thresholds.
+
+    The distance criteria mirror :meth:`CrystalMolecule.get_graph` so a bare
+    ASE structure and a wrapped molecule see the same connectivity. The
+    thresholds live in :mod:`molcrys_kit.constants`; importing the analysis
+    helper here would reverse the documented module DAG.
+    """
     import networkx as nx
     from ase import Atoms
     from ase.neighborlist import neighbor_list
 
-    from ..constants.config import DEFAULT_NEIGHBOR_CUTOFF
+    from ..constants import (
+        DEFAULT_NEIGHBOR_CUTOFF,
+        METAL_NON_METAL_THRESHOLD_FACTOR,
+        METAL_THRESHOLD_FACTOR,
+        NON_METAL_THRESHOLD_FACTOR,
+        get_atomic_radius,
+        has_atomic_radius,
+        is_metal_element,
+    )
     from ..structures.connectivity import classify_bond_role
 
     graph = nx.Graph()
@@ -311,18 +333,33 @@ def _graph_from_geometry(component: ComponentView):
         graph.add_node(index, symbol=symbol)
     if component.n_atoms < 2:
         return graph
+    radii = [
+        get_atomic_radius(symbol) if has_atomic_radius(symbol) else 0.5
+        for symbol in component.symbols
+    ]
+    metal = [is_metal_element(symbol) for symbol in component.symbols]
     atoms = Atoms(
         symbols=list(component.symbols), positions=component.positions, pbc=False
     )
     i_list, j_list, d_list = neighbor_list("ijd", atoms, cutoff=DEFAULT_NEIGHBOR_CUTOFF)
     for i, j, distance in zip(i_list, j_list, d_list):
+        i = int(i)
+        j = int(j)
         if i >= j:
+            continue
+        if metal[i] and metal[j]:
+            factor = METAL_THRESHOLD_FACTOR
+        elif metal[i] or metal[j]:
+            factor = METAL_NON_METAL_THRESHOLD_FACTOR
+        else:
+            factor = NON_METAL_THRESHOLD_FACTOR
+        if float(distance) >= (radii[i] + radii[j]) * factor:
             continue
         role = classify_bond_role(
             component.symbols[i], component.symbols[j], float(distance)
         )
         if role == "covalent":
-            graph.add_edge(int(i), int(j), distance=float(distance), role=role)
+            graph.add_edge(i, j, distance=float(distance), role=role)
     return graph
 
 
@@ -443,9 +480,1135 @@ def build_decomposition(
     * unsupported networks raise :class:`UnsupportedStructureError` and
       inconsistent overrides raise :class:`DecompositionError`.
     """
-    raise NotImplementedError(
-        "M1: decomposition builder is implemented in milestone M1"
+    policy = policy or DecompositionPolicy()
+    if flexibility is not None and not isinstance(flexibility, FlexibilityPolicy):
+        raise DecompositionError("flexibility must be a FlexibilityPolicy")
+    if cell is not None and not isinstance(cell, CellPolicy):
+        raise DecompositionError("cell must be a CellPolicy")
+    if not isinstance(view, StructureView):
+        view = structure_view(view)
+    if pair is not None and not isinstance(pair, StructureView):
+        pair = structure_view(pair)
+
+    warnings: list[str] = []
+    if view.n_atoms == 0:
+        raise UnsupportedStructureError("the structure has no atoms")
+    if len(set(view.atom_ids)) != len(view.atom_ids):
+        raise DecompositionError("duplicate atom ids in the structure view")
+
+    _reject_non_finite(view, policy)
+    owner_component = _component_of_atom(view)
+
+    forced = _override_keys(view, policy.force_joints, "force_joints")
+    forbidden = _override_keys(view, policy.forbid_joints, "forbid_joints")
+    excluded = _override_keys(view, policy.exclude_atom_pairs, "exclude_atom_pairs")
+    for key in forced:
+        first, second = sorted(key, key=view.index_of.__getitem__)
+        if owner_component[first] != owner_component[second]:
+            raise DecompositionError(
+                f"force_joints pair {first!r}-{second!r} spans two components"
+            )
+    forced_ordered = [
+        tuple(sorted(key, key=view.index_of.__getitem__))
+        for key in sorted(forced, key=lambda k: _pair_sort_key(k, view))
+    ]
+
+    typed_bonds = {} if policy.chemistry_source == "none" else _typed_bond_lookup(view)
+    provenance: dict[str, Any] = {
+        "policy": {
+            "rotatable_policy": policy.rotatable_policy,
+            "allow_untyped_bridges": policy.allow_untyped_bridges,
+            "keep_rings_rigid": policy.keep_rings_rigid,
+            "include_terminal_bodies": policy.include_terminal_bodies,
+            "max_rotatable_bonds": policy.max_rotatable_bonds,
+            "require_finite_components": policy.require_finite_components,
+            "chemistry_source": policy.chemistry_source,
+        },
+        "typed_bonds": len(typed_bonds),
+    }
+
+    component_records: list[dict[str, Any]] = []
+    closure_edges: list[tuple[str, str]] = []
+    truncations: list[dict[str, Any]] = []
+    component_reports: list[dict[str, Any]] = []
+
+    for component in view.components:
+        record = _build_component(
+            view,
+            component,
+            policy=policy,
+            forced_pairs=[
+                pair
+                for pair in forced_ordered
+                if owner_component[pair[0]] == component.index
+            ],
+            forbidden=forbidden,
+            excluded=excluded,
+            typed_bonds=typed_bonds,
+            warnings=warnings,
+            truncations=truncations,
+        )
+        component_records.append(record)
+        closure_edges.extend(record["closure_edges"])
+        component_reports.append(record["report"])
+
+    body_records: list[dict[str, Any]] = []
+    for record in component_records:
+        _assign_body_ids(record, body_records)
+    body_by_id = {record["body_id"]: record for record in body_records}
+
+    joints: list[JointSpec] = []
+    for record in component_records:
+        _attach_joint_forest(
+            view,
+            record,
+            body_by_id=body_by_id,
+            joints=joints,
+            closure_edges=closure_edges,
+            warnings=warnings,
+        )
+
+    bodies = [_body_spec(view, record) for record in body_records]
+
+    mapping: dict[str, str] = {}
+    modes: list[LocalModeSpec] = []
+    pair_info: dict[str, Any] = {}
+    protected_notes: list[dict[str, Any]] = []
+    if pair is not None:
+        mapping, pair_info = _resolve_pair_mapping(
+            view, pair, pair_mapping, warnings=warnings
+        )
+    if flexibility is not None:
+        if flexibility.mode == "free":
+            modes = _free_modes(flexibility, bodies, warnings=warnings)
+        elif pair is not None:
+            modes = _pair_shape_modes(
+                view,
+                pair,
+                mapping,
+                flexibility,
+                bodies,
+                warnings=warnings,
+                protected_notes=protected_notes,
+            )
+        else:
+            warnings.append(
+                "kinematics: flexibility requested without a pair; no bounded "
+                "shape mode can be derived"
+            )
+
+    cell_chart = None
+    if cell is not None and cell.enabled:
+        if view.is_periodic and view.lattice is not None:
+            cell_chart = CellChart(
+                reference_lattice=view.lattice, max_strain=cell.max_strain
+            )
+            provenance["cell"] = {
+                "enabled": True,
+                "max_strain": float(cell.max_strain),
+            }
+        else:
+            warnings.append(
+                "kinematics: a variable cell was requested for a non-periodic "
+                "structure; no cell slot was created"
+            )
+            provenance["cell"] = {"enabled": False, "max_strain": None}
+    elif cell is not None:
+        provenance["cell"] = {"enabled": False, "max_strain": float(cell.max_strain)}
+
+    provenance.update(
+        {
+            "components": component_reports,
+            "bodies": len(bodies),
+            "joints": len(joints),
+            "modes": len(modes),
+            "truncations": truncations,
+            "closure_edges": [list(pair) for pair in closure_edges],
+            "pair": pair_info,
+            "protected_projections": protected_notes,
+        }
     )
+
+    return DecompositionResult(
+        bodies=tuple(bodies),
+        joints=tuple(joints),
+        modes=tuple(modes),
+        closure_edges=tuple(closure_edges),
+        cell_chart=cell_chart,
+        provenance=provenance,
+        warnings=tuple(dict.fromkeys(warnings)),
+        mapping=dict(mapping),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Documented thresholds and graph helpers
+# ---------------------------------------------------------------------------
+
+#: Below this local-template residual a pair-derived body is treated as rigid.
+_PAIR_LOCAL_DISPLACEMENT_TOL_A = 1e-8
+
+#: Bond orders within this tolerance of 1.0 count as typed single bonds.
+_SINGLE_BOND_ORDER_TOLERANCE = 1e-3
+
+
+def _component_of_atom(view: StructureView) -> dict[str, int]:
+    owners: dict[str, int] = {}
+    for component in view.components:
+        for atom_id in component.atom_ids:
+            if atom_id in owners:
+                raise DecompositionError(f"atom id {atom_id!r} appears twice")
+            owners[atom_id] = component.index
+    return owners
+
+
+def _pair_sort_key(
+    pair: frozenset[str] | tuple[str, str], view: StructureView
+) -> tuple[int, int]:
+    indices = sorted(view.index_of[atom_id] for atom_id in pair)
+    return indices[0], indices[-1]
+
+
+def _override_keys(
+    view: StructureView,
+    pairs: Sequence[tuple[str, str]],
+    label: str,
+) -> set[frozenset[str]]:
+    keys: set[frozenset[str]] = set()
+    for pair in pairs:
+        if len(tuple(pair)) != 2:
+            raise DecompositionError(f"{label} entries must be atom-id pairs")
+        first, second = (str(value) for value in pair)
+        if first == second:
+            raise DecompositionError(f"{label} contains the self pair {first!r}")
+        for atom_id in (first, second):
+            if atom_id not in view.index_of:
+                raise DecompositionError(
+                    f"{label} references unknown atom id {atom_id!r}"
+                )
+        keys.add(frozenset((first, second)))
+    return keys
+
+
+def _reject_non_finite(view: StructureView, policy: DecompositionPolicy) -> None:
+    if not policy.require_finite_components:
+        return
+    if view.connectivity_regime == "extended":
+        raise UnsupportedStructureError(
+            "the connectivity report classifies this structure as extended; "
+            "infinite covalent or coordination networks are not representable"
+        )
+    report = view.connectivity_report
+    for index, component in enumerate(getattr(report, "components", ()) or ()):
+        rank = int(getattr(component, "rank", 0) or 0)
+        if rank > 0:
+            raise UnsupportedStructureError(
+                f"molecule {index} winds around the lattice (translational "
+                f"rank {rank}); extended components are not representable"
+            )
+
+
+def _component_graph(
+    view: StructureView,
+    component: ComponentView,
+    *,
+    require_finite: bool,
+) -> Any:
+    """Return the covalent subgraph of one component as a simple graph."""
+    import networkx as nx
+
+    from ..structures.records import BOND_ROLE_COVALENT
+
+    from ..structures.connectivity import classify_bond_role
+
+    raw = view.component_graph(component.index)
+    graph = nx.Graph()
+    for node in range(component.n_atoms):
+        graph.add_node(node)
+    for left, right, data in raw.edges(data=True):
+        node_u = int(left)
+        node_v = int(right)
+        if node_u == node_v:
+            if require_finite:
+                raise UnsupportedStructureError(
+                    f"molecule {component.index} has a bond to its own image; "
+                    "the component is not finite"
+                )
+            continue
+        data = data or {}
+        role = data.get("role")
+        if role is None and data.get("distance") is not None:
+            role = classify_bond_role(
+                component.symbols[node_u],
+                component.symbols[node_v],
+                float(data["distance"]),
+            )
+        if role is not None and role != BOND_ROLE_COVALENT:
+            continue
+        shift = data.get("image_shift")
+        if shift is not None and any(int(value) != 0 for value in shift):
+            if require_finite:
+                raise UnsupportedStructureError(
+                    f"molecule {component.index} has a bond with a non-zero "
+                    "lattice image shift; the component is not finite"
+                )
+            continue
+        graph.add_edge(node_u, node_v)
+    return graph
+
+
+def _cycle_basis(graph: Any) -> tuple[tuple[int, ...], ...]:
+    import networkx as nx
+
+    return tuple(tuple(int(node) for node in cycle) for cycle in nx.cycle_basis(graph))
+
+
+def _cycle_edge_keys(cycles: Sequence[Sequence[int]]) -> set[frozenset[int]]:
+    keys: set[frozenset[int]] = set()
+    for cycle in cycles:
+        length = len(cycle)
+        for index, node in enumerate(cycle):
+            keys.add(frozenset((int(node), int(cycle[(index + 1) % length]))))
+    return keys
+
+
+def _cycles_touching_edge(
+    cycles: Sequence[Sequence[int]], edge: tuple[int, int]
+) -> list[tuple[int, ...]]:
+    key = frozenset((int(edge[0]), int(edge[1])))
+    touching: list[tuple[int, ...]] = []
+    for cycle in cycles:
+        length = len(cycle)
+        for index in range(length):
+            if frozenset((cycle[index], cycle[(index + 1) % length])) == key:
+                touching.append(tuple(cycle))
+                break
+    return touching
+
+
+def _ring_is_isolated(
+    graph: Any, cycle: Sequence[int], cycles: Sequence[Sequence[int]]
+) -> bool:
+    """True when ``cycle`` is a simple ring not fused, spiro or bridged.
+
+    The test is deliberately conservative: a chord inside the ring, or any
+    other fundamental cycle sharing a node with it, marks a ring system that a
+    single closure constraint cannot represent.
+    """
+    nodes = {int(node) for node in cycle}
+    length = len(cycle)
+    ring_edges = {
+        frozenset((int(cycle[index]), int(cycle[(index + 1) % length])))
+        for index in range(length)
+    }
+    induced = {
+        frozenset((int(left), int(right)))
+        for left, right in graph.subgraph(nodes).edges()
+    }
+    if induced != ring_edges:
+        return False
+    for other in cycles:
+        if tuple(other) == tuple(cycle):
+            continue
+        if nodes & {int(node) for node in other}:
+            return False
+    return True
+
+
+def _both_sides_nontrivial(graph: Any, node_u: int, node_v: int) -> bool:
+    """True when deleting the edge leaves at least one atom on each side."""
+    import networkx as nx
+
+    component_nodes = nx.node_connected_component(graph, node_u)
+    seen = {node_u}
+    stack = [node_u]
+    while stack:
+        node = stack.pop()
+        for neighbour in graph.neighbors(node):
+            if node == node_u and neighbour == node_v:
+                continue
+            if neighbour in seen:
+                continue
+            seen.add(neighbour)
+            stack.append(neighbour)
+    size_u = len(seen)
+    size_v = len(component_nodes) - size_u
+    return size_u >= 2 and size_v >= 2
+
+
+def _typed_bond_lookup(view: StructureView) -> dict[frozenset[str], Any]:
+    """Collect attached typed chemistry edges keyed by unordered atom-id pair."""
+    lookup: dict[frozenset[str], Any] = {}
+    entities: list[Any] = []
+    chemistry = getattr(view.structure, "chemistry", None)
+    if chemistry is not None:
+        entities.extend(getattr(chemistry, "components", ()) or ())
+    for component in view.components:
+        entity = getattr(component.source, "chemical_entity", None)
+        if entity is not None and not any(entity is existing for existing in entities):
+            entities.append(entity)
+    for entity in entities:
+        for bond in getattr(entity, "bonds", ()) or ():
+            try:
+                key = frozenset((str(bond.atom1_id), str(bond.atom2_id)))
+            except AttributeError:  # pragma: no cover - foreign bond objects
+                continue
+            if len(key) != 2:
+                continue
+            lookup.setdefault(key, bond)
+    return lookup
+
+
+def _typed_is_single(bond: Any) -> bool | None:
+    """Classify one typed bond.
+
+    ``True``/``False`` mean the chemistry graph assigned an order (single or
+    not); ``None`` means an edge exists but carries no bond-order information,
+    which is the "untyped" case the policy can accept with a warning.
+    """
+    if bond is None:
+        return None
+    if bool(getattr(bond, "aromatic", False)):
+        return False
+    kind = getattr(bond, "kind", None)
+    kind_value = getattr(kind, "value", kind)
+    if kind_value in {"coordination", "ionic", "metallic"}:
+        return False
+    order = getattr(bond, "order", None)
+    if order is None:
+        return None
+    return abs(float(order) - 1.0) <= _SINGLE_BOND_ORDER_TOLERANCE
+
+
+# ---------------------------------------------------------------------------
+# Per-component topology
+# ---------------------------------------------------------------------------
+
+
+def _build_component(
+    view: StructureView,
+    component: ComponentView,
+    *,
+    policy: DecompositionPolicy,
+    forced_pairs: Sequence[tuple[str, str]],
+    forbidden: set[frozenset[str]],
+    excluded: set[frozenset[str]],
+    typed_bonds: Mapping[frozenset[str], Any],
+    warnings: list[str],
+    truncations: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Decide cut bonds for one component and return its fragment record."""
+    import networkx as nx
+
+    require_finite = policy.require_finite_components
+    graph = _component_graph(view, component, require_finite=require_finite)
+    cycles = _cycle_basis(graph)
+    ring_edges = _cycle_edge_keys(cycles)
+    global_index = {
+        local: component.global_indices[local] for local in range(component.n_atoms)
+    }
+
+    closure_local: set[frozenset[int]] = set()
+    closed_pairs: list[tuple[str, str]] = []
+    forced_local: set[frozenset[int]] = set()
+    for first, second in forced_pairs:
+        node_u = component.local_index(first)
+        node_v = component.local_index(second)
+        key = frozenset((node_u, node_v))
+        if not graph.has_edge(node_u, node_v):
+            raise DecompositionError(
+                f"force_joints pair {first!r}-{second!r} is not a bond of component "
+                f"{component.index}"
+            )
+        touching = _cycles_touching_edge(cycles, (node_u, node_v))
+        if len(touching) > 1 or (
+            len(touching) == 1 and not _ring_is_isolated(graph, touching[0], cycles)
+        ):
+            raise UnsupportedStructureError(
+                f"forced ring cut {first!r}-{second!r} belongs to a fused, spiro "
+                "or bridged ring system; a single closure constraint cannot "
+                "represent it"
+            )
+        if touching:
+            closure_local.add(key)
+            closed_pairs.append((first, second))
+            warnings.append(
+                f"kinematics: forced ring cut {first}-{second} is recorded as a "
+                "closure edge; ring closure is the caller's responsibility"
+            )
+        else:
+            forced_local.add(key)
+
+    working = graph.copy()
+    working.remove_edges_from(tuple(tuple(key) for key in closure_local))
+    cut_records: dict[frozenset[int], dict[str, Any]] = {}
+    for key in forced_local:
+        cut_records[key] = {
+            "provenance": "forced",
+            "rationale": "caller-declared forced joint (overrides policy)",
+            "kind": "joint",
+        }
+    for key in closure_local:
+        cut_records[key] = {
+            "provenance": "forced-ring",
+            "rationale": "opened ring bond recorded as a closure edge",
+            "kind": "closure",
+        }
+
+    bridge_pairs: list[tuple[int, int]] = []
+    if policy.rotatable_policy != "none":
+        for left, right in nx.bridges(working):
+            node_u = int(left)
+            node_v = int(right)
+            key = frozenset((node_u, node_v))
+            if key in forced_local:
+                continue
+            if working.degree(node_u) < 2 or working.degree(node_v) < 2:
+                continue
+            if not policy.include_terminal_bodies and not _both_sides_nontrivial(
+                working, node_u, node_v
+            ):
+                continue
+            if policy.keep_rings_rigid and key in ring_edges:
+                continue
+            bridge_pairs.append((min(node_u, node_v), max(node_u, node_v)))
+    bridge_pairs.sort(key=lambda pair: (global_index[pair[0]], global_index[pair[1]]))
+
+    untyped_allowed = 0
+    untyped_dropped = 0
+    typed_dropped = 0
+    for node_u, node_v in bridge_pairs:
+        atom_u = component.atom_ids[node_u]
+        atom_v = component.atom_ids[node_v]
+        key = frozenset((atom_u, atom_v))
+        if key in forbidden or key in excluded:
+            continue
+        record: dict[str, Any] = {"kind": "joint"}
+        if policy.rotatable_policy == "all_bridges":
+            record["provenance"] = "all-bridges"
+            record["rationale"] = "policy requested every bridge bond"
+        else:
+            single = _typed_is_single(typed_bonds.get(key))
+            if single is True:
+                record["provenance"] = "single-bond"
+                record["rationale"] = "bridge bond typed as a single covalent bond"
+            elif single is False:
+                typed_dropped += 1
+                continue
+            elif policy.allow_untyped_bridges:
+                record["provenance"] = "untyped-bridge"
+                record["rationale"] = "no typed bond information"
+                untyped_allowed += 1
+            else:
+                untyped_dropped += 1
+                continue
+        cut_records[frozenset((node_u, node_v))] = record
+
+    if untyped_allowed:
+        warnings.append(
+            f"kinematics: component {component.index} created {untyped_allowed} "
+            "untyped bridge joints; no typed bond information was available"
+        )
+    if untyped_dropped:
+        warnings.append(
+            f"kinematics: component {component.index} dropped {untyped_dropped} "
+            "untyped bridge candidates because allow_untyped_bridges=False"
+        )
+
+    # ``max_rotatable_bonds`` caps policy-derived joints, never forced overrides.
+    derived = [
+        key
+        for key, record in cut_records.items()
+        if record["kind"] == "joint" and record["provenance"] != "forced"
+    ]
+    derived.sort(key=lambda key: tuple(sorted(global_index[node] for node in key)))
+    cap = policy.max_rotatable_bonds
+    if cap is not None and len(derived) > cap:
+        dropped = derived[cap:]
+        for key in dropped:
+            cut_records.pop(key, None)
+        truncations.append(
+            {
+                "component": component.index,
+                "limit": int(cap),
+                "dropped": [
+                    [
+                        component.atom_ids[node]
+                        for node in sorted(key, key=global_index.get)
+                    ]
+                    for key in dropped
+                ],
+            }
+        )
+        warnings.append(
+            f"kinematics: max_rotatable_bonds={cap} truncated "
+            f"{len(dropped)} joint candidates in component {component.index}"
+        )
+
+    # ---- physical bodies -------------------------------------------------
+    fragment_graph = graph.copy()
+    fragment_graph.remove_edges_from(tuple(tuple(key) for key in cut_records))
+    fragments = [
+        tuple(sorted(int(node) for node in block))
+        for block in nx.connected_components(fragment_graph)
+    ]
+    fragments.sort(key=lambda block: global_index[block[0]])
+
+    group_of_node: dict[int, int] = {}
+    for group_index, block in enumerate(nx.connected_components(graph)):
+        for node in block:
+            group_of_node[int(node)] = group_index
+    groups: dict[int, list[tuple[int, ...]]] = {}
+    for fragment in fragments:
+        groups.setdefault(group_of_node[fragment[0]], []).append(fragment)
+
+    ordered_fragments: list[tuple[int, ...]] = []
+    roots: list[tuple[int, ...]] = []
+    for group_index in sorted(
+        groups, key=lambda value: min(global_index[node] for node in groups[value][0])
+    ):
+        members = sorted(groups[group_index], key=lambda block: global_index[block[0]])
+        root = max(
+            members,
+            key=lambda block: (len(block), -global_index[block[0]]),
+        )
+        roots.append(root)
+        ordered_fragments.append(root)
+        ordered_fragments.extend(block for block in members if block is not root)
+
+    report = {
+        "index": component.index,
+        "atoms": component.n_atoms,
+        "bridges": len(bridge_pairs),
+        "cuts": len(cut_records),
+        "fragments": len(ordered_fragments),
+        "forced": len(forced_local),
+        "closure": len(closure_local),
+        "typed_dropped": typed_dropped,
+        "untyped_allowed": untyped_allowed,
+        "untyped_dropped": untyped_dropped,
+    }
+    return {
+        "component": component,
+        "graph": graph,
+        "cut_records": cut_records,
+        "closure_edges": closed_pairs,
+        "ordered_fragments": ordered_fragments,
+        "roots": roots,
+        "global_index": global_index,
+        "report": report,
+    }
+
+
+def _assign_body_ids(
+    record: dict[str, Any],
+    body_records: list[dict[str, Any]],
+) -> None:
+    component: ComponentView = record["component"]
+    global_index = record["global_index"]
+    record["bodies"] = []
+    for fragment in record["ordered_fragments"]:
+        is_root = fragment in record["roots"]
+        global_indices = tuple(sorted(global_index[node] for node in fragment))
+        body = {
+            "body_id": f"body{len(body_records):03d}",
+            "component": component,
+            "local_indices": fragment,
+            "global_indices": global_indices,
+            "atom_ids": tuple(
+                component.atom_ids[node]
+                for node in sorted(fragment, key=global_index.__getitem__)
+            ),
+            "is_root": is_root,
+            "parent_body_id": None,
+            "joint_id": None,
+            "provenance": "decomposition",
+        }
+        record["bodies"].append(body)
+        body_records.append(body)
+
+
+def _attach_joint_forest(
+    view: StructureView,
+    record: dict[str, Any],
+    *,
+    body_by_id: Mapping[str, dict[str, Any]],
+    joints: list[JointSpec],
+    closure_edges: list[tuple[str, str]],
+    warnings: list[str],
+) -> None:
+    """Orient the fragment adjacency forest and create the joints."""
+    component: ComponentView = record["component"]
+    global_index = record["global_index"]
+    bodies = record["bodies"]
+    body_of_node = {node: body for body in bodies for node in body["local_indices"]}
+
+    edges: list[dict[str, Any]] = []
+    for key, cut in record["cut_records"].items():
+        node_u, node_v = sorted(int(node) for node in key)
+        body_u = body_of_node[node_u]
+        body_v = body_of_node[node_v]
+        if body_u is body_v:
+            continue
+        edges.append(
+            {
+                "cut": cut,
+                "node_u": node_u,
+                "node_v": node_v,
+                "body_u": body_u,
+                "body_v": body_v,
+                "sort_key": tuple(sorted((global_index[node_u], global_index[node_v]))),
+            }
+        )
+    edges.sort(key=lambda edge: edge["sort_key"])
+
+    # Spanning forest over the physical bodies; extra cut edges close a cycle.
+    parent: dict[str, str] = {}
+
+    def find(body_id: str) -> str:
+        root = body_id
+        while parent.get(root, root) != root:
+            root = parent[root]
+        while parent.get(body_id, body_id) != body_id:
+            parent[body_id], body_id = root, parent[body_id]
+        return root
+
+    tree_edges: list[dict[str, Any]] = []
+    for edge in edges:
+        if edge["cut"].get("kind") == "closure":
+            atom_pair = tuple(
+                sorted(
+                    (
+                        component.atom_ids[edge["node_u"]],
+                        component.atom_ids[edge["node_v"]],
+                    ),
+                    key=view.index_of.__getitem__,
+                )
+            )
+            if atom_pair not in closure_edges:
+                closure_edges.append(atom_pair)
+            continue
+        root_u = find(edge["body_u"]["body_id"])
+        root_v = find(edge["body_v"]["body_id"])
+        if root_u == root_v:
+            atom_pair = tuple(
+                sorted(
+                    (
+                        component.atom_ids[edge["node_u"]],
+                        component.atom_ids[edge["node_v"]],
+                    ),
+                    key=view.index_of.__getitem__,
+                )
+            )
+            if atom_pair not in closure_edges:
+                closure_edges.append(atom_pair)
+            warnings.append(
+                f"kinematics: cut bond {atom_pair[0]}-{atom_pair[1]} closes a "
+                "cycle in the body graph and is recorded as a closure edge"
+            )
+            continue
+        parent[root_u] = root_v
+        tree_edges.append(edge)
+
+    adjacency: dict[str, list[dict[str, Any]]] = {}
+    for edge in tree_edges:
+        adjacency.setdefault(edge["body_u"]["body_id"], []).append(edge)
+        adjacency.setdefault(edge["body_v"]["body_id"], []).append(edge)
+    for entries in adjacency.values():
+        entries.sort(key=lambda edge: edge["sort_key"])
+
+    visited: set[str] = set()
+    for root_body in bodies:
+        if not root_body["is_root"]:
+            continue
+        visited.add(root_body["body_id"])
+        queue = [root_body["body_id"]]
+        cursor = 0
+        while cursor < len(queue):
+            current_id = queue[cursor]
+            cursor += 1
+            for edge in adjacency.get(current_id, ()):
+                if edge["body_u"]["body_id"] == current_id:
+                    child = edge["body_v"]
+                    parent_node = edge["node_u"]
+                    child_node = edge["node_v"]
+                else:
+                    child = edge["body_u"]
+                    parent_node = edge["node_v"]
+                    child_node = edge["node_u"]
+                if child["body_id"] in visited:
+                    continue
+                visited.add(child["body_id"])
+                queue.append(child["body_id"])
+                _create_joint(
+                    view,
+                    record,
+                    parent_body=body_by_id[current_id],
+                    child_body=child,
+                    parent_node=parent_node,
+                    child_node=child_node,
+                    cut=edge["cut"],
+                    joints=joints,
+                )
+    unattached = [
+        body
+        for body in bodies
+        if body["body_id"] not in visited and not body["is_root"]
+    ]
+    if unattached:
+        raise DecompositionError(
+            f"component {component.index} produced bodies without a parent "
+            f"joint: {[body['body_id'] for body in unattached]}"
+        )
+
+
+def _create_joint(
+    view: StructureView,
+    record: dict[str, Any],
+    *,
+    parent_body: dict[str, Any],
+    child_body: dict[str, Any],
+    parent_node: int,
+    child_node: int,
+    cut: Mapping[str, Any],
+    joints: list[JointSpec],
+) -> None:
+    component: ComponentView = record["component"]
+    parent_atom_id = component.atom_ids[parent_node]
+    child_atom_id = component.atom_ids[child_node]
+    parent_position = view.positions[view.index(parent_atom_id)]
+    child_position = view.positions[view.index(child_atom_id)]
+    axis = np.asarray(child_position, dtype=float) - np.asarray(
+        parent_position, dtype=float
+    )
+    norm = float(np.linalg.norm(axis))
+    if norm <= 0.0:  # pragma: no cover - coincident atoms are a broken structure
+        raise DecompositionError(
+            f"cut bond {parent_atom_id!r}-{child_atom_id!r} has zero length"
+        )
+    centroid = view.centroid_of(parent_body["global_indices"])
+    pivot = np.asarray(parent_position, dtype=float) - centroid
+
+    provenance_label = str(cut.get("provenance", "decomposition"))
+    joint_id = f"joint{len(joints):03d}"
+    joints.append(
+        JointSpec(
+            joint_id=joint_id,
+            kind="torsion",
+            parent_body_id=parent_body["body_id"],
+            child_body_id=child_body["body_id"],
+            axis_parent=axis / norm,
+            pivot_parent=pivot,
+            period=float(2.0 * np.pi),
+            bounds=None,
+            provenance=provenance_label,
+            chemical_anchor=(parent_atom_id, child_atom_id),
+            rationale=str(cut.get("rationale", "")),
+        )
+    )
+    child_body["parent_body_id"] = parent_body["body_id"]
+    child_body["joint_id"] = joint_id
+    child_body["joint_provenance"] = provenance_label
+
+
+def _body_spec(view: StructureView, record: Mapping[str, Any]) -> BodySpec:
+    global_indices = tuple(int(index) for index in record["global_indices"])
+    centroid = view.centroid_of(global_indices)
+    template = np.asarray(view.positions, dtype=float)[list(global_indices)] - centroid
+    atom_ids = tuple(view.atom_ids[index] for index in global_indices)
+    return BodySpec(
+        body_id=record["body_id"],
+        atom_ids=atom_ids,
+        global_indices=global_indices,
+        parent_id=record["parent_body_id"],
+        joint_id=record["joint_id"],
+        local_positions=template,
+        is_root=bool(record["is_root"]),
+        provenance="decomposition",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Pair mapping, bounded shape modes and free modes
+# ---------------------------------------------------------------------------
+
+
+def _resolve_pair_mapping(
+    view: StructureView,
+    pair: StructureView,
+    explicit: Mapping[str, str] | None,
+    *,
+    warnings: list[str],
+) -> tuple[dict[str, str], dict[str, Any]]:
+    mapping: dict[str, str] = {}
+    used_targets: set[str] = set()
+    target_ids = set(pair.atom_ids)
+    if explicit is not None:
+        for source, target in explicit.items():
+            if source not in view.index_of:
+                raise DecompositionError(
+                    f"pair_mapping references unknown atom id {source!r}"
+                )
+            target = str(target)
+            if target not in target_ids:
+                raise DecompositionError(
+                    f"pair_mapping target {target!r} is not in the second endpoint"
+                )
+            if target in used_targets:
+                raise DecompositionError(f"pair_mapping maps two atoms onto {target!r}")
+            mapping[str(source)] = target
+            used_targets.add(target)
+
+    methods: list[str] = ["explicit"] if explicit else []
+    for component in view.components:
+        if component.index >= len(pair.components):
+            raise DecompositionError(
+                f"the second endpoint has no component {component.index}"
+            )
+        target_component = pair.components[component.index]
+        missing = [atom_id for atom_id in component.atom_ids if atom_id not in mapping]
+        if not missing:
+            continue
+        by_id = [
+            atom_id
+            for atom_id in missing
+            if atom_id in target_component.atom_ids and atom_id not in used_targets
+        ]
+        if len(by_id) == len(missing):
+            for atom_id in missing:
+                mapping[atom_id] = atom_id
+                used_targets.add(atom_id)
+            methods.append("atom-id")
+            continue
+        remaining = [
+            atom_id
+            for atom_id in target_component.atom_ids
+            if atom_id not in used_targets
+        ]
+        if len(remaining) != len(missing):
+            raise DecompositionError(
+                f"cannot resolve a one-to-one mapping for component {component.index}: "
+                f"{len(missing)} reference atoms against {len(remaining)} available "
+                "target atoms"
+            )
+        symbols = dict(zip(component.atom_ids, component.symbols))
+        target_symbols = dict(zip(target_component.atom_ids, target_component.symbols))
+        for atom_id, target_id in zip(missing, remaining):
+            if symbols[atom_id] != target_symbols[target_id]:
+                raise DecompositionError(
+                    f"order-based mapping of component {component.index} would pair "
+                    f"{symbols[atom_id]}{atom_id} with {target_symbols[target_id]}"
+                    f"{target_id}; element symbols must agree"
+                )
+        for atom_id, target_id in zip(missing, remaining):
+            mapping[atom_id] = target_id
+            used_targets.add(target_id)
+        methods.append("order")
+        warnings.append(
+            f"kinematics: component {component.index} was mapped by atom order "
+            "(stable ids did not match); element symbols agree"
+        )
+
+    missing_after = [atom_id for atom_id in view.atom_ids if atom_id not in mapping]
+    if missing_after:
+        raise DecompositionError(
+            "the pair mapping does not cover atoms: "
+            f"{missing_after[:3]}{'...' if len(missing_after) > 3 else ''}"
+        )
+    info = {
+        "method": "+".join(dict.fromkeys(methods)) or "none",
+        "size": len(mapping),
+        "explicit_entries": len(explicit) if explicit else 0,
+    }
+    return mapping, info
+
+
+def _pair_shape_modes(
+    view: StructureView,
+    pair: StructureView,
+    mapping: Mapping[str, str],
+    flexibility: FlexibilityPolicy,
+    bodies: Sequence[BodySpec],
+    *,
+    warnings: list[str],
+    protected_notes: list[dict[str, Any]] | None = None,
+) -> list[LocalModeSpec]:
+    from ..utils.geometry import kabsch_align
+
+    modes: list[LocalModeSpec] = []
+    clipped_bodies: list[str] = []
+    collected_notes: list[dict[str, Any]] = []
+    for body in bodies:
+        local = np.asarray(body.local_positions, dtype=float)
+        target_positions = np.asarray(
+            [
+                pair.positions[pair.index_of[mapping[atom_id]]]
+                for atom_id in body.atom_ids
+            ],
+            dtype=float,
+        )
+        target_centroid = (
+            target_positions.mean(axis=0) if len(target_positions) else 0.0
+        )
+        target_centered = target_positions - target_centroid
+        rotation, _ = kabsch_align(local, target_centered)
+        displacement = target_centered @ rotation - local
+        norms = np.linalg.norm(displacement, axis=1)
+        maximum = float(norms.max()) if norms.size else 0.0
+        if maximum <= _PAIR_LOCAL_DISPLACEMENT_TOL_A:
+            continue
+        if maximum > flexibility.max_local_displacement_A:
+            scale = float(flexibility.max_local_displacement_A) / maximum
+            displacement = displacement * scale
+            clipped_bodies.append(body.body_id)
+
+        displacement, notes = _project_protected_groups(
+            displacement, local, body, flexibility.protected_atom_groups
+        )
+        collected_notes.extend(notes)
+        modes.append(
+            LocalModeSpec(
+                mode_id=f"mode{len(modes):03d}",
+                body_id=body.body_id,
+                basis=displacement[None, :, :],
+                kind="bounded_shape",
+                bounds=tuple(flexibility.eta_bounds),
+                provenance="pair-derived",
+            )
+        )
+    if clipped_bodies:
+        warnings.append(
+            "kinematics: local deformation of bodies "
+            f"{', '.join(clipped_bodies)} was clipped to "
+            f"{flexibility.max_local_displacement_A:.3f} A per atom; the endpoint "
+            "is not exactly representable"
+        )
+    if collected_notes:
+        warnings.append(
+            "kinematics: rigid-motion components were projected out of the "
+            "mode basis for protected atom groups "
+            f"({len(collected_notes)} group(s))"
+        )
+        if protected_notes is not None:
+            protected_notes.extend(collected_notes)
+    return modes
+
+
+def _project_protected_groups(
+    displacement: np.ndarray,
+    local: np.ndarray,
+    body: BodySpec,
+    groups: Sequence[Sequence[str]],
+) -> tuple[np.ndarray, list[dict[str, Any]]]:
+    """Project the rigid-motion component out of each protected group's mode.
+
+    A rigid displacement of a group is a translation plus a rotation about the
+    group centroid. Removing that component leaves the internal (strain) part of
+    the mode, which is the part that changes internal geometry; the group no
+    longer receives an additional rigid motion from the mode. The removed
+    magnitude is reported so the projection is auditable. A protected group is
+    projected per owning body, so a group split across bodies is protected
+    inside each body.
+    """
+    result = np.array(displacement, dtype=float, copy=True)
+    notes: list[dict[str, Any]] = []
+    if not groups or len(local) == 0:
+        return result, notes
+    atom_index = {atom_id: index for index, atom_id in enumerate(body.atom_ids)}
+    for group in groups:
+        indices = [atom_index[atom_id] for atom_id in group if atom_id in atom_index]
+        if len(indices) < 2:
+            if indices:
+                result[indices[0]] = 0.0
+            continue
+        points = local[indices]
+        centroid = points.mean(axis=0)
+        centered = points - centroid
+        columns = []
+        basis_vectors = np.eye(3)
+        for axis in basis_vectors:
+            block = np.zeros((len(indices), 3), dtype=float)
+            block[:, :] = axis
+            columns.append(block.reshape(-1))
+        for axis in basis_vectors:
+            block = np.cross(axis, centered)
+            columns.append(block.reshape(-1))
+        design = np.column_stack(columns)
+        values = result[indices].reshape(-1)
+        coefficients, *_ = np.linalg.lstsq(design, values, rcond=None)
+        rigid = (design @ coefficients).reshape(len(indices), 3)
+        result[indices] = result[indices] - rigid
+        notes.append(
+            {
+                "body": body.body_id,
+                "group_size": len(indices),
+                "removed_rigid_norm": float(np.linalg.norm(rigid)),
+                "remaining_norm": float(np.linalg.norm(result[indices])),
+            }
+        )
+    return result, notes
+
+
+def _free_modes(
+    flexibility: FlexibilityPolicy,
+    bodies: Sequence[BodySpec],
+    *,
+    warnings: list[str],
+) -> list[LocalModeSpec]:
+    free_basis = flexibility.free_basis
+    if not free_basis:
+        warnings.append(
+            "kinematics: flexibility mode 'free' was requested without a "
+            "free_basis; no mode was created"
+        )
+        return []
+    atom_index: dict[str, tuple[BodySpec, int]] = {}
+    for body in bodies:
+        for index, atom_id in enumerate(body.atom_ids):
+            atom_index[atom_id] = (body, index)
+    for atom_id, value in free_basis.items():
+        if atom_id not in atom_index:
+            raise DecompositionError(
+                f"free_basis references unknown atom id {atom_id!r}"
+            )
+        array = np.asarray(value, dtype=float)
+        if array.ndim not in (1, 2) or array.shape[-1] != 3:
+            raise DecompositionError(f"free_basis[{atom_id!r}] must be (3,) or (k, 3)")
+        if not np.isfinite(array).all():
+            raise DecompositionError(f"free_basis[{atom_id!r}] must be finite")
+
+    modes: list[LocalModeSpec] = []
+    for body in bodies:
+        entries = [
+            (atom_index[atom_id][1], np.asarray(free_basis[atom_id], dtype=float))
+            for atom_id in body.atom_ids
+            if atom_id in free_basis
+        ]
+        if not entries:
+            continue
+        width = max(1 if array.ndim == 1 else array.shape[0] for _, array in entries)
+        basis = np.zeros((width, len(body.atom_ids), 3), dtype=float)
+        for index, array in entries:
+            if array.ndim == 1:
+                basis[0, index, :] = array
+            else:
+                if array.shape[0] != width:
+                    raise DecompositionError(
+                        f"free_basis entries on body {body.body_id!r} disagree on "
+                        "the number of mode coordinates"
+                    )
+                basis[:, index, :] = array
+        modes.append(
+            LocalModeSpec(
+                mode_id=f"mode{len(modes):03d}",
+                body_id=body.body_id,
+                basis=basis,
+                kind="free",
+                bounds=None,
+                provenance="caller-declared free basis",
+            )
+        )
+    return modes
 
 
 __all__ = [
