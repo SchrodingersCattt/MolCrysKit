@@ -37,7 +37,6 @@ from molcrys_kit.kinematics.decomposition import CellPolicy
 from molcrys_kit.structures.crystal import MolecularCrystal
 from molcrys_kit.utils.geometry import (
     get_rotation_matrix,
-    kabsch_align,
     quaternion_to_rotation_matrix,
     rotation_exp_vector,
     rotation_matrix_to_quaternion,
@@ -405,13 +404,16 @@ def test_pair_workflow_adds_one_bounded_mode_per_distorted_body():
     assert mode.basis.shape == (1, model.body(mode.body_id).size, 3)
 
     body = model.body(mode.body_id)
-    indices = list(body.global_indices)
-    target_positions = target.get_positions()[indices]
-    target_centered = target_positions - target_positions.mean(axis=0)
-    rotation, _ = kabsch_align(body.local_positions, target_centered)
-    expected = target_centered @ rotation
-    rebuilt = body.local_positions + mode.basis[0]
-    assert np.abs(rebuilt - expected).max() <= 1e-9
+    (joint,) = [joint for joint in model.joints if joint.child_body_id == body.body_id]
+    assert joint.chemical_anchor[1] in body.atom_ids
+    # The mode is derived for the state-dependent joint frame, so it has to carry
+    # the endpoint's attachment displacement exactly: the declared pair endpoint
+    # stays representable instead of being distorted by the joint coordinate.
+    result = model.fit(target, strict=True)
+    assert result.accepted is True
+    assert result.residuals.max_atom_A <= model.tolerances.fit_position_A
+    anchor_index = body.atom_ids.index(joint.chemical_anchor[1])
+    assert float(np.linalg.norm(mode.basis[0][anchor_index])) > 0.0
 
     state = model.reference_state()
     eta_block = model.layout.slice_for(f"mode:{mode.mode_id}")
