@@ -60,6 +60,11 @@ FRACTIONAL_CONTINUITY_TOLERANCE = 0.5
 DEFAULT_GRAPH_DISTANCE_EXCLUSION = 3
 #: Progress tolerance of the path contract ``q: [0, 1] -> Q``.
 PROGRESS_TOLERANCE = 1e-12
+#: Fractional tolerance within which a periodic root counts as lying on a cell
+#: face, so an image-shift report does not flip with the last bits of the
+#: unwrapped fractional coordinate. This is a reporting convention only and
+#: never changes a state or a physical statement.
+IMAGE_FACE_TOLERANCE = 1e-12
 
 _HARD_CHECK_NAMES = (
     "fk_finite",
@@ -486,6 +491,13 @@ def nearest_image_report(
     reference is ``report[root] - reference_report[root]``.
     :func:`validate_kinematic_path`'s ``image_report`` check reports exactly
     that reference-relative shift, per root and per sample, whenever it differs.
+
+    A root that sits on a cell face is a genuine boundary case: its fractional
+    coordinate is an integer up to round-off, so a plain floor would flip
+    between the two neighbouring cells whenever the last bits of the
+    coordinate change sign. Components within :data:`IMAGE_FACE_TOLERANCE` of an
+    integer are therefore reported in the cell they round to, which keeps the
+    report stable without changing any physical statement.
     """
     layout = getattr(model, "layout", None)
     if layout is None:
@@ -508,9 +520,9 @@ def nearest_image_report(
         block = layout.slice_for(f"root:{slot.body_id}")
         fractional = values[block.start + 4 : block.start + 7]
         report[slot.body_id] = (
-            int(np.floor(fractional[0])),
-            int(np.floor(fractional[1])),
-            int(np.floor(fractional[2])),
+            int(np.floor(fractional[0] + IMAGE_FACE_TOLERANCE)),
+            int(np.floor(fractional[1] + IMAGE_FACE_TOLERANCE)),
+            int(np.floor(fractional[2] + IMAGE_FACE_TOLERANCE)),
         )
     return report
 
