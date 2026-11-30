@@ -17,7 +17,7 @@ from ..constants.config import (
     KINEMATICS_CONSTRAINT_ANGLE_TOL_RAD,
     KINEMATICS_CONSTRAINT_POSITION_TOL_A,
     KINEMATICS_POSITION_TOL_A,
-    KINEMATICS_STEREO_COSINE_TOL,
+    STEREOCHEMISTRY_CONFIG,
 )
 from .constraints import ConstraintKind, DistanceConstraint
 from .decomposition import (
@@ -46,6 +46,10 @@ class RingPolicy:
     and ``scheduled`` require one explicit admissible interval per ring bond;
     scheduled exact targets are supplied by the continuation problem.
     ``stereo_centers`` augments any declared atom stereochemistry on input.
+    Tetrahedral guards use scale-independent volumes and conservatively check
+    all four anchors when four neighbours are explicit. Double-bond guards
+    check every explicit ligand pair. They preserve the reference orientation;
+    they do not assign or reassign CIP descriptors.
     """
 
     atom_ids: Sequence[str | int]
@@ -217,13 +221,13 @@ def build_ring_model(
 
     from .attachments import ThreeAtomAttachmentFrame
     from .body_geometry import CartesianGeometry
+    from ._stereo_geometry import _NormalizedStereoVolume
     from .observables import (
         AtomDistance,
         BondAngle,
         CremerPopleObservable,
         DihedralAngle,
         GeometrySnapshot,
-        SignedVolume,
     )
     from .tasks import ObservableTarget
     from .transformed_observable import CosineObservable
@@ -436,26 +440,41 @@ def build_ring_model(
                 f"stereocenter {center!r} must have three or four explicit neighbors"
             )
         neighbor_ids = [owner.atom_ids[index] for index in neighbors]
-        vertices = [center, *neighbor_ids] if len(neighbors) == 3 else neighbor_ids
-        observable = SignedVolume(*vertices)
-        volume = float(np.asarray(observable.value(snapshot)).reshape(-1)[0])
-        floor = KINEMATICS_POSITION_TOL_A**3
-        if abs(volume) <= floor:
-            raise KinematicError(
-                f"stereocenter {center!r} has a degenerate reference volume"
+        if len(neighbors) == 3:
+            vertices = [(center, *neighbor_ids)]
+        else:
+            # Any ligand can be the lowest-priority reference; without CIP
+            # ranking, check all four possible normalizations conservatively.
+            vertices = [
+                (
+                    neighbor_ids[i],
+                    *(item for j, item in enumerate(neighbor_ids) if j != i),
+                )
+                for i in range(4)
+            ]
+        floor = float(STEREOCHEMISTRY_CONFIG["MIN_NORMALIZED_TETRAHEDRAL_VOLUME"])
+        for index, atom_ids in enumerate(vertices):
+            observable = _NormalizedStereoVolume(atom_ids)
+            volume = float(np.asarray(observable.value(snapshot)).reshape(-1)[0])
+            if abs(volume) < floor:
+                raise KinematicError(
+                    f"stereocenter {center!r} has a degenerate reference volume after normalization"
+                )
+            sign = float(np.sign(volume))
+            name = f"stereo_{center}"
+            if len(vertices) > 1:
+                name += f"_anchor{index}"
+            invariants.append(
+                ObservableConstraint(
+                    observable,
+                    target=np.array([sign * floor]),
+                    tolerance=0.0,
+                    units=observable.units,
+                    kind=ConstraintKind.INEQUALITY,
+                    signs=np.array([sign]),
+                    name=name,
+                )
             )
-        sign = float(np.sign(volume))
-        invariants.append(
-            ObservableConstraint(
-                observable,
-                target=np.array([sign * floor]),
-                tolerance=0.0,
-                units=("A^3",),
-                kind=ConstraintKind.INEQUALITY,
-                signs=np.array([sign]),
-                name=f"stereo_{center}",
-            )
-        )
     guarded_bonds = []
     if policy.preserve_stereochemistry:
         unknown = {"", ".", "?", "NONE", "NAN", "UNKNOWN", "UNSPECIFIED"}
@@ -487,11 +506,14 @@ def build_ring_model(
             right_neighbors = sorted(
                 i for i in owner_graph.neighbors(right) if i != left
             )
-            guard = None
+            guards = []
+            floor = float(STEREOCHEMISTRY_CONFIG["MIN_DOUBLE_BOND_SIDE_COSINE"])
             for a in left_neighbors:
                 for d in right_neighbors:
                     if a == d:
-                        continue
+                        raise UnsupportedStructureError(
+                            f"bond stereochemistry on {first}-{second} has a shared explicit ligand"
+                        )
                     observable = CosineObservable(
                         DihedralAngle(
                             owner.atom_ids[a], first, second, owner.atom_ids[d]
@@ -499,27 +521,34 @@ def build_ring_model(
                     )
                     try:
                         value = float(observable.value(snapshot)[0])
-                    except KinematicError:
-                        continue
-                    if abs(value) > KINEMATICS_STEREO_COSINE_TOL:
-                        sign = float(np.sign(value))
-                        guard = ObservableConstraint(
+                    except KinematicError as exc:
+                        raise UnsupportedStructureError(
+                            f"bond stereochemistry on {first}-{second} has a degenerate explicit ligand pair"
+                        ) from exc
+                    if abs(value) < floor:
+                        raise UnsupportedStructureError(
+                            f"bond stereochemistry on {first}-{second} has an ambiguous explicit ligand pair"
+                        )
+                    sign = float(np.sign(value))
+                    guards.append(
+                        ObservableConstraint(
                             observable,
-                            target=np.array([sign * KINEMATICS_STEREO_COSINE_TOL]),
+                            target=np.array([sign * floor]),
                             tolerance=0.0,
                             units=("dimensionless",),
                             kind=ConstraintKind.INEQUALITY,
                             signs=np.array([sign]),
-                            name=f"bond_stereo_{first}_{second}",
+                            name=(
+                                f"bond_stereo_{first}_{second}_ligand_"
+                                f"{owner.atom_ids[a]}_{owner.atom_ids[d]}"
+                            ),
                         )
-                        break
-                if guard is not None:
-                    break
-            if guard is None:
+                    )
+            if not guards:
                 raise UnsupportedStructureError(
                     f"bond stereochemistry on {first}-{second} has no nondegenerate explicit neighbors"
                 )
-            invariants.append(guard)
+            invariants.extend(guards)
             guarded_bonds.append((first, second, label))
     mode = geometry.as_mode(ring_body.body_id, "ring_shape")
     angles = _angles(positions)
@@ -580,6 +609,14 @@ def build_ring_model(
             "ring_bond_policy": policy.bond_policy,
             "ring_stereo_centers": tuple(sorted(centers)),
             "ring_bond_stereochemistry": tuple(guarded_bonds),
+            "stereo_volume_normalization": "all_explicit_neighbor_anchors",
+            "stereo_volume_min": STEREOCHEMISTRY_CONFIG[
+                "MIN_NORMALIZED_TETRAHEDRAL_VOLUME"
+            ],
+            "stereo_bond_cosine_min": STEREOCHEMISTRY_CONFIG[
+                "MIN_DOUBLE_BOND_SIDE_COSINE"
+            ],
+            "stereo_bond_ligands": "all_explicit_neighbor_pairs",
             "fixed_joint_ids": tuple(fixed_joints),
         },
         warnings=tuple(warnings),
