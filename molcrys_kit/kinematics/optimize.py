@@ -4,17 +4,38 @@ This module is separately callable and never a prerequisite for using the
 core. It minimises a discrete geometric objective over interior states of a
 fixed-topology path with frozen endpoints::
 
-    J = w_l * sum_k ||v_k||^2_W0
-      + w_s * sum_k ||v_{k+1} - v_k||^2_W0
+    J = w_l * h_ref * sum_k h_k ||u_k / h_k||^2
+      + w_s * h_ref * sum_k ((h_k + h_{k+1}) / 2) ||r_{k+1} - r_k||^2
       + sum_{k=1..K-1} [ w_d * E_deform(q_k) + w_c * E_contact(f_K(q_k), H_k) ]
 
-where ``v_k = S(q_k) . increment(K, q_k, q_{k+1})`` is the Angstrom-scaled
-coordinate increment between consecutive frames. First differences
+where ``u_k = S(q_k) . increment(K, q_k, q_{k+1})`` is the Angstrom-scaled
+coordinate increment between consecutive frames, ``r_k = u_k / h_k`` is the
+increment *rate* in the mesh's own parameter and ``h_k = lambda[k+1] -
+lambda[k]`` is the width of interval ``k`` with ``h_ref = mean(h)`` (see
+`Mesh weights`_ below). First differences
 (``length``), second differences (``smoothness``) and deformation-from-reference
 (``deformation``) are distinct terms and are reported separately; a
 second-difference penalty is never the only term that limits motion - a weight
 set that would leave motion bounded by curvature alone is refused with
 :attr:`SolverStatus.UNSUPPORTED`.
+
+Mesh weights
+------------
+The two interval terms are quadrature terms in the mesh's own parameter: each
+interval contributes its metric-scaled increment divided by its own width,
+weighted by that width and scaled by the mesh's mean width ``h_ref``. A uniform
+mesh (``h_k == h_ref``) therefore reproduces exactly the pre-mesh sums
+``w_l * sum_k ||u_k||^2`` and ``w_s * sum_k ||u_{k+1} - u_k||^2``, while a
+non-uniform mesh weights a narrow interval by ``h_ref / h_k`` instead of
+silently treating every interval as equal. ``lambdas`` are still provenance
+(returned unchanged) - they are *additionally* the quadrature weights of the
+objective, and the per-interval widths are reported as ``interval_widths`` in
+the result diagnostics and as one float per interval in
+:func:`objective_breakdown`. A zero or negative interval width is a typed error
+(:class:`~molcrys_kit.kinematics.errors.KinematicError`). The per-frame terms
+(``deformation`` and the contact screen) stay plain sums over the sampled
+interior frames: they are node quantities of the sampling, not densities in the
+path parameter, so a mesh refinement never rescales a physical per-frame energy.
 
 Design constraints fixed by ``docs/kinematics.md``:
 
@@ -79,12 +100,19 @@ documented reproduction tolerance there is ``1e-7`` Angstrom instead of
 
 Periodic contact screen
 -----------------------
-The screen is a frozen list of ``(i, j, m)`` triples of atom indices and
-integer image offsets with these documented rules:
+One pair/image convention is used by the whole file: ``delta = x_i - x_j`` is
+the **raw (unfolded) Cartesian displacement** of a pair and an integer offset
+``m`` names the image whose distance is ``d = ||delta + m L||`` (the offset
+shifts the first atom by ``+m L``, equivalently the second by ``-m L``). The
+enumeration and the evaluated distance therefore always describe the same
+image; a minimum-image displacement is never used as the enumeration frame for
+the stored pair. The screen is a frozen list of ``(i, j, m)`` triples of atom
+indices and integer image offsets with these documented rules:
 
 * **pair deduplication**: a physical contact has exactly one entry. For
-  ``i < j`` the offset is applied to the second atom (``d = ||x_i - x_j - m L||``);
-  a self pair ``(i, i, m)`` is stored in the canonical form ``max(m, -m)``;
+  ``i < j`` the pair is the ordered pair ``i < j`` with the offset convention
+  above; a self pair ``(i, i, m)`` is stored in the canonical form
+  ``max(m, -m)``;
 * **non-periodic axes**: ``m`` is zero on every axis whose ``pbc`` flag is
   false, and a declared ``image_offsets`` entry that is non-zero on such an axis
   is refused;
@@ -100,9 +128,16 @@ integer image offsets with these documented rules:
   exempted, and atoms in different components have no graph path at all;
 * **conservative superset**: every pair/image whose distance at the frozen
   frames is below ``contact_cutoff_A + contact_skin_A`` is kept. Image offsets
-  come from a rigorous fractional box bound (see
-  :func:`~molcrys_kit.utils.lattice_mic.minimum_image_cartesian`), never from a
-  fixed ``{-1,0,1}^3`` stencil. If every atom stays within
+  come from the exact Gram-Schmidt shell enumeration on the **state lattice**
+  (:func:`~molcrys_kit.utils.lattice_mic.translations_within_cartesian`), never
+  from a fixed ``{-1,0,1}^3`` stencil and never from a per-axis range: the
+  enumeration is exact for the declared radius on the current lattice, so a
+  skewed cell whose lattice vectors almost cancel (an offset of magnitude 10
+  can be 1 Angstrom long) can neither drop a genuine contact nor keep a
+  collision-free offset that the scoring distance never evaluates. The shell
+  bound is a statement about the *declared radius on the current lattice*; the
+  frozen signature of the list itself still needs the coverage machinery
+  below for motion during the solve. If every atom stays within
   ``contact_skin_A / 2`` of the state the list was frozen at, every pair that
   later reaches the cut-off was already in the list: that is the documented
   coverage bound. The outer loop re-screens after each inner solve, counts
@@ -131,9 +166,11 @@ integer image offsets with these documented rules:
   (:func:`~molcrys_kit.utils.geometry.minimum_image_distance` for fully
   periodic cells, the same exact Fincke-Pohst kernel with the model's ``pbc``
   mask otherwise - ``ase.geometry.find_mic`` is not used because ASE is an
-  optional dependency of the package and the kinematic core stays NumPy-only)
-  and the violations of that screen are reported. The screen samples the stored
-  path frames only: **a sampled check is never a proof of continuous
+  optional dependency of the package and the kinematic core stays NumPy-only) on
+  the *state lattice* of each frame
+  (:func:`~molcrys_kit.kinematics.forward.current_lattice`, never the reference
+  lattice) and the violations of that screen are reported. The screen samples
+  the stored path frames only: **a sampled check is never a proof of continuous
   clearance**, and that limitation is stated in the result message and in the
   diagnostics.
 
@@ -149,10 +186,12 @@ Status mapping
   violation, and the final objective reproduced by an independently rebuilt
   screen within ``1e-8`` relative tolerance.
 * ``BUDGET_EXHAUSTED``: an explicit budget stopped the search (inner iteration
-  cap, wall-clock cap, or the pair-list rebuild cap with coverage still
-  exhausted), or the inner solver stopped without success for a reason other
-  than detected constraint infeasibility. Search truncation is never reported
-  as convergence.
+  cap - the declared ``max_iterations`` is a budget of the whole call, so every
+  inner solve receives only what is left of it - wall-clock cap, or the
+  pair-list rebuild cap with coverage still exhausted), or the inner solver
+  stopped without success for a reason other than detected constraint
+  infeasibility, or a declared chart bound violation survives retraction.
+  Search truncation is never reported as convergence.
 * ``INFEASIBLE_CONSTRAINTS``: hard residuals are still violated at the returned
   states. Hard constraints are enforced inside the inner solve on the *movable*
   frames only (a frozen frame contributes a constant residual and would make the
@@ -168,18 +207,35 @@ Status mapping
   movable interior frame, a variable-cell strain slot combined with an active
   contact screen (the coverage bound of a frozen image list on a changing
   lattice is not statable), weights that leave only the second-difference term,
-  or a declared ``image_offsets`` set that does not cover the periodic screen.
+  an input path that already violates a declared chart bound, or a declared
+  ``image_offsets`` set that does not cover the periodic screen.
+
+Declared bounds are enforced
+----------------------------
+``JointSlot.bounds`` and ``LocalModeSlot.bounds`` are the model's declared
+flexibility contract and are enforced by the solve: a per-variable box is
+derived from the model layout for every movable interior frame in the offset
+variables the inner solver uses (offsets relative to that frame's *input*
+state, so ``[lo, hi]`` on a coordinate whose input value is ``v`` becomes
+``[lo - v, hi - v]``), the box is passed to ``minimize(bounds=...)`` for both
+L-BFGS-B and SLSQP, and every returned state is verified against the declared
+bounds afterwards. A variable the inner solver left outside its box is retracted
+to the bound, the objective is re-evaluated at the retracted point, and the
+event is reported as ``bounds_clipped`` / ``bounds_clipped_variables`` /
+``bounds_max_violation`` in the diagnostics and in the result message. A bound
+violation that survives retraction prevents ``CONVERGED``. The input path itself
+must already lie inside the declared bounds; a request whose start point is off
+its declared chart is refused instead of silently moved onto it.
+:func:`~molcrys_kit.kinematics.forward.apply_tangent` stays a **pure
+retraction** and never clips: finite-difference probes must be able to leave a
+declared box, and clipping is a solver policy, not a chart property.
 
 Determinism: no randomness is used, the start point is the supplied path, pairs
 and frames are processed in a sorted deterministic order, and identical inputs
 produce identical states, statuses and histories. The only time-dependent input
-is a declared ``max_wall_seconds``, which truncates the search earlier and still
-reports :attr:`SolverStatus.BUDGET_EXHAUSTED`. Declared chart bounds
-(``JointSlot.bounds``, ``LocalModeSlot.bounds``) are not enforced here;
-:func:`~molcrys_kit.kinematics.coordinates.clip_state` remains the caller's
-explicit clipping step. The objective is a discrete geometric objective over the
-supplied sampling: ``lambdas`` are provenance (they are returned unchanged), not
-quadrature weights.
+is a declared ``max_wall_seconds``, whose deadline is anchored at the start of
+the call (it is never reset by a pair-list rebuild) and which truncates the
+search earlier while still reporting :attr:`SolverStatus.BUDGET_EXHAUSTED`.
 """
 
 from __future__ import annotations
@@ -201,12 +257,16 @@ from ..utils.geometry import (
     quaternion_to_rotation_matrix,
     rotation_log_vector,
 )
-from ..utils.lattice_mic import minimum_image_cartesian
+from ..utils.lattice_mic import (
+    minimum_image_cartesian,
+    translations_within_cartesian,
+)
 from .constraints import ConstraintKind, constraint_residuals
 from .coordinates import KinematicState
 from .errors import KinematicError
 from .forward import (
     apply_tangent,
+    current_lattice,
     evaluate_positions,
     jvp,
     local_mode_displacements,
@@ -224,8 +284,11 @@ _NEAR_PI_LOG_RAD = np.pi - 1e-6
 _COINCIDENCE_TOLERANCE_A = float(KINEMATICS_POSITION_TOL_A)
 #: Relative tolerance of the final objective re-evaluation.
 _OBJECTIVE_CONSISTENCY_RTOL = 1e-8
-#: Lattice row length (Angstrom) below which an axis counts as degenerate.
-_DEGENERATE_ROW_A = 1e-9
+#: Absolute tolerance of the declared-bound verification of a returned state.
+_BOUND_VERIFY_TOL = 1e-12
+#: Relative tolerance within which a mesh counts as uniform (``linspace`` meshes
+#: differ by one ulp across intervals).
+_MESH_UNIFORM_RTOL = 1e-12
 
 
 class SolverStatus(str, Enum):
@@ -570,6 +633,8 @@ class _Pair:
 
 
 _IndexPair = tuple[int, int]
+#: One screened frame: path index, state and its evaluated positions.
+_Frame = tuple[int, KinematicState, np.ndarray]
 
 
 def _explicit_pairs(
@@ -643,40 +708,12 @@ def _graph_adjacent(
     return found
 
 
-def _offset_box(model: "KinematicModel", radius: float) -> np.ndarray:
-    """Rigorous periodic image-offset box bounding a screening radius.
+def _lattice_offset(lattice: np.ndarray | None, offset: np.ndarray) -> np.ndarray:
+    """Cartesian shift of an integer image offset on one lattice.
 
-    Every offset outside the returned box has ``||m @ L|| >= radius``: with
-    ``s_a = ||L_a||`` and ``n_a = ceil(radius / s_a + 1)``, a single coordinate
-    of magnitude ``n_a`` alone already gives ``n_a s_a > radius + s_a >=
-    ||m @ L||``, so no offset outside the box can be closer than ``radius``.
-    Non-periodic axes contribute only the zero offset.
+    ``offset`` is in the lattice row convention, so the shift of the pair
+    distance ``d = ||delta + m L||`` is ``m @ L``.
     """
-    lattice = model.view.lattice
-    pbc = np.asarray(model.pbc, dtype=bool)
-    spans: list[range] = []
-    for axis in range(3):
-        norm = 0.0
-        if lattice is not None:
-            norm = float(np.linalg.norm(np.asarray(lattice[axis], dtype=float)))
-        if not pbc[axis] or norm <= _DEGENERATE_ROW_A:
-            spans.append(range(0, 1))
-            continue
-        reach = int(np.ceil(radius / norm + 1.0))
-        spans.append(range(-reach, reach + 1))
-    return np.array(
-        [
-            (first, second, third)
-            for first in spans[0]
-            for second in spans[1]
-            for third in spans[2]
-        ],
-        dtype=int,
-    ).reshape(-1, 3)
-
-
-def _lattice_offset(model: "KinematicModel", offset: np.ndarray) -> np.ndarray:
-    lattice = model.view.lattice
     if lattice is None:  # pragma: no cover - offsets are zero without a lattice
         return np.zeros(3, dtype=float)
     return np.asarray(offset, dtype=float) @ np.asarray(lattice, dtype=float)
@@ -684,13 +721,14 @@ def _lattice_offset(model: "KinematicModel", offset: np.ndarray) -> np.ndarray:
 
 def _declared_offsets(
     model: "KinematicModel",
+    lattice: np.ndarray | None,
     objective: TrajectoryObjective,
 ) -> tuple[tuple[int, int, int], ...]:
     """Validate the caller-declared ``image_offsets`` set."""
     declared = objective.image_offsets
     if declared is None:
         return ()
-    if model.view.lattice is None:
+    if lattice is None:
         raise KinematicError(
             "image_offsets were declared but the model has no periodic lattice"
         )
@@ -712,53 +750,72 @@ def _declared_offsets(
 
 
 def _pair_offsets(
-    model: "KinematicModel",
-    column: np.ndarray,
+    delta: np.ndarray,
+    lattice: np.ndarray | None,
+    pbc: np.ndarray,
     radius: float,
-    candidates: Sequence[tuple[int, int, int]],
+    declared: Sequence[tuple[int, int, int]],
 ) -> list[tuple[int, int, int]]:
-    """Offset candidates of one pair below ``radius``, deterministically sorted."""
-    limit = radius + float(np.linalg.norm(column))
-    found: list[tuple[float, tuple[int, int, int]]] = []
-    for offset in candidates:
-        shift = _lattice_offset(model, np.array(offset, dtype=float))
-        if float(np.linalg.norm(shift)) > limit:
-            continue
-        distance = float(np.linalg.norm(column - shift))
-        if distance < radius:
-            found.append((distance, offset))
-    found.sort(key=lambda item: (item[0], item[1]))
-    return [item[1] for item in found]
+    """Offsets of one pair whose image is closer than ``radius``.
 
-
-def _minimal_column(model: "KinematicModel", delta: np.ndarray) -> np.ndarray:
-    """Minimum-image Cartesian displacement of one pair (authoritative kernel)."""
-    lattice = model.view.lattice
-    pbc = np.asarray(model.pbc, dtype=bool)
-    if lattice is None or not bool(np.any(pbc)):
-        return np.array(delta, dtype=float, copy=True)
-    return minimum_image_cartesian(delta, np.asarray(lattice, dtype=float), pbc)
+    Single convention (see the module docstring): ``delta = x_first - x_second``
+    is the raw displacement and an offset ``m`` has distance
+    ``||delta + m @ L||``. The automatic list is the exact Gram-Schmidt shell
+    enumeration :func:`~molcrys_kit.utils.lattice_mic.translations_within_cartesian`,
+    which returns every shift ``S`` with ``||delta + S @ L|| < radius`` on the
+    supplied lattice; its bound is exact for that radius, so skewed cells whose
+    lattice vectors cancel are handled without a per-axis range. A declared
+    ``image_offsets`` set is scored on the same convention and filtered to the
+    same open ball, so enumeration, storage and evaluation always describe the
+    same image. The result is deterministic: the kernel returns its shifts in
+    lexicographic order and a declared set is stored in validated sorted order.
+    """
+    if lattice is None:
+        return [(0, 0, 0)] if float(np.linalg.norm(delta)) < radius else []
+    if declared:
+        return [
+            tuple(int(value) for value in offset)
+            for offset in declared
+            if float(
+                np.linalg.norm(
+                    delta + _lattice_offset(lattice, np.asarray(offset, dtype=float))
+                )
+            )
+            < radius
+        ]
+    cell = np.asarray(lattice, dtype=float)
+    return [
+        (int(shift[0]), int(shift[1]), int(shift[2]))
+        for shift in translations_within_cartesian(delta, cell, pbc, radius)
+    ]
 
 
 def _screen_pairs(
     model: "KinematicModel",
     objective: TrajectoryObjective,
+    lattice: np.ndarray | None,
     positions: np.ndarray,
     *,
     radius: float,
     explicit: frozenset[_IndexPair],
-    candidates: Sequence[tuple[int, int, int]],
+    declared: Sequence[tuple[int, int, int]],
     cache: dict[_IndexPair, bool],
 ) -> tuple[_Pair, ...]:
-    """Conservative pair/image superset below ``radius`` at one configuration."""
+    """Conservative pair/image superset below ``radius`` at one configuration.
+
+    ``lattice`` is the lattice of that configuration, taken from
+    :func:`~molcrys_kit.kinematics.forward.current_lattice`, so the enumeration
+    never falls back to the reference lattice of the model.
+    """
     pairs: list[_Pair] = []
+    pbc = np.asarray(model.pbc, dtype=bool)
     for first in range(positions.shape[0]):
         for second in range(first, positions.shape[0]):
-            column = _minimal_column(model, positions[first] - positions[second])
+            delta = positions[first] - positions[second]
             if first == second:
                 offsets = [
                     offset
-                    for offset in _pair_offsets(model, column, radius, candidates)
+                    for offset in _pair_offsets(delta, lattice, pbc, radius, declared)
                     if any(offset)
                 ]
                 canonical = {
@@ -776,19 +833,24 @@ def _screen_pairs(
                     cache,
                 ):
                     continue
-                pair_iter = _pair_offsets(model, column, radius, candidates)
+                pair_iter = _pair_offsets(delta, lattice, pbc, radius, declared)
             for offset in pair_iter:
                 pairs.append(_Pair(first, second, offset))
     return tuple(pairs)
 
 
 def _pair_distance(
-    model: "KinematicModel", pair: _Pair, positions: np.ndarray
+    pair: _Pair, positions: np.ndarray, lattice: np.ndarray | None
 ) -> float:
-    """Distance of one frozen pair/image at a configuration."""
+    """Distance of one frozen pair/image at a configuration.
+
+    Uses the raw displacement and the stored offset in the documented
+    convention ``d = ||x_first - x_second + m L||``, so the distance always
+    describes the image the offset was enumerated for.
+    """
     delta = positions[pair.first] - positions[pair.second]
-    shift = _lattice_offset(model, np.array(pair.offset, dtype=float))
-    return float(np.linalg.norm(delta - shift))
+    shift = _lattice_offset(lattice, np.array(pair.offset, dtype=float))
+    return float(np.linalg.norm(delta + shift))
 
 
 def _pair_energy(distance: float, cutoff: float, separation: float) -> float:
@@ -814,7 +876,16 @@ def _screen_radius(objective: TrajectoryObjective) -> float:
 
 @dataclass(frozen=True)
 class _ContactScreen:
-    """Frozen pair/image list plus the state it was frozen at."""
+    """Frozen pair/image list plus the state it was frozen at.
+
+    ``lattice`` is the anchor lattice of the list: the offsets are integer
+    vectors of that lattice, and every distance of the frozen list is evaluated
+    against it. It is the state lattice of the first screened frame
+    (:func:`~molcrys_kit.kinematics.forward.current_lattice`), which equals the
+    reference lattice whenever the model has no cell slot; a variable cell is
+    reported (``lattice_source``) and is refused by the solver for an active
+    contact screen.
+    """
 
     pairs: tuple[_Pair, ...]
     reference_positions: tuple[np.ndarray, ...]
@@ -822,6 +893,8 @@ class _ContactScreen:
     skin_A: float
     cutoff_A: float
     frames: tuple[int, ...] = ()
+    lattice: np.ndarray | None = None
+    lattice_source: str = "cell_slot_absent"
 
     @property
     def coverage_bound_A(self) -> float:
@@ -829,45 +902,43 @@ class _ContactScreen:
         return 0.5 * float(self.skin_A)
 
 
-def _screen_candidates(
-    model: "KinematicModel",
-    objective: TrajectoryObjective,
-    radius: float,
-) -> tuple[tuple[int, int, int], ...]:
-    """Offset candidates of the screen: declared set, or the automatic box."""
-    declared = _declared_offsets(model, objective)
-    if declared:
-        return declared
-    return tuple(
-        tuple(int(value) for value in row) for row in _offset_box(model, radius)
-    )
+def _screen_anchor_lattice(
+    model: "KinematicModel", frames: Sequence[_Frame]
+) -> tuple[np.ndarray | None, str]:
+    """Anchor lattice of a screen and a note describing where it came from."""
+    lattice = current_lattice(model, frames[0][1]) if frames else None
+    if lattice is None:
+        return None, "no_lattice"
+    if model.layout.cell is None:
+        return lattice, "cell_slot_absent"
+    return lattice, "first_screened_frame_of_a_cell_slot"
 
 
 def _offsets_cover_screen(
     model: "KinematicModel",
     objective: TrajectoryObjective,
-    indexed_positions: Sequence[tuple[int, np.ndarray]],
+    frames: Sequence[_Frame],
 ) -> tuple[bool, str]:
     """True when declared ``image_offsets`` reach every automatic screen pair."""
-    declared = _declared_offsets(model, objective)
+    lattice, _source = _screen_anchor_lattice(model, frames)
+    declared = _declared_offsets(model, lattice, objective)
     if not declared:
         return True, ""
     radius = _screen_radius(objective)
     explicit = _explicit_pairs(model, objective)
     cache: dict[_IndexPair, bool] = {}
-    for _index, frame in indexed_positions:
+    for _index, state, positions in frames:
+        frame_lattice = current_lattice(model, state)
         automatic = {
             pair.key
             for pair in _screen_pairs(
                 model,
                 objective,
-                frame,
+                frame_lattice,
+                positions,
                 radius=radius,
                 explicit=explicit,
-                candidates=tuple(
-                    tuple(int(value) for value in row)
-                    for row in _offset_box(model, radius)
-                ),
+                declared=(),
                 cache=cache,
             )
         }
@@ -876,10 +947,11 @@ def _offsets_cover_screen(
             for pair in _screen_pairs(
                 model,
                 objective,
-                frame,
+                frame_lattice,
+                positions,
                 radius=radius,
                 explicit=explicit,
-                candidates=declared,
+                declared=declared,
                 cache=cache,
             )
         }
@@ -896,22 +968,36 @@ def _offsets_cover_screen(
 def _build_screen(
     model: "KinematicModel",
     objective: TrajectoryObjective,
-    indexed_positions: Sequence[tuple[int, np.ndarray]],
+    frames: Sequence[_Frame],
 ) -> _ContactScreen:
-    """Freeze the conservative pair/image list from the screened frames."""
+    """Freeze the conservative pair/image list from the screened frames.
+
+    The list is anchored at the state lattice of the first screened frame: an
+    offset ``m`` is an integer vector of that lattice, and both the enumeration
+    (``||delta + m L|| < cutoff + skin``) and every later distance of the frozen
+    list use it, so an offset can never describe an image the evaluated distance
+    does not measure.
+    """
     radius = _screen_radius(objective)
     explicit = _explicit_pairs(model, objective)
-    candidates = _screen_candidates(model, objective, radius)
+    lattice, lattice_source = _screen_anchor_lattice(model, frames)
+    declared = _declared_offsets(model, lattice, objective)
     cache: dict[_IndexPair, bool] = {}
     merged: dict[tuple[int, int, tuple[int, int, int]], None] = {}
-    for _index, frame in indexed_positions:
+    for _index, state, positions in frames:
+        # The frozen list is anchored at the first frame's lattice; without any
+        # lattice the per-frame accessor is still the one consulted.
+        frame_lattice = (
+            lattice if lattice is not None else current_lattice(model, state)
+        )
         for pair in _screen_pairs(
             model,
             objective,
-            frame,
+            frame_lattice,
+            positions,
             radius=radius,
             explicit=explicit,
-            candidates=candidates,
+            declared=declared,
             cache=cache,
         ):
             merged.setdefault(pair.key, None)
@@ -921,60 +1007,77 @@ def _build_screen(
     return _ContactScreen(
         pairs=ordered,
         reference_positions=tuple(
-            np.array(frame, dtype=float, copy=True)
-            for _index, frame in indexed_positions
+            np.array(positions, dtype=float, copy=True)
+            for _index, _state, positions in frames
         ),
         radius_A=radius,
         skin_A=float(objective.contact_skin_A),
         cutoff_A=float(objective.contact_cutoff_A),
-        frames=tuple(index for index, _frame in indexed_positions),
+        frames=tuple(index for index, _state, _positions in frames),
+        lattice=lattice,
+        lattice_source=lattice_source,
     )
 
 
 def _contact_sum(
     model: "KinematicModel",
     objective: TrajectoryObjective,
-    indexed_positions: Sequence[tuple[int, np.ndarray]],
+    frames: Sequence[_Frame],
     screen: _ContactScreen | None,
+    *,
+    include_pairs: bool = False,
 ) -> tuple[float, dict[str, Any]]:
-    """Contact energy over the supplied frames, frozen or rebuilt per frame."""
+    """Contact energy over the supplied frames, frozen or rebuilt per frame.
+
+    A frozen screen is evaluated on its anchor lattice (the lattice its integer
+    offsets belong to); without a screen every frame is screened on its own
+    state lattice, so a variable cell never silently uses the reference lattice.
+    """
     cutoff = float(objective.contact_cutoff_A)
     separation = float(objective.contact_min_separation_A)
     atom_ids = model.atom_ids
     explicit = _explicit_pairs(model, objective)
     radius = _screen_radius(objective)
-    candidates = _screen_candidates(model, objective, radius)
     cache: dict[_IndexPair, bool] = {}
     total = 0.0
     minimum_distance = float("inf")
     minimum_pair: tuple[str, str, tuple[int, int, int]] | None = None
     coincidences: list[tuple[str, str, tuple[int, int, int]]] = []
+    listed_pairs: list[tuple[str, str, tuple[int, int, int]]] = []
     evaluated = 0
     max_moved = 0.0
     displacement_exhausted = False
     missing_pair = False
-    for index, frame in indexed_positions:
+    for index, state, positions in frames:
+        frame_lattice = (
+            screen.lattice if screen is not None else current_lattice(model, state)
+        )
         if screen is None:
             frame_pairs = _screen_pairs(
                 model,
                 objective,
-                frame,
+                frame_lattice,
+                positions,
                 radius=radius,
                 explicit=explicit,
-                candidates=candidates,
+                declared=(),
                 cache=cache,
             )
         else:
             frame_pairs = screen.pairs
             if index in screen.frames:
                 slot = screen.frames.index(index)
-                difference = frame - screen.reference_positions[slot]
+                difference = positions - screen.reference_positions[slot]
                 moved = float(np.sqrt(np.max(np.sum(difference * difference, axis=1))))
                 max_moved = max(max_moved, moved)
                 if moved > screen.coverage_bound_A:
                     displacement_exhausted = True
         for pair in frame_pairs:
-            distance = _pair_distance(model, pair, frame)
+            distance = _pair_distance(pair, positions, frame_lattice)
+            if include_pairs:
+                listed_pairs.append(
+                    (atom_ids[pair.first], atom_ids[pair.second], pair.offset)
+                )
             if distance <= _COINCIDENCE_TOLERANCE_A:
                 coincidences.append(
                     (atom_ids[pair.first], atom_ids[pair.second], pair.offset)
@@ -993,10 +1096,11 @@ def _contact_sum(
             for pair in _screen_pairs(
                 model,
                 objective,
-                frame,
+                frame_lattice,
+                positions,
                 radius=radius,
                 explicit=explicit,
-                candidates=candidates,
+                declared=(),
                 cache=cache,
             ):
                 if pair.key not in frozen_keys:
@@ -1028,12 +1132,18 @@ def _contact_sum(
         "missing_pair": bool(missing_pair),
         "coincidence_tolerance_A": _COINCIDENCE_TOLERANCE_A,
         "coincidences": tuple(coincidences),
+        "offset_convention": "d = ||x_first - x_second + m L||",
+        "lattice_source": (
+            "frame_state_lattice" if screen is None else screen.lattice_source
+        ),
         "clearance_certificate": "sampled_mesh_only",
         "clearance_note": (
             "clearance is sampled at the stored path frames only; it is not a "
             "proof of continuous clearance"
         ),
     }
+    if include_pairs:
+        diagnostics["pairs"] = tuple(listed_pairs)
     return total, diagnostics
 
 
@@ -1041,29 +1151,36 @@ def contact_energy(
     model: "KinematicModel",
     state: KinematicState,
     objective: TrajectoryObjective | None = None,
+    *,
+    include_pairs: bool = False,
 ) -> tuple[float, Mapping[str, Any]]:
     """Periodic contact energy of one state with its pair/image diagnostics.
 
     Uses a smooth cutoff with zero derivative at the cutoff and the frozen
     image-offset contract; exact coincidence is reported rather than turned into
-    a non-differentiable spike.
+    a non-differentiable spike. The screen is built on the state lattice
+    (:func:`~molcrys_kit.kinematics.forward.current_lattice`) with the exact
+    shell enumeration of the documented offset convention. ``include_pairs``
+    additionally reports the frozen ``(first_id, second_id, offset)`` list.
     """
     resolved = objective if objective is not None else TrajectoryObjective()
     _validate_states(model, (state,))
     positions = evaluate_positions(model, state)
-    screen = _build_screen(model, resolved, ((0, positions),))
-    energy, diagnostics = _contact_sum(model, resolved, ((0, positions),), screen)
+    frame = (0, state, positions)
+    screen = _build_screen(model, resolved, (frame,))
+    energy, diagnostics = _contact_sum(
+        model, resolved, (frame,), screen, include_pairs=include_pairs
+    )
     return float(energy), diagnostics
 
 
 def _authoritative_distance(
-    model: "KinematicModel",
     first: np.ndarray,
     second: np.ndarray,
+    lattice: np.ndarray | None,
+    pbc: np.ndarray,
 ) -> float:
     """Minimum-image distance with the authoritative periodic routine."""
-    lattice = model.view.lattice
-    pbc = np.asarray(model.pbc, dtype=bool)
     if lattice is None or not bool(np.any(pbc)):
         return float(np.linalg.norm(first - second))
     cell = np.asarray(lattice, dtype=float)
@@ -1077,11 +1194,17 @@ def _authoritative_distance(
 def _authoritative_screen(
     model: "KinematicModel",
     objective: TrajectoryObjective,
-    positions: Sequence[np.ndarray],
+    frames: Sequence[_Frame],
 ) -> Mapping[str, Any]:
-    """Independent minimum-image clearance report of a sampled path."""
+    """Independent minimum-image clearance report of a sampled path.
+
+    Every frame is evaluated on its own state lattice
+    (:func:`~molcrys_kit.kinematics.forward.current_lattice`), never on the
+    reference lattice of the model.
+    """
     cutoff = float(objective.contact_cutoff_A)
     radius = _screen_radius(objective)
+    pbc = np.asarray(model.pbc, dtype=bool)
     explicit = _explicit_pairs(model, objective)
     cache: dict[_IndexPair, bool] = {}
     atom_ids = model.atom_ids
@@ -1090,8 +1213,9 @@ def _authoritative_screen(
     screened = 0
     minimum_distance = float("inf")
     minimum_pair: tuple[str, str] | None = None
-    for frame in positions:
-        n_atoms = frame.shape[0]
+    for _index, state, positions in frames:
+        lattice = current_lattice(model, state)
+        n_atoms = positions.shape[0]
         for first in range(n_atoms):
             for second in range(first + 1, n_atoms):
                 if (first, second) in explicit:
@@ -1104,7 +1228,9 @@ def _authoritative_screen(
                     cache,
                 ):
                     continue
-                distance = _authoritative_distance(model, frame[first], frame[second])
+                distance = _authoritative_distance(
+                    positions[first], positions[second], lattice, pbc
+                )
                 if distance >= radius:
                     continue
                 screened += 1
@@ -1128,7 +1254,8 @@ def _authoritative_screen(
         "minimum_pair": minimum_pair,
         "radius_A": radius,
         "cutoff_A": cutoff,
-        "sampled_frames": len(positions),
+        "sampled_frames": len(frames),
+        "lattice": "state_lattice(current_lattice)",
         "certificate": "sampled_mesh_only",
         "note": (
             "a sampled screen is not a proof of continuous clearance; the "
@@ -1141,12 +1268,59 @@ def _interior_indices(count: int) -> tuple[int, ...]:
     return tuple(range(1, max(count - 1, 0)))
 
 
-def _interior_positions(
+def _interior_frames(
     model: "KinematicModel", states: Sequence[KinematicState]
-) -> tuple[tuple[int, np.ndarray], ...]:
+) -> tuple[_Frame, ...]:
+    """Interior frames as ``(index, state, positions)`` triples."""
     return tuple(
-        (index, evaluate_positions(model, states[index]))
+        (index, states[index], evaluate_positions(model, states[index]))
         for index in _interior_indices(len(states))
+    )
+
+
+def _mesh_widths(
+    lambdas: Sequence[float] | np.ndarray | None,
+    count: int,
+) -> np.ndarray:
+    """Strictly positive interval widths ``lambda[k+1] - lambda[k]``.
+
+    ``None`` selects the uniform reference mesh ``linspace(0, 1, count)``, for
+    which the mesh-weighted objective reproduces the pre-mesh values exactly. A
+    zero (or negative) width is a typed error: an interval without extent has no
+    defined increment rate.
+    """
+    if lambdas is None:
+        values = np.linspace(0.0, 1.0, count)
+    else:
+        values = np.asarray(lambdas, dtype=float).reshape(-1)
+        if values.size != count:
+            raise KinematicError(
+                f"lambdas has {values.size} entries for {count} states"
+            )
+        if not np.isfinite(values).all():
+            raise KinematicError("lambdas must be finite")
+    widths = np.diff(values)
+    if widths.size and bool(np.any(widths <= 0.0)):
+        raise KinematicError(
+            "lambdas must be strictly increasing; a zero-width interval has no "
+            "defined increment rate"
+        )
+    return widths
+
+
+def _mesh_reference_width(widths: np.ndarray) -> float:
+    """Uniform reference width of a mesh (the mean interval width)."""
+    if widths.size == 0:  # pragma: no cover - guarded by the callers
+        return 0.0
+    return float(widths.sum() / widths.size)
+
+
+def _mesh_is_uniform(widths: np.ndarray) -> bool:
+    """True when every interval has the same width up to floating-point noise."""
+    if widths.size == 0:
+        return True
+    return bool(
+        np.allclose(widths, float(widths[0]), rtol=_MESH_UNIFORM_RTOL, atol=0.0)
     )
 
 
@@ -1156,14 +1330,46 @@ def _path_terms(
     objective: TrajectoryObjective,
     weighting: np.ndarray,
     *,
+    lambdas: Sequence[float] | np.ndarray | None,
     screen: _ContactScreen | None,
-) -> tuple[dict[str, float], tuple[str, ...], np.ndarray, Mapping[str, Any]]:
-    """Weighted objective terms, branch notes, interval scales and contacts."""
+) -> tuple[
+    dict[str, float], tuple[str, ...], np.ndarray, Mapping[str, Any], np.ndarray
+]:
+    """Weighted objective terms, branch notes, interval scales and contacts.
+
+    The interval terms are quadrature terms in the mesh's own parameter: the
+    metric-scaled increment of an interval is divided by that interval's width
+    (the increment *rate* per unit progress), and each interval then contributes
+    its width relative to the mesh's mean width, scaled by that mean width::
+
+        length     = w_length * h_ref * sum_k h_k * ||u_k / h_k||^2
+        smoothness = w_smoothness * h_ref
+                     * sum_k ((h_k + h_{k+1}) / 2) * ||v_{k+1} - v_k||^2
+
+    with ``u_k`` the metric-scaled increment, ``v_k = u_k / h_k``,
+    ``h_k = lambda[k+1] - lambda[k]`` and ``h_ref = mean(h)``. A uniform mesh has
+    ``h_k == h_ref`` and reduces exactly to the pre-mesh sums
+    ``w_length * sum_k ||u_k||^2`` and ``w_smoothness * sum_k ||u_{k+1} - u_k||^2``.
+    The per-frame terms (deformation and the contact screen) stay plain sums
+    over the sampled interior frames: they are node-quantities of the sampling,
+    not densities in the path parameter, and a mesh refinement must not rescale
+    a physical per-frame energy.
+    """
     increments, scales, notes = _scaled_increments(model, states, weighting)
-    length = float(objective.w_length * np.sum(increments * increments))
-    if increments.shape[0] > 1:
-        second = increments[1:] - increments[:-1]
-        smoothness = float(objective.w_smoothness * np.sum(second * second))
+    widths = _mesh_widths(lambdas, len(states))
+    reference = _mesh_reference_width(widths)
+    rates = increments / widths[:, None]
+    length = float(
+        objective.w_length * reference * np.sum(widths[:, None] * rates * rates)
+    )
+    if widths.size > 1:
+        second = rates[1:] - rates[:-1]
+        node_widths = 0.5 * (widths[1:] + widths[:-1])
+        smoothness = float(
+            objective.w_smoothness
+            * reference
+            * np.sum(node_widths[:, None] * second * second)
+        )
     else:
         smoothness = 0.0
     index_list = _interior_indices(len(states))
@@ -1177,9 +1383,9 @@ def _path_terms(
     contact = 0.0
     contact_diagnostics: Mapping[str, Any] = {}
     if index_list and objective.w_contact > 0.0:
-        positions = _interior_positions(model, states)
+        frames = _interior_frames(model, states)
         contact_sum, contact_diagnostics = _contact_sum(
-            model, objective, positions, screen
+            model, objective, frames, screen
         )
         contact = float(objective.w_contact * contact_sum)
     terms = {
@@ -1189,7 +1395,7 @@ def _path_terms(
         "contact": contact,
         "total": length + smoothness + deformation + contact,
     }
-    return terms, notes, scales, contact_diagnostics
+    return terms, notes, scales, contact_diagnostics, widths
 
 
 def objective_breakdown(
@@ -1198,9 +1404,21 @@ def objective_breakdown(
     objective: TrajectoryObjective | None = None,
     *,
     constraints: Sequence["KinematicConstraint"] = (),
+    lambdas: Sequence[float] | None = None,
 ) -> Mapping[str, float]:
     """Per-term objective values of a sampled path (length, smoothness,
     deformation, contact, total) used by tests and reports.
+
+    ``lambdas`` is the mesh of the supplied states: the interval terms are
+    interval-normalised and weighted by the interval widths (see
+    :func:`_path_terms`), and ``None`` selects the uniform reference mesh
+    ``linspace(0, 1, len(states))`` whose values are the pre-mesh sums. The
+    per-interval widths are reported as one float per interval
+    (``interval_width_<k>``, plus ``interval_width_count``,
+    ``interval_width_min``, ``interval_width_max``, ``interval_width_mean`` and
+    ``mesh_uniform``); every value of the mapping stays a float because the
+    path-comparison report formats each entry with ``float()``, so a
+    non-uniform mesh is never hidden behind a nested object.
 
     The screen is frozen from the path's interior frames (deterministically, in
     frame order) and its size is reported as ``frozen_pair_count``;
@@ -1221,14 +1439,14 @@ def objective_breakdown(
     index_list = _interior_indices(len(state_tuple))
     screen: _ContactScreen | None = None
     if resolved.w_contact > 0.0:
-        screened: tuple[tuple[int, np.ndarray], ...] = (
-            _interior_positions(model, state_tuple)
+        screened: tuple[_Frame, ...] = (
+            _interior_frames(model, state_tuple)
             if index_list
-            else ((0, evaluate_positions(model, state_tuple[0])),)
+            else ((0, state_tuple[0], evaluate_positions(model, state_tuple[0])),)
         )
         screen = _build_screen(model, resolved, screened)
-    terms, notes, scales, diagnostics = _path_terms(
-        model, state_tuple, resolved, weighting, screen=screen
+    terms, notes, scales, diagnostics, widths = _path_terms(
+        model, state_tuple, resolved, weighting, lambdas=lambdas, screen=screen
     )
     values: dict[str, float] = dict(terms)
     slot_scales = _slot_scales(model, scales)
@@ -1242,6 +1460,13 @@ def objective_breakdown(
     values["contact_rebuild_required"] = float(
         bool(diagnostics.get("rebuild_required", False))
     )
+    values["interval_width_count"] = float(widths.size)
+    values["interval_width_min"] = float(np.min(widths)) if widths.size else 0.0
+    values["interval_width_max"] = float(np.max(widths)) if widths.size else 0.0
+    values["interval_width_mean"] = _mesh_reference_width(widths)
+    values["mesh_uniform"] = float(_mesh_is_uniform(widths))
+    for index, width in enumerate(widths):
+        values[f"interval_width_{index}"] = float(width)
     values["constraint_penalty"] = 0.0
     values["constraint_violation_max"] = 0.0
     values["constraint_infeasible_frames"] = 0.0
@@ -1354,6 +1579,10 @@ def _early_result(
         "support": status.value,
         "reason": message,
         "budget_max_iterations": int(budget.max_iterations),
+        "iteration_budget": int(budget.max_iterations),
+        "wall_clock_budget_seconds": budget.max_wall_seconds,
+        "wall_clock_hit": reason == "wall_clock",
+        "deadline_anchor": "start_of_call",
         "clearance_certificate": "not_evaluated",
     }
     if reason:
@@ -1385,6 +1614,7 @@ def _unsupported(
     *,
     budget: SolverBudget,
     metric_scale: Mapping[str, float] | None = None,
+    reason: str = "",
 ) -> OptimizationResult:
     return _early_result(
         model,
@@ -1395,7 +1625,111 @@ def _unsupported(
         f"{message}; the request was refused rather than silently degraded",
         budget=budget,
         metric_scale=metric_scale,
+        reason=reason,
     )
+
+
+def _declared_bounds(model: "KinematicModel") -> dict[str, tuple[float, float]]:
+    """Declared chart bounds of the bounded joints and local modes.
+
+    ``JointSlot.bounds`` and ``LocalModeSlot.bounds`` are the model's declared
+    flexibility contract; a slot without bounds stays unbounded. Local-mode
+    bounds apply to every component of the mode block (``eta`` in ``[lo, hi]``
+    per component).
+    """
+    declared: dict[str, tuple[float, float]] = {}
+    for slot in model.layout.joints:
+        if slot.bounds is not None:
+            declared[f"joint:{slot.joint_id}"] = (
+                float(slot.bounds[0]),
+                float(slot.bounds[1]),
+            )
+    for slot in model.layout.local_modes:
+        if slot.bounds is not None:
+            declared[f"mode:{slot.mode_id}"] = (
+                float(slot.bounds[0]),
+                float(slot.bounds[1]),
+            )
+    return declared
+
+
+def _offset_bounds(
+    model: "KinematicModel",
+    states: Sequence[KinematicState],
+    free: Sequence[int],
+) -> np.ndarray:
+    """Per-variable box of the solver variables, shape ``(n, 2)``.
+
+    The solver moves a movable frame by a tangent offset applied to its input
+    state, so a declared chart interval ``[lo, hi]`` on a coordinate whose input
+    value is ``v`` becomes the offset interval ``[lo - v, hi - v]``; every other
+    variable is unbounded. The box is derived from the model layout, per movable
+    frame, exactly as the solver consumes the variables - never from the
+    reference state, which is not the state the offsets are applied to.
+    """
+    size = tangent_size(model)
+    slices = tangent_slices(model)
+    bounds = np.tile(np.array([-np.inf, np.inf], dtype=float), (size * len(free), 1))
+    declared = _declared_bounds(model)
+    if not declared:
+        return bounds
+    for slot, frame in enumerate(free):
+        values = states[frame].values
+        for key, (low, high) in declared.items():
+            block = slices[key]
+            layout_block = model.layout.slice_for(key)
+            for offset in range(block.start, block.stop):
+                value = float(values[layout_block.start + (offset - block.start)])
+                bounds[slot * size + offset, 0] = low - value
+                bounds[slot * size + offset, 1] = high - value
+    return bounds
+
+
+def _clip_offsets_to_bounds(
+    x: np.ndarray, bounds: np.ndarray
+) -> tuple[np.ndarray, int, float]:
+    """Retract variables onto their declared box.
+
+    Returns the clipped vector, the number of variables whose bound was
+    violated beyond :data:`_BOUND_VERIFY_TOL` and the worst excess before
+    clipping.
+    """
+    values = np.asarray(x, dtype=float)
+    low = bounds[:, 0]
+    high = bounds[:, 1]
+    excess = np.maximum(np.maximum(low - values, values - high), 0.0)
+    violated = int(np.count_nonzero(excess > _BOUND_VERIFY_TOL))
+    worst = float(np.max(excess)) if violated else 0.0
+    return np.clip(values, low, high), violated, worst
+
+
+def _bound_violations(
+    model: "KinematicModel",
+    states: Sequence[KinematicState],
+    frames: Sequence[int],
+) -> tuple[int, float]:
+    """Number and worst excess of declared chart bound violations.
+
+    Checks the stored chart values of every named frame against
+    ``JointSlot.bounds`` / ``LocalModeSlot.bounds`` with
+    :data:`_BOUND_VERIFY_TOL`, i.e. against the same contract the offset box is
+    derived from, and independently of how the state was produced.
+    """
+    declared = _declared_bounds(model)
+    if not declared:
+        return 0, 0.0
+    count = 0
+    worst = 0.0
+    for index in frames:
+        values = states[index].values
+        for key, (low, high) in declared.items():
+            layout_block = model.layout.slice_for(key)
+            for value in values[layout_block]:
+                excess = max(low - float(value), float(value) - high, 0.0)
+                if excess > _BOUND_VERIFY_TOL:
+                    count += 1
+                    worst = max(worst, excess)
+    return count, worst
 
 
 def optimize_kinematic_states(
@@ -1418,6 +1752,15 @@ def optimize_kinematic_states(
     solve on the movable frames and re-verified independently at every frame
     afterwards; a solve that cannot enforce them returns
     ``SolverStatus.INFEASIBLE_CONSTRAINTS`` instead of a converged state.
+
+    Declared chart bounds (``JointSlot.bounds``, ``LocalModeSlot.bounds``) are
+    enforced: the solver derives one box in its own offset variables per movable
+    frame, passes it to the inner solver, retracts any returned variable that
+    still violates its bound and re-evaluates the objective there, and reports
+    ``bounds_clipped`` in the diagnostics and the message. A bound violation that
+    survives retraction is never reported as convergence. The input path itself
+    must lie inside the declared bounds; a request whose start point is off its
+    declared chart is refused rather than silently moved onto it.
     """
     from scipy.optimize import minimize
 
@@ -1470,7 +1813,7 @@ def optimize_kinematic_states(
         )
     if resolved_objective.w_contact > 0.0 and resolved_objective.image_offsets:
         covered, why = _offsets_cover_screen(
-            model, resolved_objective, _interior_positions(model, state_tuple)
+            model, resolved_objective, _interior_frames(model, state_tuple)
         )
         if not covered:
             return _unsupported(
@@ -1482,11 +1825,29 @@ def optimize_kinematic_states(
                 budget=resolved_budget,
                 metric_scale=_interval_scales(model, state_tuple, weighting),
             )
+    input_frames = tuple(range(len(state_tuple)))
+    input_violations, input_worst = _bound_violations(model, state_tuple, input_frames)
+    if input_violations:
+        return _unsupported(
+            model,
+            state_tuple,
+            resolved_objective,
+            lam,
+            "the input path already violates a declared chart bound "
+            f"({input_violations} coordinate(s), worst excess {input_worst:.3e} in "
+            "the bound's own unit); the caller's states are never silently moved "
+            "onto the declared chart",
+            budget=resolved_budget,
+            metric_scale=_interval_scales(model, state_tuple, weighting),
+            reason="input_violates_declared_bounds",
+        )
 
     size = tangent_size(model)
     free_set = set(free)
     slot_of = {frame: slot for slot, frame in enumerate(free)}
     x0 = np.zeros(size * len(free), dtype=float)
+    offset_bounds = _offset_bounds(model, state_tuple, free)
+    x0, start_clipped, start_excess = _clip_offsets_to_bounds(x0, offset_bounds)
 
     def states_from(x: np.ndarray) -> tuple[KinematicState, ...]:
         rebuilt: list[KinematicState] = []
@@ -1573,13 +1934,22 @@ def optimize_kinematic_states(
     screen: _ContactScreen | None = None
     termination: dict[str, str] = {}
     coverage_events = 0
+    inner_iterations: list[int] = []
+    bounds_events: list[tuple[int, float]] = []
+    if start_clipped:
+        bounds_events.append((start_clipped, start_excess))
 
     def evaluate(x: np.ndarray) -> float:
         if deadline is not None and time.monotonic() > deadline:
             raise _BudgetExhausted("max_wall_seconds exceeded")
         states_now = states_from(x)
-        terms, _notes, _scales, _diagnostics = _path_terms(
-            model, states_now, resolved_objective, weighting, screen=screen
+        terms, _notes, _scales, _diagnostics, _widths = _path_terms(
+            model,
+            states_now,
+            resolved_objective,
+            weighting,
+            lambdas=lam,
+            screen=screen,
         )
         value = float(terms["total"])
         if not np.isfinite(value):
@@ -1600,7 +1970,7 @@ def optimize_kinematic_states(
     if resolved_objective.w_contact > 0.0:
         start_states = states_from(x0)
         screen = _build_screen(
-            model, resolved_objective, _interior_positions(model, start_states)
+            model, resolved_objective, _interior_frames(model, start_states)
         )
     try:
         initial_value = evaluate(x0)
@@ -1636,7 +2006,16 @@ def optimize_kinematic_states(
     inner_message = ""
     final_value = float(initial_value)
     while True:
-        options: dict[str, Any] = {"maxiter": int(resolved_budget.max_iterations)}
+        # The declared iteration ceiling is a budget of the whole call, not of
+        # one inner solve: every inner solve receives what is left of it.
+        remaining = int(resolved_budget.max_iterations) - iterations
+        if remaining <= 0:
+            termination["iteration_budget"] = (
+                "the accumulated iteration budget max_iterations="
+                f"{resolved_budget.max_iterations} is exhausted"
+            )
+            break
+        options: dict[str, Any] = {"maxiter": remaining}
         scipy_constraints: list[dict[str, Any]] = []
         if hard:
             method = "SLSQP"
@@ -1666,7 +2045,7 @@ def optimize_kinematic_states(
                 x_current,
                 method=method,
                 jac=None,
-                bounds=None,
+                bounds=offset_bounds,
                 constraints=scipy_constraints,
                 callback=record,
                 options=options,
@@ -1681,14 +2060,35 @@ def optimize_kinematic_states(
             break
         x_current = np.array(outcome.x, dtype=float, copy=True)
         final_value = float(outcome.fun)
-        iterations += int(getattr(outcome, "nit", 0) or 0)
+        used = int(getattr(outcome, "nit", 0) or 0)
+        inner_iterations.append(used)
+        iterations += used
         inner_success = bool(outcome.success)
         inner_message = str(getattr(outcome, "message", "") or "")
+        x_current, clipped_variables, clip_excess = _clip_offsets_to_bounds(
+            x_current, offset_bounds
+        )
+        if clipped_variables:
+            # A declared chart bound the inner solver did not honour is
+            # retracted here and the objective is re-evaluated at the retracted
+            # point, so no returned state is left off its declared chart and the
+            # reported objective belongs to the returned states.
+            bounds_events.append((clipped_variables, clip_excess))
+            try:
+                final_value = evaluate(x_current)
+            except _BudgetExhausted as exhausted:
+                inner_success = False
+                inner_message = str(exhausted)
+                termination["wall_clock"] = inner_message
+            except _ModelInadequate as inadequate:
+                inner_success = False
+                inner_message = str(inadequate)
+                termination["model"] = inner_message
         if screen is None:
             break
-        final_positions = _interior_positions(model, states_from(x_current))
+        final_frames = _interior_frames(model, states_from(x_current))
         covered, _moved = _screen_coverage(
-            model, resolved_objective, screen, final_positions
+            model, resolved_objective, screen, final_frames
         )
         if covered:
             break
@@ -1700,10 +2100,10 @@ def optimize_kinematic_states(
             break
         coverage_events += 1
         rebuilds += 1
-        screen = _build_screen(model, resolved_objective, final_positions)
+        screen = _build_screen(model, resolved_objective, final_frames)
 
     final_states = states_from(x_current)
-    final_positions = _interior_positions(model, final_states)
+    final_frames = _interior_frames(model, final_states)
     reports, _penalty, _worst, _frames = _constraint_entries(
         model, final_states, resolved_constraints
     )
@@ -1712,11 +2112,20 @@ def optimize_kinematic_states(
         for report in reports
         if report.kind is not ConstraintKind.DIAGNOSTIC
     )
-    authoritative = _authoritative_screen(
-        model, resolved_objective, [p for _i, p in final_positions]
-    )
-    independent_terms, _notes, _scales, independent_diagnostics = _path_terms(
-        model, final_states, resolved_objective, weighting, screen=None
+    authoritative = _authoritative_screen(model, resolved_objective, final_frames)
+    (
+        independent_terms,
+        _notes,
+        _scales,
+        independent_diagnostics,
+        widths,
+    ) = _path_terms(
+        model,
+        final_states,
+        resolved_objective,
+        weighting,
+        lambdas=lam,
+        screen=None,
     )
     consistency = abs(independent_terms["total"] - final_value) <= (
         _OBJECTIVE_CONSISTENCY_RTOL * max(1.0, abs(final_value))
@@ -1725,12 +2134,16 @@ def optimize_kinematic_states(
     max_moved = 0.0
     if screen is not None:
         coverage_valid, max_moved = _screen_coverage(
-            model, resolved_objective, screen, final_positions
+            model, resolved_objective, screen, final_frames
         )
     violations = int(authoritative["violation_count"])
     coincidences = int(authoritative["coincidence_count"])
     branch_notes = _branch_notes(model, final_states)
     metric_scale = _interval_scales(model, final_states, weighting)
+    remaining_bounds, remaining_bound_excess = _bound_violations(
+        model, final_states, tuple(range(len(final_states)))
+    )
+    clipped_variables = int(sum(moved for moved, _excess in bounds_events))
     contact_report: dict[str, Any] = {
         "frozen_pair_count": 0 if screen is None else len(screen.pairs),
         "pair_list_rebuilds": rebuilds,
@@ -1754,6 +2167,39 @@ def optimize_kinematic_states(
         "contact_active": bool(resolved_objective.w_contact > 0.0),
         "coverage_exhaustion_events": coverage_events,
         "termination_reasons": dict(termination),
+        "bounds_enforced": True,
+        "bounds_declared_slots": tuple(sorted(_declared_bounds(model))),
+        "bounds_clipped": bool(bounds_events),
+        "bounds_clip_events": len(bounds_events),
+        "bounds_clipped_variables": clipped_variables,
+        "bounds_max_violation": (
+            float(max(excess for _moved, excess in bounds_events))
+            if bounds_events
+            else 0.0
+        ),
+        "bounds_remaining_violations": int(remaining_bounds),
+        "bounds_remaining_max_excess": float(remaining_bound_excess),
+        "bounds_note": (
+            "the inner solver receives one box per movable frame in the offset "
+            "variables relative to that frame's input state; a returned variable "
+            "outside its box is retracted to the bound and the objective is "
+            "re-evaluated there"
+        ),
+        "iteration_budget": int(resolved_budget.max_iterations),
+        "iterations_accumulated": int(iterations),
+        "inner_solve_iterations": tuple(inner_iterations),
+        "inner_solve_count": len(inner_iterations),
+        "wall_clock_budget_seconds": resolved_budget.max_wall_seconds,
+        "wall_clock_hit": bool("wall_clock" in termination),
+        "deadline_anchor": "start_of_call",
+        "interval_widths": tuple(float(width) for width in widths),
+        "interval_width_count": int(widths.size),
+        "mesh_uniform": _mesh_is_uniform(widths),
+        "mesh_note": (
+            "lambdas are provenance (returned unchanged) and the quadrature "
+            "weights of the mesh; the interval terms are interval-normalised and "
+            "width-weighted, the per-frame terms stay per-frame sums"
+        ),
         "clearance_certificate": "sampled_mesh_only",
         "clearance_note": (
             "clearance is reported at the stored path frames only; a sampled "
@@ -1795,6 +2241,14 @@ def optimize_kinematic_states(
         reasons.append(
             "the final objective is not reproduced by an independently rebuilt screen"
         )
+    elif remaining_bounds:
+        status = SolverStatus.BUDGET_EXHAUSTED
+        reasons.append(
+            "a declared chart bound violation survives retraction at the returned "
+            f"states ({remaining_bounds} coordinate(s), worst excess "
+            f"{remaining_bound_excess:.3e}); the search stops at the declared "
+            "chart boundary and is never reported as convergence"
+        )
     else:
         status = SolverStatus.CONVERGED
     message_parts = [
@@ -1803,6 +2257,13 @@ def optimize_kinematic_states(
         else status.value
     ]
     message_parts.extend(reasons)
+    if bounds_events:
+        message_parts.append(
+            "declared chart bounds were enforced: "
+            f"{clipped_variables} variable(s) were retracted to their bound "
+            f"(worst excess {max(excess for _moved, excess in bounds_events):.3e}) "
+            "and the objective was re-evaluated there"
+        )
     message_parts.append(
         f"J {initial_value:.6e} -> {final_value:.6e}, iterations={iterations}, "
         f"rebuilds={rebuilds}, frozen pairs="
@@ -1842,36 +2303,42 @@ def _screen_coverage(
     model: "KinematicModel",
     objective: TrajectoryObjective,
     screen: _ContactScreen,
-    indexed_positions: Sequence[tuple[int, np.ndarray]],
+    frames: Sequence[_Frame],
 ) -> tuple[bool, float]:
     """Coverage check of a frozen list at the current frames.
 
     Covered means: the frames are the ones the list was frozen at, no atom moved
     further than half the skin from that frozen state, and no pair/image now
     inside the screening envelope (cut-off plus skin) is missing from the list.
+    The re-screen of each frame enumerates offsets on the *anchor lattice of the
+    frozen list* with the same convention and the same exact shell kernel as the
+    list itself, so "missing" is measured in the list's own frames.
     """
     frozen_keys = {pair.key for pair in screen.pairs}
     max_moved = 0.0
-    for index, frame in indexed_positions:
+    for index, _state, positions in frames:
         if index not in screen.frames:
             return False, max_moved
         slot = screen.frames.index(index)
-        difference = frame - screen.reference_positions[slot]
+        difference = positions - screen.reference_positions[slot]
         moved = float(np.sqrt(np.max(np.sum(difference * difference, axis=1))))
         max_moved = max(max_moved, moved)
         if moved > screen.coverage_bound_A:
             return False, max_moved
     explicit = _explicit_pairs(model, objective)
-    candidates = _screen_candidates(model, objective, screen.radius_A)
     cache: dict[_IndexPair, bool] = {}
-    for _index, frame in indexed_positions:
+    for _index, state, positions in frames:
+        lattice = screen.lattice
+        if lattice is None:
+            lattice = current_lattice(model, state)
         for pair in _screen_pairs(
             model,
             objective,
-            frame,
+            lattice,
+            positions,
             radius=screen.radius_A,
             explicit=explicit,
-            candidates=candidates,
+            declared=(),
             cache=cache,
         ):
             if pair.key not in frozen_keys:
