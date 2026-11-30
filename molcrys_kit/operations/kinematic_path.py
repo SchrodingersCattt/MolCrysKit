@@ -7,6 +7,13 @@ Cartesian frames is not a continuous path; :class:`KinematicPath` therefore
 stores generalized-coordinate states, their parameter values and the
 provenance of the branch/embedding choices.
 
+Resampling evaluates the continuous path at new progress values. Because a path
+is only piecewise-chart smooth, a *downsampled* schedule that drops a stored
+knot returns a curve that is equal to the original only at the new samples;
+:func:`resample_kinematic_path` therefore preserves the stored knots by default
+(``preserve_knots=True``) and reports how many knots a non-preserving call
+dropped.
+
 This module is a workflow adapter: it may import ``kinematics`` and the
 structure/IO helpers, and it materialises ASE or crystal frames only through
 :mod:`molcrys_kit.operations.kinematic_bridge`.
@@ -131,9 +138,26 @@ class KinematicPath:
         """Cartesian positions at arbitrary progress ``lam``."""
         return self.model.forward(self.evaluate(lam))
 
-    def resampled(self, n_images: int) -> "KinematicPath":
-        """Return a reproducible resampling of this path."""
-        return resample_kinematic_path(self, n_images=n_images)
+    def resampled(
+        self,
+        n_images: int,
+        *,
+        schedule: Sequence[float] | None = None,
+        preserve_knots: bool = True,
+    ) -> "KinematicPath":
+        """Return a reproducible resampling of this path.
+
+        ``preserve_knots`` (default) keeps every stored sample in the returned
+        schedule, so the returned curve is the *same* curve; with
+        ``preserve_knots=False`` the returned path is equal to this path only at
+        the requested samples. See :func:`resample_kinematic_path`.
+        """
+        return resample_kinematic_path(
+            self,
+            n_images=n_images,
+            schedule=schedule,
+            preserve_knots=preserve_knots,
+        )
 
     def to_ase_images(self, *, template: "Atoms | None" = None) -> list["Atoms"]:
         """Optional ASE adapter; see :mod:`molcrys_kit.operations.kinematic_bridge`."""
@@ -445,6 +469,7 @@ def resample_kinematic_path(
     *,
     n_images: int = 21,
     schedule: Sequence[float] | None = None,
+    preserve_knots: bool = True,
 ) -> KinematicPath:
     """Resample a path at a uniform or explicitly supplied progress schedule.
 
@@ -454,6 +479,21 @@ def resample_kinematic_path(
     constraints, branch policy, approximation label, actual endpoints,
     endpoint residuals and provenance are preserved; ``source`` becomes
     ``"resampled"`` and the previous frame count is recorded.
+
+    ``preserve_knots`` controls whether the *curve* or only the *sampling* is
+    preserved. When it is ``True`` (default) the returned schedule is the sorted
+    union of the requested schedule and every stored lambda, so the returned path
+    reproduces the original curve exactly - ``evaluate`` at every stored lambda
+    returns the original state - and the returned frame count can therefore
+    exceed ``n_images``. When it is ``False`` the requested schedule is used
+    as-is and the number of stored knots it omitted is recorded as
+    ``provenance["knots_dropped"]``: the returned path then equals the original
+    curve **only at the new samples**, because a path piece that lived between
+    two consecutive stored knots is no longer sampled - the returned curve is a
+    resampling of the original at those samples, not the original curve.
+    Upsampling is unaffected by the flag. ``provenance["n_images"]`` is the
+    resulting frame count and ``provenance["requested_frame_count"]`` the
+    requested one.
     """
     model = getattr(path, "model", None)
     states = getattr(path, "states", None)
@@ -474,6 +514,16 @@ def resample_kinematic_path(
         raise KinematicError("path lambdas must be strictly increasing")
     policy = coerce_branch_policy(getattr(path, "branch_policy", None))
     schedule_values, schedule_class = _resolve_schedule(n_images, schedule)
+    requested = np.array(schedule_values, dtype=float, copy=True)
+    if preserve_knots:
+        # The sorted union of the requested schedule and the stored knots: the
+        # curve is reproduced exactly (and the frame count can exceed n_images).
+        schedule_values = np.unique(np.concatenate((values, requested)))
+        dropped = 0
+    else:
+        # A sample that is not a stored knot is a sample of a piecewise-chart
+        # path: the returned curve is only equal at the new samples.
+        dropped = int(np.count_nonzero(~np.isin(values, requested, assume_unique=True)))
     resampled = tuple(
         _evaluate_continuous(model, stored, values, policy.value, float(progress))
         for progress in schedule_values
@@ -489,8 +539,11 @@ def resample_kinematic_path(
             "source": "resampled",
             "resampled_from": getattr(path, "source", "unknown"),
             "original_frame_count": len(stored),
+            "requested_frame_count": int(requested.size),
             "n_images": int(schedule_values.size),
             "schedule": schedule_class,
+            "preserve_knots": bool(preserve_knots),
+            "knots_dropped": dropped,
         }
     )
     return KinematicPath(

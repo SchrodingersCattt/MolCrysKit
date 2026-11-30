@@ -478,14 +478,97 @@ def test_resampling_honours_an_explicit_schedule_and_the_path_method():
     )
     path = interpolate_kinematic(model, start, stop, n_images=3)
     schedule = [0.0, 0.125, 1.0]
-    resampled = resample_kinematic_path(path, schedule=schedule)
+    # ``preserve_knots=False`` is the explicit "use exactly this schedule" mode:
+    # the stored knot 0.5 is dropped and recorded in the provenance.
+    resampled = resample_kinematic_path(path, schedule=schedule, preserve_knots=False)
     assert np.array_equal(resampled.lambdas, np.asarray(schedule))
     assert resampled.provenance["schedule"] == "explicit"
+    assert resampled.provenance["knots_dropped"] == 1
+    assert resampled.provenance["preserve_knots"] is False
+    # By default the stored knots are kept, so the returned style is the union.
+    union = resample_kinematic_path(path, schedule=schedule)
+    assert np.array_equal(union.lambdas, np.array([0.0, 0.125, 0.5, 1.0]))
+    assert union.provenance["knots_dropped"] == 0
     from_method = path.resampled(5)
     assert from_method.n_frames == 5
     assert from_method.source == "resampled"
     assert from_method.states[0] == path.states[0]
     assert from_method.states[-1] == path.states[-1]
+
+
+def test_downsampling_preserves_stored_knots_by_default():
+    """The default keeps every stored knot, so the curve is reproduced exactly."""
+    model = chain_model()
+    block = joint_block(model)
+    states = tuple(state_with(model, block, value) for value in (0.0, 0.9, 0.1, 1.0))
+    lambdas = np.array([0.0, 0.25, 0.6, 1.0])
+    path = path_from_states(model, states, lambdas=lambdas)
+    downsampled = resample_kinematic_path(path, n_images=2)
+    assert downsampled.provenance["preserve_knots"] is True
+    assert downsampled.provenance["knots_dropped"] == 0
+    assert downsampled.provenance["requested_frame_count"] == 2
+    # The frame count exceeds the requested n_images on purpose: the stored
+    # knots are part of the returned schedule.
+    assert downsampled.n_frames == 4
+    assert np.array_equal(downsampled.lambdas, lambdas)
+    for index, lam in enumerate(lambdas):
+        evaluated = downsampled.evaluate(float(lam))
+        assert np.array_equal(evaluated.values, states[index].values)
+        assert evaluated == path.evaluate(float(lam))
+
+
+def test_downsampling_without_knot_preservation_records_dropped_knots():
+    """``preserve_knots=False`` samples the curve, it does not reproduce it."""
+    model = chain_model()
+    block = joint_block(model)
+    states = tuple(state_with(model, block, value) for value in (0.0, 0.9, 0.1, 1.0))
+    lambdas = np.array([0.0, 0.25, 0.6, 1.0])
+    path = path_from_states(model, states, lambdas=lambdas)
+    schedule = [0.0, 1.0]
+    sampled = resample_kinematic_path(path, schedule=schedule, preserve_knots=False)
+    assert np.array_equal(sampled.lambdas, np.asarray(schedule))
+    assert sampled.provenance["preserve_knots"] is False
+    assert sampled.provenance["knots_dropped"] == 2
+    assert sampled.provenance["original_frame_count"] == 4
+    assert sampled.states[0] == path.states[0]
+    assert sampled.states[-1] == path.states[-1]
+    # The dropped knot is gone: the returned curve equals the original only at
+    # the samples it kept (this is the documented limitation of that mode).
+    assert not np.allclose(sampled.evaluate(0.25).values, path.evaluate(0.25).values)
+    assert not np.allclose(sampled.evaluate(0.6).values, path.evaluate(0.6).values)
+
+
+def test_upsampling_is_unaffected_by_knot_preservation():
+    model = chain_model()
+    block = joint_block(model)
+    states = tuple(state_with(model, block, value) for value in (0.0, 0.4, 1.0))
+    path = path_from_states(model, states)
+    schedule = [0.0, 0.25, 0.5, 0.75, 1.0]
+    preserved = resample_kinematic_path(path, schedule=schedule)
+    sampled = resample_kinematic_path(path, schedule=schedule, preserve_knots=False)
+    assert np.array_equal(preserved.lambdas, np.asarray(schedule))
+    assert np.array_equal(sampled.lambdas, np.asarray(schedule))
+    assert preserved.n_frames == sampled.n_frames == 5
+    assert all(
+        np.array_equal(left.values, right.values)
+        for left, right in zip(preserved.states, sampled.states, strict=True)
+    )
+
+
+@pytest.mark.parametrize("preserve_knots", [True, False])
+def test_resampling_with_the_flag_is_deterministic(preserve_knots: bool):
+    model = chain_model()
+    block = joint_block(model)
+    states = tuple(state_with(model, block, value) for value in (0.0, 0.9, 0.1, 1.0))
+    path = path_from_states(model, states, lambdas=np.array([0.0, 0.25, 0.6, 1.0]))
+    first = resample_kinematic_path(path, n_images=3, preserve_knots=preserve_knots)
+    second = resample_kinematic_path(path, n_images=3, preserve_knots=preserve_knots)
+    assert np.array_equal(first.lambdas, second.lambdas)
+    assert first.provenance["knots_dropped"] == second.provenance["knots_dropped"]
+    assert all(
+        np.array_equal(left.values, right.values)
+        for left, right in zip(first.states, second.states, strict=True)
+    )
 
 
 def test_resampling_accepts_any_object_with_the_path_attributes():
@@ -504,10 +587,13 @@ def test_resampling_accepts_any_object_with_the_path_attributes():
         constraints=path.constraints,
         provenance=dict(path.provenance),
     )
-    resampled = resample_kinematic_path(duck, n_images=4)
+    resampled = resample_kinematic_path(duck, n_images=4, preserve_knots=False)
     assert resampled.n_frames == 4
     assert resampled.source == "resampled"
     assert resampled.provenance["original_frame_count"] == 5
+    preserved = resample_kinematic_path(duck, n_images=4)
+    assert preserved.n_frames > 4
+    assert preserved.provenance["knots_dropped"] == 0
 
 
 @pytest.mark.parametrize(
