@@ -120,13 +120,29 @@ recognized molecular units alongside cell and disorder details. Use
 `mck analyze summary --json` for the stable, generic structure facts consumed
 by scripts.
 
+When the loaded model still includes alternate refined sites, `mck io info`
+labels the current-model count as `Total sites (including disorder)` and
+prints the occupancy sum. That count is not an ordered-atom total. A warning
+gives the exact command to inspect an ordered replica:
+
+```bash
+mck io info --resolve-disorder structure.cif
+```
+
+After `--resolve-disorder`, the summary reports `Total atoms (ordered)` and,
+when the source CIF can be scanned, `Source refined sites`. Fully ordered
+structures keep the `Total atoms` label and do not warn.
+
 ## Common Patterns
 
 ### Disorder Resolution
 
 ```bash
-# View disorder information
+# View disorder information. If the structure is disordered and
+# --resolve-disorder was not passed, the site count includes alternate
+# refined sites and a warning shows this command:
 mck io info structure.cif
+mck io info --resolve-disorder structure.cif
 
 # Generate optimal ordered replica
 mck operate disorder structure.cif -o ordered.cif

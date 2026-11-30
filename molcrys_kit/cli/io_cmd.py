@@ -172,6 +172,111 @@ def _write_sidecar(path: Path, row: dict[str, Any], output_path: Path) -> None:
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
+def _format_occupancy_sum(value: float) -> str:
+    """Format an occupancy total without trailing zeros."""
+    rounded = round(float(value), 6)
+    if abs(rounded - round(rounded)) < 1e-6:
+        return str(int(round(rounded)))
+    return f"{rounded:.6f}".rstrip("0").rstrip(".")
+
+
+def _replace_total_atoms_line(summary: str, replacement_lines: list[str]) -> str:
+    """Swap the summary atom-count line for CLI-specific wording."""
+    lines = summary.splitlines()
+    rewritten: list[str] = []
+    replaced = False
+    for line in lines:
+        if not replaced and line.startswith("  Total atoms:"):
+            rewritten.extend(replacement_lines)
+            replaced = True
+        else:
+            rewritten.append(line)
+    if not replaced:
+        rewritten.extend(replacement_lines)
+    return "\n".join(rewritten)
+
+
+def _loaded_site_count(crystal) -> int:
+    return sum(len(molecule) for molecule in crystal.molecules)
+
+
+def _loaded_occupancy_stats(crystal) -> tuple[int, float, list[str], list[int]]:
+    """Return partial-site count, occupancy sum, assemblies, and groups."""
+    from ..constants.config import KEY_ASSEMBLY, KEY_DISORDER_GROUP, KEY_OCCUPANCY
+
+    n_partial = 0
+    occupancy_sum = 0.0
+    assemblies: set[str] = set()
+    groups: set[int] = set()
+    for molecule in crystal.molecules:
+        occupancy = molecule.arrays.get(KEY_OCCUPANCY)
+        if occupancy is None:
+            occupancy_sum += float(len(molecule))
+        else:
+            occupancy_sum += float(occupancy.sum())
+            n_partial += int((occupancy < 1.0 - 1e-6).sum())
+        assembly = molecule.arrays.get(KEY_ASSEMBLY)
+        if assembly is not None:
+            assemblies.update(
+                str(item) for item in assembly if item and str(item) != "."
+            )
+        group = molecule.arrays.get(KEY_DISORDER_GROUP)
+        if group is not None:
+            groups.update(int(item) for item in group if int(item) != 0)
+    return n_partial, occupancy_sum, sorted(assemblies), sorted(groups)
+
+
+def _source_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int], int]:
+    n_partial = sum(1 for occ in dinfo.occupancies if occ < 1.0)
+    occupancy_sum = float(sum(dinfo.occupancies))
+    assemblies = sorted({a for a in dinfo.assemblies if a and a != "."})
+    groups = sorted({g for g in dinfo.disorder_groups if g != 0})
+    special = (
+        sum(1 for order in dinfo.site_symmetry_order if order > 1)
+        if dinfo.site_symmetry_order
+        else 0
+    )
+    return n_partial, occupancy_sum, assemblies, groups, special
+
+
+def _has_disorder(
+    n_partial: int,
+    assemblies: list[str],
+    groups: list[int],
+) -> bool:
+    return bool(n_partial or assemblies or groups)
+
+
+def _atom_count_lines(
+    *,
+    loaded_sites: int,
+    has_disorder: bool,
+    resolve_disorder: bool,
+    source_site_count: int | None,
+    occupancy_sum: float | None,
+) -> list[str]:
+    if has_disorder and resolve_disorder:
+        lines = [f"  Total atoms (ordered): {loaded_sites}"]
+        if source_site_count is not None:
+            lines.append(f"  Source refined sites: {source_site_count}")
+        return lines
+    if has_disorder:
+        lines = [f"  Total sites (including disorder): {loaded_sites}"]
+        if occupancy_sum is not None:
+            lines.append(f"  Occupancy sum: {_format_occupancy_sum(occupancy_sum)}")
+        return lines
+    return [f"  Total atoms: {loaded_sites}"]
+
+
+def _unresolved_disorder_warning(path: Path) -> list[str]:
+    return [
+        "Warning: The reported site count includes alternate disorder sites "
+        "and is not the ordered atom count. To inspect an ordered replica, "
+        "re-run with --resolve-disorder, for example:",
+        f"  mck io info --resolve-disorder {path}",
+    ]
+
+
 @click.command()
 @click.argument("input", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--resolve-disorder", is_flag=True, default=False,
@@ -195,7 +300,51 @@ def info(
         strict_formula=strict_formula,
         independent_assemblies=independent_assemblies,
     )
-    click.echo(crystal.summary().rstrip())
+
+    source_site_count = None
+    occupancy_sum = None
+    source_has_disorder = False
+    dinfo = None
+    n_partial = 0
+    assemblies: list[str] = []
+    groups: list[int] = []
+    special = 0
+
+    if input.suffix.lower() == ".cif":
+        # CIF: use scan_cif_disorder for rich source-file metadata
+        from molcrys_kit.io.cif import scan_cif_disorder
+
+        try:
+            dinfo = scan_cif_disorder(str(input))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Could not scan disorder for %s: %s", input, exc)
+            dinfo = None
+
+        if dinfo is not None:
+            source_site_count = len(dinfo.labels)
+            n_partial, occupancy_sum, assemblies, groups, special = (
+                _source_disorder_stats(dinfo)
+            )
+            source_has_disorder = _has_disorder(n_partial, assemblies, groups)
+
+    loaded_partial, loaded_occupancy_sum, loaded_assemblies, loaded_groups = (
+        _loaded_occupancy_stats(crystal)
+    )
+    loaded_has_disorder = _has_disorder(
+        loaded_partial, loaded_assemblies, loaded_groups
+    )
+    has_disorder = source_has_disorder or loaded_has_disorder
+    if occupancy_sum is None:
+        occupancy_sum = loaded_occupancy_sum
+
+    count_lines = _atom_count_lines(
+        loaded_sites=_loaded_site_count(crystal),
+        has_disorder=has_disorder,
+        resolve_disorder=resolve_disorder,
+        source_site_count=source_site_count,
+        occupancy_sum=occupancy_sum,
+    )
+    click.echo(_replace_total_atoms_line(crystal.summary().rstrip(), count_lines))
     try:
         a, b, c, alpha, beta, gamma = crystal.get_lattice_parameters()
         click.echo(
@@ -211,27 +360,8 @@ def info(
         click.echo(f"    [{idx}] {formula} atoms={len(molecule)}")
 
     # ── disorder section ─────────────────────────────────────────────
-    if input.suffix.lower() == ".cif":
-        # CIF: use scan_cif_disorder for rich metadata
-        from molcrys_kit.io.cif import scan_cif_disorder
-
-        try:
-            dinfo = scan_cif_disorder(str(input))
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Could not scan disorder for %s: %s", input, exc)
-            dinfo = None
-
-        if dinfo is not None and dinfo.has_disorder:
-            n_partial = sum(1 for occ in dinfo.occupancies if occ < 1.0)
-            assemblies = sorted(
-                {a for a in dinfo.assemblies if a and a != "."}
-            )
-            groups = sorted({g for g in dinfo.disorder_groups if g != 0})
-            special = (
-                sum(1 for s in dinfo.site_symmetry_order if s > 1)
-                if dinfo.site_symmetry_order
-                else 0
-            )
+    if dinfo is not None:
+        if source_has_disorder:
             click.echo("  Disorder:")
             click.echo(f"    Atoms with occupancy < 1.0: {n_partial}")
             if assemblies:
@@ -243,18 +373,20 @@ def info(
         else:
             click.echo("  Disorder: none detected")
     else:
-        # Non-CIF: check molecules for partial-occupancy atoms
-        from ..constants.config import KEY_OCCUPANCY
-        n_partial = 0
-        for mol in crystal.molecules:
-            occ = mol.arrays.get(KEY_OCCUPANCY)
-            if occ is not None:
-                n_partial += int((occ < 1.0 - 1e-6).sum())
-        if n_partial:
+        # Non-CIF or a CIF whose disorder scan failed: use loaded arrays.
+        if loaded_has_disorder:
             click.echo("  Disorder:")
-            click.echo(f"    Atoms with occupancy < 1.0: {n_partial}")
+            click.echo(f"    Atoms with occupancy < 1.0: {loaded_partial}")
+            if loaded_assemblies:
+                click.echo(f"    Assemblies: {', '.join(loaded_assemblies)}")
+            if loaded_groups:
+                click.echo(f"    Disorder groups: {loaded_groups}")
         else:
             click.echo("  Disorder: none detected")
+
+    if has_disorder and not resolve_disorder:
+        for line in _unresolved_disorder_warning(input):
+            click.echo(line)
 
 
 @click.command(name="molecules")

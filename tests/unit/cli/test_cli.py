@@ -16,6 +16,7 @@ DATA = Path(__file__).resolve().parents[2] / "data" / "cif"
 DAP4 = DATA / "DAP-4.cif"
 CAFFEINE = DATA / "anhydrousCaffeine_CGD_2007_7_1406.cif"
 PETN = DATA / "PETN_PERYTN10.cif"
+WATER_ORIENTATION = DATA / "synthetic_water_orientation.cif"
 ACETAMINOPHEN = DATA / "Acetaminophen_HXACAN.cif"
 ONE_HTP = DATA / "1-HTP.cif"
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -87,7 +88,7 @@ def test_io_info() -> None:
     result = CliRunner().invoke(main, ["io", "info", str(DAP4)])
     assert result.exit_code == 0
     assert "MolecularCrystal" in result.output
-    assert "Total atoms" in result.output
+    assert "Total sites (including disorder)" in result.output
 
 
 def test_io_info_shows_disorder_for_disordered_cif() -> None:
@@ -125,6 +126,54 @@ def test_io_info_resolve_disorder_flag() -> None:
     # no tiny single-atom or 2-atom fragments from disorder remnants
     assert "CH2" not in result.output
     assert "MolecularCrystal" in result.output
+    assert "Total atoms (ordered)" in result.output
+    assert "includes alternate disorder sites" not in result.output
+
+
+def test_io_info_disordered_as_refined_uses_site_wording() -> None:
+    """Unresolved disordered CIFs report refined sites, not ordered atoms."""
+    result = CliRunner().invoke(
+        main, ["io", "info", str(WATER_ORIENTATION)]
+    )
+    assert result.exit_code == 0, result.output
+    assert "Total sites (including disorder): 5" in result.output
+    assert "Occupancy sum: 3" in result.output
+    assert "Total atoms (ordered)" not in result.output
+    assert "  Total atoms:" not in result.output
+
+
+def test_io_info_warns_when_resolve_disorder_not_passed() -> None:
+    """Teach the exact flag needed to inspect an ordered replica."""
+    result = CliRunner().invoke(
+        main, ["io", "info", str(WATER_ORIENTATION)]
+    )
+    assert result.exit_code == 0, result.output
+    assert "includes alternate disorder sites" in result.output
+    assert "is not the ordered atom count" in result.output
+    assert f"mck io info --resolve-disorder {WATER_ORIENTATION}" in result.output
+
+
+def test_io_info_no_resolve_warning_for_ordered_cif() -> None:
+    """Ordered structures keep a plain atom count and do not warn."""
+    result = CliRunner().invoke(main, ["io", "info", str(PETN)])
+    assert result.exit_code == 0, result.output
+    assert "Total atoms: 42" in result.output
+    assert "Total sites (including disorder)" not in result.output
+    assert "Total atoms (ordered)" not in result.output
+    assert "includes alternate disorder sites" not in result.output
+    assert "Occupancy sum:" not in result.output
+
+
+def test_io_info_resolved_uses_ordered_atom_count() -> None:
+    """After --resolve-disorder, the atom count is the ordered replica."""
+    result = CliRunner().invoke(
+        main, ["io", "info", str(WATER_ORIENTATION), "--resolve-disorder"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "Total atoms (ordered): 3" in result.output
+    assert "Source refined sites: 5" in result.output
+    assert "Total sites (including disorder)" not in result.output
+    assert "includes alternate disorder sites" not in result.output
 
 
 def test_io_info_bond_scale_changes_output() -> None:
