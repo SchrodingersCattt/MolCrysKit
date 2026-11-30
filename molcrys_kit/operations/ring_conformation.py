@@ -8,6 +8,7 @@ does not establish a full-structure endpoint, and path clearance is sampled.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import dataclass, replace
 from typing import Any, Mapping, Sequence
 
@@ -472,11 +473,15 @@ def _frames(
     from ..structures.crystal import MolecularCrystal
 
     provenance = getattr(path, "provenance", {}) or {}
+    model_provenance = getattr(path.model, "provenance", {}) or {}
     scope = str(provenance.get("endpoint_scope", "observable_targets"))
 
     def annotate(metadata: dict[str, Any], index: int) -> None:
         metadata["kinematic_endpoint_scope"] = scope
         metadata["kinematic_certificate"] = "sampled"
+        for field in ("stereochemistry_verified", "reference_atom_cip_checks"):
+            if field in model_provenance:
+                metadata[f"kinematic_{field}"] = deepcopy(model_provenance[field])
         if verifications and verifications[index].stereo_measurements:
             metadata["kinematic_stereo_signs_verified"] = True
             metadata["kinematic_stereo_measurements"] = dict(

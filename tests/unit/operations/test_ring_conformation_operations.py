@@ -238,6 +238,11 @@ def test_substituent_transport_and_declared_stereochemistry_are_verified():
     ) == pytest.approx(
         np.linalg.norm(source.positions[6] - source.positions[0]), abs=1e-8
     )
+    assert np.linalg.norm(
+        result.structure.positions[7] - result.structure.positions[6]
+    ) == pytest.approx(
+        np.linalg.norm(source.positions[7] - source.positions[6]), abs=1e-8
+    )
 
 
 def test_four_neighbor_stereocenter_exports_all_guard_measurements():
@@ -257,11 +262,62 @@ def test_four_neighbor_stereocenter_exports_all_guard_measurements():
     assert all("_anchor" in name for name in checks)
     assert all(item["units"] == ["dimensionless"] for item in checks.values())
     assert result.structure.info["kinematic_stereo_measurements"] == checks
-    assert np.linalg.norm(
-        result.structure.positions[7] - result.structure.positions[6]
-    ) == pytest.approx(
-        np.linalg.norm(source.positions[7] - source.positions[6]), abs=1e-8
+
+
+@pytest.mark.parametrize("crystal_frame", [False, True])
+def test_export_keeps_reference_cip_scope_separate_from_geometry_guard(
+    tmp_path, monkeypatch, crystal_frame
+):
+    from dataclasses import replace
+
+    from ase.io import read, write
+
+    import molcrys_kit.operations.ring_conformation as operation
+
+    source = ring_structure(6, branch=True)
+    if crystal_frame:
+        source = MolecularCrystal(
+            np.diag([20.0] * 3), [source], pbc=(False, False, False)
+        )
+    reference_checks = {
+        "center0": {"declared": "R", "observed": "R", "status": "matched"},
+        "center1": {"declared": "S", "observed": None, "status": "indeterminate"},
+    }
+    original_builder = operation.build_ring_model
+
+    def build_with_reference_checks(*args, **kwargs):
+        ring = original_builder(*args, **kwargs)
+        model = replace(
+            ring.model,
+            provenance={
+                **ring.model.provenance,
+                "stereochemistry_verified": False,
+                "reference_atom_cip_checks": reference_checks,
+            },
+        )
+        return replace(ring, model=model)
+
+    monkeypatch.setattr(operation, "build_ring_model", build_with_reference_checks)
+    result = operation.set_ring_conformation(
+        source,
+        range(6),
+        target_cp=reference_cp(source, 6),
+        policy=RingPolicy(range(6), stereo_centers=(0,)),
+        return_result=True,
     )
+    assert result.accepted, result.message
+    metadata = result.structure.metadata if crystal_frame else result.structure.info
+    assert metadata["kinematic_stereo_signs_verified"] is True
+    assert metadata["kinematic_stereochemistry_verified"] is False
+    assert metadata["kinematic_reference_atom_cip_checks"] == reference_checks
+    if not crystal_frame:
+        filename = tmp_path / "ring.extxyz"
+        write(filename, result.structure, format="extxyz")
+        loaded = read(filename, format="extxyz")
+        assert not loaded.info["kinematic_stereochemistry_verified"]
+        assert loaded.info["kinematic_reference_atom_cip_checks"] == reference_checks
+    metadata["kinematic_reference_atom_cip_checks"]["center0"]["declared"] = "S"
+    assert reference_checks["center0"]["declared"] == "R"
 
 
 def test_caller_anchor_is_preserved_during_cp_driven_ring_edit():
