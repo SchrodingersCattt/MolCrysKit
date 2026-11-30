@@ -363,15 +363,6 @@ def _resolve_mapping(
         raise KinematicError(
             f"atom mapping is not one-to-one; reused target atoms {duplicated[:3]}"
         )
-    periodic_target = (
-        not data.explicit_pairs
-        and data.view is not None
-        and data.lattice is not None
-        and data.pbc is not None
-        and any(data.pbc)
-        and tuple(data.pbc) == tuple(model.pbc)
-        and np.isfinite(data.positions).all()
-    )
     validate_endpoint_mapping(
         model.atom_ids,
         data.ids,
@@ -379,29 +370,9 @@ def _resolve_mapping(
         data.symbols,
         resolved,
         positional_only=data.explicit_pairs,
-        source_view=None if periodic_target else model.view,
-        target_view=None if periodic_target else data.view,
+        source_view=model.view,
+        target_view=data.view,
     )
-    if not data.explicit_pairs and data.view is not None:
-        from ._target_lifting import (
-            validate_declared_target,
-            validate_periodic_target_graph,
-            lift_target_geometry,
-        )
-
-        if periodic_target:
-            validate_periodic_target_graph(
-                model, data.view, resolved, data.lattice, data.pbc
-            )
-            lookup = {atom_id: index for index, atom_id in enumerate(data.ids)}
-            mapped = np.asarray(
-                [data.positions[lookup[resolved[atom]]] for atom in model.atom_ids]
-            )
-            lift_target_geometry(
-                model, mapped, data.lattice, data.pbc, model.tolerances.fit_position_A
-            )
-        else:
-            validate_declared_target(model, data.view, resolved)
     info = {
         "method": "+".join(dict.fromkeys(methods)) or "none",
         "explicit_entries": explicit_entries,

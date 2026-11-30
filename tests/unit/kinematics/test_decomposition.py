@@ -417,24 +417,22 @@ def test_pair_workflow_creates_a_pair_derived_mode_and_mapping():
 
 def test_pair_workflow_clips_displacement_and_warns():
     view, target = _pair_views()
-    positions = target.positions.copy()
-    positions[3] += np.array([0.0, 0.0, 2.0])
-    clipped_target = StructureView(
-        structure=target.structure,
-        atom_ids=target.atom_ids,
-        symbols=target.symbols,
-        positions=positions,
-        lattice=target.lattice,
-        pbc=target.pbc,
-        components=target.components,
-        index_of=target.index_of,
-    )
+    # Exercise clipping without breaking the target's independently inferred
+    # covalent graph, which a complete structure endpoint must preserve.
+    target_atoms = target.structure.copy()
+    target_positions = target_atoms.get_positions()
+    target_positions[3, 2] += 0.4
+    target_atoms.set_positions(target_positions)
+    target = structure_view(target_atoms)
+    displacement_limit = 0.001
     result = build_decomposition(
-        view, pair=clipped_target, flexibility=FlexibilityPolicy()
+        view,
+        pair=target,
+        flexibility=FlexibilityPolicy(max_local_displacement_A=displacement_limit),
     )
     assert result.modes
     maximum = np.linalg.norm(result.modes[0].basis[0], axis=1).max()
-    assert maximum <= 0.5 + 1e-12
+    assert maximum <= displacement_limit + 1e-12
     assert any("not exactly representable" in warning for warning in result.warnings)
 
 

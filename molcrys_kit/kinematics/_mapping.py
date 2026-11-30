@@ -46,34 +46,50 @@ def validate_endpoint_mapping(
     if source_view is None or target_view is None:
         return
 
-    def endpoint_edges(view: Any) -> set[frozenset[str]]:
-        from ..structures.connectivity import classify_bond_role
+    # Every entry point (pair decomposition, complete IK and explicit mapping)
+    # uses one topology/identity contract, including periodic target wrapping.
+    from types import SimpleNamespace
+    import numpy as np
 
-        edges: set[frozenset[str]] = set()
-        for component in view.components:
-            graph = view.component_graph(component.index)
-            for left, right, data in graph.edges(data=True):
-                edge = data or {}
-                role = edge.get("role")
-                if role is None and edge.get("distance") is not None:
-                    role = classify_bond_role(
-                        component.symbols[int(left)],
-                        component.symbols[int(right)],
-                        float(edge["distance"]),
-                    )
-                if role in (None, "covalent"):
-                    edges.add(
-                        frozenset(
-                            (
-                                component.atom_ids[int(left)],
-                                component.atom_ids[int(right)],
-                            )
-                        )
-                    )
-        return edges
+    from ._target_lifting import (
+        lift_target_geometry,
+        validate_declared_target,
+        validate_target_graph,
+    )
+    from .tolerances import DEFAULT_TOLERANCES
 
-    source_edges = endpoint_edges(source_view)
-    target_edges = endpoint_edges(target_view)
-    mapped_edges = {frozenset(mapping[atom] for atom in edge) for edge in source_edges}
-    if mapped_edges != target_edges:
-        raise KinematicError("mapped endpoint covalent topology is incompatible")
+    model = SimpleNamespace(
+        view=source_view,
+        atom_ids=tuple(source_view.atom_ids),
+        positions=source_view.positions,
+        pbc=tuple(source_view.pbc),
+        tolerances=DEFAULT_TOLERANCES,
+    )
+    source_pbc = tuple(bool(value) for value in source_view.pbc)
+    target_pbc = tuple(bool(value) for value in target_view.pbc)
+    finite = np.isfinite(target_view.positions).all()
+    if (
+        source_pbc != target_pbc
+        or not finite
+        or (any(target_pbc) and target_view.lattice is None)
+    ):
+        # Endpoint fitting reports incompatible PBC/cell or nonfinite coordinates
+        # with its established typed status. Explicit chemistry must still agree.
+        validate_declared_target(model, target_view, mapping)
+        return
+    validate_target_graph(model, target_view, mapping, target_view.lattice, target_pbc)
+    if any(target_pbc):
+        lookup = target_view.index_of
+        mapped = np.asarray(
+            [
+                target_view.positions[lookup[mapping[atom]]]
+                for atom in source_view.atom_ids
+            ]
+        )
+        lift_target_geometry(
+            model,
+            mapped,
+            target_view.lattice,
+            target_pbc,
+            DEFAULT_TOLERANCES.fit_position_A,
+        )

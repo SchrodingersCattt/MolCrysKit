@@ -1496,6 +1496,16 @@ def _resolve_pair_mapping(
     *,
     warnings: list[str],
 ) -> tuple[dict[str, str], dict[str, Any]]:
+    if tuple(view.pbc) != tuple(pair.pbc):
+        raise DecompositionError("the second endpoint has incompatible PBC")
+    if not np.isfinite(pair.positions).all():
+        raise DecompositionError("the second endpoint has nonfinite coordinates")
+    if any(pair.pbc) and (
+        pair.lattice is None
+        or not np.isfinite(pair.lattice).all()
+        or abs(np.linalg.det(pair.lattice)) < 1e-12
+    ):
+        raise DecompositionError("the second endpoint has an invalid periodic lattice")
     mapping: dict[str, str] = {}
     used_targets: set[str] = set()
     target_ids = set(pair.atom_ids)
@@ -1517,18 +1527,17 @@ def _resolve_pair_mapping(
 
     methods: list[str] = ["explicit"] if explicit else []
     for component in view.components:
-        if component.index >= len(pair.components):
-            raise DecompositionError(
-                f"the second endpoint has no component {component.index}"
-            )
-        target_component = pair.components[component.index]
         missing = [atom_id for atom_id in component.atom_ids if atom_id not in mapping]
         if not missing:
             continue
+        # A complete ASE/ExtXYZ target may be one flat StructureView component
+        # while its stable IDs and molecule_index retain the original partition.
+        # Resolve stable identity globally before assuming component-list order;
+        # the shared validator verifies the complete declared partition later.
         by_id = [
             atom_id
             for atom_id in missing
-            if atom_id in target_component.atom_ids and atom_id not in used_targets
+            if atom_id in target_ids and atom_id not in used_targets
         ]
         if len(by_id) == len(missing):
             for atom_id in missing:
@@ -1536,6 +1545,11 @@ def _resolve_pair_mapping(
                 used_targets.add(atom_id)
             methods.append("atom-id")
             continue
+        if component.index >= len(pair.components):
+            raise DecompositionError(
+                f"the second endpoint has no component {component.index}"
+            )
+        target_component = pair.components[component.index]
         remaining = [
             atom_id
             for atom_id in target_component.atom_ids

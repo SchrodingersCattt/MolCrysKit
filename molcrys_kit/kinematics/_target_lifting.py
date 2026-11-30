@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
+from numbers import Integral
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -47,11 +48,15 @@ def _bond_fields(bond: Any) -> dict[str, Any]:
         else None
     )
     stereo = getattr(bond, "stereochemistry", None)
+    shift = tuple(int(value) for value in getattr(bond, "atom2_image_shift", (0, 0, 0)))
+    if str(bond.atom1_id) > str(bond.atom2_id):
+        shift = tuple(-value for value in shift)
     return {
         "kind": kind,
         "order": order,
         "aromatic": aromatic,
         "stereochemistry": stereo if _known(stereo) else None,
+        "image_shift": shift,
     }
 
 
@@ -134,6 +139,17 @@ def _declared_graph(
             if len(key) != 2 or not key.issubset(ids):
                 raise KinematicError(
                     "declared finite chemical bond has invalid endpoints"
+                )
+            shift = getattr(bond, "atom2_image_shift", (0, 0, 0))
+            if len(shift) != 3 or any(
+                not isinstance(value, Integral) for value in shift
+            ):
+                raise KinematicError(
+                    "declared bond image shift must contain three integers"
+                )
+            if any(value and not periodic for value, periodic in zip(shift, view.pbc)):
+                raise KinematicError(
+                    "declared bond image shift uses a nonperiodic axis"
                 )
             _merge_fields(bonds.setdefault(key, {}), _bond_fields(bond), "bond")
     for component in view.components:
@@ -242,24 +258,72 @@ def validate_declared_target(
                 "mapped endpoint declared bond topology is incompatible"
             )
         if mapped in target_bonds:
-            _merge_fields(dict(attributes), target_bonds[mapped], "mapped bond")
+            _merge_fields(
+                {
+                    key: value
+                    for key, value in attributes.items()
+                    if key != "image_shift"
+                },
+                {
+                    key: value
+                    for key, value in target_bonds[mapped].items()
+                    if key != "image_shift"
+                },
+                "mapped bond",
+            )
     for edge in target_bonds:
         source_edge = frozenset(reverse[atom] for atom in edge)
         if source_edge.issubset(source_graph_atoms) and source_edge not in source_bonds:
             raise KinematicError(
                 "mapped endpoint declared bond topology is incompatible"
             )
+    # Edge image shifts are gauge-dependent: per-atom wrapping changes an edge
+    # by the difference of two integer vertex offsets. Only a nonzero sum
+    # around a cycle is a genuine change in periodic bond topology.
+    shift_graph: dict[str, list[tuple[str, np.ndarray]]] = {}
+    for edge, source_bond in source_bonds.items():
+        mapped = frozenset(mapping[atom] for atom in edge)
+        if mapped not in target_bonds:
+            continue
+        first, second = sorted(edge)
+        source_shift = np.asarray(source_bond.get("image_shift", (0, 0, 0)), dtype=int)
+        target_shift = np.asarray(
+            target_bonds[mapped].get("image_shift", (0, 0, 0)), dtype=int
+        )
+        if mapping[first] > mapping[second]:
+            target_shift = -target_shift
+        difference = target_shift - source_shift
+        shift_graph.setdefault(first, []).append((second, difference))
+        shift_graph.setdefault(second, []).append((first, -difference))
+    gauges: dict[str, np.ndarray] = {}
+    for root in shift_graph:
+        if root in gauges:
+            continue
+        gauges[root] = np.zeros(3, dtype=int)
+        queue = deque([root])
+        while queue:
+            first = queue.popleft()
+            for second, difference in shift_graph[first]:
+                candidate = gauges[first] + difference
+                if second in gauges:
+                    if not np.array_equal(gauges[second], candidate):
+                        raise KinematicError(
+                            "mapped endpoint declared bond image winding is incompatible"
+                        )
+                else:
+                    gauges[second] = candidate
+                    queue.append(second)
     return target_atoms, target_bonds, target_graph_atoms
 
 
-def validate_periodic_target_graph(
+def validate_target_graph(
     model: Any,
     target_view: Any,
     mapping: Mapping[str, str],
-    lattice: np.ndarray,
+    lattice: np.ndarray | None,
     pbc: Sequence[bool],
 ) -> None:
-    """Compare reference edges against all target pairs under exact MIC."""
+    """Compare declared/inferred reference and target graphs for every atom pair."""
     _source_atoms, source_bonds, source_graph_atoms = _declared_graph(model.view)
     _target_atoms, target_bonds, target_graph_atoms = validate_declared_target(
         model, target_view, mapping
@@ -279,16 +343,25 @@ def validate_periodic_target_graph(
             )
             if target_pair.issubset(target_graph_atoms):
                 edge = target_bonds.get(target_pair)
-                if edge is not None and _covalent(edge.get("kind")):
-                    observed.add(source_pair)
-                continue
-            distance = float(
-                np.linalg.norm(
-                    minimum_image_cartesian(
-                        positions[second] - positions[first], lattice, pbc
+                if edge is not None:
+                    source_edge = source_bonds.get(source_pair)
+                    # A declared bond with unknown role can agree with either
+                    # covalent or noncovalent chemistry. Do not turn its default
+                    # UNKNOWN value into evidence of a covalent mismatch.
+                    uncertain_role = not _known(edge.get("kind")) or (
+                        source_edge is not None and not _known(source_edge.get("kind"))
                     )
-                )
-            )
+                    if (uncertain_role and source_pair in expected) or (
+                        not uncertain_role and _covalent(edge.get("kind"))
+                    ):
+                        observed.add(source_pair)
+                continue
+            difference = positions[second] - positions[first]
+            if any(pbc):
+                if lattice is None:
+                    raise KinematicError("periodic target graph requires a lattice")
+                difference = minimum_image_cartesian(difference, lattice, pbc)
+            distance = float(np.linalg.norm(difference))
             symbols_pair = (symbols[first], symbols[second])
             metal = tuple(is_metal_element(symbol) for symbol in symbols_pair)
             radii = tuple(
