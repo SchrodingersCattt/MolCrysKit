@@ -259,6 +259,11 @@ class TestGetSurfaceBasis:
 
         np.testing.assert_array_equal(basis.T @ miller, [0, 0, 1])
         assert np.linalg.norm(np.cross(*vectors)) == pytest.approx(np.linalg.norm(np.cross(*primitive)))
+        # |det T| may be -1; the primitive cell condition is |det T| = 1.
+        assert abs(np.linalg.det(basis)) == 1
+        d_hkl = 1.0 / np.linalg.norm(np.linalg.inv(lattice) @ miller)
+        A_hkl = abs(np.linalg.det(lattice)) / d_hkl
+        assert np.linalg.norm(np.cross(*vectors)) == pytest.approx(A_hkl)
 
 
 # ---------------------------------------------------------------------------
