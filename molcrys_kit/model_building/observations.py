@@ -8,8 +8,10 @@ translation. Image operations preserve the source setting and operation order.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import isfinite
+from types import MappingProxyType
+from typing import Mapping
 
 import numpy as np
 
@@ -96,6 +98,7 @@ class SiteObservation:
     source_line: int | None = None
     fractional_su: tuple[float | None, float | None, float | None] | None = None
     fractional_raw: tuple[str | None, str | None, str | None] | None = None
+    element_raw: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.site_id, str) or not self.site_id.strip():
@@ -112,7 +115,10 @@ class SiteObservation:
         if not all(isinstance(symbol, str) and symbol for symbol in candidates):
             raise ValueError("element candidates must be nonempty strings")
         object.__setattr__(self, "element_candidates", candidates)
-        object.__setattr__(self, "displacement", tuple(self.displacement))
+        displacement = tuple(self.displacement)
+        if not all(isinstance(item, DisplacementObservation) for item in displacement):
+            raise TypeError("displacement must contain DisplacementObservation records")
+        object.__setattr__(self, "displacement", displacement)
         if self.fractional_su is not None:
             uncertainties = tuple(
                 ObservedScalar(standard_uncertainty=value).standard_uncertainty
@@ -185,6 +191,7 @@ class AsymmetricUnit:
     setting: str | None = None
     origin_choice: str | None = None
     basis: str | None = None
+    _by_id: Mapping[str, SiteObservation] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         lattice = np.asarray(self.lattice, dtype=float)
@@ -198,18 +205,17 @@ class AsymmetricUnit:
             self.symmetry.operations, lattice, CIF_SYMMETRY_TOLERANCE
         )
         sites = tuple(self.sites)
-        if len({site.site_id for site in sites}) != len(sites):
+        by_id = {site.site_id: site for site in sites}
+        if len(by_id) != len(sites):
             raise ValueError("asymmetric unit has duplicate source site IDs")
         lattice = np.frombuffer(lattice.tobytes(), dtype=float).reshape(3, 3)
         object.__setattr__(self, "lattice", lattice)
         object.__setattr__(self, "sites", sites)
+        object.__setattr__(self, "_by_id", MappingProxyType(by_id))
 
     def site(self, site_id: str) -> SiteObservation:
         """Look up one observation by its source ID."""
-        for site in self.sites:
-            if site.site_id == site_id:
-                return site
-        raise KeyError(site_id)
+        return self._by_id[site_id]
 
     def _source_position(self, site_id: str) -> Vector3:
         position = self.site(site_id).fractional_position

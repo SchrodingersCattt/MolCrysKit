@@ -26,10 +26,19 @@ _MAX_COMPONENT_LENGTH = 64
 class SymmOp:
     """Column-affine operation ``f' = R f + t``."""
 
-    def __init__(self, rotation, translation, xyz: str | None = None):
+    def __init__(
+        self,
+        rotation,
+        translation,
+        xyz: str | None = None,
+        *,
+        wrap_translation: bool = True,
+    ):
         self._rotation = np.asarray(rotation, dtype=float).reshape(3, 3).copy()
-        self._translation = np.mod(np.asarray(translation, dtype=float).reshape(3), 1.0)
-        self._translation[np.isclose(self._translation, 1.0)] = 0.0
+        self._translation = np.asarray(translation, dtype=float).reshape(3).copy()
+        if wrap_translation:
+            self._translation %= 1.0
+            self._translation[np.isclose(self._translation, 1.0)] = 0.0
         self._xyz = xyz
 
     @property
@@ -41,7 +50,7 @@ class SymmOp:
         return self._translation
 
     @classmethod
-    def from_xyz_str(cls, xyz_str: str) -> "SymmOp":
+    def from_xyz_str(cls, xyz_str: str, *, wrap_translation: bool = True) -> "SymmOp":
         components = [
             part.strip().lower().replace(" ", "") for part in str(xyz_str).split(",")
         ]
@@ -51,7 +60,12 @@ class SymmOp:
             rotation, translation = _parse_affine_xyz(components)
         except ValueError as exc:
             raise ValueError(f"invalid symmetry operation: {xyz_str!r}") from exc
-        return cls(rotation, translation, xyz=component_string(components))
+        return cls(
+            rotation,
+            translation,
+            xyz=component_string(components),
+            wrap_translation=wrap_translation,
+        )
 
     @classmethod
     def from_rotation_and_translation(cls, rotation, translation) -> "SymmOp":

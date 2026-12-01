@@ -72,6 +72,28 @@ class FractionalAffineOperation:
             coordinates, self.rotation, self.translation, wrap=wrap
         )
 
+    @classmethod
+    def from_xyz(
+        cls,
+        xyz: str,
+        *,
+        index: int | None = None,
+        source: str | None = None,
+        space_group_number: int | None = None,
+    ) -> FractionalAffineOperation:
+        """Parse an affine expression retaining its written lattice translation."""
+        from ..compat.symmetry import SymmOp
+
+        operation = SymmOp.from_xyz_str(xyz, wrap_translation=False)
+        return cls(
+            operation.rotation_matrix,
+            operation.translation_vector,
+            xyz=xyz,
+            index=index,
+            source=source,
+            space_group_number=space_group_number,
+        )
+
     def inverse(self) -> "FractionalAffineOperation":
         inverse_rotation = np.linalg.inv(self.rotation)
         inverse_translation = -inverse_rotation @ self.translation
