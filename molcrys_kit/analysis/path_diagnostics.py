@@ -155,6 +155,9 @@ class PathValidationReport:
             "status": self.status,
             "certificate": self.certificate,
             "endpoint_scope": self.provenance.get("endpoint_scope", "unspecified"),
+            "approximate_endpoint_residual_verification": dict(
+                self.provenance.get("approximate_endpoint_residual_verification", {})
+            ),
             "n_frames": self.n_frames,
             "failures": [check.name for check in self.failures],
             "checks": [
@@ -1661,8 +1664,20 @@ def _check_endpoints(
     relies on ``KinematicModel.from_structure_pair`` storing both targets in
     ``model.atom_ids`` order. No re-permutation is applied here.
     """
-    targets = getattr(model, "pair_targets", None) or {}
+    targets = getattr(model, "pair_targets", None)
+    if targets is None:
+        targets = {}
     policy = getattr(model, "endpoint_policy", None)
+    if not isinstance(targets, Mapping):
+        return PathCheck(
+            name="endpoints",
+            kind=CHECK_KIND_HARD,
+            passed=False,
+            worst_value=float("nan"),
+            units="A",
+            tolerance=tolerances.fit_position_A,
+            detail="the model endpoint position targets are not a mapping",
+        )
     if not targets:
         return PathCheck(
             name="endpoints",
@@ -1689,7 +1704,11 @@ def _check_endpoints(
         )
     residuals: list[tuple[str, float, int]] = []
     for key, index in (("initial", 0), ("final", len(positions) - 1)):
-        target = np.asarray(targets[key], dtype=float)
+        try:
+            target = np.asarray(targets[key], dtype=float)
+        except (TypeError, ValueError):
+            residuals.append((key, float("nan"), index))
+            continue
         achieved = positions[index]
         if (
             achieved is None
@@ -1699,7 +1718,13 @@ def _check_endpoints(
         ):
             residuals.append((key, float("nan"), index))
             continue
-        displacement = _position_displacements(model, states[index], achieved, target)
+        try:
+            displacement = _position_displacements(
+                model, states[index], achieved, target
+            )
+        except (KinematicError, ValueError, np.linalg.LinAlgError):
+            residuals.append((key, float("nan"), index))
+            continue
         residuals.append(
             (key, float(np.linalg.norm(displacement, axis=1).max()), index)
         )
@@ -1879,46 +1904,147 @@ def _check_image_report(
     )
 
 
+@dataclass(frozen=True)
+class _ApproximateAssessment:
+    check: PathCheck
+    incomplete: tuple[str, ...] = ()
+    residual_verification: Mapping[str, str] = field(default_factory=dict)
+
+
 def _check_approximate_endpoints(
     approximate: bool,
-    actual_endpoints: Mapping[str, Any],
-    endpoint_residuals: Mapping[str, Any],
-) -> PathCheck:
-    """Reconstructed endpoints of an explicitly approximate path."""
+    model: "KinematicModel",
+    states: Sequence[KinematicState],
+    lambdas: np.ndarray,
+    positions: Sequence[np.ndarray | None],
+    actual_endpoints: Any,
+    endpoint_residuals: Any,
+    tolerances: KinematicTolerances,
+) -> _ApproximateAssessment:
+    """Check approximation metadata against FK and any saved mapped targets."""
     if not approximate:
-        return PathCheck(
-            name="approximate_endpoints",
-            kind=CHECK_KIND_DIAGNOSTIC,
-            passed=True,
-            worst_value=0.0,
-            units="A",
-            tolerance=None,
-            sample_index=None,
-            detail=(
-                "the path is not marked approximate; reconstructed-endpoint "
-                "residuals are not reported"
-            ),
+        return _ApproximateAssessment(
+            PathCheck(
+                name="approximate_endpoints",
+                kind=CHECK_KIND_DIAGNOSTIC,
+                passed=True,
+                worst_value=0.0,
+                units="A",
+                tolerance=None,
+                sample_index=None,
+                detail=(
+                    "the path is not marked approximate; reconstructed-endpoint "
+                    "residuals are not reported"
+                ),
+            )
         )
-    residuals = {
-        str(key): _scalar(value) for key, value in dict(endpoint_residuals).items()
-    }
-    finite = [value for value in residuals.values() if value is not None]
-    worst = max(finite) if finite else 0.0
-    return PathCheck(
+
+    incomplete: list[str] = []
+    failures: list[str] = []
+    verification = {"initial": "unavailable", "final": "unavailable"}
+    if not isinstance(actual_endpoints, Mapping):
+        incomplete.append("actual endpoint coordinates are missing or invalid")
+        actual_endpoints = {}
+    if not isinstance(endpoint_residuals, Mapping):
+        incomplete.append("endpoint residual metadata is missing or invalid")
+        endpoint_residuals = {}
+    targets = getattr(model, "pair_targets", None)
+    if not isinstance(targets, Mapping):
+        targets = {}
+    residuals: dict[str, float] = {}
+    for name, value in endpoint_residuals.items():
+        try:
+            number = _scalar(value)
+        except (TypeError, ValueError):
+            number = None
+        if number is None or number < 0:
+            incomplete.append(
+                f"{name} endpoint residual is not finite and non-negative"
+            )
+        else:
+            residuals[str(name)] = number
+
+    shape = (len(model.atom_ids), 3)
+    tolerance = float(tolerances.position_A)
+    for name, index, expected_progress in (("initial", 0, 0.0), ("final", -1, 1.0)):
+        achieved = positions[index]
+        if name not in actual_endpoints:
+            incomplete.append(f"{name} reconstructed endpoint is missing")
+        else:
+            try:
+                actual = np.asarray(actual_endpoints[name], dtype=float)
+                if actual.shape != shape or not np.isfinite(actual).all():
+                    raise ValueError("expected finite coordinates in model atom order")
+                if (
+                    achieved is None
+                    or achieved.shape != shape
+                    or not np.isfinite(achieved).all()
+                ):
+                    raise ValueError("forward kinematics is unavailable")
+                disagreement = float(np.linalg.norm(actual - achieved, axis=1).max())
+                if disagreement > tolerance:
+                    failures.append(f"{name} reconstructed endpoint disagrees with FK")
+            except (TypeError, ValueError) as exc:
+                incomplete.append(f"{name} reconstructed endpoint is invalid: {exc}")
+
+        if name not in residuals:
+            incomplete.append(f"{name} endpoint residual is missing or invalid")
+            continue
+        target = targets.get(name)
+        if target is None:
+            verification[name] = "declared_only"
+            incomplete.append(
+                f"{name} original target is unavailable; residual is declared only"
+            )
+            continue
+        if abs(float(lambdas[index]) - expected_progress) > PROGRESS_TOLERANCE:
+            verification[name] = "declared_only"
+            incomplete.append(f"{name} sample is not at the original endpoint progress")
+            continue
+        try:
+            target = np.asarray(target, dtype=float)
+            if (
+                target.shape != shape
+                or not np.isfinite(target).all()
+                or achieved is None
+                or achieved.shape != shape
+                or not np.isfinite(achieved).all()
+            ):
+                raise ValueError("original target or forward kinematics is invalid")
+            displacements = _position_displacements(
+                model, states[index], achieved, target
+            )
+            recomputed = float(np.linalg.norm(displacements, axis=1).max())
+            if not np.isfinite(recomputed):
+                raise ValueError("recomputed residual is not finite")
+            if abs(recomputed - residuals[name]) > tolerance:
+                verification[name] = "mismatch"
+                failures.append(
+                    f"{name} endpoint residual disagrees with its original target"
+                )
+            else:
+                verification[name] = "verified"
+        except (KinematicError, TypeError, ValueError, np.linalg.LinAlgError) as exc:
+            incomplete.append(f"{name} target residual could not be verified: {exc}")
+
+    detail = (
+        "path is marked approximate: the reconstructed endpoints are not the "
+        f"original targets; residuals {residuals}; "
+        f"residual verification {verification}; no endpoint is snapped"
+    )
+    if incomplete or failures:
+        detail += "; " + "; ".join([*incomplete, *failures])
+    check = PathCheck(
         name="approximate_endpoints",
-        kind=CHECK_KIND_DIAGNOSTIC,
-        passed=True,
-        worst_value=worst,
+        kind=CHECK_KIND_HARD,
+        passed=not incomplete and not failures,
+        worst_value=max(residuals.values()) if residuals else float("nan"),
         units="A",
         tolerance=None,
         sample_index=None,
-        detail=(
-            "path is marked approximate: the reconstructed endpoints are not "
-            "the original targets. actual_endpoints keys "
-            f"{sorted(str(key) for key in actual_endpoints)}; residuals "
-            f"{residuals} (raw, never certified, never snapped)"
-        ),
+        detail=detail,
     )
+    return _ApproximateAssessment(check, tuple(incomplete), verification)
 
 
 def validate_kinematic_path(
@@ -1936,8 +2062,9 @@ def validate_kinematic_path(
     re-evaluates forward kinematics, checks identity/cell/rotation contracts,
     evaluates every hard constraint at every sample, and re-runs the
     authoritative periodic distance routine on the flat atom list. An
-    approximate path is accepted only with its actual endpoints and residuals
-    reported.
+    approximate path is accepted only after its reconstructed coordinates
+    match FK and its reported residuals match the stored original targets.
+    Residuals without original targets remain declared only and incomplete.
 
     By default all applicable checks run, including constraints carried by the
     path and any additional ``constraints``. Explicitly selecting a subset
@@ -1976,6 +2103,19 @@ def validate_kinematic_path(
             positions.append(None)
             errors.append(f"{type(exc).__name__}: {exc}")
 
+    approximate_assessment = None
+    if "approximate_endpoints" in requested_set:
+        approximate_assessment = _check_approximate_endpoints(
+            approximate,
+            model,
+            states,
+            lambdas,
+            positions,
+            getattr(path, "actual_endpoints", None),
+            getattr(path, "endpoint_residuals", None),
+            resolved_tolerances,
+        )
+
     builders = {
         "fk_finite": lambda: _check_fk_finite(model, states, positions, errors),
         "proper_rotations": lambda: _check_proper_rotations(model, states),
@@ -2001,11 +2141,7 @@ def validate_kinematic_path(
         "endpoint_cell": lambda: _check_endpoint_cells(model, states),
         "spacing": lambda: _check_spacing(positions),
         "image_report": lambda: _check_image_report(model, states),
-        "approximate_endpoints": lambda: _check_approximate_endpoints(
-            approximate,
-            getattr(path, "actual_endpoints", None) or {},
-            getattr(path, "endpoint_residuals", None) or {},
-        ),
+        "approximate_endpoints": lambda: approximate_assessment.check,
     }
     reported: list[PathCheck] = []
     for name in _ALL_CHECK_NAMES:
@@ -2014,12 +2150,14 @@ def validate_kinematic_path(
         if name == "approximate_endpoints" and not approximate:
             if checks is None:
                 continue
-            reported.append(_check_approximate_endpoints(False, {}, {}))
+            reported.append(approximate_assessment.check)
             continue
         reported.append(builders[name]())
     check_tuple = tuple(reported)
     passed = all(check.passed for check in check_tuple if check.kind == CHECK_KIND_HARD)
     required = set(_HARD_CHECK_NAMES)
+    if approximate:
+        required.add("approximate_endpoints")
     if not merged_constraints:
         required.discard("constraint_satisfaction")
     scheduled = getattr(path, "schedule", None)
@@ -2032,7 +2170,17 @@ def validate_kinematic_path(
             "ring_bond_policy"
         ) != "scheduled":
             required.discard("scheduled_targets")
-    if not getattr(model, "pair_targets", None):
+    pair_targets = getattr(model, "pair_targets", None)
+    has_pair_targets = (
+        bool(pair_targets)
+        if isinstance(pair_targets, Mapping)
+        else pair_targets is not None
+    )
+    has_complete_pair_targets = isinstance(pair_targets, Mapping) and all(
+        name in pair_targets and pair_targets[name] is not None
+        for name in ("initial", "final")
+    )
+    if not has_pair_targets:
         required.discard("endpoints")
     if not getattr(model, "pair_lattices", None) and not getattr(
         model, "pair_pbc", None
@@ -2041,7 +2189,9 @@ def validate_kinematic_path(
     missing = sorted(required - requested_set)
     if metadata.errors:
         missing.append("continuation_metadata")
-    if getattr(model, "pair_targets", None) and not (
+    if approximate_assessment is not None and approximate_assessment.incomplete:
+        missing.append("approximate_endpoint_metadata")
+    if has_pair_targets and not (
         getattr(model, "pair_lattices", None) and getattr(model, "pair_pbc", None)
     ):
         missing.append("endpoint_cell_metadata")
@@ -2049,6 +2199,7 @@ def validate_kinematic_path(
     status = (
         "incomplete"
         if metadata.errors
+        or (approximate_assessment is not None and approximate_assessment.incomplete)
         else "invalid"
         if not passed
         else ("incomplete" if missing else ("approximate" if approximate else "valid"))
@@ -2057,7 +2208,7 @@ def validate_kinematic_path(
         "certificate": "sampled",
         "endpoint_scope": (
             "complete_structure"
-            if getattr(model, "pair_targets", None)
+            if has_complete_pair_targets
             and getattr(model, "pair_lattices", None)
             and getattr(model, "pair_pbc", None)
             else "observable_targets"
@@ -2084,6 +2235,18 @@ def validate_kinematic_path(
         "branch_policy": str(getattr(path, "branch_policy", "unknown")),
         "path_source": str(getattr(path, "source", "unknown")),
         "path_approximate": approximate,
+        "approximate_endpoint_residual_verification": (
+            dict(approximate_assessment.residual_verification)
+            if approximate_assessment is not None and approximate
+            else {"initial": "not_checked", "final": "not_checked"}
+            if approximate
+            else {}
+        ),
+        "approximate_endpoint_metadata_errors": (
+            list(approximate_assessment.incomplete)
+            if approximate_assessment is not None and approximate
+            else []
+        ),
         "independence": (
             "forward kinematics, body transforms and periodic distances are "
             "re-evaluated by this validator; stored positions and cached pair "

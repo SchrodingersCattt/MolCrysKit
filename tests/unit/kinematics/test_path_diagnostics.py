@@ -873,14 +873,18 @@ def test_approximate_path_is_labelled_and_reported():
     )
     report = validate_kinematic_path(path)
     check = report.check("approximate_endpoints")
-    assert check.kind == CHECK_KIND_DIAGNOSTIC
-    assert check.passed
+    assert check.kind == CHECK_KIND_HARD
+    assert not check.passed
     assert check.worst_value == pytest.approx(0.031)
     assert "not the original targets" in check.detail
     assert "'final': 0.031" in check.detail
-    assert report.accepted
-    assert report.status == "approximate"
+    assert not report.accepted
+    assert report.status == "incomplete"
     assert report.provenance["path_approximate"] is True
+    assert report.provenance["approximate_endpoint_residual_verification"] == {
+        "initial": "declared_only",
+        "final": "declared_only",
+    }
 
 
 def test_approximate_endpoints_check_is_absent_by_default():

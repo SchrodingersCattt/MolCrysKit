@@ -319,6 +319,16 @@ construction and retain reconstructed endpoint coordinates and maximum-atom
 residuals against available mapped targets. Resampling and optimization retain
 that label; ASE and crystal-frame exports include the label and endpoint
 metadata so those frames cannot be mistaken for exact-endpoint results.
+Validation requires both stored reconstructed endpoints to be finite, in
+model atom order and consistent with the corresponding FK samples. Their
+reported maximum-atom residuals must be finite, non-negative and match a fresh
+comparison with both mapped original targets using the state lattice and PBC.
+This verifies the approximation metadata, not that the endpoint residuals
+meet the strict-fit tolerance. Missing targets leave residuals declared only;
+missing, unverifiable or explicitly skipped metadata yields `incomplete`
+rather than an accepted path. Per-endpoint verification status is recorded in
+`approximate_endpoint_residual_verification` in report provenance and
+`to_dict()`.
 
 The direct planner interpolates each slot on its own chart - `SO(3)` geodesic
 for rotations, linear interpolation of lifted torsion values, linear unwrapped
