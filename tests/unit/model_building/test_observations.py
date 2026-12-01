@@ -1,6 +1,7 @@
 """Crystallographic oracles for the read-only observation and edit records."""
 
 from hashlib import sha256
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -184,3 +185,15 @@ def test_cif_block_selection_and_no_invented_occupancy(tmp_path):
         read_cif_observations(path)
     asu = read_cif_observations(path, block="observations")
     assert asu.site("label:D1").occupancy == ObservedScalar()
+
+
+def test_pinned_disorder_fixture_keeps_marginals_and_special_site_population():
+    path = Path(__file__).resolve().parents[2] / "data/cif/forward/IQUHUY.cif"
+    asu = read_cif_observations(path)
+    assert len(asu.sites) == 18
+    assert len(asu.symmetry.operations) == 8
+    partial = [site for site in asu.sites if site.occupancy.value == 0.5]
+    assert len(partial) == 4
+    assert {site.disorder_group for site in partial} == {"1", "2"}
+    assert all(asu.orbit(site.site_id).multiplicity == 4 for site in partial)
+    assert sum(asu.observed_cell_population(site.site_id) for site in asu.sites) == 96
