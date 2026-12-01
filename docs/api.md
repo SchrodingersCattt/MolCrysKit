@@ -246,6 +246,8 @@ Geometry-only kinematic intermediate representation: how a structure is allowed 
   Complete structure fits validate mapping, topology, PBC and lattice; explicit
   coordinate-only fits use a separate success status.
 - Optional trajectory optimisation (M4, separately callable): `TrajectoryObjective`, `SolverBudget`, `SolverStatus`, `OptimizationResult`, `optimize_kinematic_states`, `interval_increments`, `deformation_energy`, `contact_energy`, `objective_breakdown`
+  Scheduled ring bonds require per-sample targets, so `optimize_kinematic_states`
+  returns `SolverStatus.UNSUPPORTED` for those models.
 - Errors: `KinematicError`, `KinematicModelError`, `DecompositionError`, `UnsupportedStructureError`, `EndpointRepresentationError`, `ConstraintError`, `PathValidationError`
 
 ### `mck.constants`

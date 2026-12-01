@@ -268,6 +268,11 @@ The bond policy is explicit:
 * `bounded`: every bond stays within declared bounds and has a soft stretch
   objective. Angles also have a default soft objective unless disabled.
 
+The trajectory optimizer cannot enforce a different bond target at each
+sample. `optimize_kinematic_states` therefore returns `SolverStatus.UNSUPPORTED`
+for scheduled ring models; `optimize_kinematic_path` raises `KinematicError`.
+Use continuation to construct or resample a path with scheduled bond targets.
+
 The [ring operations](api.md) return `RingVerification` reports when called
 with `return_result=True`: `verification` for a single structure and one entry
 in `verifications` per stored path sample. In angstroms,

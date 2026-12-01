@@ -1729,14 +1729,30 @@ def optimize_kinematic_states(
     survives retraction is never reported as convergence. The input path itself
     must lie inside the declared bounds; a request whose start point is off its
     declared chart is refused rather than silently moved onto it.
-    """
-    from scipy.optimize import minimize
 
+    Scheduled ring-bond models return ``SolverStatus.UNSUPPORTED``: this entry
+    point accepts only constraints shared by all frames and cannot enforce the
+    distinct hard bond targets carried by a continuation schedule.
+    """
     resolved_objective = objective if objective is not None else TrajectoryObjective()
     resolved_budget = budget if budget is not None else SolverBudget()
     state_tuple = tuple(states)
     _validate_states(model, state_tuple)
     lam = _resolve_lambdas(lambdas, len(state_tuple))
+    if (getattr(model, "provenance", {}) or {}).get("ring_bond_policy") == "scheduled":
+        return _unsupported(
+            model,
+            state_tuple,
+            resolved_objective,
+            lam,
+            "scheduled ring bonds require per-frame hard targets, which trajectory "
+            "optimization cannot enforce",
+            budget=resolved_budget,
+            reason="scheduled_bond_targets_unsupported",
+        )
+
+    from scipy.optimize import minimize
+
     from ._feasibility import merge_model_constraints
 
     resolved_constraints = merge_model_constraints(model, constraints)
