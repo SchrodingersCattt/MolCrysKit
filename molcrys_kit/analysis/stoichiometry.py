@@ -49,6 +49,12 @@ class StoichiometryAnalyzer:
 
     This class identifies distinct molecular species by comparing their
     internal connectivity graphs, enabling distinction between isomers.
+
+    Species IDs have the form ``{formula}_{n}`` and are local to the
+    current structure and molecule traversal order.  They are not stable
+    cross-structure chemical identifiers: reversing the order of two
+    isomers with the same formula (for example C–C–O and C–O–C) swaps
+    ``C2O_1`` and ``C2O_2``.
     """
 
     def __init__(self, crystal: MolecularCrystal):
@@ -137,6 +143,24 @@ class StoichiometryAnalyzer:
                 species_id = f"{formula}_{topo_idx + 1}"
                 self.species_graphs[species_id] = graph
                 self.species_map[species_id] = [mol_idx for mol_idx, _ in topo_mols]
+
+    def molecule_species_ids(self) -> list[str]:
+        """Return the species ID of each molecule, in crystal molecule order.
+
+        IDs are assigned by formula grouping, a ``graph_invariant`` prefilter,
+        and element-labeled VF2 isomorphism.  The labels are local to this
+        structure and traversal order.
+        """
+        labels = [""] * len(self.crystal.molecules)
+        for species_id, indices in self.species_map.items():
+            for idx in indices:
+                labels[idx] = species_id
+        if any(not label for label in labels):
+            missing = [idx for idx, label in enumerate(labels) if not label]
+            raise RuntimeError(
+                f"StoichiometryAnalyzer missed molecule index(es): {missing}"
+            )
+        return labels
 
     def get_simplest_unit(self) -> Dict[str, int]:
         """

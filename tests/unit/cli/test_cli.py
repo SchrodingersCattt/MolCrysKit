@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 
 import pytest
+from ase import Atoms
+from ase.io import write
 from click.testing import CliRunner
 
 from molcrys_kit.cli import main
@@ -39,6 +41,128 @@ def test_cli_root_help() -> None:
     assert "io" in result.output
     assert "operate" in result.output
     assert "analyze" in result.output
+
+
+def test_desolvate_uses_inventory_species_id(tmp_path: Path) -> None:
+    source = tmp_path / "hydrate.cif"
+    dry = tmp_path / "dry.cif"
+    write(source, Atoms("COOHH", positions=[
+        (1, 1, 1), (2.2, 1, 1), (7, 7, 7), (7.96, 7, 7), (7, 7.96, 7),
+    ], cell=[12, 12, 12], pbc=True))
+    runner = CliRunner()
+    inventory = runner.invoke(main, ["io", "molecules", str(source), "--json"])
+    assert inventory.exit_code == 0, inventory.output
+    rows = json.loads(inventory.output)
+    target = next(row["species_id"] for row in rows if row["formula"] == "H2O")
+
+    result = runner.invoke(main, ["operate", "desolvate", str(source), "-o", str(dry), "--targets", target])
+
+    assert result.exit_code == 0, result.output
+    assert f"Matched targets: {target}" in result.output
+    assert "Removed 1 molecule(s)." in result.output
+    actual = runner.invoke(main, ["io", "molecules", str(dry), "--json"])
+    assert actual.exit_code == 0, actual.output
+    assert [row["formula"] for row in json.loads(actual.output)] == ["CO"]
+
+
+def test_desolvate_rejects_unmatched_targets_before_deletion(tmp_path: Path) -> None:
+    source = tmp_path / "hydrate.cif"
+    dry = tmp_path / "dry.cif"
+    write(source, Atoms("COOHH", positions=[
+        (1, 1, 1), (2.2, 1, 1), (7, 7, 7), (7.96, 7, 7), (7, 7.96, 7),
+    ], cell=[12, 12, 12], pbc=True))
+    runner = CliRunner()
+    inventory = runner.invoke(main, ["io", "molecules", str(source), "--json"])
+    assert inventory.exit_code == 0, inventory.output
+    rows = json.loads(inventory.output)
+    water_id = next(row["species_id"] for row in rows if row["formula"] == "H2O")
+
+    result = runner.invoke(
+        main,
+        ["operate", "desolvate", str(source), "-o", str(dry), "--targets", water_id, "--targets", "C2H6O_999"],
+    )
+
+    assert result.exit_code != 0
+    assert "Unmatched target selector" in result.output
+    assert "C2H6O_999" in result.output
+    assert not dry.exists()
+    leftover = runner.invoke(main, ["io", "molecules", str(source), "--json"])
+    assert leftover.exit_code == 0, leftover.output
+    assert sorted(row["formula"] for row in json.loads(leftover.output)) == ["CO", "H2O"]
+
+
+def test_desolvate_allow_unmatched_continues_for_loose_behavior(tmp_path: Path) -> None:
+    source = tmp_path / "hydrate.cif"
+    dry = tmp_path / "dry.cif"
+    write(source, Atoms("COOHH", positions=[
+        (1, 1, 1), (2.2, 1, 1), (7, 7, 7), (7.96, 7, 7), (7, 7.96, 7),
+    ], cell=[12, 12, 12], pbc=True))
+    runner = CliRunner()
+    inventory = runner.invoke(main, ["io", "molecules", str(source), "--json"])
+    assert inventory.exit_code == 0, inventory.output
+    water_id = next(row["species_id"] for row in json.loads(inventory.output) if row["formula"] == "H2O")
+
+    result = runner.invoke(
+        main,
+        [
+            "operate",
+            "desolvate",
+            str(source),
+            "-o",
+            str(dry),
+            "--targets",
+            water_id,
+            "--targets",
+            "C2H6O_999",
+            "--allow-unmatched",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "C2H6O_999" in result.stderr
+    assert "Removed 1 molecule(s)." in result.output
+    actual = runner.invoke(main, ["io", "molecules", str(dry), "--json"])
+    assert actual.exit_code == 0, actual.output
+    assert [row["formula"] for row in json.loads(actual.output)] == ["CO"]
+
+
+def test_desolvate_inventory_species_id_distinguishes_cco_coc_isomers(tmp_path: Path) -> None:
+    source = tmp_path / "isomers.cif"
+    dry = tmp_path / "dry.cif"
+    write(source, Atoms("CCOCOC", positions=[
+        (0.0, 0.0, 0.0), (1.5, 0.0, 0.0), (2.9, 0.0, 0.0),
+        (4.0, 5.0, 5.0), (5.4, 5.0, 5.0), (6.8, 5.0, 5.0),
+    ], cell=[12, 12, 12], pbc=True))
+    runner = CliRunner()
+    inventory = runner.invoke(main, ["io", "molecules", str(source), "--json"])
+    assert inventory.exit_code == 0, inventory.output
+    rows = json.loads(inventory.output)
+    assert len(rows) == 2
+    species_ids = [row["species_id"] for row in rows]
+    assert species_ids[0] != species_ids[1]
+    assert sorted(species_ids) == ["C2O_1", "C2O_2"]
+    # Inventory C2O_1 must name only one isomer, not both C–C–O and C–O–C.
+    targeted = [row for row in rows if row["species_id"] == "C2O_1"]
+    leftover = [row for row in rows if row["species_id"] == "C2O_2"]
+    assert len(targeted) == 1
+    assert len(leftover) == 1
+
+    result = runner.invoke(
+        main,
+        ["operate", "desolvate", str(source), "-o", str(dry), "--targets", "C2O_1"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Removed 1 molecule(s)." in result.output
+
+    actual = runner.invoke(main, ["io", "molecules", str(dry), "--json"])
+    assert actual.exit_code == 0, actual.output
+    after = json.loads(actual.output)
+    assert len(after) == 1
+    assert after[0]["formula"] == leftover[0]["formula"]
+    # CIF write/read can nudge coordinates slightly; the kept molecule must
+    # be the isomer that inventory did not call C2O_1.
+    assert after[0]["centroid"] == pytest.approx(leftover[0]["centroid"], abs=1e-4)
+    assert after[0]["centroid"] != pytest.approx(targeted[0]["centroid"], abs=1e-2)
 
 
 @pytest.mark.parametrize(

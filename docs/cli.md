@@ -93,7 +93,7 @@ see [Mercury import limitations](mryx.md). `--resolve-disorder` is rejected for 
 | `mck operate supercell INPUT` | Create supercells | `-o/--output OUTPUT`, `--scale A B C`, `--resolve-disorder`, `--strict-formula`, `--independent-assemblies` |
 | `mck operate disorder-supercell INPUT` | Assemble selected disorder replicas into translated cells | `-o/--output OUTPUT`, `--scale A B C`, `--replica-index INT` (repeat once per cell), `--method {optimal,random,enumerate}`, `--seed INT`, `--coupled`, `--symmetry-consistent`, `--strict-formula`, `--independent-assemblies`, `--allow-lossy-occupancy` |
 | `mck operate vacancy INPUT` | Generate vacancy defects | `-o/--output OUTPUT`, `--species SPECIES_ID COUNT` (repeatable), `--seed-index INT`, `--method STR`, `--random-seed INT` |
-| `mck operate desolvate INPUT` | Remove solvent molecules | `-o/--output OUTPUT`, `--targets STR` (repeatable, required) |
+| `mck operate desolvate INPUT` | Remove solvent molecules | `-o/--output OUTPUT`, `--targets STR` (repeatable, required), `--allow-unmatched`, `--allow-lossy-occupancy` |
 | `mck operate interpolate START END` | Interpolate between structures | `-o/--output OUTPUT`, `--method {se3_screw,com_so3,slerp}`, `--n-images INT`, `--include-endpoints/--exclude-endpoints` |
 | `mck operate transform-cell INPUT` | Change the periodic cell while keeping molecules intact | `-o/--output OUTPUT`, `--lattice` (9 values) or `--matrix` (9 values), `--position-mode {rigid_molecule,affine}`, `--wrap-mode {centroid,atom,none}`, `--json` |
 | `mck operate reorient INPUT` | Reorient crystal for axis-aligned simulations | `-o/--output OUTPUT`, `--direction H K L`, `--target-axis {x,y,z}` (default: z), `--no-reduce` |
@@ -222,6 +222,16 @@ On the load commands the two flags require `--resolve-disorder`. See
 [Disorder export and ordered-structure integrity](disorder-integrity.md).
 
 ### Molecule Extraction
+
+Species IDs in the molecule inventory are assigned by the same
+`StoichiometryAnalyzer` classifier used by `mck io extract-molecule` and
+`mck operate desolvate`. They are local to the current structure and
+molecule traversal order, not stable cross-structure chemical IDs.
+Reversing the order of two isomers with the same formula (for example
+C–C–O and C–O–C) can swap `C2O_1` and `C2O_2`. Read IDs from
+`mck io molecules` on the same loaded structure you will extract or
+desolvate. `mck operate desolvate` rejects unmatched `--targets`
+selectors before deletion unless `--allow-unmatched` is passed.
 
 ```bash
 # List all molecules with species IDs

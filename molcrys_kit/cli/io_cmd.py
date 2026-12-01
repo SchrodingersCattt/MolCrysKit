@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import shlex
-from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
@@ -33,24 +32,16 @@ def _round_triplet(values) -> list[float]:
 
 
 def _species_ids(crystal) -> list[str]:
-    """Assign stable formula/topology species labels to all molecules."""
-    from molcrys_kit.analysis.molecular_identity import ChemicalIdentity
+    """Assign species labels using the shared StoichiometryAnalyzer classifier.
 
-    identities = [
-        ChemicalIdentity.from_molecule(molecule, idx, crystal=crystal)
-        for idx, molecule in enumerate(crystal.molecules)
-    ]
-    species_by_key: dict[tuple[str, str | None], str] = {}
-    counters: dict[str, int] = defaultdict(int)
-    labels: list[str] = []
+    Labels use formula grouping, a graph_invariant prefilter, and
+    element-labeled VF2 isomorphism.  They are local to the current
+    structure and molecule traversal order, not stable cross-structure
+    chemical identifiers.
+    """
+    from molcrys_kit.analysis.stoichiometry import StoichiometryAnalyzer
 
-    for identity in identities:
-        key = (identity.formula, identity.topo_signature)
-        if key not in species_by_key:
-            counters[identity.formula] += 1
-            species_by_key[key] = f"{identity.formula}_{counters[identity.formula]}"
-        labels.append(species_by_key[key])
-    return labels
+    return StoichiometryAnalyzer(crystal).molecule_species_ids()
 
 
 def _molecule_inventory(crystal) -> list[dict[str, Any]]:
@@ -470,7 +461,13 @@ def molecules(
     independent_assemblies: bool,
     bond_scale: float,
 ) -> None:
-    """List molecule inventory for a crystal."""
+    """List molecule inventory for a crystal.
+
+    Species IDs come from the shared StoichiometryAnalyzer classifier used
+    by extract-molecule and operate desolvate.  They are local to the
+    current structure and molecule traversal order, not stable
+    cross-structure chemical IDs.
+    """
     crystal = load_crystal(
         input,
         resolve_disorder=resolve_disorder,
@@ -500,7 +497,7 @@ def molecules(
 @click.option("-o", "--output", required=True, type=click.Path(dir_okay=False, path_type=Path), help="Output path or template. Use {index}, {formula}, or {species_id} with --all.")
 @click.option("--index", type=int, help="0-based molecule index to extract. Defaults to 0 if no selector is given.")
 @click.option("--formula", help="Extract the first molecule matching this formula or Hill formula.")
-@click.option("--species-id", help="Extract the first molecule matching this computed species id.")
+@click.option("--species-id", help="Extract the first molecule matching this species id from the current structure inventory. IDs are local to this structure and traversal order.")
 @click.option("--largest", is_flag=True, help="Extract the molecule with the largest atom count.")
 @click.option("--all", "all_molecules", is_flag=True, help="Extract every molecule; output becomes a template.")
 @click.option("--center-vacuum", type=float, help="Center each molecule in a box with this vacuum padding in angstrom.")
