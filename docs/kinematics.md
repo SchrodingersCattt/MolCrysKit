@@ -290,7 +290,7 @@ diagnostics         reported, never enforced
 
 The existing `interpolate_molecule_with_internal_dofs` entry point retains its
 `ring_method="legacy"` default. Opt in to `ring_method="constrained"` for an
-isolated, supported five- to seven-membered simple ring: the kinematic ring
+isolated cycle of at least three atoms: the kinematic ring
 solver constructs and independently checks each sampled internal conformation,
 and the selected rigid interpolation transports it to the target pose. The
 adapter requires two or more images and complete, compatible endpoints; it
@@ -321,8 +321,14 @@ Cremer–Pople coordinates on the result describe the first ring. This is not
 an energy surface, a conformation-energy ranking, or a stereochemical
 assignment of later frames.
 
-`RingPolicy` builds a model for one ordered five-, six- or seven-membered
-cycle. Every ring atom has one owner. Three-atom attachment frames transport
+`RingPolicy` builds a model for one ordered cycle of at least three atoms.
+The shape dimension is `3N-6`. When every bond length is a fixed equality,
+the feasible dimension is `3N-6-N` if those constraints are independent. A
+three-membered ring with fixed bond lengths has no internal degree of freedom
+and uses a rigid chart. A triangle whose bond lengths are not all fixed, and
+every larger cycle, keep the flexible Cartesian chart. Reference angles are
+read from the endpoint geometry. They are not a hardcoded tetrahedral angle.
+Every ring atom has one owner. Three-atom attachment frames transport
 connected branches, with fixed joints for known non-single bonds and, by
 default, bonds whose order is unknown. Callers may explicitly permit an
 untyped attachment joint. Declared atom and supported bond stereochemistry are
@@ -409,8 +415,11 @@ positions, distances, angles, dihedrals, signed volumes and Cremer–Pople (CP)
 coordinates. `ObservableTarget` selects hard, soft or diagnostic semantics;
 `IKProblem` combines these with model invariants and optional constraints.
 `solve_kinematic_ik` reports both solver status and independently checked
-residuals. The same solver handles non-ring observables and CP targets. It is a
-local numerical method: failure to converge does not prove infeasibility.
+residuals. The same solver handles non-ring observables and CP targets. A
+`ContactPolicy` on the problem adds the same soft contact hinge used by
+trajectory optimization, plus a weak reference-torsion anchor when the model
+has rotatable joints. That regularizer is not a hard clearance constraint.
+It is a local numerical method: failure to converge does not prove infeasibility.
 
 ## 8. Continuous paths
 
@@ -668,7 +677,8 @@ guards these rules.
 * arbitrary non-positive-determinant cell updates.
 * fused, spiro and bridged graphs passed to `build_ring_model`, and any
   polycycle that `build_ring_system_model` does not classify as one supported
-  fused, spiro or bridged system of five- to seven-membered rings.
+  fused, spiro or bridged system whose cycles are shorter than three atoms,
+  or any polycycle that is not one of those classified topologies.
 
 ## 12. Milestone map
 
@@ -690,6 +700,11 @@ M0 through M5 are implemented. The follow-up in issue #269 adds nonlinear
 body-chart dispatch, adaptive continuation nodes, classified fused/spiro/bridged
 ring systems, an analytic trajectory gradient, variable-cell contact
 optimization inside a coverage bound, bounded multi-start search, and a
-legacy-workflow adapter that refuses unsupported mixes. None of these is an
-energy surface, a nudged elastic band, or a transition-state method. The
-benchmark hypotheses remain in issue #248.
+legacy-workflow adapter that refuses unsupported mixes. Cycles of three or
+more atoms use the same Cartesian chart; a fixed triangle is rigid. Cremer–Pople
+is an optional driver. Single-state IK and continuation can apply a
+`ContactPolicy` as a soft regularizer. None of these is an
+energy surface, a nudged elastic band, a transition-state method, or a
+continuous clearance certificate. The benchmark hypotheses remain in issue
+#248 (KinePath). Passing these tests is not evidence that a KinePath
+hypothesis has passed.

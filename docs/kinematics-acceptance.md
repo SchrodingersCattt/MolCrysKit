@@ -101,7 +101,8 @@ outside this map.
 ## Scope that remains open
 
 The independent benchmark and its H1–H5 hypotheses remain in
-[#248](https://github.com/SchrodingersCattt/MolCrysKit/issues/248).
+[#248](https://github.com/SchrodingersCattt/MolCrysKit/issues/248)
+(KinePath).
 Passing the smoke tests in this map is not evidence that any hypothesis has
 passed. A general root-choice invariance study remains part of #248 H5, and
 criterion 10 does not execute the #248 harness.
