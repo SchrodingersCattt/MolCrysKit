@@ -44,15 +44,26 @@ def _array(points: Iterable[Iterable[float]]) -> np.ndarray:
     return arr
 
 
-def _normalize_points(points: Iterable[Iterable[float]]) -> np.ndarray:
-    """Center points at origin and project onto unit sphere."""
+def _normalize_points(
+    points: Iterable[Iterable[float]], *, center_at_centroid: bool = True
+) -> np.ndarray:
+    """Project onto the unit sphere about the centroid or supplied origin."""
     arr = np.array(list(points), dtype=float)
-    arr -= arr.mean(axis=0)
+    if center_at_centroid:
+        arr -= arr.mean(axis=0)
     norms = np.linalg.norm(arr, axis=1)
     nonzero = norms > 1e-8
     if np.any(nonzero):
         arr[nonzero] /= norms[nonzero][:, None]
     return arr
+
+
+def _has_nonplanar_vertices(points: np.ndarray) -> bool:
+    """Check vertex planarity before projection can change it."""
+    return bool(
+        np.isfinite(points).all()
+        and np.linalg.matrix_rank(points - points.mean(axis=0)) == 3
+    )
 
 
 def _group_coplanar_hull_faces(
@@ -324,12 +335,33 @@ class IdealPolyhedron:
     dual_of: Optional[str] = None
     capped_from: Optional[Tuple[str, int]] = None
     ambo_of: Tuple[str, ...] = field(default_factory=tuple)
+    # If False, vertices are unit directions about the coordination origin
+    # rather than the ligand-vertex centroid. Seesaw uses this framing so
+    # the axial pair stays antiparallel.
+    center_at_centroid: bool = True
+    # If False, hull-topology gating cannot drop this prototype. CN=4
+    # templates share this so a slight buckle still competes with
+    # square_planar on CShM rather than being hard-filtered.
+    topology_gated: bool = True
+    # Legacy angular-RMSD applicability. classify_shell does not use this
+    # as a hard CN=4 filter; angular_rmsd_vs_ideals does, via applies_to().
+    requires_nonplanar: bool = False
 
     def __post_init__(self) -> None:
         if self.vertices.shape != (self.cn, 3):
             raise ValueError(
                 f"{self.name}: expected ({self.cn}, 3), got {self.vertices.shape}"
             )
+
+    def applies_to(self, vertex_positions: Iterable[Iterable[float]]) -> bool:
+        """Return whether this prototype applies to a raw ligand set.
+
+        This is the registry home for applicability that used to be
+        hardcoded as ``name == "seesaw"`` in analysis modules.
+        """
+        if not self.requires_nonplanar:
+            return True
+        return _has_nonplanar_vertices(np.asarray(list(vertex_positions), dtype=float))
 
 
 _REGISTRY: List[IdealPolyhedron] = []
@@ -342,6 +374,9 @@ def _register(
     *,
     point_group: str = "?",
     category: str = "other",
+    center_at_centroid: bool = True,
+    topology_gated: bool = True,
+    requires_nonplanar: bool = False,
     dual_of: Optional[str] = None,
     capped_from: Optional[Tuple[str, int]] = None,
     ambo_of: Tuple[str, ...] = (),
@@ -355,7 +390,7 @@ def _register(
     """
     if any(existing.name == name for existing in _REGISTRY):
         raise ValueError(f"Polyhedron {name!r} is already registered")
-    verts = _normalize_points(raw_vertices)
+    verts = _normalize_points(raw_vertices, center_at_centroid=center_at_centroid)
     topology = _polyhedron_topology_signature(verts)
     _REGISTRY.append(
         IdealPolyhedron(
@@ -373,11 +408,17 @@ def _register(
             dual_of=dual_of,
             capped_from=capped_from,
             ambo_of=tuple(ambo_of),
+            center_at_centroid=center_at_centroid,
+            topology_gated=topology_gated,
+            requires_nonplanar=requires_nonplanar,
         )
     )
 
 
 # --- CN = 4 ---
+# Compare square_planar, tetrahedron, and seesaw by CShM. A numerical
+# rank or hull-topology gate would drop square_planar as soon as a
+# slightly buckled square acquires a 3-D hull.
 
 _register(
     "tetrahedron",
@@ -386,6 +427,7 @@ _register(
     point_group="Td",
     category="platonic",
     dual_of="tetrahedron",
+    topology_gated=False,
 )
 
 _register(
@@ -394,6 +436,20 @@ _register(
     [[1, 0, 0], [-1, 0, 0], [0, 1, 0], [0, -1, 0]],
     point_group="D4h",
     category="other",
+    topology_gated=False,
+)
+
+
+# Remove one equatorial vertex from a trigonal bipyramid. Retain
+# the coordination centre so the axial pair remains antiparallel.
+_register(
+    "seesaw",
+    4,
+    _bipyramid(3)[1:],
+    point_group="C2v",
+    center_at_centroid=False,
+    topology_gated=False,
+    requires_nonplanar=True,
 )
 
 

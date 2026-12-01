@@ -174,6 +174,13 @@ CASES: list[CifCase] = [
         minimum_random_replicas=1,
     ),
     CifCase(
+        "synthetic-sf4-seesaw",
+        "synthetic_sf4_seesaw.cif",
+        5,
+        expected_element_totals={"F": 4, "S": 1},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
         "synthetic-methyl-rotor", "synthetic_methyl_rotor.cif", 5,
         expected_element_totals={"C": 1, "Cl": 1, "H": 3}, minimum_random_replicas=1,
     ),
@@ -857,6 +864,21 @@ def test_kinematic_bonded_image_topology(cif_data_dir: str):
     contact = validate_kinematic_path(path).check("periodic_contact")
     assert not contact.passed
     assert contact.worst_value == pytest.approx(1.2, abs=1e-8)
+
+
+def test_synthetic_sf4_seesaw_topology(cif_data_dir: str):
+    """The four fluorine vertices of the resolved molecule form a seesaw."""
+    from molcrys_kit.analysis.shape import classify_shell
+
+    path = os.path.join(cif_data_dir, "synthetic_sf4_seesaw.cif")
+    crystal, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 5
+    assert formulas == Counter({"F4S1": 1})
+    molecule = crystal.molecules[0]
+    positions = np.asarray(molecule.get_positions())
+    symbols = np.asarray(molecule.get_chemical_symbols())
+    result = classify_shell(positions[symbols == "F"], center=positions[symbols == "S"][0])
+    assert result["primary_label"] == "seesaw"
 
 
 def test_synthetic_methyl_rotor_topology(cif_data_dir: str):

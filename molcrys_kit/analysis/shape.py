@@ -155,6 +155,30 @@ def _unit_sphere(points: Iterable[Iterable[float]], center: Optional[Iterable[fl
     return out
 
 
+def eta_plane(
+    coords: Iterable[Iterable[float]],
+    center: Optional[Iterable[float]] = None,
+) -> float:
+    """Return η_plane = σ₃/σ₁ for centered ligand coordinates.
+
+    This is a continuous planarity descriptor, not a classification gate.
+    ``center`` defaults to the ligand-vertex centroid.
+    """
+    arr = _array(coords)
+    if len(arr) == 0:
+        return float("nan")
+    if center is None:
+        arr = arr - arr.mean(axis=0)
+    else:
+        arr = arr - np.asarray(center, dtype=float)
+    singular = np.linalg.svd(arr, compute_uv=False)
+    s1 = float(singular[0]) if len(singular) else 0.0
+    s3 = float(singular[2]) if len(singular) >= 3 else 0.0
+    if s1 <= 0.0:
+        return 0.0
+    return s3 / s1
+
+
 def _kabsch_rotation(mobile: np.ndarray, target: np.ndarray) -> np.ndarray:
     """Return rotation matrix Q minimizing ||mobile @ Q - target||."""
     covariance = mobile.T @ target
@@ -194,16 +218,20 @@ def topology_signature(
     )
 
 
-def cshm(
-    actual_unit: Iterable[Iterable[float]],
-    ideal_unit: Iterable[Iterable[float]],
+def cshm_fit(
+    actual: Iterable[Iterable[float]],
+    ideal: Iterable[Iterable[float]],
     *,
     n_random_inits: int = 8,
     max_iter: int = 25,
     tol: float = 1e-7,
     random_seed: int = 0,
 ) -> Dict[str, Any]:
-    """Compute a Continuous Shape Measure against one ideal.
+    """Fit a Continuous Shape Measure to already-normalized direction vectors.
+
+    The point sets are consumed as given. This function does not subtract a
+    ligand-vertex centroid and does not re-project onto the unit sphere.
+    Callers must normalize first, typically about the coordination centre.
 
     The calculation alternates between a linear assignment step (actual vertex
     to ideal vertex) and a Kabsch rotation step, keeping the best result across
@@ -221,8 +249,8 @@ def cshm(
     *Psychometrika* **1975**, 40, 33-51. DOI: 10.1007/BF02291478
     (Procrustes framing).
     """
-    actual = _unit_sphere(actual_unit)
-    ideal = _unit_sphere(ideal_unit)
+    actual = _array(actual)
+    ideal = _array(ideal)
     if actual.shape != ideal.shape:
         raise ValueError(
             f"CShM requires equal shapes, got actual={actual.shape}, ideal={ideal.shape}"
@@ -292,6 +320,55 @@ def cshm(
         "iterations": int(best["iterations"]),
         "sse": float(best["sse"]),
     }
+
+
+def cshm(
+    actual_unit: Iterable[Iterable[float]],
+    ideal_unit: Iterable[Iterable[float]],
+    *,
+    n_random_inits: int = 8,
+    max_iter: int = 25,
+    tol: float = 1e-7,
+    random_seed: int = 0,
+    center: Optional[Iterable[float]] = None,
+    center_at_centroid: bool = True,
+) -> Dict[str, Any]:
+    """Compute a Continuous Shape Measure against one ideal.
+
+    Two framings are available:
+
+    * Centroid-centered (default, ``center_at_centroid=True``): both point
+      sets are translated to their ligand-vertex centroids and then
+      projected onto the unit sphere. This preserves the historical public
+      behaviour for centrosymmetric templates, whose ligand centroid already
+      coincides with the coordination origin.
+    * Coordination-centered (``center_at_centroid=False``): points are
+      projected about ``center`` (the coordination origin; the coordinate
+      origin when ``center`` is omitted). The ligand-vertex centroid is not
+      subtracted, so asymmetric templates such as seesaw keep their axial
+      180° / equatorial 120° angles.
+
+    Fitting itself is delegated to :func:`cshm_fit`, which never recenters.
+    """
+    if center_at_centroid:
+        actual = _unit_sphere(actual_unit)
+        ideal = _unit_sphere(ideal_unit)
+    else:
+        origin = np.zeros(3, dtype=float) if center is None else center
+        actual = _unit_sphere(actual_unit, center=origin)
+        # Registered ideals are already expressed about their registration
+        # origin (the coordination centre for seesaw).
+        ideal = _unit_sphere(ideal_unit, center=np.zeros(3, dtype=float))
+    result = cshm_fit(
+        actual,
+        ideal,
+        n_random_inits=n_random_inits,
+        max_iter=max_iter,
+        tol=tol,
+        random_seed=random_seed,
+    )
+    result["centering"] = "centroid" if center_at_centroid else "coordination"
+    return result
 
 
 def _label_modifier(best_cshm: float, confidence_gap: Optional[float]) -> str:
@@ -445,19 +522,26 @@ def _candidate_polys_for_cn(
     actual_topology = topology_signature(coords)
     all_polys = [poly for poly in list_polyhedra() if poly.cn == core_cn]
     if topology_match and actual_topology["face_signature"]:
-        candidates = [
+        matched = [
             poly
             for poly in all_polys
-            if poly.face_signature == actual_topology["face_signature"]
+            if poly.topology_gated
+            and poly.face_signature == actual_topology["face_signature"]
             and poly.edge_count == actual_topology["edge_count"]
             and poly.vertex_degree_signature == actual_topology["vertex_degree_signature"]
         ]
-        gate = "matched" if candidates else "bypassed"
+        ungated = [poly for poly in all_polys if not poly.topology_gated]
+        if matched:
+            candidates = matched + [poly for poly in ungated if poly not in matched]
+            gate = "matched"
+        else:
+            # Nothing topology-gated matched. Either every prototype is
+            # ungated (CN=4) or the gate is uninformative: compare all.
+            candidates = all_polys
+            gate = "bypassed"
     else:
-        candidates = []
-        gate = "unavailable"
-    if not candidates:
         candidates = all_polys
+        gate = "unavailable"
     actual_topology["gate"] = gate
     actual_topology["candidate_names"] = [poly.name for poly in candidates]
     return candidates, actual_topology
@@ -606,6 +690,7 @@ def classify_shell(
     else:
         cn = int(cn)
     actual = _unit_sphere(coords_arr, center=center)
+    plane_ratio = eta_plane(coords_arr)
     _, shell_topology = _candidate_polys_for_cn(
         actual, cn, topology_match=topology_match
     )
@@ -626,7 +711,9 @@ def classify_shell(
             core_indices = [idx for idx in range(cn) if idx not in residual_set]
             core_points = actual[core_indices]
             core_candidates, core_topology = _candidate_polys_for_cn(
-                core_points, core_cn, topology_match=topology_match
+                core_points,
+                core_cn,
+                topology_match=topology_match,
             )
             if k > 0:
                 core_candidates = [
@@ -637,7 +724,10 @@ def classify_shell(
                 if ideal_vertices is None:
                     continue
                 candidates_considered += 1
-                score = cshm(
+                # core_points and registered ideals are already unit
+                # directions about the coordination origin. Do not
+                # subtract the ligand-vertex centroid again.
+                score = cshm_fit(
                     core_points,
                     ideal_vertices,
                     n_random_inits=n_random_inits,
@@ -752,6 +842,7 @@ def classify_shell(
             "gate": shell_topology.get("gate", "reported"),
             "candidate_names": shell_topology.get("candidate_names", []),
         },
+        "eta_plane": plane_ratio,
         "diagnostics": {
             "k_used": None if best is None else int(best["diagnostics"]["k_used"]),
             "search_mode": (
@@ -760,6 +851,8 @@ def classify_shell(
             "search_modes_evaluated": sorted(search_modes),
             "candidates_considered": candidates_considered,
             "max_strip": max_strip,
+            "eta_plane": plane_ratio,
+            "cshm_centering": "coordination",
         },
     }
     return payload if include_topology else _strip_topology_details(payload)
@@ -771,5 +864,7 @@ __all__ = [
     "DISTORTED_CSHM",
     "classify_shell",
     "cshm",
+    "cshm_fit",
+    "eta_plane",
     "topology_signature",
 ]
