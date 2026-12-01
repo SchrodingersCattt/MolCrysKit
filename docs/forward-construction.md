@@ -117,7 +117,7 @@ cannot describe the coupling: those tags are explicitly unknown (`.`). The
 companion supplies complete exclusivity and correlations. Marginal atom rows
 alone are never an ordered molecular microstate.
 
-XYZ and POSCAR warn when dropping partial occupancy. ASE and ExtXYZ preserve
+XYZ and POSCAR cannot express occupancy: the shared export layer refuses to write a structure that still has partial occupancy to those formats unless `--allow-lossy-occupancy` (or `allow_lossy_occupancy=True`) is set. A permitted lossy write still warns when occupancy is dropped. ASE and ExtXYZ preserve
 supported per-atom arrays but cannot reconstruct whole-molecule alternatives,
 correlations or full provenance; use the companion for that purpose.
 

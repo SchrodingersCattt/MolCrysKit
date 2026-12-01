@@ -1,0 +1,31 @@
+# Synthetic methyl rotor with unlabelled half-occupied hydrogen sites.
+data_methyl_rotor
+_cell_length_a 20
+_cell_length_b 20
+_cell_length_c 20
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_space_group_name_H-M_alt 'P 1'
+_space_group_IT_number 1
+_chemical_formula_sum 'C H3 Cl'
+_cell_formula_units_Z 1
+loop_
+_space_group_symop_operation_xyz
+'x,y,z'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+_atom_site_disorder_group
+C1 C 0.50000000 0.50000000 0.50000000 1.0 0
+Cl1 Cl 0.41100000 0.50000000 0.50000000 1.0 0
+H1 H 0.51816667 0.55138309 0.50000000 0.5 0
+H2 H 0.51816667 0.52569155 0.54449906 0.5 0
+H3 H 0.51816667 0.47430845 0.54449906 0.5 0
+H4 H 0.51816667 0.44861691 0.50000000 0.5 0
+H5 H 0.51816667 0.47430845 0.45550094 0.5 0
+H6 H 0.51816667 0.52569155 0.45550094 0.5 0

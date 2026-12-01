@@ -20,6 +20,7 @@ CAFFEINE = DATA / "anhydrousCaffeine_CGD_2007_7_1406.cif"
 PETN = DATA / "PETN_PERYTN10.cif"
 WATER_ORIENTATION = DATA / "synthetic_water_orientation.cif"
 ACETAMINOPHEN = DATA / "Acetaminophen_HXACAN.cif"
+PARENT_SYMMETRY_DISORDER = DATA / "synthetic_parent_symmetry_disorder.cif"
 ONE_HTP = DATA / "1-HTP.cif"
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PERIODIC_REQUEST = REPO_ROOT / "examples" / "periodic_chains" / "periodic_winding_regression.json"
@@ -162,6 +163,84 @@ def test_desolvate_inventory_species_id_distinguishes_cco_coc_isomers(tmp_path: 
     # be the isomer that inventory did not call C2O_1.
     assert after[0]["centroid"] == pytest.approx(leftover[0]["centroid"], abs=1e-4)
     assert after[0]["centroid"] != pytest.approx(targeted[0]["centroid"], abs=1e-2)
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        (["io", "info", str(PETN)], "Number of molecules"),
+        (["analyze", "sanity-check", str(PETN), "--json"], '"n_frames": 1'),
+    ],
+)
+def test_geometry_report_uses_cif_without_bond_order_inference(monkeypatch, command, expected):
+    def unexpected_inference(*args, **kwargs):
+        raise AssertionError("A geometry report started bond-order inference")
+
+    monkeypatch.setattr("molcrys_kit.chemistry.infer_chemistry", unexpected_inference)
+    result = CliRunner().invoke(main, command)
+    assert result.exit_code == 0, result.exception
+    assert expected in result.output
+
+
+def _strip_cif_disorder_userwarning_artifact(text: str) -> str:
+    """Remove a captured cif.py disorder UserWarning from CLI output."""
+    cleaned: list[str] = []
+    skip_source_line = False
+    for line in text.splitlines(keepends=True):
+        if skip_source_line:
+            skip_source_line = False
+            if line.startswith("  "):
+                continue
+        if "UserWarning" in line and "cif.py" in line.replace("\\", "/"):
+            skip_source_line = True
+            continue
+        cleaned.append(line)
+    return "".join(cleaned)
+
+
+def _invoke_geometry_report(monkeypatch, command: list[str], *, attach_chemistry: bool) -> str:
+    from molcrys_kit.cli._common import load_crystal as load_crystal_impl
+
+    def load_crystal(*args, **kwargs):
+        kwargs["attach_chemistry"] = attach_chemistry
+        return load_crystal_impl(*args, **kwargs)
+
+    monkeypatch.setattr("molcrys_kit.cli.io_cmd.load_crystal", load_crystal)
+    monkeypatch.setattr("molcrys_kit.cli.analyze_cmd.load_crystal", load_crystal)
+    result = CliRunner().invoke(main, command)
+    assert result.exit_code == 0, result.exception or result.output
+    return _strip_cif_disorder_userwarning_artifact(result.output)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["io", "info", str(PETN)],
+        ["analyze", "sanity-check", str(PETN), "--json"],
+        ["io", "info", str(PARENT_SYMMETRY_DISORDER)],
+        ["analyze", "sanity-check", str(PARENT_SYMMETRY_DISORDER), "--json"],
+        ["io", "info", str(PARENT_SYMMETRY_DISORDER), "--resolve-disorder"],
+    ],
+    ids=[
+        "ordered-io-info",
+        "ordered-sanity-check",
+        "disordered-io-info",
+        "disordered-sanity-check",
+        "resolved-io-info",
+    ],
+)
+def test_geometry_report_equivalent_with_or_without_chemistry_inference(
+    monkeypatch, command
+) -> None:
+    """Geometry reports stay byte-identical when chemistry inference is enabled."""
+    without_inference = _invoke_geometry_report(
+        monkeypatch, command, attach_chemistry=False
+    )
+    with_inference = _invoke_geometry_report(
+        monkeypatch, command, attach_chemistry=True
+    )
+    assert without_inference
+    assert without_inference == with_inference
 
 
 @pytest.mark.parametrize(
@@ -1040,13 +1119,13 @@ def test_io_extract_molecule_by_formula(tmp_path: Path) -> None:
 
 
 def test_io_extract_molecule_all(tmp_path: Path) -> None:
-    output = tmp_path / "mol.xyz"
+    output = tmp_path / "mol.extxyz"
     result = CliRunner().invoke(
         main,
         ["io", "extract-molecule", str(DAP4), "-o", str(output), "--all"],
     )
-    assert result.exit_code == 0
-    assert list(tmp_path.glob("mol_*.xyz"))
+    assert result.exit_code == 0, result.output
+    assert list(tmp_path.glob("mol_*.extxyz"))
 
 
 def test_io_extract_molecule_json_sidecar(tmp_path: Path) -> None:
@@ -1135,6 +1214,152 @@ def test_operate_supercell_rejects_zero_scale(tmp_path: Path) -> None:
     assert "--scale factors must each be >= 1." in result.output
 
 
+def test_count_partial_occupancies_lives_on_disorder_info() -> None:
+    from molcrys_kit.constants.config import PARTIAL_OCCUPANCY_TOLERANCE
+    from molcrys_kit.io.cif import DisorderInfo
+
+    assert DisorderInfo.count_partial_occupancies([1.0, 0.5, 0.0]) == 2
+    almost_unit = 1.0 - (PARTIAL_OCCUPANCY_TOLERANCE / 2.0)
+    assert DisorderInfo.count_partial_occupancies([almost_unit]) == 0
+    info = DisorderInfo(
+        labels=["C1", "H1"],
+        symbols=["C", "H"],
+        frac_coords=__import__("numpy").array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]]),
+        occupancies=[1.0, 0.5],
+        disorder_groups=[0, 0],
+    )
+    assert info.n_partial_occupancies == 1
+
+
+def test_operate_disorder_reports_remaining_partial_occupancies(tmp_path: Path) -> None:
+    from molcrys_kit.io import scan_cif_disorder
+
+    source = DATA / "synthetic_methyl_rotor.cif"
+    output = tmp_path / "selected.cif"
+    report = tmp_path / "audit.json"
+    result = CliRunner().invoke(
+        main, ["operate", "disorder", str(source), "-o", str(output), "--report", str(report)],
+    )
+    assert result.exit_code == 0
+    assert "Warning: Replica 0 still contains 3 partial-occupancy sites" in result.output
+    rows = json.loads(report.read_text(encoding="utf-8"))
+    assert rows[0]["replica_index"] == 0
+    assert rows[0]["remaining_partial_occupancy_sites"] == 3
+    assert sorted(scan_cif_disorder(str(output)).occupancies) == [0.5, 0.5, 0.5, 1.0, 1.0]
+
+
+def test_operate_disorder_unifies_zero_based_replica_indices(tmp_path: Path) -> None:
+    source = DATA / "synthetic_methyl_rotor.cif"
+    output = tmp_path / "selected.cif"
+    report = tmp_path / "audit.json"
+    result = CliRunner().invoke(
+        main,
+        [
+            "operate",
+            "disorder",
+            str(source),
+            "-o",
+            str(output),
+            "--method",
+            "random",
+            "--count",
+            "2",
+            "--seed",
+            "0",
+            "--report",
+            str(report),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    rows = json.loads(report.read_text(encoding="utf-8"))
+    assert [row["replica_index"] for row in rows] == [0, 1]
+    written = [tmp_path / "selected_replica0.cif", tmp_path / "selected_replica1.cif"]
+    for path in written:
+        assert path.exists(), result.output
+    for index in (0, 1):
+        assert f"Warning: Replica {index} still contains" in result.output
+        assert rows[index]["remaining_partial_occupancy_sites"] == 3
+
+
+def test_operate_disorder_refuses_lossy_poscar_by_default(tmp_path: Path) -> None:
+    source = DATA / "synthetic_methyl_rotor.cif"
+    output = tmp_path / "resolved.poscar"
+    result = CliRunner().invoke(
+        main, ["operate", "disorder", str(source), "-o", str(output)],
+    )
+    assert result.exit_code != 0
+    assert "cannot express occupancy" in result.output
+    assert "--allow-lossy-occupancy" in result.output
+    assert not output.exists()
+
+
+def test_operate_disorder_refuses_plain_xyz_by_default(tmp_path: Path) -> None:
+    source = DATA / "synthetic_methyl_rotor.cif"
+    output = tmp_path / "resolved.xyz"
+    result = CliRunner().invoke(
+        main, ["operate", "disorder", str(source), "-o", str(output)],
+    )
+    assert result.exit_code != 0
+    assert "plain XYZ cannot express occupancy" in result.output
+    assert not output.exists()
+
+
+def test_operate_disorder_lossy_poscar_opt_in_drops_occupancy(tmp_path: Path) -> None:
+    from molcrys_kit.constants.config import KEY_OCCUPANCY
+    from molcrys_kit.io import read_poscar
+
+    source = DATA / "synthetic_methyl_rotor.cif"
+    output = tmp_path / "resolved.poscar"
+    result = CliRunner().invoke(
+        main,
+        [
+            "operate",
+            "disorder",
+            str(source),
+            "-o",
+            str(output),
+            "--allow-lossy-occupancy",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Warning: Replica 0 still contains 3 partial-occupancy sites" in result.output
+    assert output.exists()
+    occupancies = read_poscar(str(output)).to_ase().arrays[KEY_OCCUPANCY]
+    assert occupancies is not None
+    assert all(float(value) == 1.0 for value in occupancies)
+
+
+def test_operate_disorder_preserves_occupancy_in_cif_and_extxyz(tmp_path: Path) -> None:
+    from molcrys_kit.constants.config import KEY_OCCUPANCY
+    from molcrys_kit.io import read_extxyz, scan_cif_disorder
+
+    source = DATA / "synthetic_methyl_rotor.cif"
+    cif_output = tmp_path / "resolved.cif"
+    extxyz_output = tmp_path / "resolved.extxyz"
+    cif_result = CliRunner().invoke(
+        main, ["operate", "disorder", str(source), "-o", str(cif_output)],
+    )
+    extxyz_result = CliRunner().invoke(
+        main, ["operate", "disorder", str(source), "-o", str(extxyz_output)],
+    )
+    assert cif_result.exit_code == 0, cif_result.output
+    assert extxyz_result.exit_code == 0, extxyz_result.output
+    assert sorted(scan_cif_disorder(str(cif_output)).occupancies) == [0.5, 0.5, 0.5, 1.0, 1.0]
+    occupancies = list(read_extxyz(str(extxyz_output)).to_ase().arrays[KEY_OCCUPANCY])
+    assert sorted(occupancies) == [0.5, 0.5, 0.5, 1.0, 1.0]
+
+
+def test_io_convert_refuses_lossy_poscar_by_default(tmp_path: Path) -> None:
+    source = DATA / "synthetic_methyl_rotor.cif"
+    output = tmp_path / "raw.poscar"
+    result = CliRunner().invoke(
+        main, ["io", "convert", str(source), "-o", str(output)],
+    )
+    assert result.exit_code != 0
+    assert "cannot express occupancy" in result.output
+    assert not output.exists()
+
+
 def test_operate_disorder_supercell(tmp_path: Path) -> None:
     from molcrys_kit.io import read_extxyz
 
@@ -1166,6 +1391,61 @@ def test_operate_disorder_supercell(tmp_path: Path) -> None:
     assert [
         cell["replica_index"] for cell in crystal.metadata["replica_supercell"]["cells"]
     ] == [0, 1]
+
+
+def test_operate_disorder_supercell_reports_remaining_partial_occupancies(
+    tmp_path: Path,
+) -> None:
+    from molcrys_kit.io import scan_cif_disorder
+
+    source = DATA / "synthetic_methyl_rotor.cif"
+    output = tmp_path / "super.cif"
+    result = CliRunner().invoke(
+        main,
+        [
+            "operate",
+            "disorder-supercell",
+            str(source),
+            "-o",
+            str(output),
+            "--scale",
+            "1",
+            "1",
+            "1",
+            "--method",
+            "optimal",
+            "--replica-index",
+            "0",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Warning: The assembled supercell still contains 3 partial-occupancy sites" in result.output
+    assert sorted(scan_cif_disorder(str(output)).occupancies) == [0.5, 0.5, 0.5, 1.0, 1.0]
+
+
+def test_operate_disorder_supercell_refuses_lossy_poscar_by_default(tmp_path: Path) -> None:
+    source = DATA / "synthetic_methyl_rotor.cif"
+    output = tmp_path / "super.poscar"
+    result = CliRunner().invoke(
+        main,
+        [
+            "operate",
+            "disorder-supercell",
+            str(source),
+            "-o",
+            str(output),
+            "--scale",
+            "1",
+            "1",
+            "1",
+            "--replica-index",
+            "0",
+        ],
+    )
+    assert result.exit_code != 0
+    assert "cannot express occupancy" in result.output
+    assert "The assembled supercell still contains" in result.output
+    assert not output.exists()
 
 
 def test_operate_disorder_supercell_rejects_mapping_length(tmp_path: Path) -> None:
