@@ -153,9 +153,10 @@ class BodySpec:
     ``local_positions`` is the body-local reference template
     ``x_i^ref - c_b^ref`` in Angstrom; the body frame is identity-oriented at
     the reference structure, so the same numbers also serve as the reference
-    Cartesian offsets. An optional linear ``geometry`` declares the same
-    local-mode basis held in the coordinate layout and validates its gauge at
-    each evaluated state; it is never added to the positions a second time.
+    Cartesian offsets. An optional ``geometry`` is either an affine chart,
+    which declares the same local-mode basis held in the coordinate layout and
+    is never added to the positions a second time, or a nonlinear chart
+    evaluated through its ``value``, ``jvp`` and ``vjp`` methods.
     """
 
     body_id: str
@@ -182,6 +183,90 @@ class BodySpec:
     def size(self) -> int:
         """Number of owned atoms."""
         return len(self.atom_ids)
+
+
+_NONLINEAR_GEOMETRY_ATTRIBUTES = (
+    "value",
+    "jvp",
+    "vjp",
+    "validate_positions",
+    "size",
+    "reference_positions",
+)
+
+
+def _validate_nonlinear_body_geometry(body: BodySpec, modes, tolerance: float) -> None:
+    """Require one chart-sized mode and a template-matching value at the origin.
+
+    A nonlinear chart has no linear displacement basis. The body's single local
+    mode only reserves the coordinate slot; it is not compared with the chart.
+    """
+    geometry = body.geometry
+    missing = [
+        name for name in _NONLINEAR_GEOMETRY_ATTRIBUTES if not hasattr(geometry, name)
+    ]
+    if missing:
+        raise KinematicModelError(
+            f"body {body.body_id!r} nonlinear geometry is missing " + ", ".join(missing)
+        )
+    for name in ("value", "jvp", "vjp", "validate_positions"):
+        if not callable(getattr(geometry, name)):
+            raise KinematicModelError(
+                f"body {body.body_id!r} nonlinear geometry {name} is not callable"
+            )
+    try:
+        geometry.validate_positions(body.local_positions)
+        reference = np.asarray(geometry.reference_positions, dtype=float)
+        size = int(geometry.size)
+    except KinematicModelError:
+        raise
+    except (TypeError, ValueError) as exc:
+        raise KinematicModelError(
+            f"body {body.body_id!r} nonlinear geometry could not be validated"
+        ) from exc
+    if size < 0:
+        raise KinematicModelError(
+            f"body {body.body_id!r} nonlinear geometry size must be non-negative"
+        )
+    if reference.shape != body.local_positions.shape or not np.allclose(
+        reference,
+        body.local_positions,
+        atol=tolerance,
+        rtol=0,
+    ):
+        raise KinematicModelError(
+            f"body {body.body_id!r} geometry reference differs from its template"
+        )
+    body_modes = [mode for mode in modes if mode.body_id == body.body_id]
+    if len(body_modes) != 1:
+        raise KinematicModelError(
+            f"body {body.body_id!r} nonlinear geometry requires exactly one local "
+            f"mode, found {len(body_modes)}"
+        )
+    mode = body_modes[0]
+    if int(mode.basis.shape[0]) != size:
+        raise KinematicModelError(
+            f"body {body.body_id!r} nonlinear geometry has {size} coordinates but "
+            f"mode {mode.mode_id!r} has {int(mode.basis.shape[0])}"
+        )
+    try:
+        origin = np.asarray(geometry.value(np.zeros(size, dtype=float)), dtype=float)
+    except KinematicModelError:
+        raise
+    except (TypeError, ValueError) as exc:
+        raise KinematicModelError(
+            f"body {body.body_id!r} nonlinear geometry value at the origin failed"
+        ) from exc
+    if origin.shape != body.local_positions.shape or not np.allclose(
+        origin,
+        body.local_positions,
+        atol=tolerance,
+        rtol=0,
+    ):
+        raise KinematicModelError(
+            f"body {body.body_id!r} nonlinear geometry value at the origin differs "
+            f"from its template"
+        )
 
 
 @dataclass
@@ -612,39 +697,44 @@ class KinematicModel:
 
         for body in self.bodies:
             geometry = body.geometry
-            if geometry is None:
+            if geometry is None or getattr(geometry, "affine", True):
+                if geometry is None:
+                    continue
+                try:
+                    geometry.validate_positions(body.local_positions)
+                    reference = np.asarray(geometry.reference_positions, dtype=float)
+                    declared = np.asarray(geometry.basis, dtype=float)
+                except AttributeError as exc:
+                    raise KinematicModelError(
+                        "the current FK backend requires a linear body geometry with a reference and basis"
+                    ) from exc
+                if reference.shape != body.local_positions.shape or not np.allclose(
+                    reference,
+                    body.local_positions,
+                    atol=KINEMATICS_RIGID_POSITION_TOL_A,
+                    rtol=0,
+                ):
+                    raise KinematicModelError(
+                        f"body {body.body_id!r} geometry reference differs from its template"
+                    )
+                body_modes = [
+                    mode.basis for mode in self.modes if mode.body_id == body.body_id
+                ]
+                actual = (
+                    np.concatenate(body_modes, axis=0)
+                    if body_modes
+                    else np.zeros((0, body.size, 3))
+                )
+                if actual.shape != declared.shape or not np.allclose(
+                    actual, declared, atol=KINEMATICS_RIGID_POSITION_TOL_A, rtol=0
+                ):
+                    raise KinematicModelError(
+                        f"body {body.body_id!r} mode slots do not reproduce its geometry basis"
+                    )
                 continue
-            try:
-                geometry.validate_positions(body.local_positions)
-                reference = np.asarray(geometry.reference_positions, dtype=float)
-                declared = np.asarray(geometry.basis, dtype=float)
-            except AttributeError as exc:
-                raise KinematicModelError(
-                    "the current FK backend requires a linear body geometry with a reference and basis"
-                ) from exc
-            if reference.shape != body.local_positions.shape or not np.allclose(
-                reference,
-                body.local_positions,
-                atol=KINEMATICS_RIGID_POSITION_TOL_A,
-                rtol=0,
-            ):
-                raise KinematicModelError(
-                    f"body {body.body_id!r} geometry reference differs from its template"
-                )
-            body_modes = [
-                mode.basis for mode in self.modes if mode.body_id == body.body_id
-            ]
-            actual = (
-                np.concatenate(body_modes, axis=0)
-                if body_modes
-                else np.zeros((0, body.size, 3))
+            _validate_nonlinear_body_geometry(
+                body, self.modes, KINEMATICS_RIGID_POSITION_TOL_A
             )
-            if actual.shape != declared.shape or not np.allclose(
-                actual, declared, atol=KINEMATICS_RIGID_POSITION_TOL_A, rtol=0
-            ):
-                raise KinematicModelError(
-                    f"body {body.body_id!r} mode slots do not reproduce its geometry basis"
-                )
         if self.layout.size == 0:
             raise KinematicModelError("the model has no generalized coordinates")
 

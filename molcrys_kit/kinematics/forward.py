@@ -30,6 +30,10 @@ The analytic tangent blocks are (see ``docs/kinematics.md``, section 4):
   joint-frame reorientation the mode causes on every joint attached to its body
   (``daxis/deta = (I - axis axis^T) dd/deta / |d|``, ``dR/daxis`` from
   Rodrigues, and ``(I - R) dpivot/deta`` for descendants of the pivot).
+  A nonlinear body chart replaces that basis with its own derivative: the
+  local row is ``geometry.jvp(eta, tangent)``, and attachment derivatives use
+  the instantaneous columns ``geometry.jvp(eta, e_k)``. Affine charts keep
+  ``mode.basis``.
 
 Nothing here builds a dense global Jacobian unless the caller asks for it, and
 no derivative is defined across a minimum-image switch.
@@ -318,10 +322,52 @@ def _general_joint_data(joint, parent, child, body_local, centroids, theta):
     )
 
 
+def _nonlinear_geometry(body):
+    """Return a body's chart when it is explicitly nonlinear, else ``None``.
+
+    Missing geometry and every affine chart (including objects that do not
+    declare ``affine``) stay on the linear ``mode.basis`` path.
+    """
+    geometry = getattr(body, "geometry", None)
+    if geometry is None or getattr(geometry, "affine", True):
+        return None
+    return geometry
+
+
+def _instantaneous_displacement_basis(body, coordinates: np.ndarray) -> np.ndarray:
+    """Columns ``geometry.jvp(eta, e_k)``, shaped ``(k, n, 3)``.
+
+    This is the displacement basis attachment derivatives need at the current
+    chart point. It is not written back onto ``LocalModeSpec.basis``.
+    """
+    geometry = body.geometry
+    size = int(geometry.size)
+    coordinates = np.asarray(coordinates, dtype=float)
+    columns = [
+        np.asarray(geometry.jvp(coordinates, column), dtype=float)
+        for column in np.eye(size, dtype=float)
+    ]
+    if columns:
+        basis = np.stack(columns, axis=0)
+    else:
+        basis = np.zeros((0, body.local_positions.shape[0], 3), dtype=float)
+    expected = (size, body.local_positions.shape[0], 3)
+    if basis.shape != expected or not np.isfinite(basis).all():
+        raise KinematicModelError(
+            f"body {body.body_id!r} nonlinear geometry jvp did not return a "
+            f"finite {expected} displacement"
+        )
+    return basis
+
+
 def _general_joint_derivatives(
-    joint, parent, child, body_local, centroids, theta, mode
+    joint, parent, child, body_local, centroids, theta, mode, basis=None
 ):
-    """Analytic mode derivatives of the generalized relative pose."""
+    """Analytic mode derivatives of the generalized relative pose.
+
+    ``basis`` is an optional instantaneous displacement basis of shape
+    ``(k, n, 3)``. Affine modes omit it and keep ``mode.basis``.
+    """
     (
         rotation,
         _translation,
@@ -336,16 +382,17 @@ def _general_joint_derivatives(
         constant_rotation,
         shift,
     ) = _general_joint_data(joint, parent, child, body_local, centroids, theta)
-    size = mode.basis.shape[0]
+    displacement = mode.basis if basis is None else basis
+    size = displacement.shape[0]
     d_parent, d_parent_origin = np.zeros((size, 3, 3)), np.zeros((size, 3))
     d_child, d_child_origin = np.zeros((size, 3, 3)), np.zeros((size, 3))
     if mode.body_id == parent.body_id:
         d_parent, d_parent_origin = parent_frame.jvp(
-            parent, body_local[parent.body_id], mode.basis
+            parent, body_local[parent.body_id], displacement
         )
     if mode.body_id == child.body_id:
         d_child, d_child_origin = child_frame.jvp(
-            child, body_local[child.body_id], mode.basis
+            child, body_local[child.body_id], displacement
         )
     d_parent, d_parent_origin = (
         np.asarray(d_parent, dtype=float),
@@ -388,25 +435,29 @@ def _attachment_derivative(
     context: "_Evaluation",
     joint,
     mode,
+    basis=None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """``(d axis, d pivot)`` of one joint frame w.r.t. one mode's coordinates.
 
     Only a mode on one of the two bodies that own the attachment atoms can move
     the frame: the child anchor row belongs to the child body's basis, the
     parent pivot row to the parent's. ``d axis = (I - a a^T) d w / |w|`` with
-    ``d w`` the difference of those two rows.
+    ``d w`` the difference of those two rows. ``basis``, when given, replaces
+    ``mode.basis`` with the instantaneous chart derivative and is not stored
+    on the mode.
     """
-    size = mode.basis.shape[0]
+    displacement = mode.basis if basis is None else basis
+    size = displacement.shape[0]
     attachment = context.joint_attachments[joint.joint_id]
     if not attachment.reconstructed:
         return np.zeros((size, 3)), np.zeros((size, 3))
     direction = np.zeros((size, 3))
     pivot = np.zeros((size, 3))
     if attachment.child_body_id == mode.body_id:
-        direction += mode.basis[:, attachment.anchor_index, :]
+        direction += displacement[:, attachment.anchor_index, :]
     if attachment.parent_body_id == mode.body_id:
-        direction -= mode.basis[:, attachment.pivot_index, :]
-        pivot += mode.basis[:, attachment.pivot_index, :]
+        direction -= displacement[:, attachment.pivot_index, :]
+        pivot += displacement[:, attachment.pivot_index, :]
     axis = attachment.axis
     projector = np.eye(3) - np.outer(axis, axis)
     return (direction @ projector) / attachment.distance, pivot
@@ -416,6 +467,7 @@ def _mode_frame_effect(
     model: "KinematicModel",
     context: "_Evaluation",
     mode,
+    basis=None,
 ) -> tuple[dict[str, np.ndarray], dict[str, np.ndarray]]:
     """``(dR, dt)`` per body moved by the joint frames that a mode reorients.
 
@@ -433,8 +485,12 @@ def _mode_frame_effect(
         dJ   = dpivot (I - M^T) + (offset - pivot) dM^T     # torsion
         dJ   = daxis * theta                               # prismatic
         dt_b = dJ R_p^T + J dR_p^T + dt_p
+
+    ``basis`` is the optional instantaneous displacement basis of a nonlinear
+    chart. Affine modes leave it unset and differentiate ``mode.basis``.
     """
-    size = mode.basis.shape[0]
+    displacement = mode.basis if basis is None else basis
+    size = displacement.shape[0]
     body_by_id = {body.body_id: body for body in model.bodies}
     joint_by_id = {joint.joint_id: joint for joint in model.joints}
     d_rotations: dict[str, np.ndarray] = {}
@@ -451,8 +507,9 @@ def _mode_frame_effect(
                 context.centroids,
                 context.joint_values[joint.joint_id],
                 mode,
+                basis,
             )
-        d_axis, d_pivot = _attachment_derivative(context, joint, mode)
+        d_axis, d_pivot = _attachment_derivative(context, joint, mode, basis)
         theta = context.joint_values[joint.joint_id]
         joint_rotation = context.joint_rotations[joint.joint_id]
         if joint.kind == "prismatic":
@@ -548,8 +605,10 @@ def _build_context(model: "KinematicModel", state: KinematicState) -> _Evaluatio
                 f"mode {mode.mode_id!r} references unknown body {mode.body_id!r}"
             )
         eta = state.values[layout.slice_for(f"mode:{mode.mode_id}")]
-        mode_phi[mode.mode_id] = np.einsum("k,kij->ij", eta, mode.basis)
         mode_ids_by_body[mode.body_id].append(mode.mode_id)
+        if _nonlinear_geometry(body_by_id[mode.body_id]) is not None:
+            continue
+        mode_phi[mode.mode_id] = np.einsum("k,kij->ij", eta, mode.basis)
 
     joint_by_id = {joint.joint_id: joint for joint in model.joints}
     joint_values = {
@@ -587,11 +646,34 @@ def _build_context(model: "KinematicModel", state: KinematicState) -> _Evaluatio
     body_local: dict[str, np.ndarray] = {}
     body_phi: dict[str, np.ndarray] = {}
     for body in bodies:
-        local = np.array(body.local_positions, dtype=float, copy=True)
-        for mode_id in mode_ids_by_body[body.body_id]:
-            local = local + mode_phi[mode_id]
-        if body.geometry is not None:
-            body.geometry.validate_positions(local)
+        geometry = _nonlinear_geometry(body)
+        if geometry is None:
+            local = np.array(body.local_positions, dtype=float, copy=True)
+            for mode_id in mode_ids_by_body[body.body_id]:
+                local = local + mode_phi[mode_id]
+            if body.geometry is not None:
+                body.geometry.validate_positions(local)
+            body_local[body.body_id] = local
+            body_phi[body.body_id] = local - np.asarray(
+                body.local_positions, dtype=float
+            )
+            continue
+        mode_ids = mode_ids_by_body[body.body_id]
+        if len(mode_ids) != 1:
+            raise KinematicModelError(
+                f"body {body.body_id!r} nonlinear geometry requires exactly one "
+                f"local mode, found {len(mode_ids)}"
+            )
+        eta = state.values[layout.slice_for(f"mode:{mode_ids[0]}")]
+        local = np.array(geometry.value(eta), dtype=float, copy=True)
+        geometry.validate_positions(local)
+        reference = np.asarray(geometry.reference_positions, dtype=float)
+        if reference.shape != local.shape:
+            raise KinematicModelError(
+                f"body {body.body_id!r} nonlinear geometry reference has shape "
+                f"{reference.shape}, expected {local.shape}"
+            )
+        mode_phi[mode_ids[0]] = local - reference
         body_local[body.body_id] = local
         body_phi[body.body_id] = local - np.asarray(body.local_positions, dtype=float)
 
@@ -868,16 +950,35 @@ def _jvp_with_context(
         else:
             relative = context.positions[atoms] - frame.pivot_world
             result[atoms] += delta * np.cross(frame.axis_world, relative)
+    body_by_id = {body.body_id: body for body in model.bodies}
     for mode in model.modes:
         eta = step[slices[f"mode:{mode.mode_id}"]]
         if not np.any(eta):
             continue
         atoms = context.body_atoms[mode.body_id]
-        local = np.einsum("k,kij->ij", eta, mode.basis)
+        body = body_by_id[mode.body_id]
+        geometry = _nonlinear_geometry(body)
+        displacement_basis = None
+        if geometry is None:
+            local = np.einsum("k,kij->ij", eta, mode.basis)
+        else:
+            coordinates = state.values[model.layout.slice_for(f"mode:{mode.mode_id}")]
+            local = np.asarray(geometry.jvp(coordinates, eta), dtype=float)
+            if (
+                local.shape != body.local_positions.shape
+                or not np.isfinite(local).all()
+            ):
+                raise KinematicModelError(
+                    f"body {body.body_id!r} nonlinear geometry jvp returned an "
+                    "invalid displacement"
+                )
+            displacement_basis = _instantaneous_displacement_basis(body, coordinates)
         result[atoms] += local @ context.rotations[mode.body_id].T
         # A mode also reorients the frames of the joints attached to its body,
         # which moves the whole affected subtree on top of the local row.
-        d_rotations, d_translations = _mode_frame_effect(model, context, mode)
+        d_rotations, d_translations = _mode_frame_effect(
+            model, context, mode, displacement_basis
+        )
         for body_id, d_rotation in d_rotations.items():
             body_atoms = context.body_atoms[body_id]
             moved = (
@@ -970,12 +1071,32 @@ def vjp(
             result[block] += float(
                 frame.axis_world @ np.sum(np.cross(relative, atom_gradient), axis=0)
             )
+    body_by_id = {body.body_id: body for body in model.bodies}
     for mode in model.modes:
         block = slices[f"mode:{mode.mode_id}"]
         atoms = context.body_atoms[mode.body_id]
+        body = body_by_id[mode.body_id]
         rotated_gradient = gradient[atoms] @ context.rotations[mode.body_id]
-        result[block] += np.einsum("kij,ij->k", mode.basis, rotated_gradient)
-        d_rotations, d_translations = _mode_frame_effect(model, context, mode)
+        geometry = _nonlinear_geometry(body)
+        displacement_basis = None
+        if geometry is None:
+            result[block] += np.einsum("kij,ij->k", mode.basis, rotated_gradient)
+        else:
+            coordinates = state.values[model.layout.slice_for(f"mode:{mode.mode_id}")]
+            force = np.asarray(geometry.vjp(coordinates, rotated_gradient), dtype=float)
+            if (
+                force.shape != (block.stop - block.start,)
+                or not np.isfinite(force).all()
+            ):
+                raise KinematicModelError(
+                    f"body {body.body_id!r} nonlinear geometry vjp returned an "
+                    "invalid cotangent"
+                )
+            result[block] += force
+            displacement_basis = _instantaneous_displacement_basis(body, coordinates)
+        d_rotations, d_translations = _mode_frame_effect(
+            model, context, mode, displacement_basis
+        )
         for body_id, d_rotation in d_rotations.items():
             body_atoms = context.body_atoms[body_id]
             body_gradient = gradient[body_atoms]
@@ -1035,7 +1156,8 @@ def local_mode_displacements(
 
     Keyed by mode id; shaped ``(n_local, 3)`` in the body's world frame. This
     is the quantity flexible-body reports and deformation objectives use; it is
-    zero for strict rigid bodies.
+    zero for strict rigid bodies. For a nonlinear chart the body-local field is
+    ``value(eta) - reference``, rotated into the world frame.
     """
     context = _build_context(model, state)
     displacements: dict[str, np.ndarray] = {}
