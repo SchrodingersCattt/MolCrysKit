@@ -132,6 +132,13 @@ CASES: list[CifCase] = [
         minimum_random_replicas=1,
     ),
     CifCase(
+        "synthetic-analytic-unsaturated-ring",
+        "synthetic_analytic_unsaturated_ring.cif",
+        16,
+        expected_element_totals={"C": 6, "H": 8, "F": 2},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
         "synthetic-unsaturated-ring",
         "synthetic_unsaturated_ring.cif",
         15,
@@ -677,6 +684,30 @@ def _assert_matches_optimal(case: CifCase, crystal, context: str) -> None:
 # ---------------------------------------------------------------------------
 # Targeted formula assertions (catch silent topology drift)
 # ---------------------------------------------------------------------------
+
+
+def test_synthetic_analytic_unsaturated_ring_topology(cif_data_dir: str):
+    """The synthetic equal-bond reference keeps its atom and bond declarations."""
+    from molcrys_kit.io.cif import read_mol_crystal
+
+    filename = os.path.join(cif_data_dir, "synthetic_analytic_unsaturated_ring.cif")
+    crystal, n_atoms, defects, formulas = _resolve(filename)
+    assert n_atoms == 16 and defects == 0
+    assert formulas == Counter({"C6F2H8": 1})
+    assert crystal.pbc == (True, True, True)
+    reference = read_mol_crystal(filename)
+    assert len(reference.molecules) == 1
+    molecule = reference.molecules[0]
+    entity = molecule.chemical_entity
+    assert entity is not None and len(entity.bonds) == 16
+    assert len([bond for bond in entity.bonds if bond.order == 2.0]) == 1
+    points = molecule.positions[:6]
+    np.testing.assert_allclose(
+        np.linalg.norm(np.roll(points, -1, axis=0) - points, axis=1),
+        np.full(6, 1.4),
+        atol=1e-10,
+        rtol=0,
+    )
 
 
 def test_synthetic_unsaturated_ring_topology(cif_data_dir: str):
