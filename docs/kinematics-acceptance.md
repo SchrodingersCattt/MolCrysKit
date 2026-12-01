@@ -70,7 +70,8 @@ the sampled images, not every point of a continuous interval.
     `test_bridge.py`, `test_benchmark_readiness.py`, the operations adapter
     tests and documentation contracts exercise the available interfaces. The
     import contract also blocks all optional desktop packages in a fresh process
-    while building and evaluating fixed-cell molecular models. The benchmark
+    while building and evaluating fixed-cell molecular models and the zero-strain
+    cell chart. Nonzero cell-strain evaluation requires SciPy. The benchmark
     test is an interface smoke test; it does not execute the #248 harness, which
     remains to be integrated there. The
     optional constrained ring mode preserves the legacy default. The intentional

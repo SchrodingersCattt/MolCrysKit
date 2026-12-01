@@ -131,7 +131,8 @@ def test_lightweight_model_fk_and_jvp_without_desktop_packages():
                 return nx.path_graph(len(self.positions))
 
         from molcrys_kit.kinematics import (
-            DecompositionPolicy, KinematicModel, apply_tangent, tangent_size,
+            CellPolicy, DecompositionPolicy, KinematicModel, apply_tangent,
+            current_lattice, tangent_size, tangent_slices,
         )
         from molcrys_kit.compat.atoms import Atoms as CoreAtoms
         from molcrys_kit.structures.crystal import MolecularCrystal
@@ -161,6 +162,23 @@ def test_lightweight_model_fk_and_jvp_without_desktop_packages():
         state = model.reference_state()
         np.testing.assert_allclose(model.forward(state), crystal.molecules[0].positions, atol=1e-12)
         assert np.isfinite(model.jvp(state, np.ones(tangent_size(model)))).all()
+        variable = KinematicModel.from_structure(
+            crystal, decomposition=DecompositionPolicy(rotatable_policy='none'),
+            cell=CellPolicy(max_strain=0.05),
+        )
+        state = variable.reference_state()
+        np.testing.assert_allclose(variable.forward(state), model.forward(model.reference_state()))
+        np.testing.assert_array_equal(current_lattice(variable, state), crystal.lattice)
+        np.testing.assert_array_equal(variable.cell_chart.strain_from_lattice(crystal.lattice), np.zeros(6))
+        strain_step = np.zeros(tangent_size(variable))
+        strain_step[tangent_slices(variable)['cell'].start] = 1.0
+        assert np.isfinite(variable.jvp(state, strain_step)).all()
+        try:
+            current_lattice(variable, apply_tangent(variable, state, 0.01 * strain_step))
+        except ModuleNotFoundError as exc:
+            assert exc.name.startswith('scipy')
+        else:
+            raise AssertionError('nonzero cell strain must require SciPy')
         assert not any(name.split('.')[0] in {
             'ase', 'scipy', 'pymatgen', 'spglib', 'defusedxml'
         } for name in sys.modules)

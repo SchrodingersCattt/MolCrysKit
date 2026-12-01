@@ -214,11 +214,11 @@ class CellChart:
 
     def lattice(self, strain: np.ndarray) -> np.ndarray:
         """Evaluate the lattice at a strain value."""
-        from scipy.linalg import expm
-
         tensor = self.strain_tensor(strain)
         if not np.any(tensor):
             return np.array(self.reference_lattice, dtype=float, copy=True)
+        from scipy.linalg import expm
+
         return self.reference_lattice @ expm(tensor)
 
     def strain_from_lattice(self, lattice: np.ndarray) -> np.ndarray:
@@ -240,13 +240,13 @@ class CellChart:
         ``L`` whose deformation has no rotational component. Magnitude
         (``max_strain``) is the caller's contract, not this method's.
         """
-        from scipy.linalg import logm
-
         target = np.asarray(lattice, dtype=float)
         if target.shape != (3, 3) or not np.isfinite(target).all():
             raise ValueError("lattice must be a finite (3, 3) row matrix")
         if np.array_equal(target, self.reference_lattice):
             return np.zeros(6, dtype=float)
+        from scipy.linalg import logm
+
         determinant = float(np.linalg.det(target))
         if not np.isfinite(determinant) or determinant <= 0.0:
             raise ValueError("target lattice must have positive determinant")
@@ -278,12 +278,12 @@ class CellChart:
 
     def jvp(self, strain: np.ndarray, strain_step: np.ndarray) -> np.ndarray:
         """Directional derivative ``dL/ds . ds`` as a ``(3, 3)`` row matrix."""
-        from scipy.linalg import expm_frechet
-
         tensor = self.strain_tensor(strain)
         direction = self.strain_tensor(strain_step)
         if not np.any(tensor):
             return self.reference_lattice @ direction
+        from scipy.linalg import expm_frechet
+
         derivative = expm_frechet(tensor, direction, compute_expm=False)
         return self.reference_lattice @ derivative
 
