@@ -99,6 +99,30 @@ def test_sof_normalization_distinguishes_fixed_and_linked_special_positions():
     assert asu.site(isotope.site_id).element_candidates == ("H",)
 
 
+def test_sof_11_on_evaluated_twofold_special_site_is_not_clamped():
+    document = parse_shelx(
+        _CELL + b"LATT 1\nSFAC C\nC1 1 0 0 0 11.0 .04\nHKLF 4\n"
+    )
+    (atom,) = document.atoms
+    site = document.asu.site(atom.site_id)
+    orbit = document.asu.orbit(atom.site_id)
+
+    assert atom.occupancy.atom_token == "11.0"
+    assert atom.occupancy.mode == "fixed"
+    assert atom.occupancy.population == pytest.approx(1.0)
+    assert atom.occupancy.normalized == pytest.approx(2.0)
+    assert site.fractional_position == (0.0, 0.0, 0.0)
+    assert site.occupancy.value == pytest.approx(2.0)
+    assert site.occupancy.raw == "11.0"
+    assert site.occupancy_issue == "outside_unit_interval"
+    assert orbit.stabilizer_order == 2
+    assert orbit.multiplicity == 1
+    assert document.asu.observed_cell_population(atom.site_id) is None
+    assert {item.code for item in document.diagnostics} == {
+        "occupancy_outside_unit_interval"
+    }
+
+
 def test_scoped_labels_part_and_afix_override_preserve_parameter_ties():
     document = parse_shelx(
         _HEADER + b"FVAR 1.0 .3 .8\n"

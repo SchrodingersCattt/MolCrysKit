@@ -134,17 +134,23 @@ fits require the `desktop` extra for SciPy.
 
 The [reflection benchmark](../benchmarks/model_building/README.md) compares
 externally calculated intensities with measured intensities on a common
-reflection set. The included tests verify that ranking against a synthetic
-Bragg model with known occupancies and use the repository's pinned CIF fixture
-to verify multiplicity and occupancy accounting. Local acceptance used one
-unfinished ordered model and one disordered refinement state.
+reflection set. Independently verifiable evidence for this milestone is the
+official synthetic tests together with the existing pinned CIF
+(`tests/data/cif/forward/IQUHUY.cif`), which checks multiplicity and occupancy
+accounting. Those official tests are reproducible from the repository.
 
-| Local control | ASU sites | Observed reflections | Site-choice report |
+The following local teaching and laboratory controls were used during
+development. They are not in the repository and are not independently
+verifiable evidence for this work.
+
+| Local control (not in the repository) | ASU sites | Observed reflections | Site-choice report |
 | --- | ---: | ---: | --- |
 | Unfinished ordered | 14 | 6,119 | `no_change` for reported occupancies |
 | Disordered | 24 | 14,205 | `ambiguous` over four allowed joint choices |
 
-Both project files passed byte-identical import and export. The associated
-reflection files stay local because their redistribution terms are unverified.
-Running a new refinement, recovering missing fragments, and ranking refined
-real-data predictions are separate milestones.
+Those project files were reported to pass byte-identical import and export
+locally. The associated reflection files stay local because their
+redistribution terms are unverified. This milestone does not by itself close
+the [#261](https://github.com/SchrodingersCattt/MolCrysKit/issues/261) Phase 1
+exit gate. Running a new refinement, recovering missing fragments, and
+ranking refined real-data predictions are separate milestones.
