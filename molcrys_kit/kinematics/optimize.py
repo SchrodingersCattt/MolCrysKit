@@ -118,9 +118,10 @@ indices and integer image offsets with these documented rules:
   frozen signature of the list itself still needs the coverage machinery
   below for motion during the solve. If every atom stays within
   ``contact_skin_A / 2`` of the state the list was frozen at, every pair that
-  later reaches the cut-off was already in the list. Each objective/finite-
-  difference trial is checked before scoring; exhausted coverage interrupts the
-  inner solve and restarts it on a newly built list within the global budgets;
+  later reaches the cut-off was already in the list. Each objective evaluation
+  and each analytic-gradient evaluation is checked before scoring; exhausted
+  coverage interrupts the inner solve and restarts it on a newly built list
+  within the global budgets;
 * **declared offsets**: when ``image_offsets`` is supplied the screen may only
   score those offsets. The solver first verifies that the declared offsets reach
   every pair/image the automatic screen would find on the input path; a declared
@@ -200,8 +201,24 @@ violation that survives retraction prevents ``CONVERGED``. The input path itself
 must already lie inside the declared bounds; a request whose start point is off
 its declared chart is refused instead of silently moved onto it.
 :func:`~molcrys_kit.kinematics.forward.apply_tangent` stays a **pure
-retraction** and never clips: finite-difference probes must be able to leave a
+retraction** and never clips: a validation probe must be able to leave a
 declared box, and clipping is a solver policy, not a chart property.
+
+Analytic objective gradient
+---------------------------
+The inner solver minimises the geometric total above with an analytic
+gradient. That total is still length, smoothness, deformation and frozen-list
+contact; the gradient is not a physical energy, a nudged elastic band or a
+transition-state derivative. It is taken with respect to the tangent offsets
+applied to each free frame's input state, using the fixed reference metric
+from the input start state. Root-rotation increments use the spatial logarithm
+and the SO(3) left Jacobian. A logarithm within ``1e-6`` of pi is not
+differentiated and raises
+:class:`~molcrys_kit.kinematics.errors.KinematicError` instead of being
+wrapped. Finite differences remain available only to validate that gradient;
+the production solve does not fall back to them. A gradient evaluation that
+leaves the frozen contact list raises the same coverage interruption as an
+objective evaluation, so a restart still rebuilds the list.
 
 Determinism: no randomness is used, the start point is the supplied path, pairs
 and frames are processed in a sorted deterministic order, and identical inputs
@@ -1859,6 +1876,10 @@ def optimize_kinematic_states(
     Scheduled ring-bond models return ``SolverStatus.UNSUPPORTED``: this entry
     point accepts only constraints shared by all frames and cannot enforce the
     distinct hard bond targets carried by a continuation schedule.
+
+    The inner iteration uses the analytic gradient of this geometric objective.
+    The objective is not an energy surface, a nudged elastic band or a
+    transition-state search.
     """
     call_started = time.monotonic()
     resolved_objective = objective if objective is not None else TrajectoryObjective()
@@ -1881,6 +1902,10 @@ def optimize_kinematic_states(
     from scipy.optimize import minimize
 
     from ._feasibility import merge_model_constraints
+    from .trajectory_gradient import (
+        _retraction_offset_gradient,
+        trajectory_objective_gradient,
+    )
 
     resolved_constraints = merge_model_constraints(model, constraints)
     if len(state_tuple) < 3:
@@ -2264,6 +2289,53 @@ def optimize_kinematic_states(
     inner_success = False
     inner_message = ""
     final_value = float(initial_value)
+
+    def jac(search_offsets: np.ndarray) -> np.ndarray:
+        """Analytic gradient in the scaled coordinates passed to the solver.
+
+        The coverage check matches :func:`evaluate`. A trial outside the frozen
+        list raises :class:`_CoverageExhausted` with the physical offsets, so
+        the restart path is unchanged. The returned value is the derivative
+        with respect to the search variables: the tangent gradient is pulled
+        back through the rotation retraction and then multiplied by
+        ``search_scale``.
+        """
+        if deadline is not None and time.monotonic() > deadline:
+            raise _BudgetExhausted("max_wall_seconds exceeded")
+        physical = physical_offsets(search_offsets)
+        states_now = states_from(physical)
+        if screen is not None:
+            covered, moved = _screen_coverage(
+                model,
+                resolved_objective,
+                screen,
+                _path_frames(model, states_now),
+            )
+            if not covered:
+                raise _CoverageExhausted(physical, moved)
+        tangent_gradient = trajectory_objective_gradient(
+            model,
+            states_now,
+            resolved_objective,
+            lambdas=lam,
+            weighting=weighting,
+            reference_scale=reference_scale,
+            screen=screen,
+            free_indices=free,
+        )
+        if (
+            tangent_gradient.shape != physical.shape
+            or not np.isfinite(tangent_gradient).all()
+        ):
+            raise _ModelInadequate(
+                "the analytic objective gradient is not finite or does not match "
+                "the offset variables"
+            )
+        physical_gradient = _retraction_offset_gradient(
+            model, physical, tangent_gradient, free
+        )
+        return np.ascontiguousarray(physical_gradient * search_scale, dtype=float)
+
     while True:
         # The declared iteration ceiling is a budget of the whole call, not of
         # one inner solve: every inner solve receives what is left of it.
@@ -2311,12 +2383,10 @@ def optimize_kinematic_states(
                 lambda x: evaluate(physical_offsets(x)),
                 x_current / search_scale,
                 method=method,
-                # A one-sided numerical derivative has O(h) bias amplified by
-                # the mesh curvature, especially for fractional translations
-                # in large cells. Central differences avoid the false gradient
-                # on a quadratic straight path. Every probe still enters
-                # evaluate(), which checks the frozen screen before scoring.
-                jac="3-point",
+                # Analytic derivative of the geometric objective. ``jac`` checks
+                # frozen-list coverage itself and raises ``_CoverageExhausted``;
+                # it does not fall back to numerical differences.
+                jac=jac,
                 bounds=search_bounds,
                 constraints=[
                     {
@@ -2383,6 +2453,7 @@ def optimize_kinematic_states(
                 x_current, reductions = covered_restart(exhausted)
             except _BudgetExhausted as wall:
                 termination["wall_clock"] = str(wall)
+                inner_message = str(wall)
                 x_current = np.array(accepted_x, copy=True)
                 final_value = float(accepted_value)
                 break
@@ -2410,6 +2481,7 @@ def optimize_kinematic_states(
                 trial_value = evaluate(x_current)
             except _BudgetExhausted as exhausted_time:
                 termination["wall_clock"] = str(exhausted_time)
+                inner_message = str(exhausted_time)
                 x_current = np.array(accepted_x, copy=True)
                 final_value = float(accepted_value)
                 break
