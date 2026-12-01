@@ -15,7 +15,7 @@ the sampled images, not every point of a continuous interval.
 | M1: core | `test_decomposition.py`, `test_forward.py`, `test_inverse.py`, and `test_benchmark_readiness.py` cover finite components, derivatives, fits, and paths. The body geometry implementation is affine. |
 | M2: constraints | `test_constraints.py`, `test_generic_ik.py`, `test_ring_builder.py`, `test_ring_continuation.py`, and `test_ring_unsaturation.py`; complete endpoint and sampled hard constraints are checked independently. |
 | M3: crystal extension | `test_cartesian_cell_chart.py`, `test_periodic_distance_derivative.py`, `test_review_cellstate_constraints.py`, and `test_benchmark_readiness.py` cover current-cell geometry, Cartesian strain and rigid molecules in skew cells. |
-| M4: optional optimization | `test_optimize.py`, `test_review_optimizer_contacts.py`, `test_review_optimizer_mesh_budget.py`, `test_contact_policy.py`, and the frozen-screen coverage regressions exercise the implemented fixed-cell optimization contract. |
+| M4: optional optimization | `test_optimize.py`, `test_review_optimizer_contacts.py`, `test_review_optimizer_mesh_budget.py`, `test_contact_policy.py`, and `test_optimizer_reference_contract.py` exercise the implemented fixed-cell optimization contract. |
 | M5: integration | `test_bridge.py`, `test_benchmark_readiness.py`, `tests/unit/operations/test_constrained_ring_adapter.py`, `test_kinematic_compat.py`, and [examples](../examples/) cover export, a supported legacy ring route, and fixed-cell path-coordinate targets. |
 
 ## The eleven #247 acceptance criteria
@@ -47,8 +47,8 @@ the sampled images, not every point of a continuous interval.
    composed root/joint motion and reject overlapping ownership.
 8. **Paths, screening and optimization:** `test_paths.py`,
    `test_contact_policy.py`, `test_review_optimizer_contacts.py`,
-   `test_review_optimizer_mesh_budget.py`, and the fixed-metric/coverage
-   regressions check sampled resampling, contact rules, mesh scaling, frozen
+   `test_review_optimizer_mesh_budget.py`, and `test_optimizer_reference_contract.py`
+   check sampled resampling, contact rules, mesh scaling, frozen
    lists, restart budgets, and independent final screens. Adaptive interval
    certification and an analytic whole-path objective gradient are **deferred**
    to [#269](https://github.com/SchrodingersCattt/MolCrysKit/issues/269);

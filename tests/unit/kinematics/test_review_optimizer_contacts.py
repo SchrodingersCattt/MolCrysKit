@@ -24,6 +24,7 @@ from ase import Atoms
 
 from molcrys_kit.kinematics import (
     CellPolicy,
+    KinematicError,
     KinematicModel,
     apply_tangent,
     current_lattice,
@@ -186,10 +187,10 @@ def test_declared_offsets_are_filtered_in_the_same_convention():
     assert diagnostics["minimum_distance_A"] == pytest.approx(0.4, rel=1e-9)
     assert energy > 0.0
     far = TrajectoryObjective(image_offsets=((0, 0, 0),))
-    energy, diagnostics = contact_energy(model, state, far, include_pairs=True)
-    assert diagnostics["pairs"] == ()
-    assert diagnostics["minimum_distance_A"] is None
-    assert energy == 0.0
+    # A caller-provided search list is not an exclusion rule and must not
+    # silently hide the actual 0.4 A periodic contact.
+    with pytest.raises(KinematicError, match="does not cover"):
+        contact_energy(model, state, far, include_pairs=True)
 
 
 # ── P1-4b: rigorous offsets for skewed cells ─────────────────────────

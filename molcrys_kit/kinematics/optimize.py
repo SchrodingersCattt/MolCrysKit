@@ -2489,10 +2489,6 @@ def optimize_kinematic_states(
     )
 
 
-class _ModelInadequate(RuntimeError):
-    """Internal marker for a model/objective that cannot be evaluated."""
-
-
 def _nonperiodic_contact_topology_empty(
     model: "KinematicModel", objective: TrajectoryObjective, screen: _ContactScreen
 ) -> bool:
