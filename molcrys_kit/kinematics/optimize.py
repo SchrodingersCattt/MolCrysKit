@@ -709,15 +709,20 @@ def deformation_energy(
     state: KinematicState,
     objective: TrajectoryObjective | None = None,
 ) -> float:
-    """Angstrom-squared local deformation energy of one state.
+    """Angstrom-squared local deformation of one state.
 
-    Per mode, the world-frame local displacement field returned by
-    :func:`~molcrys_kit.kinematics.forward.local_mode_displacements` is summed
-    with ``reference_weighting`` restricted to the atoms of the mode-owning
-    body. The energy is zero for any rigid motion of the whole model, quadratic
-    in each mode coordinate, and in Angstrom^2. Several modes on one body are
-    summed per mode (``sum_m ||phi_m||^2``), never silently folded into
-    ``||sum_m phi_m||^2``.
+    Per mode, the world-frame displacement returned by
+    :func:`~molcrys_kit.kinematics.forward.local_mode_displacements` is
+    weighted by ``reference_weighting`` on the atoms of the mode-owning body.
+    Modes on one body stay separate terms, ``sum_m ||phi_m||^2``. Rigid motion
+    of the whole model contributes nothing. The result is in Angstrom^2.
+
+    An affine chart has ``phi`` linear in the mode coordinate, so the sum is
+    quadratic in that coordinate. A nonlinear chart uses
+    ``phi = value(eta) - reference``. The sum is the squared norm of that
+    displacement. :class:`~molcrys_kit.kinematics.body_geometry.NonlinearGeometry`
+    builds it from ``f(eta) = eta + 0.5 eta^2`` on a fixed direction basis, so
+    the squared norm scales with ``f(eta)^2``.
     """
     resolved = objective if objective is not None else TrajectoryObjective()
     _validate_states(model, (state,))
