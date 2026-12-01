@@ -985,16 +985,162 @@ def _check_constraint_satisfaction(
     )
 
 
+@dataclass(frozen=True)
+class _ContinuationMetadata:
+    """Continuation data needed for independent validation, never solver reports."""
+
+    required: bool
+    errors: tuple[str, ...] = ()
+    constraints: tuple[Any, ...] = ()
+    scheduled_targets: tuple[np.ndarray, ...] = ()
+
+
+def _continuation_metadata(
+    path: Any, model: "KinematicModel", lambdas: np.ndarray
+) -> _ContinuationMetadata:
+    """Validate required schedule/problem metadata and snapshot its targets."""
+    from ..kinematics._task_contracts import missing_scheduled_bond_tasks
+    from ..kinematics.continuation import ContinuationPath
+
+    schedule = getattr(path, "schedule", None)
+    problem = getattr(path, "problem", None)
+    selected = getattr(path, "task_index", None)
+    provenance = getattr(path, "provenance", None)
+    required = (
+        isinstance(path, ContinuationPath)
+        or getattr(path, "source", None) == "constrained_sampled"
+        or (
+            isinstance(provenance, Mapping)
+            and provenance.get("method") == "predictor_corrector"
+        )
+        or any(value is not None for value in (schedule, problem, selected))
+    )
+    if not required:
+        return _ContinuationMetadata(False)
+
+    errors: list[str] = []
+    constraints: tuple[Any, ...] = ()
+    tasks: tuple[Any, ...] = ()
+    if problem is None:
+        errors.append("continuation problem is missing")
+    else:
+        if getattr(problem, "model", None) is not model:
+            errors.append("continuation problem and path use different models")
+        try:
+            raw_constraints = problem.constraints
+            if raw_constraints is None or isinstance(raw_constraints, (str, bytes)):
+                raise TypeError("expected a constraint sequence")
+            constraints = tuple(raw_constraints)
+            if any(
+                not callable(getattr(item, "residual", None))
+                or not callable(getattr(item, "labels", None))
+                or any(
+                    not hasattr(item, name)
+                    for name in ("name", "kind", "units", "tolerances")
+                )
+                for item in constraints
+            ):
+                raise TypeError("constraint entry is invalid")
+        except (AttributeError, TypeError) as exc:
+            errors.append(f"continuation problem constraints are invalid: {exc}")
+            constraints = ()
+        try:
+            raw_tasks = problem.tasks
+            if raw_tasks is None or isinstance(raw_tasks, (str, bytes)):
+                raise TypeError("expected a task sequence")
+            tasks = tuple(raw_tasks)
+            for task in tasks:
+                observable = task.observable
+                if (
+                    task.mode not in {"hard", "soft", "diagnostic"}
+                    or not callable(getattr(observable, "value", None))
+                    or not callable(getattr(observable, "residual", None))
+                ):
+                    raise ValueError("invalid observable task")
+                target = np.asarray(task.target, dtype=float).reshape(-1)
+                tolerance = np.asarray(task.tolerance, dtype=float).reshape(-1)
+                if (
+                    not target.size
+                    or not tolerance.size
+                    or not np.isfinite(target).all()
+                    or not np.isfinite(tolerance).all()
+                    or np.any(tolerance < 0)
+                ):
+                    raise ValueError("invalid task target or tolerance")
+        except (AttributeError, TypeError, ValueError) as exc:
+            errors.append(f"continuation problem tasks are invalid: {exc}")
+            tasks = ()
+
+    if schedule is None:
+        errors.append("continuation schedule is missing")
+    elif not callable(getattr(schedule, "value", None)) or not hasattr(
+        schedule, "observable"
+    ):
+        errors.append("continuation schedule is invalid")
+    if (
+        isinstance(selected, bool)
+        or not isinstance(selected, (int, np.integer))
+        or selected < 0
+        or selected >= len(tasks)
+    ):
+        errors.append("scheduled task selection is invalid")
+    elif schedule is not None:
+        task = tasks[selected]
+        if task.observable is not getattr(schedule, "observable", None):
+            errors.append("scheduled observable differs from its task")
+        if task.mode != "hard":
+            errors.append("the scheduled continuation task is not hard")
+
+    if tasks:
+        try:
+            missing = missing_scheduled_bond_tasks(model, tasks)
+            if missing:
+                errors.append(f"scheduled ring is missing hard bond tasks: {missing}")
+        except (AttributeError, TypeError, ValueError) as exc:
+            errors.append(f"scheduled bond task metadata is invalid: {exc}")
+
+    targets: list[np.ndarray] = []
+    if not errors:
+        expected_shape = (
+            np.asarray(tasks[selected].target, dtype=float).reshape(-1).shape
+        )
+        for index, progress in enumerate(lambdas):
+            try:
+                target = np.asarray(
+                    schedule.value(float(progress)), dtype=float
+                ).reshape(-1)
+                if target.shape != expected_shape or not np.isfinite(target).all():
+                    raise ValueError("target shape or values are invalid")
+                targets.append(target.copy())
+            except Exception as exc:  # noqa: BLE001 - validation reports malformed schedules
+                errors.append(
+                    f"schedule at sample {index} could not be evaluated: {exc}"
+                )
+                break
+    return _ContinuationMetadata(required, tuple(errors), constraints, tuple(targets))
+
+
 def _check_scheduled_targets(
     path: Any,
     model: "KinematicModel",
     states: Sequence[KinematicState],
     lambdas: np.ndarray,
+    metadata: _ContinuationMetadata,
 ) -> PathCheck:
     """Independently evaluate a continuation's scheduled observable at every sample."""
     schedule = getattr(path, "schedule", None)
     problem = getattr(path, "problem", None)
     selected = getattr(path, "task_index", None)
+    if metadata.errors:
+        return PathCheck(
+            "scheduled_targets",
+            CHECK_KIND_HARD,
+            False,
+            float("nan"),
+            "observable units",
+            None,
+            detail="; ".join(metadata.errors),
+        )
     if schedule is None or problem is None or selected is None:
         if (getattr(model, "provenance", {}) or {}).get(
             "ring_bond_policy"
@@ -1098,7 +1244,7 @@ def _check_scheduled_targets(
     worst_index = None
     unit = "observable units"
     failures = []
-    for index, (state, progress) in enumerate(zip(states, lambdas)):
+    for index, state in enumerate(states):
         try:
             geometry = GeometrySnapshot.from_state(model, state)
         except Exception as exc:  # noqa: BLE001 - validation must report failures
@@ -1113,7 +1259,7 @@ def _check_scheduled_targets(
                     item.observable.value(geometry), dtype=float
                 ).reshape(-1)
                 target = np.asarray(
-                    schedule.value(float(progress))
+                    metadata.scheduled_targets[index]
                     if task_index == selected
                     else item.target,
                     dtype=float,
@@ -1806,8 +1952,11 @@ def validate_kinematic_path(
     requested_set = set(requested)
     from ..kinematics._feasibility import merge_model_constraints
 
+    metadata = _continuation_metadata(path, model, lambdas)
     carried = tuple(getattr(path, "constraints", ()) or ())
-    merged_constraints = merge_model_constraints(model, carried, constraints)
+    merged_constraints = merge_model_constraints(
+        model, metadata.constraints, carried, constraints
+    )
     threshold, exclusion, screen_source = _resolve_contact_screen(contact_screen)
     approximate = _path_is_approximate(model, getattr(path, "approximate", False))
 
@@ -1834,7 +1983,7 @@ def validate_kinematic_path(
             model, states, merged_constraints
         ),
         "scheduled_targets": lambda: _check_scheduled_targets(
-            path, model, states, lambdas
+            path, model, states, lambdas, metadata
         ),
         "severe_overlap": lambda: _check_severe_overlap(model, states, positions),
         "periodic_contact": lambda: _check_periodic_contact(
@@ -1870,7 +2019,9 @@ def validate_kinematic_path(
     scheduled = getattr(path, "schedule", None)
     problem = getattr(path, "problem", None)
     selected = getattr(path, "task_index", None)
-    if scheduled is None or problem is None or selected is None:
+    if not metadata.required and (
+        scheduled is None or problem is None or selected is None
+    ):
         if (getattr(model, "provenance", {}) or {}).get(
             "ring_bond_policy"
         ) != "scheduled":
@@ -1882,13 +2033,17 @@ def validate_kinematic_path(
     ):
         required.discard("endpoint_cell")
     missing = sorted(required - requested_set)
+    if metadata.errors:
+        missing.append("continuation_metadata")
     if getattr(model, "pair_targets", None) and not (
         getattr(model, "pair_lattices", None) and getattr(model, "pair_pbc", None)
     ):
         missing.append("endpoint_cell_metadata")
     accepted = passed and not missing
     status = (
-        "invalid"
+        "incomplete"
+        if metadata.errors
+        else "invalid"
         if not passed
         else ("incomplete" if missing else ("approximate" if approximate else "valid"))
     )
@@ -1907,6 +2062,7 @@ def validate_kinematic_path(
         "requested_checks": list(requested),
         "reported_checks": [check.name for check in check_tuple],
         "omitted_hard_checks": missing,
+        "continuation_metadata_errors": list(metadata.errors),
         "contact_screen": {
             "min_separation_A": threshold,
             "graph_distance_exclusion": exclusion,

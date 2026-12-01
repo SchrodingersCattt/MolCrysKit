@@ -330,8 +330,13 @@ tolerance and the sample where it occurred. Certificates are honest: sampling
 the mesh can only produce `sampled` clearance, never a proof of continuous
 clearance.
 
-By default validation checks all applicable hard checks, the constraints stored
-on the path, and any additional constraints passed by the caller. Pair-built
+By default validation checks all applicable hard checks. For continuation paths,
+it independently checks model invariants, problem constraints, constraints
+stored on the path, and any additional caller constraints, deduplicating the
+same constraint object. The scheduled task and all other hard tasks are
+re-evaluated at every sample. Missing or malformed continuation problem,
+schedule or task-selection metadata yields an incomplete, unaccepted report;
+it cannot downgrade a continuation to an ordinary path. Pair-built
 models retain endpoint positions, lattices and PBC for independent checking.
 Selecting `checks` can narrow a diagnostic run, but omitting an applicable hard
 check produces `accepted=False` and `status="incomplete"` rather than claiming
