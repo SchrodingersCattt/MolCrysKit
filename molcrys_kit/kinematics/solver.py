@@ -18,7 +18,10 @@ from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 import numpy as np
 
-from ..constants.config import KINEMATICS_POSITION_TOL_A
+from ..constants.config import (
+    KINEMATICS_POSITION_TOL_A,
+    KINEMATICS_REFERENCE_TORSION_WEIGHT,
+)
 from ..utils.geometry import _left_jacobian_so3
 from ._feasibility import (
     declared_bounds,
@@ -35,6 +38,7 @@ from .forward import (
     tangent_size,
     tangent_slices,
     validate_state,
+    vjp,
 )
 from .observables import GeometrySnapshot, GeometryTangent
 from .tasks import ObservableTarget, TaskReport
@@ -74,6 +78,8 @@ class IKProblem:
     active_dofs: Sequence[int] | None = None
     max_iterations: int = 200
     max_wall_seconds: float | None = None
+    contact_policy: Any = None
+    reference_torsion_weight: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tasks", tuple(self.tasks))
@@ -404,20 +410,102 @@ class _Evaluator:
         return matrix(eq_jac), matrix(ineq_jac)
 
     def objective(self, x: np.ndarray) -> float:
-        reports = self.evaluate(x)[3]
-        return sum(report.objective for report in reports if report.mode == "soft")
+        state, _snapshot, _reports, task_reports = self.evaluate(x)
+        total = sum(
+            report.objective for report in task_reports if report.mode == "soft"
+        )
+        regularizer, _gradient = _ik_regularizer(self.problem, state)
+        return total + regularizer
 
     def objective_jacobian(self, x: np.ndarray) -> np.ndarray:
-        reports = self.evaluate(x)[3]
+        state, _snapshot, _reports, task_reports = self.evaluate(x)
         gradient = np.zeros(len(x))
-        for index, (task, report) in enumerate(zip(self.tasks, reports)):
+        for index, (task, report) in enumerate(zip(self.tasks, task_reports)):
             if task.mode != "soft" or task.weight == 0:
                 continue
             scale = _broadcast(task.scale, report.residuals.size, "target scale")
             gradient += float(task.weight) * (
                 self.task_jacobian(x, index).T @ (report.residuals / scale**2)
             )
+        _energy, tangent = _ik_regularizer(self.problem, state)
+        if np.any(tangent):
+            gradient += tangent @ self.chart(x)
         return gradient
+
+
+def _ik_regularizer(
+    problem: IKProblem, state: KinematicState
+) -> tuple[float, np.ndarray]:
+    """Soft contact hinge plus a weak reference-torsion anchor.
+
+    Both terms are objective regularizers. The contact term reuses the
+    trajectory hinge and is not a hard or continuous clearance constraint.
+    The torsion weight is much smaller than a typical angle stiffness.
+    """
+    model = problem.model
+    energy = 0.0
+    tangent = np.zeros(tangent_size(model), dtype=float)
+    policy = problem.contact_policy
+    if policy is not None:
+        from .optimize import (
+            TrajectoryObjective,
+            _build_screen,
+            _contact_policy,
+            _contact_sum,
+            _path_frames,
+        )
+        from .trajectory_gradient import (
+            _contact_position_gradient,
+            _contact_strain_gradient,
+            _screen_distance_lattice,
+        )
+
+        objective = TrajectoryObjective(
+            contact_policy=policy,
+            w_contact=1.0,
+            w_length=0.0,
+            w_smoothness=0.0,
+            w_deformation=0.0,
+        )
+        frames = _path_frames(model, (state,))
+        screen = _build_screen(model, objective, frames)
+        contact, _diagnostics = _contact_sum(
+            model,
+            objective,
+            frames,
+            screen,
+            frame_weights={frames[0][0]: 1.0},
+        )
+        positions = frames[0][2]
+        lattice = _screen_distance_lattice(model, screen, state)
+        bound = _contact_policy(objective).bind(model)
+        cartesian = _contact_position_gradient(
+            objective, screen, positions, 1.0, bound, lattice
+        )
+        if np.any(cartesian):
+            tangent += vjp(model, state, cartesian)
+        strain = _contact_strain_gradient(
+            model, state, objective, screen, positions, 1.0, bound, lattice
+        )
+        if strain.size:
+            tangent[tangent_slices(model)["cell"]] += strain
+        energy += float(contact)
+    weight = problem.reference_torsion_weight
+    if weight is None:
+        weight = KINEMATICS_REFERENCE_TORSION_WEIGHT if policy is not None else 0.0
+    if weight:
+        reference = problem.initial_state
+        fixed = set(model.provenance.get("fixed_joint_ids", ()))
+        for joint in model.joints:
+            if joint.kind != "torsion" or joint.joint_id in fixed:
+                continue
+            block = model.layout.slice_for(f"joint:{joint.joint_id}")
+            delta = float(state.values[block][0] - reference.values[block][0])
+            energy += 0.5 * float(weight) * delta * delta
+            tangent[tangent_slices(model)[f"joint:{joint.joint_id}"]] += (
+                float(weight) * delta
+            )
+    return energy, tangent
 
 
 def solve_kinematic_ik(problem: IKProblem) -> IKResult:

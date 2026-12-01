@@ -507,6 +507,10 @@ KINEMATICS_CONTACT_RESTART_FRACTION = 0.9
 KINEMATICS_DEFAULT_MAX_STRAIN = 0.05
 # Contact screen: lower bound on a nonbonded heavy-atom separation, Angstrom.
 KINEMATICS_CONTACT_MIN_SEPARATION_A = 1.6
+# Soft torsion pull toward the reference joint value during contact-regularized
+# IK. It is much smaller than the default ring angle weight of 1 and is not a
+# torsional energy.
+KINEMATICS_REFERENCE_TORSION_WEIGHT = 0.02
 # Solve-node budget for adaptive continuation, not a continuous certificate.
 KINEMATICS_CONTINUATION_MAX_SUBDIVISIONS = 8
 # Dimensionless Frobenius radius of the frozen-screen strain ball.

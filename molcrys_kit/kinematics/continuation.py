@@ -509,6 +509,7 @@ def plan_kinematic_continuation(
         if not isinstance(contact_policy, ContactPolicy):
             raise KinematicError("contact_policy must be a ContactPolicy")
         contact_policy.bind(problem.model)
+        problem = replace(problem, contact_policy=contact_policy)
     requested = _progress_values(n_images, progress)
     waypoint_values = _waypoint_values(waypoints)
     values, roles = _output_nodes(requested, waypoint_values)
