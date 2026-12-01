@@ -232,6 +232,11 @@ C–C–O and C–O–C) can swap `C2O_1` and `C2O_2`. Read IDs from
 `mck io molecules` on the same loaded structure you will extract or
 desolvate. `mck operate desolvate` rejects unmatched `--targets`
 selectors before deletion unless `--allow-unmatched` is passed.
+The command resolves a desolvation plan against the loaded structure
+and then applies that plan to the same crystal and selectors. A plan
+is valid only for the structure and selectors it was resolved from;
+the API rejects a reused plan on a different or mutated crystal, or
+with a different target list.
 
 ```bash
 # List all molecules with species IDs
