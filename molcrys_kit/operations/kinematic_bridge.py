@@ -51,6 +51,8 @@ _FRAME_INFO_LAMBDA = "kinematic_lambda"
 _FRAME_INFO_SOURCE = "kinematic_path_source"
 _FRAME_INFO_BRANCH = "kinematic_branch_policy"
 _FRAME_INFO_APPROXIMATE = "kinematic_approximate"
+_FRAME_INFO_CONTACT_POLICY = "kinematic_contact_policy"
+_FRAME_INFO_CONTACT_POLICY_ORIGIN = "kinematic_contact_policy_origin"
 
 #: Coordinate-dependent arrays that must never reach an intermediate frame.
 _STALE_FRAME_ARRAYS = (
@@ -284,6 +286,15 @@ def _frame_info(path: "KinematicPath", index: int, lam: float) -> dict[str, Any]
     scope = (getattr(path, "provenance", {}) or {}).get("endpoint_scope")
     if scope:
         info["kinematic_endpoint_scope"] = str(scope)
+    contact_policy = getattr(path, "contact_policy", None)
+    if contact_policy is not None:
+        from ..kinematics.contact_policy import ContactPolicy
+
+        if not isinstance(contact_policy, ContactPolicy):
+            raise KinematicError("path contact_policy must be a ContactPolicy")
+        contact_policy.bind(path.model)
+        info[_FRAME_INFO_CONTACT_POLICY] = contact_policy.to_dict()
+        info[_FRAME_INFO_CONTACT_POLICY_ORIGIN] = "path"
     model_provenance = getattr(path.model, "provenance", {}) or {}
     for field in (
         "stereochemistry_verified",
@@ -377,6 +388,9 @@ def path_to_ase_images(
     ``kinematic_branch_policy`` and ``kinematic_approximate`` in ``info``.
     Approximate paths also carry ``kinematic_endpoint_residuals`` and
     ``kinematic_actual_endpoints`` as serialization-friendly metadata.
+    A path-declared contact policy is stored in ``kinematic_contact_policy``.
+    This records rules rather than a validation result; reconstructing a path
+    from frames requires the caller to apply the desired policy explicitly.
     """
     model = _model_of(path)
     resolved = _resolve_template_atoms(model, template)
@@ -395,6 +409,9 @@ def path_to_ase_images(
             info_updates=_frame_info(path, index, float(lam)),
             drop_arrays=_STALE_FRAME_ARRAYS,
         )
+        if getattr(path, "contact_policy", None) is None:
+            frame.info.pop(_FRAME_INFO_CONTACT_POLICY, None)
+            frame.info.pop(_FRAME_INFO_CONTACT_POLICY_ORIGIN, None)
         cell, pbc = _frame_cell(
             model, state, template_cell=resolved.cell, template_pbc=resolved.pbc
         )
@@ -639,6 +656,8 @@ def crystal_frames_from_path(
                 molecule.set_cell(np.array(cell, dtype=float, copy=True))
                 molecule.set_pbc(pbc)
         _invalidate_molecule_payloads(frame)
+        frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY, None)
+        frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY_ORIGIN, None)
         frame.metadata.update(_frame_info(path, index, float(lam)))
         _verify_crystal_frame(frame, template, model, state, positions, mapping)
         frames.append(frame)

@@ -26,6 +26,7 @@ reported as a proof that no path exists.
 
 from __future__ import annotations
 
+from copy import deepcopy
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
 
@@ -159,6 +160,7 @@ class PathValidationReport:
             "status": self.status,
             "certificate": self.certificate,
             "endpoint_scope": self.provenance.get("endpoint_scope", "unspecified"),
+            "contact_screen": deepcopy(self.provenance.get("contact_screen", {})),
             "approximate_endpoint_residual_verification": dict(
                 self.provenance.get("approximate_endpoint_residual_verification", {})
             ),

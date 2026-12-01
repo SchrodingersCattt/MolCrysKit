@@ -471,6 +471,32 @@ default. A caller-supplied `contact_screen`
 fully overrides the carried policy and the report records the origin. Likewise,
 an explicitly supplied optimization objective overrides a path's carried policy;
 an omitted objective inherits it. The output path records the rules actually used.
+ASE frames and crystal-frame metadata record a path-declared policy as
+`kinematic_contact_policy` using `ContactPolicy.to_dict()`, with origin `path`.
+This is the path's declaration, not a claim that a frame has been validated.
+`PathValidationReport.to_dict()['contact_screen']` separately records the
+effective rules and whether validation used the path, a caller override, or the
+default. ExtXYZ preserves these frame fields, but fitting exported structures
+back into states does not restore a path or automatically reapply its rules;
+the caller must explicitly supply the desired `ContactPolicy` when rebuilding.
+For example, after obtaining `model` and independently fitted `states`:
+
+```python
+from molcrys_kit.kinematics import ContactPolicy
+from molcrys_kit.operations import path_from_states
+
+rules = images[0].info["kinematic_contact_policy"]
+policy = ContactPolicy(
+    default_min_separation_A=rules["default_min_separation_A"],
+    graph_distance_exclusion=rules["graph_distance_exclusion"],
+    pair_thresholds={tuple(item["atom_ids"]): item["min_separation_A"]
+                     for item in rules["pair_thresholds"]},
+    excluded_atom_pairs=rules["excluded_atom_pairs"],
+    excluded_atom_image_pairs=[(*item["atom_ids"], item["shift"])
+                               for item in rules["excluded_atom_image_pairs"]],
+)
+rebuilt_path = path_from_states(model, states, contact_policy=policy)
+```
 
 For trajectory optimization, the diagonal reference metric is computed once
 at the supplied start state from the atomic displacement term
