@@ -894,6 +894,7 @@ def _check_constraint_satisfaction(
     model: "KinematicModel",
     states: Sequence[KinematicState],
     constraints: Sequence[Any],
+    evaluation_errors: list[Any] | None = None,
 ) -> PathCheck:
     """Every supplied hard constraint is satisfied at every sample."""
     if not constraints:
@@ -918,17 +919,21 @@ def _check_constraint_satisfaction(
         else ""
     )
     for index, state in enumerate(states):
-        try:
-            reports = constraint_residuals(model, state, constraints)
-        except NotImplementedError as exc:
-            messages.append(
-                f"sample {index}: a constraint could not be evaluated ({exc})"
-            )
-            continue
-        except Exception as exc:  # noqa: BLE001 - reported, never raised
-            messages.append(f"sample {index}: constraint evaluation failed ({exc})")
-            continue
-        for report in reports:
+        for constraint in constraints:
+            try:
+                (report,) = constraint_residuals(model, state, (constraint,))
+            except NotImplementedError as exc:
+                if evaluation_errors is not None:
+                    evaluation_errors.append(constraint)
+                messages.append(
+                    f"sample {index}: a constraint could not be evaluated ({exc})"
+                )
+                continue
+            except Exception as exc:  # noqa: BLE001 - reported, never raised
+                if evaluation_errors is not None:
+                    evaluation_errors.append(constraint)
+                messages.append(f"sample {index}: constraint evaluation failed ({exc})")
+                continue
             if report.size == 0:
                 continue
             metrics = np.abs(report.residuals)
@@ -1039,24 +1044,32 @@ def _continuation_metadata(
     else:
         if getattr(problem, "model", None) is not model:
             errors.append("continuation problem and path use different models")
+        valid_constraints: list[Any] = []
         try:
             raw_constraints = problem.constraints
             if raw_constraints is None or isinstance(raw_constraints, (str, bytes)):
                 raise TypeError("expected a constraint sequence")
-            constraints = tuple(raw_constraints)
-            if any(
-                not callable(getattr(item, "residual", None))
-                or not callable(getattr(item, "labels", None))
-                or any(
-                    not hasattr(item, name)
-                    for name in ("name", "kind", "units", "tolerances")
-                )
-                for item in constraints
-            ):
-                raise TypeError("constraint entry is invalid")
-        except (AttributeError, TypeError) as exc:
+            for index, item in enumerate(raw_constraints):
+                try:
+                    valid = (
+                        callable(getattr(item, "residual", None))
+                        and callable(getattr(item, "labels", None))
+                        and all(
+                            hasattr(item, name)
+                            for name in ("name", "kind", "units", "tolerances")
+                        )
+                    )
+                except Exception:  # noqa: BLE001 - malformed metadata is reported
+                    valid = False
+                if not valid:
+                    errors.append(
+                        f"continuation problem constraints entry {index} is invalid"
+                    )
+                else:
+                    valid_constraints.append(item)
+        except Exception as exc:  # noqa: BLE001 - validation reports malformed metadata
             errors.append(f"continuation problem constraints are invalid: {exc}")
-            constraints = ()
+        constraints = tuple(valid_constraints)
         try:
             raw_tasks = problem.tasks
             if raw_tasks is None or isinstance(raw_tasks, (str, bytes)):
@@ -2121,6 +2134,7 @@ def validate_kinematic_path(
             resolved_tolerances,
         )
 
+    constraint_evaluation_errors: list[Any] = []
     builders = {
         "fk_finite": lambda: _check_fk_finite(model, states, positions, errors),
         "proper_rotations": lambda: _check_proper_rotations(model, states),
@@ -2131,7 +2145,7 @@ def validate_kinematic_path(
         ),
         "continuity": lambda: _check_continuity(model, states, lambdas),
         "constraint_satisfaction": lambda: _check_constraint_satisfaction(
-            model, states, merged_constraints
+            model, states, merged_constraints, constraint_evaluation_errors
         ),
         "scheduled_targets": lambda: _check_scheduled_targets(
             path, model, states, lambdas, metadata
@@ -2194,6 +2208,16 @@ def validate_kinematic_path(
     missing = sorted(required - requested_set)
     if metadata.errors:
         missing.append("continuation_metadata")
+    failed_problem_constraints: list[Any] = []
+    for constraint in metadata.constraints:
+        if any(
+            constraint is failed for failed in constraint_evaluation_errors
+        ) and not any(
+            constraint is existing for existing in failed_problem_constraints
+        ):
+            failed_problem_constraints.append(constraint)
+    if failed_problem_constraints:
+        missing.append("continuation_constraint_evaluation")
     if approximate_assessment is not None and approximate_assessment.incomplete:
         missing.append("approximate_endpoint_metadata")
     if has_pair_targets and not (
@@ -2204,6 +2228,7 @@ def validate_kinematic_path(
     status = (
         "incomplete"
         if metadata.errors
+        or failed_problem_constraints
         or (approximate_assessment is not None and approximate_assessment.incomplete)
         else "invalid"
         if not passed
@@ -2225,6 +2250,10 @@ def validate_kinematic_path(
         "reported_checks": [check.name for check in check_tuple],
         "omitted_hard_checks": missing,
         "continuation_metadata_errors": list(metadata.errors),
+        "continuation_constraint_evaluation_errors": [
+            str(getattr(constraint, "name", type(constraint).__name__))
+            for constraint in failed_problem_constraints
+        ],
         "contact_screen": {
             "min_separation_A": threshold,
             "graph_distance_exclusion": exclusion,

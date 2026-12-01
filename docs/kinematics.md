@@ -365,7 +365,9 @@ stored on the path, and any additional caller constraints, deduplicating the
 same constraint object. The scheduled task and all other hard tasks are
 re-evaluated at every sample. Missing or malformed continuation problem,
 schedule or task-selection metadata yields an incomplete, unaccepted report;
-it cannot downgrade a continuation to an ordinary path. Pair-built
+it cannot downgrade a continuation to an ordinary path. If one problem
+constraint entry is damaged, other evaluable entries are still checked and
+reported while the result remains incomplete. Pair-built
 models retain endpoint positions, lattices and PBC for independent checking.
 Selecting `checks` can narrow a diagnostic run, but omitting an applicable hard
 check produces `accepted=False` and `status="incomplete"` rather than claiming

@@ -132,6 +132,63 @@ def test_damaged_problem_constraint_metadata_is_incomplete(value):
     assert "constraints" in report.check("scheduled_targets").detail
 
 
+@pytest.mark.parametrize("bad_first", [True, False])
+def test_invalid_problem_constraint_does_not_hide_valid_hard_constraint(bad_first):
+    path = moving_path()
+    anchor = FixedAtomsConstraint(atom_ids=(path.model.atom_ids[0],), tolerance=1e-7)
+    entries = (None, anchor) if bad_first else (anchor, None)
+    path = replace(path, problem=replace(path.problem, constraints=entries))
+    report = validate_kinematic_path(path)
+    assert not report.accepted and report.status == "incomplete"
+    bad_index = 0 if bad_first else 1
+    assert f"entry {bad_index} is invalid" in report.check("scheduled_targets").detail
+    check = report.check("constraint_satisfaction")
+    assert check.kind == "hard" and not check.passed
+    assert "1 constraint(s)" in check.detail
+    duplicate = validate_kinematic_path(path, constraints=(anchor,))
+    assert "1 constraint(s)" in duplicate.check("constraint_satisfaction").detail
+
+
+def test_constraint_with_raising_attributes_does_not_hide_later_entries():
+    class BrokenConstraint:
+        @property
+        def residual(self):
+            raise RuntimeError("damaged constraint")
+
+    path = moving_path()
+    anchor = FixedAtomsConstraint(atom_ids=(path.model.atom_ids[0],), tolerance=1e-7)
+    path = replace(
+        path, problem=replace(path.problem, constraints=(BrokenConstraint(), anchor))
+    )
+    report = validate_kinematic_path(path)
+    assert not report.accepted and report.status == "incomplete"
+    assert not report.check("constraint_satisfaction").passed
+    assert "entry 0 is invalid" in report.check("scheduled_targets").detail
+
+
+def test_unevaluable_constraint_does_not_hide_other_constraint_failures():
+    path = moving_path()
+    atom = path.model.atom_ids[0]
+    broken = FixedAtomsConstraint(atom_ids=(atom,), tolerance=1e-7, name="broken")
+    anchor = FixedAtomsConstraint(atom_ids=(atom,), tolerance=1e-7, name="anchor")
+
+    def fail(*args):
+        raise RuntimeError("unavailable residual")
+
+    object.__setattr__(broken, "residual", fail)
+    path = replace(path, problem=replace(path.problem, constraints=(broken, anchor)))
+    report = validate_kinematic_path(path)
+    assert not report.accepted and report.status == "incomplete"
+    assert (
+        "continuation_constraint_evaluation" in report.provenance["omitted_hard_checks"]
+    )
+    assert report.provenance["continuation_constraint_evaluation_errors"] == ["broken"]
+    check = report.check("constraint_satisfaction")
+    assert not check.passed
+    assert "unavailable residual" in check.detail
+    assert "anchor" in check.detail
+
+
 @pytest.mark.parametrize("bad_value", [[], [np.nan, 0.0, 0.0], [0.0, 0.0]])
 def test_bad_schedule_targets_cannot_be_accepted(bad_value):
     path = moving_path()
