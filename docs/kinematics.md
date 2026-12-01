@@ -450,6 +450,28 @@ optimizer's frozen list.
 The validator separately screens severe atomic overlaps, including atom pairs
 excluded from the ordinary non-bonded contact check by graph distance.
 
+`ContactPolicy` defines one set of rules for both `TrajectoryObjective` and
+`validate_kinematic_path(contact_screen=...)`: a default minimum distance,
+unordered atom-pair threshold overrides, a zero-image graph-distance exclusion,
+all-image atom-pair exclusions and explicit atom/image exclusions. An image
+shift moves the first named atom by `m @ L`; swapping atom order reverses the
+shift, and self-image `m` and `-m` are equivalent. Atom IDs and periodic axes
+are checked against the model. Thresholds may be zero, but no ordinary rule
+suppresses the independent severe-overlap check. Reversed duplicate thresholds
+must agree. Legacy `TrajectoryObjective` fields and validator `contact_screen`
+mappings retain their defaults; conflicting explicit legacy fields and a policy
+are rejected. A trajectory objective's cutoff must cover every policy threshold.
+`image_offsets` limits a frozen search list and is not an exclusion rule: the
+validator independently searches each frame's current lattice.
+An optimized `KinematicPath` carries its objective's contact policy; a
+`ContinuationPath` can also carry one via `plan_kinematic_continuation`. The
+continuation solver does not enforce contacts itself: its policy is used for
+independent validation. Resampling retains the policy and validation uses it by
+default. A caller-supplied `contact_screen`
+fully overrides the carried policy and the report records the origin. Likewise,
+an explicitly supplied optimization objective overrides a path's carried policy;
+an omitted objective inherits it. The output path records the rules actually used.
+
 The optional optimizer's contact energy is the squared hinge
 `max(0, contact_min_separation_A - d)^2` per atom/image pair. It is monotone
 repulsive and continuously differentiable at the minimum separation. The

@@ -248,6 +248,7 @@ from ..constants.config import (
 from ..utils.geometry import quaternion_to_rotation_matrix, rotation_log_vector
 from ..utils.lattice_mic import translations_within_cartesian
 from .constraints import ConstraintKind, constraint_residuals
+from .contact_policy import ContactPolicy, _shift
 from .coordinates import KinematicState
 from .errors import KinematicError
 from .forward import (
@@ -297,6 +298,9 @@ class SolverBudget:
     convergence_tol: float = 1e-6
 
 
+_CONTACT_UNSET = object()
+
+
 @dataclass(frozen=True)
 class TrajectoryObjective:
     """Discrete geometric objective with declared weights and screens."""
@@ -307,13 +311,52 @@ class TrajectoryObjective:
     w_deformation: float = 1.0
     w_contact: float = 1.0
     contact_cutoff_A: float = 4.0
-    contact_min_separation_A: float = KINEMATICS_CONTACT_MIN_SEPARATION_A
+    contact_min_separation_A: float = _CONTACT_UNSET
     contact_skin_A: float = 0.5
-    graph_distance_exclusion: int | None = 3
-    excluded_atom_pairs: tuple[tuple[str, str], ...] = ()
+    graph_distance_exclusion: int | None = _CONTACT_UNSET
+    excluded_atom_pairs: tuple[tuple[str, str], ...] = _CONTACT_UNSET
     image_offsets: tuple[tuple[int, int, int], ...] | None = None
+    contact_policy: ContactPolicy | None = None
 
     def __post_init__(self) -> None:
+        if self.contact_policy is not None:
+            if not isinstance(self.contact_policy, ContactPolicy):
+                raise KinematicError("contact_policy must be a ContactPolicy")
+            policy = self.contact_policy
+            if (
+                self.contact_min_separation_A is not _CONTACT_UNSET
+                and self.contact_min_separation_A != policy.default_min_separation_A
+            ):
+                raise KinematicError("conflicting contact minimum and contact_policy")
+            if (
+                self.graph_distance_exclusion is not _CONTACT_UNSET
+                and self.graph_distance_exclusion != policy.graph_distance_exclusion
+            ):
+                raise KinematicError("conflicting graph exclusion and contact_policy")
+            if self.excluded_atom_pairs is not _CONTACT_UNSET and set(
+                map(frozenset, self.excluded_atom_pairs)
+            ) != set(map(frozenset, policy.excluded_atom_pairs)):
+                raise KinematicError(
+                    "conflicting excluded atom pairs and contact_policy"
+                )
+            object.__setattr__(
+                self, "contact_min_separation_A", policy.default_min_separation_A
+            )
+            object.__setattr__(
+                self, "graph_distance_exclusion", policy.graph_distance_exclusion
+            )
+            object.__setattr__(self, "excluded_atom_pairs", policy.excluded_atom_pairs)
+        else:
+            if self.contact_min_separation_A is _CONTACT_UNSET:
+                object.__setattr__(
+                    self,
+                    "contact_min_separation_A",
+                    KINEMATICS_CONTACT_MIN_SEPARATION_A,
+                )
+            if self.graph_distance_exclusion is _CONTACT_UNSET:
+                object.__setattr__(self, "graph_distance_exclusion", 3)
+            if self.excluded_atom_pairs is _CONTACT_UNSET:
+                object.__setattr__(self, "excluded_atom_pairs", ())
         for name in ("w_length", "w_smoothness", "w_deformation", "w_contact"):
             if not np.isfinite(getattr(self, name)) or getattr(self, name) < 0.0:
                 raise KinematicError(f"{name} must be finite and non-negative")
@@ -321,13 +364,26 @@ class TrajectoryObjective:
             raise KinematicError("contact_cutoff_A must be finite and positive")
         if (
             not np.isfinite(self.contact_min_separation_A)
-            or self.contact_min_separation_A <= 0.0
+            or self.contact_min_separation_A < 0.0
+            or (self.contact_policy is None and self.contact_min_separation_A == 0.0)
         ):
             raise KinematicError("contact_min_separation_A must be finite and positive")
-        if self.contact_cutoff_A < self.contact_min_separation_A:
+        if self.contact_cutoff_A < (
+            self.contact_policy.max_threshold_A
+            if self.contact_policy is not None
+            else self.contact_min_separation_A
+        ):
             raise KinematicError("contact_cutoff_A must cover contact_min_separation_A")
         if not np.isfinite(self.contact_skin_A) or self.contact_skin_A <= 0.0:
             raise KinematicError("contact_skin_A must be finite and positive")
+
+
+def _contact_policy(objective: TrajectoryObjective) -> ContactPolicy:
+    return objective.contact_policy or ContactPolicy(
+        default_min_separation_A=objective.contact_min_separation_A,
+        graph_distance_exclusion=objective.graph_distance_exclusion,
+        excluded_atom_pairs=objective.excluded_atom_pairs,
+    )
 
 
 @dataclass(frozen=True)
@@ -726,9 +782,7 @@ def _declared_offsets(
     pbc = np.asarray(model.pbc, dtype=bool)
     resolved: set[tuple[int, int, int]] = set()
     for entry in declared:
-        values = tuple(int(value) for value in entry)
-        if len(values) != 3:
-            raise KinematicError("image offsets must be integer triples")
+        values = _shift(entry)
         for axis in range(3):
             if values[axis] != 0 and not pbc[axis]:
                 raise KinematicError(
@@ -799,6 +853,7 @@ def _screen_pairs(
     never falls back to the reference lattice of the model.
     """
     pairs: list[_Pair] = []
+    policy = _contact_policy(objective).bind(model)
     pbc = np.asarray(model.pbc, dtype=bool)
     for first in range(positions.shape[0]):
         for second in range(first, positions.shape[0]):
@@ -827,7 +882,8 @@ def _screen_pairs(
                 if bonded:
                     pair_iter = [offset for offset in pair_iter if any(offset)]
             for offset in pair_iter:
-                pairs.append(_Pair(first, second, offset))
+                if not policy.excludes(first, second, offset):
+                    pairs.append(_Pair(first, second, offset))
     return tuple(pairs)
 
 
@@ -1020,6 +1076,7 @@ def _contact_sum(
     """
     cutoff = float(objective.contact_cutoff_A)
     separation = float(objective.contact_min_separation_A)
+    policy = _contact_policy(objective).bind(model)
     atom_ids = model.atom_ids
     explicit = _explicit_pairs(model, objective)
     radius = _screen_radius(objective)
@@ -1074,7 +1131,9 @@ def _contact_sum(
                     atom_ids[pair.second],
                     pair.offset,
                 )
-            total += _pair_energy(_coincidence_floor(distance), separation)
+            total += _pair_energy(
+                _coincidence_floor(distance), policy.threshold(pair.first, pair.second)
+            )
             evaluated += 1
         if screen is not None and not missing_pair:
             frozen_keys = {pair.key for pair in screen.pairs}
@@ -1112,6 +1171,7 @@ def _contact_sum(
         "contact_cutoff_A": cutoff,
         "contact_skin_A": float(objective.contact_skin_A),
         "contact_min_separation_A": separation,
+        "contact_policy": policy.policy.to_dict(),
         "max_atom_displacement_A": float(max_moved),
         "displacement_exhausted": bool(displacement_exhausted),
         "missing_pair": bool(missing_pair),
@@ -1172,6 +1232,7 @@ def _authoritative_screen(
     """
     cutoff = float(objective.contact_cutoff_A)
     separation = float(objective.contact_min_separation_A)
+    policy = _contact_policy(objective).bind(model)
     radius = _screen_radius(objective)
     pbc = np.asarray(model.pbc, dtype=bool)
     explicit = _explicit_pairs(model, objective)
@@ -1179,6 +1240,7 @@ def _authoritative_screen(
     atom_ids = model.atom_ids
     violations: list[tuple[str, str]] = []
     violating_images: list[tuple[str, str, tuple[int, int, int]]] = []
+    violating_thresholds: list[float] = []
     coincidences: list[tuple[str, str]] = []
     screened = 0
     minimum_distance = float("inf")
@@ -1214,6 +1276,8 @@ def _authoritative_screen(
                         continue
                     if first == second and offset < tuple(-x for x in offset):
                         continue
+                    if policy.excludes(first, second, offset):
+                        continue
                     distance = float(
                         np.linalg.norm(
                             delta + _lattice_offset(lattice, np.asarray(offset))
@@ -1223,8 +1287,9 @@ def _authoritative_screen(
                     if distance < minimum_distance:
                         minimum_distance = distance
                         minimum_pair = (atom_ids[first], atom_ids[second])
-                    if distance < separation:
+                    if distance < policy.threshold(first, second):
                         violations.append((atom_ids[first], atom_ids[second]))
+                        violating_thresholds.append(policy.threshold(first, second))
                         violating_images.append(
                             (atom_ids[first], atom_ids[second], offset)
                         )
@@ -1235,6 +1300,7 @@ def _authoritative_screen(
         "screened_pair_count": screened,
         "violations": tuple(violations),
         "violating_images": tuple(violating_images),
+        "violation_thresholds_A": tuple(violating_thresholds),
         "violation_count": len(violations),
         "coincidences": tuple(coincidences),
         "coincidence_count": len(coincidences),
@@ -1245,6 +1311,7 @@ def _authoritative_screen(
         "radius_A": radius,
         "cutoff_A": cutoff,
         "collision_threshold_A": separation,
+        "contact_policy": policy.policy.to_dict(),
         "sampled_frames": len(frames),
         "lattice": "state_lattice(current_lattice)",
         "certificate": "sampled_mesh_only",

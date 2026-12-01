@@ -125,6 +125,7 @@ from .optimize import (
     objective_breakdown,
     optimize_kinematic_states,
 )
+from .contact_policy import ContactPolicy
 from .tolerances import DEFAULT_TOLERANCES, KinematicTolerances
 from .attachments import (
     AttachmentFrame,
@@ -168,6 +169,7 @@ from .joint_constraints import FixedJointConstraint
 from .transformed_observable import CosineObservable
 
 __all__ = [
+    "ContactPolicy",
     "AttachmentFrame",
     "AtomDistance",
     "AtomPosition",

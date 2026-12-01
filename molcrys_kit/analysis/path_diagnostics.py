@@ -343,6 +343,14 @@ def _resolve_contact_screen(
     source = "Kinematics contact constant"
     if contact_screen is None:
         return threshold, exclusion, source
+    from ..kinematics.contact_policy import ContactPolicy
+
+    if isinstance(contact_screen, ContactPolicy):
+        return (
+            contact_screen.default_min_separation_A,
+            contact_screen.graph_distance_exclusion or 0,
+            "ContactPolicy",
+        )
     if isinstance(contact_screen, Mapping):
         raw: dict[str, Any] = dict(contact_screen)
     else:
@@ -364,7 +372,11 @@ def _resolve_contact_screen(
         )
     if "min_separation_A" in raw:
         value = _scalar(raw["min_separation_A"])
-        if value is None or value < 0.0:
+        if (
+            isinstance(raw["min_separation_A"], (bool, np.bool_))
+            or value is None
+            or value < 0.0
+        ):
             raise KinematicError(
                 "contact_screen['min_separation_A'] must be a finite "
                 "non-negative number in Angstrom"
@@ -373,7 +385,12 @@ def _resolve_contact_screen(
         source = "contact_screen['min_separation_A']"
     if "graph_distance_exclusion" in raw:
         value = _scalar(raw["graph_distance_exclusion"])
-        if value is None or value < 0.0 or float(value) != int(value):
+        if (
+            isinstance(raw["graph_distance_exclusion"], (bool, np.bool_))
+            or value is None
+            or value < 0.0
+            or float(value) != int(value)
+        ):
             raise KinematicError(
                 "contact_screen['graph_distance_exclusion'] must be a "
                 "non-negative integer number of bonds"
@@ -1348,16 +1365,8 @@ def _check_severe_overlap(
     positions: Sequence[np.ndarray | None],
 ) -> PathCheck:
     """Check all atom/image pairs against the shared hard-clash radii rule."""
-    from ase import Atoms
+    from ..kinematics._contact_geometry import severe_overlap_report
 
-    from ..constants.config import SANITY_CHECK_CONFIG
-    from ..kinematics._contact_geometry import nearest_allowed_image
-    from .sanity_check import _atom_radii
-
-    radii = _atom_radii(Atoms(symbols=list(model.view.symbols)))
-    scale = float(SANITY_CHECK_CONFIG["hard_clash_scale"])
-    tolerance = float(SANITY_CHECK_CONFIG["hard_clash_tolerance"])
-    periodic = bool(np.any(periodic_mask(model.pbc)))
     worst_margin = float("inf")
     worst_distance = float("inf")
     worst_limit = 0.0
@@ -1369,29 +1378,12 @@ def _check_severe_overlap(
             failures.append(f"sample {index}: positions unavailable or non-finite")
             continue
         try:
-            lattice = current_lattice(model, states[index])
-            if periodic and lattice is None:
-                raise ValueError("periodic lattice unavailable")
-            for first in range(len(radii)):
-                for second in range(first if periodic else first + 1, len(radii)):
-                    nearest = nearest_allowed_image(
-                        array[first] - array[second],
-                        lattice,
-                        model.pbc,
-                        exclude_zero=first == second,
-                    )
-                    if nearest is None:
-                        continue
-                    distance, offset = nearest
-                    limit = max(0.0, scale * (radii[first] + radii[second]) - tolerance)
-                    margin = distance - limit
-                    if margin < worst_margin:
-                        worst_margin, worst_distance, worst_limit = (
-                            margin,
-                            distance,
-                            limit,
-                        )
-                        worst_index, worst_pair = index, (first, second, offset)
+            result = severe_overlap_report(model, states[index], array)
+            if result["minimum_margin_A"] < worst_margin:
+                worst_margin = result["minimum_margin_A"]
+                worst_distance = result["distance_A"]
+                worst_limit = result["limit_A"]
+                worst_index, worst_pair = index, result["pair"]
         except Exception as exc:  # noqa: BLE001 - failed validation is reported
             failures.append(f"sample {index}: overlap check failed: {exc}")
     passed = not failures and worst_margin >= 0.0
@@ -1425,6 +1417,7 @@ def _check_periodic_contact(
     threshold: float,
     exclusion: int,
     source: str,
+    policy: Any,
 ) -> PathCheck:
     """Authoritative equal-and-opposite contact screen on the flat atom list.
 
@@ -1441,7 +1434,8 @@ def _check_periodic_contact(
         (left, right)
         for left in range(model.view.n_atoms)
         for right in range(left if periodic else left + 1, model.view.n_atoms)
-        if periodic or (left, right) not in excluded
+        if (left, right) not in policy.excluded_pairs
+        and (periodic or (left, right) not in excluded)
     ]
     lattice_note = (
         "minimum images use each sample's state lattice L(q)"
@@ -1467,6 +1461,8 @@ def _check_periodic_contact(
             ),
         )
     worst = float("inf")
+    worst_margin = float("inf")
+    worst_threshold = threshold
     worst_index: int | None = None
     worst_pair: tuple[int, int] | None = None
     worst_offset: tuple[int, int, int] | None = None
@@ -1492,6 +1488,16 @@ def _check_periodic_contact(
                     lattice,
                     model.pbc,
                     exclude_zero=(left == right or (left, right) in excluded),
+                    excluded_offsets=tuple(
+                        candidate
+                        for first, second, offset in policy.excluded_images
+                        if (first, second) == (left, right)
+                        for candidate in (
+                            (offset, tuple(-value for value in offset))
+                            if left == right
+                            else (offset,)
+                        )
+                    ),
                 )
                 for left, right in pairs
             ]
@@ -1506,12 +1512,18 @@ def _check_periodic_contact(
         if np.isnan(separations).any():
             messages.append(f"sample {index}: non-finite pair separation")
             continue
-        position = int(np.argmin(separations))
+        thresholds = np.asarray(
+            [policy.threshold(left, right) for left, right in pairs]
+        )
+        position = int(np.argmin(separations - thresholds))
         distance = float(separations[position])
         if distance <= COINCIDENCE_TOLERANCE_A and coincidence is None:
             coincidence = (index, distance, pairs[position])
-        if distance < worst:
+        margin = distance - float(thresholds[position])
+        if margin < worst_margin:
+            worst_margin = margin
             worst = distance
+            worst_threshold = float(thresholds[position])
             worst_index = index
             worst_pair = pairs[position]
             worst_offset = (
@@ -1542,7 +1554,7 @@ def _check_periodic_contact(
                 f"from {source}); {lattice_note}; {sampled_only}"
             ),
         )
-    passed = not messages and worst >= threshold
+    passed = not messages and worst_margin >= 0.0
     if messages:
         detail = "; ".join(
             [
@@ -1555,7 +1567,7 @@ def _check_periodic_contact(
         detail = (
             f"closest screened pair {labels[0]}-{labels[1]} at sample "
             f"{worst_index}, image {worst_offset}, is {worst:.3e} A apart; {screened} "
-            f"({exclusion_note}, threshold {threshold:.4f} A from {source}); "
+            f"({exclusion_note}, threshold {worst_threshold:.4f} A from {source}); "
             f"{lattice_note}; {sampled_only}"
         )
     else:  # pragma: no cover - defensive
@@ -1566,7 +1578,7 @@ def _check_periodic_contact(
         passed=passed,
         worst_value=worst,
         units="A",
-        tolerance=threshold,
+        tolerance=worst_threshold,
         sample_index=worst_index,
         detail=detail,
     )
@@ -2108,7 +2120,27 @@ def validate_kinematic_path(
     merged_constraints = merge_model_constraints(
         model, metadata.constraints, carried, constraints
     )
-    threshold, exclusion, screen_source = _resolve_contact_screen(contact_screen)
+    carried_contact = getattr(path, "contact_policy", None)
+    effective_screen = carried_contact if contact_screen is None else contact_screen
+    policy_origin = (
+        "caller"
+        if contact_screen is not None
+        else "path"
+        if carried_contact is not None
+        else "default"
+    )
+    threshold, exclusion, screen_source = _resolve_contact_screen(effective_screen)
+    from ..kinematics.contact_policy import ContactPolicy
+
+    contact_policy = (
+        effective_screen
+        if isinstance(effective_screen, ContactPolicy)
+        else ContactPolicy(
+            default_min_separation_A=threshold,
+            graph_distance_exclusion=exclusion,
+        )
+    )
+    bound_contact_policy = contact_policy.bind(model)
     approximate = _path_is_approximate(model, getattr(path, "approximate", False))
 
     positions: list[np.ndarray | None] = []
@@ -2152,7 +2184,13 @@ def validate_kinematic_path(
         ),
         "severe_overlap": lambda: _check_severe_overlap(model, states, positions),
         "periodic_contact": lambda: _check_periodic_contact(
-            model, states, positions, threshold, exclusion, screen_source
+            model,
+            states,
+            positions,
+            threshold,
+            exclusion,
+            screen_source,
+            bound_contact_policy,
         ),
         "endpoints": lambda: _check_endpoints(
             model, states, positions, resolved_tolerances
@@ -2258,6 +2296,8 @@ def validate_kinematic_path(
             "min_separation_A": threshold,
             "graph_distance_exclusion": exclusion,
             "source": screen_source,
+            "policy_origin": policy_origin,
+            "policy": contact_policy.to_dict(),
         },
         "distance_routine": "fresh nearest allowed periodic image enumeration",
         "coincidence_tolerance_A": COINCIDENCE_TOLERANCE_A,

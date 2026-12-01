@@ -143,6 +143,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "classify_entity_relationship": (".chemistry", "classify_entity_relationship"),
     "to_line_notation": (".chemistry", "to_line_notation"),
     # kinematics
+    "ContactPolicy": (".kinematics", "ContactPolicy"),
     "RingPolicy": (".kinematics", "RingPolicy"),
     "RingModel": (".kinematics", "RingModel"),
     "build_ring_model": (".kinematics", "build_ring_model"),
@@ -319,6 +320,7 @@ __all__ = [
     "build_periodic_site_graph",
     "decompose_periodic_nets",
     # kinematics
+    "ContactPolicy",
     "RingPolicy",
     "RingModel",
     "build_ring_model",

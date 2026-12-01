@@ -191,8 +191,15 @@ class ContinuationPath:
     actual_endpoints: Mapping[str, np.ndarray] = field(default_factory=dict)
     endpoint_residuals: Mapping[str, float] = field(default_factory=dict)
     provenance: Mapping[str, Any] = field(default_factory=dict)
+    contact_policy: Any = None
 
     def __post_init__(self) -> None:
+        if self.contact_policy is not None:
+            from .contact_policy import ContactPolicy
+
+            if not isinstance(self.contact_policy, ContactPolicy):
+                raise KinematicError("path contact_policy must be a ContactPolicy")
+            self.contact_policy.bind(self.model)
         values = _progress_values(len(self.states), self.lambdas)
         if len(self.states) != len(values) or len(self.reports) != len(values):
             raise KinematicError("continuation states, reports and progress must align")
@@ -282,6 +289,7 @@ def plan_kinematic_continuation(
     n_images: int | None = None,
     progress: Sequence[float] | None = None,
     task_index: int | None = None,
+    contact_policy: Any = None,
 ) -> ContinuationResult:
     """Predict and correct each requested target; return failure at its first bad sample.
 
@@ -294,6 +302,12 @@ def plan_kinematic_continuation(
     from .optimize import tangent_increment
     from .solver import solve_kinematic_ik
 
+    if contact_policy is not None:
+        from .contact_policy import ContactPolicy
+
+        if not isinstance(contact_policy, ContactPolicy):
+            raise KinematicError("contact_policy must be a ContactPolicy")
+        contact_policy.bind(problem.model)
     values = _progress_values(n_images, progress)
     selected = _task_index(problem, schedule, task_index)
     states: list[KinematicState] = []
@@ -337,6 +351,7 @@ def plan_kinematic_continuation(
             "endpoint_scope": "observable_targets",
             "method": "predictor_corrector",
         },
+        contact_policy=contact_policy,
     )
     return ContinuationResult(
         path, tuple(reports), message="all requested samples were corrected"

@@ -86,6 +86,7 @@
 | Set or interpolate ring puckering | `set_ring_conformation`, `interpolate_ring_conformation` | ring atoms + CP target or complete endpoint | independently checked structure or sampled path | [Kinematics](kinematics.md) |
 | Generate kinematic path | `interpolate_kinematic` | model + two states | `KinematicPath` | [Kinematics](kinematics.md) |
 | Validate a kinematic path | `validate_kinematic_path` | path + tolerances | `PathValidationReport` | [Kinematics](kinematics.md) |
+| Share kinematic contact rules | `ContactPolicy` | atom-ID pair thresholds, graph and image exclusions | same rules for trajectory objectives and independent validation | [Kinematics](kinematics.md) |
 | Optimize a kinematic path (optional) | `optimize_kinematic_path` | path + objective + budget | `KinematicOptimizationResult` | [Kinematics](kinematics.md) |
 | Describe an existing trajectory | `describe_trajectory` | model + frames | joint/mode/cell coordinates and fit residuals | [Kinematics](kinematics.md) |
 
@@ -253,7 +254,7 @@ Geometry-only kinematic intermediate representation: how a structure is allowed 
 - Endpoint fitting: `FitResult`, `FitResiduals`, `FitStatus`, `fit_state`, `fit_reference`, `resolve_atom_mapping`, `require_endpoints`
   Complete structure fits validate mapping, topology, PBC and lattice; explicit
   coordinate-only fits use a separate success status.
-- Optional trajectory optimisation (M4, separately callable): `TrajectoryObjective`, `SolverBudget`, `SolverStatus`, `OptimizationResult`, `optimize_kinematic_states`, `interval_increments`, `deformation_energy`, `contact_energy`, `objective_breakdown`
+- Optional trajectory optimisation (M4, separately callable): `ContactPolicy`, `TrajectoryObjective`, `SolverBudget`, `SolverStatus`, `OptimizationResult`, `optimize_kinematic_states`, `interval_increments`, `deformation_energy`, `contact_energy`, `objective_breakdown`
   Scheduled ring bonds require per-sample targets, so `optimize_kinematic_states`
   returns `SolverStatus.UNSUPPORTED` for those models.
 - Errors: `KinematicError`, `KinematicModelError`, `DecompositionError`, `UnsupportedStructureError`, `EndpointRepresentationError`, `ConstraintError`, `PathValidationError`

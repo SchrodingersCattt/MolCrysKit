@@ -87,8 +87,15 @@ class KinematicPath:
     actual_endpoints: Mapping[str, np.ndarray] = field(default_factory=dict)
     endpoint_residuals: Mapping[str, float] = field(default_factory=dict)
     provenance: Mapping[str, Any] = field(default_factory=dict)
+    contact_policy: Any = None
 
     def __post_init__(self) -> None:
+        if self.contact_policy is not None:
+            from ..kinematics.contact_policy import ContactPolicy
+
+            if not isinstance(self.contact_policy, ContactPolicy):
+                raise KinematicError("path contact_policy must be a ContactPolicy")
+            self.contact_policy.bind(self.model)
         lambdas = np.array(self.lambdas, dtype=float, copy=True)
         if lambdas.ndim != 1:
             raise KinematicError("path lambdas must be one-dimensional")
@@ -427,6 +434,7 @@ def interpolate_kinematic(
     schedule: Sequence[float] | None = None,
     source: str = "direct",
     provenance: Mapping[str, Any] | None = None,
+    contact_policy: Any = None,
 ) -> KinematicPath:
     """Direct manifold interpolation between two states of one model.
 
@@ -489,6 +497,7 @@ def interpolate_kinematic(
         constraints=tuple(constraints),
         branch_policy=policy.value,
         provenance=recorded,
+        contact_policy=contact_policy,
     )
 
 
@@ -599,6 +608,7 @@ def resample_kinematic_path(
         actual_endpoints=dict(getattr(path, "actual_endpoints", None) or {}),
         endpoint_residuals=dict(getattr(path, "endpoint_residuals", None) or {}),
         provenance=recorded,
+        contact_policy=getattr(path, "contact_policy", None),
     )
 
 
@@ -659,7 +669,11 @@ def optimize_kinematic_path(
     input distinctly. The returned path is re-validated by the caller through
     :func:`~molcrys_kit.analysis.path_diagnostics.validate_kinematic_path`.
     """
-    from ..kinematics.optimize import optimize_kinematic_states
+    from ..kinematics.optimize import (
+        TrajectoryObjective,
+        _contact_policy,
+        optimize_kinematic_states,
+    )
     from ..kinematics.continuation import ContinuationPath
 
     if (
@@ -677,6 +691,8 @@ def optimize_kinematic_path(
     merged_constraints = merge_model_constraints(
         path.model, path.constraints, constraints
     )
+    if objective is None and getattr(path, "contact_policy", None) is not None:
+        objective = TrajectoryObjective(contact_policy=path.contact_policy)
     solver = optimize_kinematic_states(
         path.model,
         path.states,
@@ -697,6 +713,7 @@ def optimize_kinematic_path(
         actual_endpoints=path.actual_endpoints,
         endpoint_residuals=path.endpoint_residuals,
         provenance=dict(path.provenance),
+        contact_policy=_contact_policy(solver.objective),
     )
     return KinematicOptimizationResult(path=optimised, solver=solver)
 
