@@ -115,6 +115,74 @@ def test_adaptive_subdivision_inserts_an_internal_node():
     assert kept.provenance["certificate"] == "sampled"
     assert kept.provenance["continuous_certificate"] is False
     assert kept.provenance["internal_progress"] == (0.5,)
+    from molcrys_kit.operations.kinematic_bridge import path_to_ase_images
+
+    exported = path_to_ase_images(path)
+    assert len(exported) == 2
+    assert [frame.info["kinematic_node_role"] for frame in exported] == [
+        "output",
+        "output",
+    ]
+    assert [frame.info["kinematic_lambda"] for frame in exported] == [0.0, 1.0]
+    assert exported[0].info["kinematic_clearance_certificate"] == "sampled"
+    assert exported[0].info["kinematic_continuous_certificate"] is False
+    stored = path_to_ase_images(path, nodes="stored")
+    assert len(stored) == 3
+    assert stored[1].info["kinematic_node_role"] == "internal"
+    exact = resample_continuation(path, n_images=2, preserve_knots=False)
+    assert exact.n_frames == 2
+    assert "internal" not in exact.node_roles
+
+
+def test_crystal_export_keeps_waypoints_and_drops_internal_nodes():
+    from molcrys_kit.operations.kinematic_bridge import crystal_frames_from_path
+    from molcrys_kit.structures.crystal import MolecularCrystal
+
+    crystal = MolecularCrystal(
+        np.eye(3) * 20.0,
+        [Atoms("C", positions=[[1.0, 0.0, 0.0]])],
+        pbc=(False, False, False),
+    )
+    model = KinematicModel.from_structure(crystal)
+    observable = AtomPosition(model.atom_ids[0])
+    root = tangent_slices(model)[f"root:{model.layout.roots[0].body_id}"]
+    task = ObservableTarget(observable, [1.0, 0.0, 0.0], tolerance=1e-8, mode="hard")
+    problem = IKProblem(
+        model,
+        model.reference_state(),
+        tasks=(task,),
+        active_dofs=tuple(range(root.start + 3, root.start + 6)),
+        max_iterations=2,
+    )
+    schedule = ObservableSchedule(
+        observable, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], method="arc"
+    )
+    adaptive = plan_kinematic_continuation(
+        problem, schedule, n_images=2, adaptive=True, max_subdivisions=1
+    )
+    assert adaptive.path is not None
+    assert "internal" in adaptive.path.node_roles
+    frames = crystal_frames_from_path(adaptive.path)
+    assert len(frames) == 2
+    assert [frame.metadata["kinematic_node_role"] for frame in frames] == [
+        "output",
+        "output",
+    ]
+    assert frames[0].metadata["kinematic_clearance_certificate"] == "sampled"
+    assert frames[0].metadata["kinematic_continuous_certificate"] is False
+    stored = crystal_frames_from_path(adaptive.path, nodes="stored")
+    assert len(stored) == len(adaptive.path.states)
+    report = validate_kinematic_path(adaptive.path)
+    assert report.accepted
+    assert report.n_frames == len(adaptive.path.states)
+
+    problem = replace(problem, max_iterations=200)
+    marked = plan_kinematic_continuation(
+        problem, schedule, progress=(0.0, 1.0), waypoints=(0.5,)
+    )
+    assert marked.path is not None
+    assert marked.path.provenance["requested_frame_count"] == 3
+    assert len(crystal_frames_from_path(marked.path)) == 3
 
 
 def test_adaptive_default_budget_is_the_solve_node_constant():

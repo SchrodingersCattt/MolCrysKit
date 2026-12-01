@@ -686,6 +686,10 @@ def build_ring_model(
         cell_chart=cell_chart,
         provenance={
             "ring_atoms": ring_ids,
+            "ring_bond_edges": tuple(
+                (ring_ids[index], ring_ids[(index + 1) % len(ring_ids)])
+                for index in range(len(ring_ids))
+            ),
             "ring_bond_policy": policy.bond_policy,
             "ring_unsaturated_torsion_policy": policy.unsaturated_torsion_policy,
             "ring_unsaturated_torsion_max_deviation_rad": float(

@@ -14,7 +14,14 @@ from molcrys_kit.kinematics import (
 from molcrys_kit.kinematics.constraints import DistanceConstraint
 from molcrys_kit.kinematics.errors import KinematicError, UnsupportedStructureError
 from molcrys_kit.kinematics.ring import RingPolicy, build_ring_model
+from molcrys_kit.kinematics._task_contracts import (
+    missing_scheduled_bond_tasks,
+    scheduled_ring_bonds,
+)
+from molcrys_kit.kinematics.inverse import _scheduled_bond_contract
+from molcrys_kit.kinematics.observables import AtomDistance
 from molcrys_kit.kinematics.ring_system import RingSystemPolicy, build_ring_system_model
+from molcrys_kit.kinematics.tasks import ObservableTarget
 
 
 def _polygon(n: int, bond: float) -> np.ndarray:
@@ -324,3 +331,52 @@ def test_policies_must_agree_and_unknown_kind_is_refused():
             _policy(rings, "fused"),
             decomposition=DecompositionPolicy(rotatable_policy="none"),
         )
+
+
+def test_scheduled_fused_bonds_follow_unique_edges_not_the_atom_union():
+    """Eleven real cycle bonds, including the shared edge, and no invented chord."""
+    structure, rings = fused_naphthalene()
+    bounds = tuple((1.2, 1.7) for _ in range(11))
+    system = build_ring_system_model(
+        structure,
+        RingSystemPolicy(
+            (
+                RingPolicy(rings[0], bond_policy="scheduled", bond_bounds_A=bounds),
+                RingPolicy(
+                    rings[1],
+                    bond_policy="scheduled",
+                    bond_bounds_A=tuple((1.2, 1.7) for _ in range(6)),
+                ),
+            ),
+            "fused",
+        ),
+    )
+    model = system.model
+    edges = tuple(tuple(pair) for pair in model.provenance["ring_bond_edges"])
+    required = scheduled_ring_bonds(model)
+    assert len(edges) == 11
+    assert required == tuple(frozenset(pair) for pair in edges)
+    union = tuple(model.provenance["ring_atoms"])
+    walked = {
+        frozenset((union[index], union[(index + 1) % len(union)]))
+        for index in range(len(union))
+    }
+    assert set(required) - walked
+    assert walked - set(required)
+    tasks = tuple(
+        ObservableTarget(AtomDistance(source, target), [1.45], mode="hard")
+        for source, target in edges
+    )
+    assert missing_scheduled_bond_tasks(model, tasks) == ()
+    missing = missing_scheduled_bond_tasks(model, tasks[:-1])
+    assert missing == (frozenset(edges[-1]),)
+    reference = model.reference_state()
+    positions = model.forward(reference)
+    scheduled, checks = _scheduled_bond_contract(model, reference, positions, 1e-6)
+    produced = tuple(
+        frozenset((task.observable.atom_id_a, task.observable.atom_id_b))
+        for task in scheduled
+    )
+    assert produced == required
+    assert len(checks) == 11
+    assert all(check.target > 0.0 for check in checks)

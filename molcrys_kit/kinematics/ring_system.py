@@ -939,6 +939,7 @@ def build_ring_system_model(
         cell_chart=cell_chart,
         provenance={
             "ring_atoms": union_ids_t,
+            "ring_bond_edges": edges,
             "ring_system_kind": classified,
             "ring_system_requested_kind": requested,
             "ring_atom_blocks": ring_ids,

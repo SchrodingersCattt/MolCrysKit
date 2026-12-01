@@ -3,7 +3,10 @@
 This module evaluates a fixed list of deterministic tangent seeds with the
 existing local trajectory solver. It is a budgeted branch search over local
 solves. It is not a claim of global optimality, not an energy surface, not a
-nudged elastic band, and not a transition-state search. No random number
+nudged elastic band, and not a transition-state search. The deterministic
+seeds are small coordinate steps on one path. They do not enumerate grouped
+molecular motions, alternative rotation lifts, or distinct cell-breathing
+corridors, and they do not implement a global planner. No random number
 generator is used: the same model, states, seeds and budget produce the same
 attempts, status and selected index.
 

@@ -271,6 +271,34 @@ def _refresh_atom_entity(
     atoms.info["kinematic_stereochemistry_verified"] = False
 
 
+def _export_records(path: "KinematicPath", nodes: str) -> list[tuple[int, Any, float]]:
+    """Select stored samples for export.
+
+    ``output`` keeps requested samples, waypoints, and resampled knots.
+    Waypoints are additional output nodes: they are not folded into
+    ``n_images``. Internal correction nodes stay on the path for sampled
+    validation and are omitted here. ``stored`` exports every node. A path
+    without role labels exports every state for either choice.
+    """
+    if nodes not in {"output", "stored"}:
+        raise KinematicError("export nodes must be 'output' or 'stored'")
+    states = tuple(path.states)
+    lambdas = np.asarray(getattr(path, "lambdas", None), dtype=float)
+    if lambdas.shape != (len(states),):
+        raise KinematicError(
+            "the path lambda array must match the stored number of states"
+        )
+    roles = getattr(path, "node_roles", None)
+    selected: list[tuple[int, Any, float]] = []
+    for index, (state, lam) in enumerate(zip(states, lambdas)):
+        if nodes == "output" and roles is not None and roles[index] == "internal":
+            continue
+        selected.append((index, state, float(lam)))
+    if not selected:
+        raise KinematicError("the path has no samples in the requested export")
+    return selected
+
+
 def _frame_info(path: "KinematicPath", index: int, lam: float) -> dict[str, Any]:
     """Provenance recorded on every materialised frame."""
     from ..kinematics.model import _path_is_approximate
@@ -350,6 +378,17 @@ def _frame_info(path: "KinematicPath", index: int, lam: float) -> dict[str, Any]
         ]
         info["kinematic_certificate"] = "sampled"
         info["kinematic_revalidation_requires_model"] = True
+    roles = getattr(path, "node_roles", None)
+    if roles is not None:
+        info["kinematic_node_role"] = str(roles[index])
+    provenance = getattr(path, "provenance", {}) or {}
+    certificate = provenance.get("certificate")
+    if certificate is not None:
+        info["kinematic_clearance_certificate"] = str(certificate)
+    if "continuous_certificate" in provenance:
+        info["kinematic_continuous_certificate"] = bool(
+            provenance["continuous_certificate"]
+        )
     if approximate:
         info["kinematic_endpoint_residuals"] = dict(
             getattr(path, "endpoint_residuals", {}) or {}
@@ -365,6 +404,7 @@ def path_to_ase_images(
     path: "KinematicPath",
     *,
     template: "Atoms | None" = None,
+    nodes: str = "output",
 ) -> list["Atoms"]:
     """Materialise path samples as ASE frames.
 
@@ -394,14 +434,8 @@ def path_to_ase_images(
     """
     model = _model_of(path)
     resolved = _resolve_template_atoms(model, template)
-    lambdas = np.asarray(getattr(path, "lambdas", None), dtype=float)
-    states = tuple(path.states)
-    if lambdas.shape != (len(states),):
-        raise KinematicError(
-            "the path lambda array must match the stored number of states"
-        )
     images: list[Atoms] = []
-    for index, (state, lam) in enumerate(zip(states, lambdas)):
+    for index, state, lam in _export_records(path, nodes):
         positions = np.asarray(model.forward(state), dtype=float)
         frame = materialize_atoms_frame(
             resolved,
@@ -600,6 +634,7 @@ def crystal_frames_from_path(
     path: "KinematicPath",
     *,
     template: "MolecularCrystal | None" = None,
+    nodes: str = "output",
 ) -> list["MolecularCrystal"]:
     """Materialise path samples as ``MolecularCrystal`` frames.
 
@@ -632,14 +667,8 @@ def crystal_frames_from_path(
             f"{type(template).__name__}"
         )
     mapping = _molecule_index_map(template, model)
-    lambdas = np.asarray(getattr(path, "lambdas", None), dtype=float)
-    states = tuple(path.states)
-    if lambdas.shape != (len(states),):
-        raise KinematicError(
-            "the path lambda array must match the stored number of states"
-        )
     frames: list[MolecularCrystal] = []
-    for index, (state, lam) in enumerate(zip(states, lambdas)):
+    for index, state, lam in _export_records(path, nodes):
         positions = np.asarray(model.forward(state), dtype=float)
         positions_by_molecule = {
             molecule_index: positions[indices]

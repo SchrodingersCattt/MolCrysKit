@@ -309,7 +309,10 @@ outside that size range, an extra chord, a branch with two or more links into
 the union, or a requested kind that does not match the graph is refused.
 `build_ring_model` is unchanged and still refuses those graphs. The system is
 one Cartesian body on the union of the ring atoms, and each unique cycle bond
-is constrained once. Reference unsaturation and stereochemistry guards are the
+is constrained once. Provenance `ring_bond_edges` is that ordered edge list.
+Scheduled-task checks, endpoint fitting, and continuation use it. They do not
+recover bonds by walking the atom union as one cycle. A monocyclic model
+stores the same field as its cycle, including the closing bond. Reference unsaturation and stereochemistry guards are the
 same geometric checks as the monocyclic builder. Provenance stores
 `ring_system_kind`, `chemical_scope`, and `stereochemistry_verified=False`.
 Cremer–Pople coordinates on the result describe the first ring. This is not
@@ -450,7 +453,11 @@ each must lie strictly between 0 and 1. `adaptive=True` inserts internal
 midpoints when a correction fails, up to
 `KINEMATICS_CONTINUATION_MAX_SUBDIVISIONS` (or an explicit `max_subdivisions`).
 Internal nodes are stored and independently checked, and they are not output
-samples. A spent budget returns no accepted path. The message names the budget
+samples. `path_to_ase_images` and `crystal_frames_from_path` default to
+`nodes="output"`, which keeps the requested grid, waypoints, and resampled
+knots. Waypoints are additional output nodes and are not absorbed into
+`n_images`. `nodes="stored"` exports internal nodes as well. An output export
+keeps the sampled certificate and does not upgrade it to continuous clearance. A spent budget returns no accepted path. The message names the budget
 and says that the failure is not a proof of infeasibility. Provenance keeps
 `certificate="sampled"` and `continuous_certificate=False` for every
 continuation, adaptive or not. Stored samples, including internal nodes, are
@@ -569,12 +576,15 @@ differences remain a validation probe and are not a fallback. Each analytic
 evaluation is checked for coverage before it is returned. A budget-limited or
 uncovered result is not reported as converged. Fixed-cell screens are
 independently rebuilt for final checks. Variable-cell contact optimization is
-supported inside an explicit coverage bound: the integer offsets stay frozen
-at the anchor lattice, distances use each frame's current lattice, the strain
-must remain inside `KINEMATICS_CELL_CONTACT_STRAIN_SKIN` of the anchor, and
-image drift shares the contact skin with atom motion. The contact gradient
-includes both the position VJP and `m @ dL`. Leaving that bound rebuilds the
-list; it does not certify every intermediate cell.
+supported inside an explicit coverage bound. Each frame has its own frozen
+strain and lattice anchor. Integer offsets stay the ones enumerated on that
+frame, distances use the frame's current lattice, and the strain must remain
+inside `KINEMATICS_CELL_CONTACT_STRAIN_SKIN` of that frame's anchor. Image
+drift from the same anchor shares the contact skin with atom motion. A cell
+change between endpoints is covered when each endpoint still sits on its own
+anchor. The contact gradient includes both the position VJP and `m @ dL`.
+Leaving a frame's anchor rebuilds the list; it does not certify every
+intermediate cell.
 If SLSQP reports success while a movable frame still violates a hard constraint,
 the solver may retry once with a tighter numerical stopping tolerance, within
 the same iteration and wall-clock budgets. The tightened scalar is only a

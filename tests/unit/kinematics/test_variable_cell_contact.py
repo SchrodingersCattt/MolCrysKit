@@ -193,6 +193,61 @@ def test_image_drift_shares_half_the_skin_with_atom_motion():
     )[0]
 
 
+def test_endpoint_cell_breathing_uses_each_frames_own_anchor():
+    """A 5% endpoint strain is outside one shared skin and inside frame anchors."""
+    lattice = np.array(
+        [[12.0, 0.0, 0.0], [1.4, 10.0, 0.0], [0.3, 0.5, 9.0]], dtype=float
+    )
+    gap = 1.2
+    crystal = MolecularCrystal(
+        lattice,
+        [
+            Atoms("C", positions=[[0.2, 1.0, 0.4]]),
+            Atoms("C", positions=[[0.2 - gap + 12.0, 1.2, 0.4]]),
+        ],
+    )
+    model = KinematicModel.from_structure(crystal, cell=CellPolicy(max_strain=0.2))
+    start = model.reference_state()
+    middle = _strain_state(model, 0.02)
+    end = _strain_state(model, 0.05)
+    assert 0.05 > KINEMATICS_CELL_CONTACT_STRAIN_SKIN
+    states = (start, middle, end)
+    objective = TrajectoryObjective(
+        w_length=0.2,
+        w_smoothness=0.0,
+        w_deformation=0.0,
+        w_contact=1.0,
+        contact_min_separation_A=1.6,
+        contact_cutoff_A=3.0,
+        contact_skin_A=0.4,
+    )
+    frames = optimization._path_frames(model, states)
+    screen = optimization._build_screen(model, objective, frames)
+    assert len(screen.anchor_strains) == 3
+    assert len(screen.anchor_lattices) == 3
+    assert screen.anchor_strains[0][0] == pytest.approx(0.0)
+    assert screen.anchor_strains[2][0] == pytest.approx(0.05)
+    assert optimization._screen_coverage(model, objective, screen, frames)[0]
+    assert any(any(pair.offset) for pair in screen.pairs)
+    step = np.zeros(tangent_size(model))
+    step[tangent_slices(model)["cell"].start] = (
+        KINEMATICS_CELL_CONTACT_STRAIN_SKIN + 1e-3
+    )
+    jumped = (start, apply_tangent(model, middle, step), end)
+    assert not optimization._screen_coverage(
+        model, objective, screen, optimization._path_frames(model, jumped)
+    )[0]
+    result = optimize_kinematic_states(
+        model,
+        states,
+        objective=objective,
+        budget=SolverBudget(max_iterations=3),
+    )
+    assert "input path does not fit" not in result.message
+    assert result.contact_report["lattice_source"] == "current_state_lattice"
+    assert result.contact_report["clearance_certificate"] == "sampled_mesh_only"
+
+
 def test_variable_cell_distances_use_the_current_lattice():
     model = _image_pair_model(length=10.0, gap=0.4)
     reference = model.reference_state()

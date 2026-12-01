@@ -22,6 +22,7 @@ from molcrys_kit.kinematics.forward import (
     tangent_slices,
     vjp,
 )
+from molcrys_kit.kinematics.inverse import fit_state
 from molcrys_kit.kinematics.model import (
     BodySpec,
     JointSpec,
@@ -277,6 +278,95 @@ def test_nonlinear_parent_frame_moves_the_child():
     ]
     assert np.linalg.norm(child_motion) > 1e-4
     assert np.array_equal(model.modes[0].basis, stored_basis)
+
+
+def test_fit_recovers_a_nonzero_nonlinear_coordinate_and_child_pose():
+    """Endpoint fitting uses the chart value and JVP, not the stored basis."""
+    local = _triangle()
+    directions = _chart_directions()
+    _view, model, _geometry = _single_model(local, directions)
+    eta = np.array([0.5, -0.25])
+    values = model.reference_state().as_array()
+    values[model.layout.slice_for("mode:shape")] = eta
+    target = model.state_from_array(values)
+    positions = model.forward(target)
+    fitted = fit_state(model, (model.atom_ids, positions), strict=True)
+    assert fitted.accepted, fitted.message
+    recovered = fitted.state.values[model.layout.slice_for("mode:shape")]
+    assert np.allclose(recovered, eta, atol=1e-5, rtol=0.0)
+    assert np.allclose(model.forward(fitted.state), positions, atol=1e-6, rtol=0.0)
+    assert not np.allclose(model.modes[0].basis, directions)
+
+    parent = _centered([[0.0, 0.0, 0.0], [1.2, 0.0, 0.0], [0.3, 1.1, 0.0]])
+    child = _centered([[0.0, 0.0, 0.0], [1.0, 0.1, 0.05], [0.2, 0.85, -0.1]])
+    parent_world = parent + np.array([0.2, -0.4, 0.1])
+    child_world = child + np.array([0.4, 0.2, 1.6])
+    view = structure_view(
+        Atoms("CCCCCC", positions=np.vstack((parent_world, child_world)))
+    )
+    geometry = NonlinearGeometry(parent, directions)
+    root = BodySpec(
+        "root",
+        view.atom_ids[:3],
+        (0, 1, 2),
+        None,
+        None,
+        parent,
+        True,
+        geometry=geometry,
+    )
+    sub = BodySpec(
+        "child",
+        view.atom_ids[3:],
+        (3, 4, 5),
+        "root",
+        "link",
+        child,
+        False,
+    )
+    joint = JointSpec(
+        "link",
+        "torsion",
+        "root",
+        "child",
+        np.array([0.0, 0.0, 1.0]),
+        parent_world[0] - parent_world.mean(axis=0),
+        2.0 * np.pi,
+        (-1.0, 1.0),
+        chemical_anchor=(view.atom_ids[0], view.atom_ids[3]),
+        parent_attachment=ThreeAtomAttachmentFrame(tuple(view.atom_ids[:3])),
+        child_attachment=ThreeAtomAttachmentFrame(tuple(view.atom_ids[3:])),
+    )
+    mode = LocalModeSpec(
+        "shape",
+        "root",
+        np.full_like(directions, 0.25),
+        kind="free",
+        bounds=(-1.0, 1.0),
+        provenance="nonlinear chart",
+    )
+    attached = KinematicModel.from_decomposition(
+        view,
+        DecompositionResult(bodies=(root, sub), joints=(joint,), modes=(mode,)),
+    )
+    pose = attached.reference_state().as_array()
+    pose[attached.layout.slice_for("mode:shape")] = np.array([0.4, -0.15])
+    pose[attached.layout.slice_for("joint:link")] = 0.35
+    posed = attached.state_from_array(pose)
+    target_positions = attached.forward(posed)
+    recovered_pose = fit_state(
+        attached, (attached.atom_ids, target_positions), strict=True
+    )
+    assert recovered_pose.accepted, recovered_pose.message
+    assert np.allclose(
+        recovered_pose.state.values[attached.layout.slice_for("mode:shape")],
+        pose[attached.layout.slice_for("mode:shape")],
+        atol=1e-4,
+        rtol=0.0,
+    )
+    assert np.allclose(
+        attached.forward(recovered_pose.state), target_positions, atol=1e-5, rtol=0.0
+    )
 
 
 def test_model_rejects_a_nonlinear_chart_whose_origin_leaves_the_template():

@@ -185,10 +185,13 @@ Status mapping
   movable interior frame, weights that leave only the second-difference term,
   an input path that already violates a declared chart bound, a declared
   ``image_offsets`` set that does not cover the periodic screen, or an input
-  path that does not fit in one frozen contact-screen coverage ball. A
+  frame that does not fit its own frozen contact-screen anchor. A
   variable-cell strain slot with an active contact screen is admitted inside
-  the strain-ball and image-drift bound on :class:`_ContactScreen`; a trial
-  that leaves that bound rebuilds the list instead of being refused up front.
+  a per-frame strain ball and image-drift bound on :class:`_ContactScreen`.
+  The anchor of each frame is that frame's frozen strain and lattice, so a
+  physical cell change between endpoints is not itself a coverage failure.
+  A trial that leaves its own anchor rebuilds the list instead of being
+  refused up front.
 
 Declared bounds are enforced
 ----------------------------
@@ -997,13 +1000,15 @@ class _ContactScreen:
 
     Coverage on a variable cell is sufficient, not a claim that every
     intermediate cell on a segment is covered. It requires
-    ``||S(strain) - S(anchor_strain)||_F <= cell_strain_skin`` (``S`` is the
-    symmetric logarithmic strain, the same Frobenius norm as
+    Each frame is covered against its own frozen anchor, not against the first
+    frame. ``||S(strain) - S(anchor_strain_of_this_frame)||_F <= cell_strain_skin``
+    (``S`` is the symmetric logarithmic strain, the same Frobenius norm as
     :meth:`~molcrys_kit.kinematics.coordinates.CellChart.strain_norm`), image
-    drift ``max_m ||m (L_current - L_anchor)||_2 <= skin / 2``, and atom motion
-    at most ``skin / 2 - drift`` so atoms and images share the skin. A pair
-    inside the policy threshold on the current lattice whose key is not frozen
-    is not covered.
+    drift ``max_m ||m (L_current - L_anchor_of_this_frame)||_2 <= skin / 2``,
+    and atom motion at most ``skin / 2 - drift`` so atoms and images share the
+    skin. A pair inside the policy threshold on the current lattice whose key
+    is not frozen is not covered. Endpoint cell breathing larger than the skin
+    stays covered when each endpoint still sits on its own anchor.
     """
 
     pairs: tuple[_Pair, ...]
@@ -1016,6 +1021,8 @@ class _ContactScreen:
     lattice_source: str = "cell_slot_absent"
     variable_cell: bool = False
     anchor_strain: np.ndarray | None = None
+    anchor_strains: tuple[np.ndarray, ...] = ()
+    anchor_lattices: tuple[np.ndarray, ...] = ()
     cell_strain_skin: float = KINEMATICS_CELL_CONTACT_STRAIN_SKIN
 
     @property
@@ -1048,33 +1055,55 @@ def _anchor_strain(
     return strain
 
 
+def _frame_anchor_strain(screen: _ContactScreen, slot: int) -> np.ndarray | None:
+    """Strain frozen for one screened frame."""
+    if screen.anchor_strains:
+        return screen.anchor_strains[slot]
+    return screen.anchor_strain
+
+
+def _frame_anchor_lattice(screen: _ContactScreen, slot: int) -> np.ndarray | None:
+    """Lattice frozen for one screened frame."""
+    if screen.anchor_lattices:
+        return screen.anchor_lattices[slot]
+    return screen.lattice
+
+
 def _strain_outside_frozen_ball(
-    model: "KinematicModel", screen: _ContactScreen, state: KinematicState
+    model: "KinematicModel",
+    screen: _ContactScreen,
+    state: KinematicState,
+    slot: int,
 ) -> bool:
-    """True when the frame's strain leaves the frozen-screen Frobenius ball."""
+    """True when the frame's strain leaves its own frozen Frobenius ball."""
     chart = None if model.layout.cell is None else model.layout.cell.chart
-    if screen.anchor_strain is None or chart is None:
+    anchor = _frame_anchor_strain(screen, slot)
+    if anchor is None or chart is None:
         return True
     block = model.layout.slice_for("cell")
     strain = np.asarray(state.values[block], dtype=float)
-    excursion = chart.strain_norm(
-        strain - np.asarray(screen.anchor_strain, dtype=float)
-    )
+    excursion = chart.strain_norm(strain - np.asarray(anchor, dtype=float))
     return bool(excursion > float(screen.cell_strain_skin))
 
 
-def _frozen_offset_drift(screen: _ContactScreen, lattice: np.ndarray | None) -> float:
+def _frozen_offset_drift(
+    screen: _ContactScreen,
+    lattice: np.ndarray | None,
+    anchor_lattice: np.ndarray | None = None,
+) -> float:
     """Largest Cartesian shift of a frozen offset under a lattice change.
 
-    ``drift = max_m ||m @ (L_current - L_anchor)||_2``. An empty offset set
-    drifts by zero. A missing lattice cannot certify that bound.
+    ``drift = max_m ||m @ (L_current - L_anchor)||_2``. ``L_anchor`` is the
+    lattice frozen for this frame. An empty offset set drifts by zero. A
+    missing lattice cannot certify that bound.
     """
     offsets = {pair.offset for pair in screen.pairs}
     if not offsets:
         return 0.0
-    if screen.lattice is None or lattice is None:
+    anchor = screen.lattice if anchor_lattice is None else anchor_lattice
+    if anchor is None or lattice is None:
         return float("inf")
-    delta_l = np.asarray(lattice, dtype=float) - np.asarray(screen.lattice, dtype=float)
+    delta_l = np.asarray(lattice, dtype=float) - np.asarray(anchor, dtype=float)
     drift = 0.0
     for offset in offsets:
         shift = np.asarray(offset, dtype=float) @ delta_l
@@ -1083,14 +1112,18 @@ def _frozen_offset_drift(screen: _ContactScreen, lattice: np.ndarray | None) -> 
 
 
 def _shared_skin_exhausted(
-    screen: _ContactScreen, lattice: np.ndarray | None, moved: float
+    screen: _ContactScreen,
+    lattice: np.ndarray | None,
+    moved: float,
+    anchor_lattice: np.ndarray | None = None,
 ) -> bool:
     """True when image drift and atom motion no longer share half the skin.
 
     Coverage needs ``drift <= skin / 2`` and ``moved <= skin / 2 - drift``.
-    Drift alone above half the skin is uncovered even if no atom moved.
+    Drift is measured from this frame's frozen lattice. Drift alone above
+    half the skin is uncovered even if no atom moved.
     """
-    drift = _frozen_offset_drift(screen, lattice)
+    drift = _frozen_offset_drift(screen, lattice, anchor_lattice)
     half = 0.5 * float(screen.skin_A)
     if drift > half:
         return True
@@ -1155,12 +1188,11 @@ def _build_screen(
 ) -> _ContactScreen:
     """Freeze the conservative pair/image list from the screened frames.
 
-    The list is anchored at the state lattice of the first screened frame: an
-    offset ``m`` is an integer vector of that lattice, and the enumeration
-    (``||delta + m L|| < cutoff + skin``) uses it. A fixed-cell screen also
-    evaluates later distances on that lattice. A variable-cell screen keeps the
-    same integer offsets and evaluates later distances on each frame's current
-    lattice, so an offset is never silently replaced by a new minimum image.
+    A fixed-cell list is enumerated on the first frame's lattice, which is
+    also every later distance. A variable-cell list unions the pairs found on
+    each frame's own lattice and stores that frame's strain and lattice as its
+    coverage anchor. Later distances still use each frame's current lattice, so
+    an integer offset is never silently replaced by a new minimum image.
     """
     radius = _screen_radius(objective)
     explicit = _explicit_pairs(model, objective)
@@ -1170,16 +1202,31 @@ def _build_screen(
     declared = _declared_offsets(model, lattice, objective)
     cache: dict[_IndexPair, bool] = {}
     merged: dict[tuple[int, int, tuple[int, int, int]], None] = {}
+    anchor_strains: list[np.ndarray] = []
+    anchor_lattices: list[np.ndarray] = []
     for _index, state, positions in frames:
-        # The frozen list is anchored at the first frame's lattice; without any
-        # lattice the per-frame accessor is still the one consulted.
-        frame_lattice = (
-            lattice if lattice is not None else current_lattice(model, state)
-        )
+        frame_lattice = current_lattice(model, state)
+        if variable_cell:
+            block = model.layout.slice_for("cell")
+            strain = np.array(state.values[block], dtype=float, copy=True)
+            strain.setflags(write=False)
+            anchor_strains.append(strain)
+            if frame_lattice is None:
+                raise KinematicError(
+                    "a variable-cell contact screen requires a lattice on every frame"
+                )
+            frozen_lattice = np.array(frame_lattice, dtype=float, copy=True)
+            frozen_lattice.setflags(write=False)
+            anchor_lattices.append(frozen_lattice)
+            enumerate_lattice = frame_lattice
+        else:
+            # The frozen list is anchored at the first frame's lattice; without
+            # any lattice the per-frame accessor is still the one consulted.
+            enumerate_lattice = lattice if lattice is not None else frame_lattice
         for pair in _screen_pairs(
             model,
             objective,
-            frame_lattice,
+            enumerate_lattice,
             positions,
             radius=radius,
             explicit=explicit,
@@ -1204,6 +1251,8 @@ def _build_screen(
         lattice_source=lattice_source,
         variable_cell=variable_cell,
         anchor_strain=anchor_strain,
+        anchor_strains=tuple(anchor_strains),
+        anchor_lattices=tuple(anchor_lattices),
     )
 
 
@@ -1268,9 +1317,12 @@ def _contact_sum(
                 moved = float(np.sqrt(np.max(np.sum(difference * difference, axis=1))))
                 max_moved = max(max_moved, moved)
                 if screen.variable_cell:
+                    anchor_lattice = _frame_anchor_lattice(screen, slot)
                     if _strain_outside_frozen_ball(
-                        model, screen, state
-                    ) or _shared_skin_exhausted(screen, frame_lattice, moved):
+                        model, screen, state, slot
+                    ) or _shared_skin_exhausted(
+                        screen, frame_lattice, moved, anchor_lattice
+                    ):
                         displacement_exhausted = True
                 elif moved > screen.coverage_bound_A:
                     displacement_exhausted = True
@@ -2351,8 +2403,8 @@ def optimize_kinematic_states(
             state_tuple,
             resolved_objective,
             lam,
-            "the input path does not fit in one frozen contact-screen coverage "
-            f"ball ({exhausted})",
+            "the input path does not fit its frozen per-frame contact-screen "
+            f"anchors ({exhausted})",
             budget=resolved_budget,
             metric_scale=_interval_scales(model, state_tuple, weighting),
             reason="input_outside_contact_coverage",
@@ -2975,9 +3027,10 @@ def _screen_coverage(
         max_moved = max(max_moved, moved)
         if screen.variable_cell:
             lattice_now = current_lattice(model, state)
-            if _strain_outside_frozen_ball(model, screen, state):
+            anchor_lattice = _frame_anchor_lattice(screen, slot)
+            if _strain_outside_frozen_ball(model, screen, state, slot):
                 return False, max_moved
-            drift = _frozen_offset_drift(screen, lattice_now)
+            drift = _frozen_offset_drift(screen, lattice_now, anchor_lattice)
             half = 0.5 * float(screen.skin_A)
             if drift > half:
                 return False, max_moved
