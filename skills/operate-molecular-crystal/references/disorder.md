@@ -18,8 +18,12 @@ not kept and is not reported as a proved failure. A positive `--count`
 limits the beam before that filter; `--report` still runs the audit.
 
 Check `remaining_partial_occupancy_sites` in each replica's JSON report.
-If the count is positive, inspect the deposited alternatives before using
-the structure as a fully occupied model.
+Warnings, JSON `replica_index` values, and `_replica{idx}` filenames share
+the same 0-based index. If the count is positive, inspect the deposited
+alternatives before using the structure as a fully occupied model. POSCAR
+and plain XYZ cannot express occupancy and are refused unless you pass
+`--allow-lossy-occupancy`. `mck operate disorder-supercell` reports residual
+partial occupancy on the assembled supercell the same way.
 
 `--strict-formula` needs a verified, parseable `_chemical_formula_moiety` and
 `_cell_formula_units_Z`. A successful match does not prove protonation,
