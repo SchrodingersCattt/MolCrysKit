@@ -10,7 +10,7 @@ import numpy as np
 from ._observable_derivatives import residual_jvp
 from .constraints import ConstraintKind
 from .errors import ConstraintError
-from .forward import current_lattice, jvp, tangent_size, tangent_slices
+from .forward import tangent_size
 
 if TYPE_CHECKING:
     from .coordinates import KinematicState
@@ -75,12 +75,7 @@ class ObservableConstraint:
     def _geometry(self, model: "KinematicModel", state: "KinematicState") -> Any:
         from .observables import GeometrySnapshot
 
-        return GeometrySnapshot(
-            atom_ids=model.atom_ids,
-            positions=model.forward(state),
-            lattice=current_lattice(model, state),
-            pbc=model.pbc,
-        )
+        return GeometrySnapshot.from_state(model, state)
 
     def residual(self, model: "KinematicModel", state: "KinematicState") -> np.ndarray:
         value = np.asarray(
@@ -109,19 +104,10 @@ class ObservableConstraint:
         for index in range(size):
             direction = np.zeros(size)
             direction[index] = 1.0
-            lattice_direction = None
-            if model.layout.cell is not None:
-                strain = state.values[model.layout.slice_for("cell")]
-                lattice_direction = model.cell_chart.jvp(
-                    strain, direction[tangent_slices(model)["cell"]]
-                )
             value = np.asarray(
                 derivative(
                     snapshot,
-                    GeometryTangent(
-                        positions=jvp(model, state, direction),
-                        lattice=lattice_direction,
-                    ),
+                    GeometryTangent.from_state_step(model, state, direction),
                 ),
                 dtype=float,
             ).reshape(-1)

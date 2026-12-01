@@ -32,11 +32,11 @@ from .errors import KinematicError
 from .forward import (
     apply_tangent,
     current_lattice,
-    jvp,
     tangent_size,
     tangent_slices,
     validate_state,
 )
+from .observables import GeometrySnapshot, GeometryTangent
 from .tasks import ObservableTarget, TaskReport
 
 if TYPE_CHECKING:
@@ -102,29 +102,6 @@ class IKResult:
     def accepted(self) -> bool:
         """True only for a converged solve that passed independent checks."""
         return self.status is IKStatus.CONVERGED
-
-
-@dataclass(frozen=True, eq=False)
-class _Snapshot:
-    """Geometry protocol shared by observables without an analysis dependency."""
-
-    atom_ids: tuple[str, ...]
-    positions: np.ndarray
-    lattice: np.ndarray | None
-    pbc: tuple[bool, bool, bool]
-
-    @property
-    def index_of(self) -> dict[str, int]:
-        return {atom_id: index for index, atom_id in enumerate(self.atom_ids)}
-
-    def index(self, atom_id: str) -> int:
-        return self.index_of[atom_id]
-
-
-@dataclass(frozen=True, eq=False)
-class _Tangent:
-    positions: np.ndarray
-    lattice: np.ndarray | None
 
 
 class _BudgetExceeded(Exception):
@@ -252,7 +229,7 @@ class _Evaluator:
         positions = np.asarray(model.forward(state), dtype=float)
         if not np.isfinite(positions).all():
             raise ValueError("forward positions are non-finite")
-        snapshot = _Snapshot(
+        snapshot = GeometrySnapshot(
             tuple(model.atom_ids),
             positions,
             current_lattice(model, state),
@@ -319,15 +296,11 @@ class _Evaluator:
         result = []
         try:
             for direction in directions.T:
-                positions_step = jvp(model, state, direction)
-                lattice_step = None
-                if model.layout.cell is not None:
-                    cell = tangent_slices(model)["cell"]
-                    lattice_step = model.cell_chart.jvp(
-                        state.values[model.layout.slice_for("cell")], direction[cell]
-                    )
                 value_step = np.asarray(
-                    method(snapshot, _Tangent(positions_step, lattice_step)),
+                    method(
+                        snapshot,
+                        GeometryTangent.from_state_step(model, state, direction),
+                    ),
                     dtype=float,
                 ).reshape(-1)
                 value = task_reports[index].value
