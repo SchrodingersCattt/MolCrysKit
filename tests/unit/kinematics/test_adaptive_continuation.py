@@ -64,9 +64,7 @@ def test_waypoint_is_an_output_node_with_a_sampled_certificate():
     assert path.node_roles == ("output", "waypoint", "output")
     np.testing.assert_allclose(path.lambdas, [0.0, 0.5, 1.0])
     waypoint = path.states[1]
-    assert np.allclose(
-        path.model.forward(waypoint)[0], schedule.value(0.5), atol=1e-8
-    )
+    assert np.allclose(path.model.forward(waypoint)[0], schedule.value(0.5), atol=1e-8)
     assert path.provenance["certificate"] == "sampled"
     assert path.provenance["continuous_certificate"] is False
     assert path.provenance["method"] == "predictor_corrector"

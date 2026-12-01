@@ -200,9 +200,7 @@ def _waypoint_values(waypoints: Sequence[float]) -> np.ndarray:
                 "waypoints must be finite progress values strictly inside (0, 1)"
             ) from exc
         if not np.isfinite(value) or value <= 0.0 or value >= 1.0:
-            raise KinematicError(
-                "waypoints must be finite and strictly inside (0, 1)"
-            )
+            raise KinematicError("waypoints must be finite and strictly inside (0, 1)")
         cleaned.append(value)
     if not cleaned:
         return np.zeros(0, dtype=float)
@@ -239,9 +237,7 @@ def _subdivision_budget(adaptive: bool, max_subdivisions: int | None) -> int:
     return int(max_subdivisions)
 
 
-def _node_roles(
-    roles: tuple[str, ...] | None, count: int
-) -> tuple[str, ...]:
+def _node_roles(roles: tuple[str, ...] | None, count: int) -> tuple[str, ...]:
     """Default omitted roles to output and reject unknown or misaligned roles."""
     if roles is None:
         return tuple("output" for _ in range(count))
@@ -249,7 +245,9 @@ def _node_roles(
         raise KinematicError("continuation node_roles must be a sequence of role names")
     resolved = tuple(roles)
     if len(resolved) != count:
-        raise KinematicError("continuation node_roles must align with continuation states")
+        raise KinematicError(
+            "continuation node_roles must align with continuation states"
+        )
     unknown = [role for role in resolved if role not in _NODE_ROLES]
     if unknown:
         raise KinematicError(

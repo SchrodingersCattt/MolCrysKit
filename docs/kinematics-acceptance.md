@@ -12,10 +12,10 @@ the sampled images, not every point of a continuous interval.
 | Milestone | Evidence and delivered scope |
 | --- | --- |
 | M0: contracts | [Kinematics conventions](kinematics.md), `tests/unit/kinematics/test_tolerance_contract.py`, `test_import_contract.py`, and `tests/unit/contracts/test_dependency_boundary.py`. |
-| M1: core | `test_decomposition.py`, `test_forward.py`, `test_inverse.py`, and `test_benchmark_readiness.py` cover finite components, derivatives, fits, and paths. The body geometry implementation is affine. |
+| M1: core | `test_decomposition.py`, `test_forward.py`, `test_inverse.py`, and `test_benchmark_readiness.py` cover finite components, derivatives, fits, and paths. Affine body charts remain the default. `test_nonlinear_body_geometry.py` covers chart dispatch through `value`, `jvp` and `vjp`. |
 | M2: constraints | `test_constraints.py`, `test_generic_ik.py`, `test_ring_builder.py`, `test_ring_continuation.py`, and `test_ring_unsaturation.py`; complete endpoint and sampled hard constraints are checked independently. |
 | M3: crystal extension | `test_cartesian_cell_chart.py`, `test_periodic_distance_derivative.py`, `test_review_cellstate_constraints.py`, and `test_benchmark_readiness.py` cover current-cell geometry, Cartesian strain and rigid molecules in skew cells. |
-| M4: optional optimization | `test_optimize.py`, `test_review_optimizer_contacts.py`, `test_review_optimizer_mesh_budget.py`, `test_contact_policy.py`, `test_optimizer_reference_contract.py`, and `test_reference_metric_positive.py` exercise the implemented fixed-cell optimization contract. Automatic bounded alternative-branch search is deferred to #269. |
+| M4: optional optimization | `test_optimize.py`, `test_review_optimizer_contacts.py`, `test_review_optimizer_mesh_budget.py`, `test_contact_policy.py`, `test_optimizer_reference_contract.py`, and `test_reference_metric_positive.py` exercise fixed-cell optimization. `test_trajectory_gradient.py`, `test_variable_cell_contact.py`, and `test_bounded_search.py` cover the analytic gradient, variable-cell contact coverage, and bounded multi-start search. |
 | M5: integration | `test_bridge.py`, `test_benchmark_readiness.py`, `tests/unit/operations/test_constrained_ring_adapter.py`, `test_kinematic_compat.py`, and [examples](../examples/) cover export, a supported legacy ring route, and fixed-cell path-coordinate targets. |
 
 ## The eleven #247 acceptance criteria
@@ -57,11 +57,12 @@ the sampled images, not every point of a continuous interval.
    `test_contact_policy.py`, `test_review_optimizer_contacts.py`,
    `test_review_optimizer_mesh_budget.py`, and `test_optimizer_reference_contract.py`
    check sampled resampling, contact rules, mesh scaling, frozen
-   lists, restart budgets, and independent final screens. Adaptive interval
-   certification and an analytic whole-path objective gradient are **deferred**
-   to [#269](https://github.com/SchrodingersCattt/MolCrysKit/issues/269);
-   the implemented optimizer uses numerical differentiation. Fixed-cell
-   contact optimization and variable-cell kinematics are supported separately.
+   lists, restart budgets, and independent final screens. Adaptive continuation
+   stores internal nodes and still certificates only the sampled frames.
+   `test_trajectory_gradient.py` checks the analytic whole-path gradient,
+   including frozen-list contact and the fixed reference metric, against
+   central differences. Variable-cell contact optimization is admitted only
+   inside the strain-ball and shared-skin coverage bound.
 9. **Honest result statuses:** `test_review_contracts.py`, `test_generic_ik.py`,
    `test_continuation_validation_contract.py`, and `test_scheduled_optimizer_guard.py`
    distinguish accepted, invalid, incomplete, unsupported, inadequate and
@@ -85,10 +86,12 @@ the sampled images, not every point of a continuous interval.
 
 ## Scope that remains open
 
-[#269](https://github.com/SchrodingersCattt/MolCrysKit/issues/269) tracks
-nonlinear body backends, adaptive continuation, fused/spiro/bridged rings,
-analytic full-trajectory gradients, variable-cell/contact co-optimization,
-global or multi-start search, and broader legacy migration. These extensions
-are not claimed as delivered by #256. The independent benchmark and its H1–H5
-hypotheses remain in [#248](https://github.com/SchrodingersCattt/MolCrysKit/issues/248);
+[#269](https://github.com/SchrodingersCattt/MolCrysKit/issues/269) is the
+follow-up for nonlinear body charts, adaptive continuation, classified
+fused/spiro/bridged rings, the analytic trajectory gradient, variable-cell
+contact optimization, bounded multi-start search, and legacy-workflow
+adapters. Those pieces are geometric extensions of the #256 contracts. They
+do not add an energy surface, a nudged elastic band, or a transition-state
+claim. The independent benchmark and its H1–H5 hypotheses remain in
+[#248](https://github.com/SchrodingersCattt/MolCrysKit/issues/248);
 passing these smoke tests is not evidence that any hypothesis has passed.

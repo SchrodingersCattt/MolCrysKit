@@ -65,9 +65,7 @@ def test_defaults_match_soft_legacy_path_restraint_target():
     restraint = PathRestraint(
         DistanceCoordinate(0, 1), targets=2.0, weights=1.5, name="bond"
     )
-    default = legacy_workflow_targets(
-        [restraint], snapshot, image_index=0, n_images=1
-    )
+    default = legacy_workflow_targets([restraint], snapshot, image_index=0, n_images=1)
     explicit = legacy_workflow_targets(
         [restraint],
         snapshot,
@@ -168,9 +166,7 @@ def test_constrained_isolated_request_returns_soft_targets():
         variable_cell=False,
         contact=False,
     )
-    expected = path_restraint_target(
-        restraint, snapshot, image_index=1, n_images=3
-    )
+    expected = path_restraint_target(restraint, snapshot, image_index=1, n_images=3)
     assert len(got) == 1
     _assert_same_target(got[0], expected)
     assert got[0].mode == "soft"
@@ -197,6 +193,4 @@ def test_boolean_n_images_is_rejected(n_images):
     snapshot = _snapshot()
     restraint = PathRestraint(DistanceCoordinate(0, 1), targets=2.0, weights=1.0)
     with pytest.raises(ValueError, match="n_images"):
-        legacy_workflow_targets(
-            [restraint], snapshot, image_index=0, n_images=n_images
-        )
+        legacy_workflow_targets([restraint], snapshot, image_index=0, n_images=n_images)

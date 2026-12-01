@@ -136,9 +136,14 @@ implicitly. `BodyGeometry` supplies rigid, linear-mode and Cartesian charts.
 The Cartesian chart removes the six local rigid translation and rotation
 directions at a non-degenerate reference geometry. It is a local gauge, not a
 guarantee that every large deformation has a unique parameterisation.
-The current forward backend requires a reference template and a linear mode
-basis: the `BodyGeometry` protocol does not yet make arbitrary nonlinear
-charts pluggable. A general backend dispatch is deferred.
+Those affine charts stay the default and still use the linear mode basis.
+A body may instead carry a nonlinear chart with `affine = False`. Forward
+kinematics then dispatches that chart through `value`, `jvp` and `vjp`.
+`NonlinearGeometry` is the supplied smooth chart
+`f(eta) = eta + 0.5 eta^2` on a fixed direction basis, so it matches its
+linearisation at the origin. A nonlinear body has exactly one local mode.
+Its deformation is `||value(eta) - reference||^2`, which is not quadratic in
+`eta`. The chart remains a local geometric parameterisation.
 
 Attachment frames are evaluated from the current body geometry. A three-atom
 frame transports a child branch with its changing parent; an additional joint
@@ -263,7 +268,9 @@ diagnostics         reported, never enforced
 * `RingClosureConstraint` remains available for a cut-bond representation.
   The flexible-ring builder instead uses a gauge-fixed Cartesian body and
   explicitly constrains all ring bonds; it uses the same task solver as other
-  geometry problems. Fused, spiro and bridged rings are refused by this builder.
+  geometry problems. `build_ring_model` still refuses fused, spiro and bridged
+  rings. `build_ring_system_model` accepts only the classified systems in
+  section 7.1.
 * Crystallographic coupling accepts a verifiable fractional affine operation
   and checks both the selected atom-pair maps and the state-lattice metric:
   `W.T @ (L @ L.T) @ W = L @ L.T`. Independent metric residuals carry units
@@ -291,6 +298,23 @@ refuses periodic molecules and explicit independent bridge-torsion schedules.
 Ring-attached branches are carried by their attachment frames. A `RingPolicy`
 can specify the supported ring contract. Unsupported or infeasible targets
 raise a typed error rather than silently reverting to legacy interpolation.
+
+`build_ring_system_model` accepts two or three declared cycles when the graph
+is one supported fused pair (exactly one shared bond), one spiro pair (exactly
+one shared atom with four distinct ring neighbours), or a bridged system (two
+rings sharing two non-adjacent atoms, optionally the third cycle formed by the
+bridge paths). Each ring is five to seven members. `kind="polycycle"` records
+the classification and does not relabel a fused system as bridged. A ring
+outside that size range, an extra chord, a branch with two or more links into
+the union, or a requested kind that does not match the graph is refused.
+`build_ring_model` is unchanged and still refuses those graphs. The system is
+one Cartesian body on the union of the ring atoms, and each unique cycle bond
+is constrained once. Reference unsaturation and stereochemistry guards are the
+same geometric checks as the monocyclic builder. Provenance stores
+`ring_system_kind`, `chemical_scope`, and `stereochemistry_verified=False`.
+Cremer–Pople coordinates on the result describe the first ring. This is not
+an energy surface, a conformation-energy ranking, or a stereochemical
+assignment of later frames.
 
 `RingPolicy` builds a model for one ordered five-, six- or seven-membered
 cycle. Every ring atom has one owner. Three-atom attachment frames transport
@@ -420,11 +444,17 @@ constraint satisfaction at every unsampled point. The existing M4 trajectory
 optimizer does not enforce changing per-sample targets and therefore refuses
 continuation paths rather than discarding their schedules.
 
-Continuation currently corrects a fixed set of requested progress values; it
-does not adaptively subdivide failed steps or automatically add schedule
-waypoints as internal solve nodes. Callers who need a waypoint explicitly
-sampled can include its progress value in the requested progress sequence.
-Adaptive internal nodes and their budget and branch semantics are deferred.
+By default, continuation corrects the requested progress values and does not
+insert extra nodes. `waypoints` adds those progress values to the output grid;
+each must lie strictly between 0 and 1. `adaptive=True` inserts internal
+midpoints when a correction fails, up to
+`KINEMATICS_CONTINUATION_MAX_SUBDIVISIONS` (or an explicit `max_subdivisions`).
+Internal nodes are stored and independently checked, and they are not output
+samples. A spent budget returns no accepted path. The message names the budget
+and says that the failure is not a proof of infeasibility. Provenance keeps
+`certificate="sampled"` and `continuous_certificate=False` for every
+continuation, adaptive or not. Stored samples, including internal nodes, are
+not a continuous clearance certificate.
 
 `validate_kinematic_path` reports, per check, the worst value, units,
 tolerance and the sample where it occurred. Certificates are honest: sampling
@@ -534,18 +564,26 @@ rebuild and wall-clock budgets. The inner
 solver conditions its variables using the unweighted reference JVP scales, so a
 unit search step has comparable Cartesian effects even for fractional roots in
 a large cell. The change of variables leaves the objective and the coverage
-guard unchanged. The inner solver uses three-point numerical differences, and
-each difference probe is checked for coverage before scoring; analytic
-trajectory gradients remain future work. A budget-limited or uncovered result is
-not reported as converged. Fixed-cell screens are independently rebuilt for
-final checks; variable-cell optimization with contact remains unsupported.
+guard unchanged. The inner solver uses the analytic gradient of this geometric total. Finite
+differences remain a validation probe and are not a fallback. Each analytic
+evaluation is checked for coverage before it is returned. A budget-limited or
+uncovered result is not reported as converged. Fixed-cell screens are
+independently rebuilt for final checks. Variable-cell contact optimization is
+supported inside an explicit coverage bound: the integer offsets stay frozen
+at the anchor lattice, distances use each frame's current lattice, the strain
+must remain inside `KINEMATICS_CELL_CONTACT_STRAIN_SKIN` of the anchor, and
+image drift shares the contact skin with atom motion. The contact gradient
+includes both the position VJP and `m @ dL`. Leaving that bound rebuilds the
+list; it does not certify every intermediate cell.
 If SLSQP reports success while a movable frame still violates a hard constraint,
 the solver may retry once with a tighter numerical stopping tolerance, within
 the same iteration and wall-clock budgets. The tightened scalar is only a
 solver target: each residual is still verified in its own unit against its own
 declared tolerance, including zero tolerance, before reporting convergence.
-The whole-trajectory objective gradient is still numerically differentiated;
-analytic gradients are a follow-up rather than an asserted capability.
+The whole-trajectory objective gradient is the analytic derivative of the
+length, smoothness, deformation and frozen-list contact terms, including the
+fixed reference metric. It is checked against independent central differences.
+It is not a physical force.
 
 The optional optimizer's contact energy is the squared hinge
 `max(0, contact_min_separation_A - d)^2` per atom/image pair. It is monotone
@@ -613,8 +651,9 @@ guards these rules.
 * universal deformation tolerances for flexible bodies;
 * improper-operation symmetries expressed as proper rotations;
 * arbitrary non-positive-determinant cell updates.
-* fused, spiro and bridged ring models, and cycles outside the five- to
-  seven-membered scope of `RingPolicy`.
+* fused, spiro and bridged graphs passed to `build_ring_model`, and any
+  polycycle that `build_ring_system_model` does not classify as one supported
+  fused, spiro or bridged system of five- to seven-membered rings.
 
 ## 12. Milestone map
 
@@ -632,9 +671,10 @@ criteria to tests and records the scope transferred to follow-up work.
 
 ## 13. Implementation status
 
-M0 through M5 are implemented on `feat/kinematic-model`. Core readiness
-(decomposition, forward kinematics, tangent derivatives, endpoint fitting,
-constraints, direct paths, validation, adapters) is covered by
-`tests/unit/kinematics`; M4 stays an optional, separately callable solver and is
-not a prerequisite for the core. Unfinished scope and deferrals are tracked in
-issue #247 rather than in this document.
+M0 through M5 are implemented. The follow-up in issue #269 adds nonlinear
+body-chart dispatch, adaptive continuation nodes, classified fused/spiro/bridged
+ring systems, an analytic trajectory gradient, variable-cell contact
+optimization inside a coverage bound, bounded multi-start search, and a
+legacy-workflow adapter that refuses unsupported mixes. None of these is an
+energy surface, a nudged elastic band, or a transition-state method. The
+benchmark hypotheses remain in issue #248.

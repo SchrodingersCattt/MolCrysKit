@@ -215,7 +215,9 @@ Analytic objective gradient
 The inner solver minimises the geometric total above with an analytic
 gradient. That total is still length, smoothness, deformation and frozen-list
 contact; the gradient is not a physical energy, a nudged elastic band or a
-transition-state derivative. It is taken with respect to the tangent offsets
+transition-state derivative. Variable-cell contact differentiates the current
+lattice, both through the positions and through ``m @ dL``. It is taken with
+respect to the tangent offsets
 applied to each free frame's input state, using the fixed reference metric
 from the input start state. Root-rotation increments use the spatial logarithm
 and the SO(3) left Jacobian. A logarithm within ``1e-6`` of pi is not

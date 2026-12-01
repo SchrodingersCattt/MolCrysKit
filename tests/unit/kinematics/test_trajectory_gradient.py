@@ -22,6 +22,7 @@ from molcrys_kit.kinematics import (
     KinematicModel,
     KinematicState,
     apply_tangent,
+    current_lattice,
     evaluate_positions,
     tangent_size,
     tangent_slices,
@@ -110,9 +111,7 @@ def _gradient_pair(model, states, objective, *, lambdas, screen, free_indices, s
         free_indices=free_indices,
     )
     analytic = trajectory_objective_gradient(model, states, objective, **kwargs)
-    numeric = finite_difference_gradient(
-        model, states, objective, step=step, **kwargs
-    )
+    numeric = finite_difference_gradient(model, states, objective, step=step, **kwargs)
     return analytic, numeric
 
 
@@ -224,8 +223,8 @@ def test_frozen_contact_gradient_matches_central_differences():
     _compare(analytic, numeric, label="frozen contact gradient")
 
 
-def test_contact_gradient_includes_cell_strain_only_through_positions():
-    """Variable-cell contact is refused by the solver, but the chain rule is not."""
+def test_contact_gradient_includes_cell_strain_through_positions_and_lattice():
+    """Variable-cell contact differentiates positions and the current lattice."""
     crystal = MolecularCrystal(
         np.diag([12.0, 12.0, 12.0]),
         [
@@ -257,9 +256,11 @@ def test_contact_gradient_includes_cell_strain_only_through_positions():
         contact_cutoff_A=4.0,
     )
     screen = _build_screen(model, objective, _path_frames(model, states))
+    assert screen.variable_cell
     middle = evaluate_positions(model, states[1])
     distances = [
-        _pair_distance(pair, middle, screen.lattice) for pair in screen.pairs
+        _pair_distance(pair, middle, current_lattice(model, states[1]))
+        for pair in screen.pairs
     ]
     assert distances
     assert min(distances) < 1.6
@@ -276,6 +277,57 @@ def test_contact_gradient_includes_cell_strain_only_through_positions():
     cell = tangent_slices(model)["cell"]
     assert np.linalg.norm(analytic[cell]) > 1e-6
     _compare(analytic, numeric, label="cell-strain contact gradient")
+
+
+def test_nonzero_image_offset_strain_gradient_matches_central_differences():
+    """A frozen nonzero image makes ``m @ dL`` part of the contact gradient."""
+    length = 12.0
+    gap = 1.2
+    crystal = MolecularCrystal(
+        np.diag([length, length, length]),
+        [
+            Atoms("C", positions=[[0.2, 1.0, 0.0]]),
+            Atoms("C", positions=[[0.2 - gap + length, 1.0, 0.0]]),
+        ],
+    )
+    model = KinematicModel.from_structure(crystal, cell=CellPolicy(max_strain=0.2))
+    reference = model.reference_state()
+    states = (reference, reference, reference)
+    objective = TrajectoryObjective(
+        w_length=0.0,
+        w_smoothness=0.0,
+        w_deformation=0.0,
+        w_contact=1.0,
+        contact_min_separation_A=1.6,
+        contact_cutoff_A=3.0,
+        contact_skin_A=0.5,
+    )
+    screen = _build_screen(model, objective, _path_frames(model, states))
+    assert screen.variable_cell
+    assert any(any(pair.offset) for pair in screen.pairs)
+    distances = [
+        _pair_distance(
+            pair,
+            evaluate_positions(model, reference),
+            current_lattice(model, reference),
+        )
+        for pair in screen.pairs
+    ]
+    assert min(distances) < 1.6
+    assert min(abs(distance - 1.6) for distance in distances) > 0.2
+    assert min(distances) > 0.5
+    analytic, numeric = _gradient_pair(
+        model,
+        states,
+        objective,
+        lambdas=(0.0, 0.5, 1.0),
+        screen=screen,
+        free_indices=(1,),
+        step=_STEP,
+    )
+    cell = tangent_slices(model)["cell"]
+    assert np.linalg.norm(analytic[cell]) > 1e-4
+    _compare(analytic, numeric, label="image-offset strain gradient")
 
 
 def test_coincidence_floor_gradient_is_finite_and_matches_differences():
@@ -324,13 +376,9 @@ def test_coincidence_floor_gradient_is_finite_and_matches_differences():
     separated[root.start + 4] = 0.25 * KINEMATICS_POSITION_TOL_A
     below = KinematicState(separated)
     below_states = (reference, below, reference)
-    below_screen = _build_screen(
-        model, objective, _path_frames(model, below_states)
-    )
+    below_screen = _build_screen(model, objective, _path_frames(model, below_states))
     below_distance = min(
-        _pair_distance(
-            pair, evaluate_positions(model, below), below_screen.lattice
-        )
+        _pair_distance(pair, evaluate_positions(model, below), below_screen.lattice)
         for pair in below_screen.pairs
     )
     assert below_distance < KINEMATICS_POSITION_TOL_A
