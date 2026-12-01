@@ -20,9 +20,16 @@ from molcrys_kit.kinematics.observables import (
 )
 from molcrys_kit.kinematics.ring import RingPolicy, build_ring_model
 from molcrys_kit.kinematics.ring_system import RingSystemPolicy, build_ring_system_model
-from molcrys_kit.kinematics.solver import IKProblem, solve_kinematic_ik
+from molcrys_kit.kinematics.solver import IKProblem, IKStatus, solve_kinematic_ik
 from molcrys_kit.kinematics.tasks import ObservableTarget
-from molcrys_kit.operations.ring_conformation import set_ring_conformation
+from molcrys_kit.operations.ring_conformation import (
+    _require_cp_plane,
+    set_ring_conformation,
+)
+from molcrys_kit.utils.puckering import (
+    DegeneratePuckeringGeometryError,
+    reference_plane,
+)
 from .test_ring_systems import fused_naphthalene
 
 
@@ -77,6 +84,44 @@ def test_fixed_cyclopropane_has_no_internal_motion():
     assert flexible.mode_id is not None
     assert flexible.model.provenance["ring_chart"] == "cartesian"
     assert flexible.model.provenance["feasible_dimension"] is None
+    atoms = Atoms("C3", positions=positions)
+    reference = ring.model.reference_state()
+    start = np.asarray(ring.model.forward(reference), dtype=float)
+    moved = start[0] + np.array([0.0, 0.0, 0.4])
+    driven = set_ring_conformation(
+        atoms,
+        range(3),
+        targets=(
+            ObservableTarget(
+                AtomPosition(ring.atom_ids[0]), moved, mode="hard", tolerance=1e-4
+            ),
+        ),
+        active_dofs=ring.active_dofs(),
+        return_result=True,
+        max_iterations=40,
+    )
+    assert not driven.accepted
+    assert not driven.solver.accepted
+    assert driven.solver.status is IKStatus.TARGET_NOT_REACHED
+    assert driven.solver.message == (
+        "hard target cannot be reached because there are no active degrees of freedom"
+    )
+    final = np.asarray(ring.model.forward(driven.solver.state), dtype=float)
+    motion = final - start
+    assert float(np.sqrt(np.mean(np.sum(motion * motion, axis=1)))) == 0.0
+    assert float(np.max(np.abs(motion))) == 0.0
+    _bonds_hold(ring.model, driven.solver.state, ring.bond_lengths_A)
+    soft_only = solve_kinematic_ik(
+        IKProblem(
+            ring.model,
+            reference,
+            active_dofs=ring.active_dofs(),
+            max_iterations=5,
+        )
+    )
+    assert soft_only.message == (
+        "no active degrees of freedom for soft-objective minimization"
+    )
 
 
 def test_cyclobutane_butterfly_changes_the_dihedral_and_keeps_bonds():
@@ -181,21 +226,49 @@ def test_cp_is_not_required_and_a_degenerate_request_is_explicit():
     ring = build_ring_model(atoms, RingPolicy(range(6)))
     ids = ring.atom_ids
     dihedral = DihedralAngle(ids[0], ids[1], ids[2], ids[3])
-    result = set_ring_conformation(
+    generic = set_ring_conformation(
         atoms,
         range(6),
         targets=(ObservableTarget(dihedral, [0.2], mode="hard", tolerance=1e-3),),
         return_result=True,
         max_iterations=120,
     )
-    assert result.accepted, result.message
-    collinear = Atoms(
-        "C6", positions=np.column_stack((np.arange(6), np.zeros(6), np.zeros(6)))
+    assert generic.accepted, generic.message
+    reference = ring.model.reference_state()
+    current_cp = np.asarray(
+        ring.observable.value(GeometrySnapshot.from_state(ring.model, reference)),
+        dtype=float,
     )
-    # A collinear set is not a bonded cycle the builder will accept. The CP
-    # request on a valid ring whose plane is defined must still solve.
-    with pytest.raises(KinematicError):
-        build_ring_model(collinear, RingPolicy(range(6)))
+    requested = set_ring_conformation(
+        atoms,
+        range(6),
+        target_cp=current_cp,
+        return_result=True,
+        max_iterations=40,
+    )
+    assert requested.accepted, requested.message
+    collinear = np.column_stack((np.arange(6), np.zeros(6), np.zeros(6)))
+    with pytest.raises(DegeneratePuckeringGeometryError):
+        reference_plane(collinear)
+
+    class _CollinearRing:
+        atom_ids = tuple(f"a{index}" for index in range(6))
+
+        def __init__(self):
+            self.model = self
+
+        def reference_state(self):
+            return None
+
+        def forward(self, _state):
+            return collinear
+
+        def global_index(self, atom_id):
+            return int(str(atom_id)[1:])
+
+    with pytest.raises(KinematicError, match="reference plane is undefined") as caught:
+        _require_cp_plane(_CollinearRing())
+    assert isinstance(caught.value.__cause__, DegeneratePuckeringGeometryError)
 
 
 def _drive_system(structure, rings, kind):
