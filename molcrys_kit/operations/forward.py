@@ -55,6 +55,7 @@ from ..structures.symmetry import (
     CrystalSymmetry,
     FractionalAffineOperation,
     LatticeBasisChange,
+    _validate_affine_group,
     identity_operation,
 )
 
@@ -349,27 +350,10 @@ def _validate_group(
     lattice: np.ndarray,
     tolerance: float,
 ) -> tuple[FractionalAffineOperation, ...]:
-    raw_group = tuple(operations)
-    for index, operation in enumerate(raw_group):
-        if _equivalent(operation, raw_group[:index], tolerance) is not None:
-            raise InvalidSymmetryError(
-                "symmetry operation set contains duplicate operations"
-            )
-    group = raw_group
-    if not group:
-        raise InvalidSymmetryError("at least one symmetry operation is required")
-    if _equivalent(identity_operation(), group, tolerance) is None:
-        raise InvalidSymmetryError("symmetry operation set does not contain identity")
-    for operation in group:
-        operation.validate_metric(lattice)
-        if _equivalent(operation.inverse(), group, tolerance) is None:
-            raise InvalidSymmetryError("symmetry operation set is missing an inverse")
-    for left in group:
-        for right in group:
-            if _equivalent(left.compose(right), group, tolerance) is None:
-                raise InvalidSymmetryError(
-                    "symmetry operation set is not closed under composition"
-                )
+    try:
+        group = _validate_affine_group(operations, lattice, tolerance)
+    except ValueError as error:
+        raise InvalidSymmetryError(str(error)) from error
     # Source CIF order is not a crystallographic invariant.  Canonicalizing
     # the finite set makes all generated molecule/atom order deterministic
     # even when an equivalent operation loop is permuted by an input reader.

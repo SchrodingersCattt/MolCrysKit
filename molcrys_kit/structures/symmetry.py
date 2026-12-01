@@ -238,6 +238,52 @@ def identity_operation() -> FractionalAffineOperation:
     return FractionalAffineOperation(np.eye(3), np.zeros(3), xyz="x,y,z")
 
 
+def _validate_affine_group(operations, lattice, tolerance):
+    """Validate a finite affine group modulo lattice translations in source order."""
+    group = tuple(operations)
+    if not group:
+        raise ValueError("at least one symmetry operation is required")
+    translations_by_rotation = {}
+    for operation in group:
+        operation.validate_metric(lattice)
+        key = tuple(operation.rotation.flat)
+        translations_by_rotation.setdefault(key, []).append(operation.translation)
+    translations_by_rotation = {
+        key: np.stack(translations)
+        for key, translations in translations_by_rotation.items()
+    }
+
+    def matching_translations(rotation, translation):
+        translations = translations_by_rotation.get(tuple(rotation.flat))
+        if translations is None:
+            return 0
+        delta = translations - translation
+        return np.count_nonzero(
+            np.all(np.abs(delta - np.rint(delta)) <= tolerance, axis=1)
+        )
+
+    identity = identity_operation()
+    if not matching_translations(identity.rotation, identity.translation):
+        raise ValueError("symmetry operation set does not contain identity")
+    for operation in group:
+        if matching_translations(operation.rotation, operation.translation) != 1:
+            raise ValueError("symmetry operation set contains duplicate operations")
+        inverse = operation.inverse()
+        if not matching_translations(inverse.rotation, inverse.translation):
+            raise ValueError("symmetry operation set is missing an inverse")
+    rotations = np.stack([operation.rotation for operation in group])
+    translations = np.stack([operation.translation for operation in group])
+    for operation in group:
+        products = operation.rotation @ rotations
+        offsets = translations @ operation.rotation.T + operation.translation
+        if any(
+            not matching_translations(rotation, offset)
+            for rotation, offset in zip(products, offsets)
+        ):
+            raise ValueError("symmetry operation set is not closed under composition")
+    return group
+
+
 def _find_equivalent(
     operation: FractionalAffineOperation,
     operations: Iterable[FractionalAffineOperation],
