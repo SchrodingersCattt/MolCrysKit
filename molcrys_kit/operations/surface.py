@@ -141,8 +141,8 @@ def get_surface_basis(
     Derive the integer basis transformation matrix for a surface plane.
 
     Given Miller indices (h, k, l) and a lattice, this function finds two
-    in-plane lattice vectors and a third stacking vector perpendicular to the
-    plane.  The in-plane vectors are optionally Gauss-reduced for
+    in-plane lattice vectors and a stacking vector that advances by one
+    interplanar spacing along the normal. The in-plane vectors are optionally Gauss-reduced for
     near-orthogonality.
 
     Parameters
@@ -161,8 +161,9 @@ def get_surface_basis(
     np.ndarray
         3×3 integer transformation matrix (column vectors).  The new cell is
         given by ``transformation_matrix.T @ lattice`` (row vectors).
-        Rows 0 and 1 of the result lie in the surface plane; row 2 is the
-        stacking direction satisfying h·w₀ + k·w₁ + l·w₂ = 1.
+        Columns 0 and 1 of the transformation describe the in-plane vectors.
+        Column 2 is the stacking direction satisfying h·w₀ + k·w₁ + l·w₂ = 1
+        for the coprime Miller indices.
 
     Raises
     ------
