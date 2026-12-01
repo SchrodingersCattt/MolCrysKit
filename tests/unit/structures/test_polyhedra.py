@@ -31,7 +31,7 @@ from molcrys_kit.structures.polyhedra import (
 from molcrys_kit.analysis.packing_shell import angular_rmsd_vs_ideals
 
 EXPECTED_POLYHEDRA = {
-    4: {"tetrahedron", "square_planar"},
+    4: {"tetrahedron", "square_planar", "seesaw"},
     5: {"trigonal_bipyramid", "square_pyramid"},
     6: {"octahedron", "trigonal_prism"},
     7: {"pentagonal_bipyramid", "capped_octahedron"},
@@ -380,3 +380,35 @@ class TestIdealPolyhedronDataclass:
                 category="other",
                 vertices=np.zeros((3, 3)),
             )
+
+class TestComparisonPolicy:
+    """CN=4 templates stay in the comparison set; seesaw stays coordination-centered."""
+
+    def test_cn4_templates_are_not_topology_gated(self):
+        for name in ("tetrahedron", "square_planar", "seesaw"):
+            poly = get_polyhedron(name)
+            assert poly is not None
+            assert poly.topology_gated is False
+
+    def test_seesaw_is_coordination_centered(self):
+        seesaw = get_polyhedron("seesaw")
+        assert seesaw.center_at_centroid is False
+        centroid = seesaw.vertices.mean(axis=0)
+        np.testing.assert_allclose(centroid, [-0.25, 0.0, 0.0], atol=1e-12)
+
+    def test_seesaw_applicability_lives_on_the_registry(self):
+        seesaw = get_polyhedron("seesaw")
+        square = get_polyhedron("square_planar")
+        assert seesaw.requires_nonplanar is True
+        assert square.requires_nonplanar is False
+        planar = square.vertices
+        assert square.applies_to(planar)
+        assert not seesaw.applies_to(planar)
+        assert seesaw.applies_to(seesaw.vertices)
+
+    def test_centrosymmetric_templates_keep_centroid_centering(self):
+        for name in ("square_planar", "tetrahedron", "octahedron", "cube"):
+            poly = get_polyhedron(name)
+            assert poly.center_at_centroid is True
+            np.testing.assert_allclose(poly.vertices.mean(axis=0), np.zeros(3), atol=1e-8)
+

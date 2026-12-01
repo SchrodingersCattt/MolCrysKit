@@ -24,7 +24,7 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 
 import numpy as np
 
-from ..structures.polyhedra import ideal_polyhedra_for_cn
+from ..structures.polyhedra import list_polyhedra
 from .disorder.policy import DEFAULT_DISORDER_POLICY, collapse_disorder_warnings
 from .formula_moiety import (
     Fragment,
@@ -342,9 +342,11 @@ def angular_rmsd_vs_ideals(
     signature = compute_angular_signature(coords, center=center)
     actual = np.array(signature["sorted_angles"], dtype=float)
     results = []
-    for name, ideal in ideal_polyhedra_for_cn(cn).items():
+    for poly in list_polyhedra():
+        if poly.cn != cn or not poly.applies_to(coords):
+            continue
         ideal_signature = np.array(
-            compute_angular_signature(ideal)["sorted_angles"], dtype=float
+            compute_angular_signature(poly.vertices)["sorted_angles"], dtype=float
         )
         size = min(len(actual), len(ideal_signature))
         if size == 0:
@@ -352,7 +354,7 @@ def angular_rmsd_vs_ideals(
         else:
             diff = actual[:size] - ideal_signature[:size]
             rmsd = float(np.sqrt(np.mean(diff * diff)))
-        results.append({"name": name, "angular_rmsd": rmsd})
+        results.append({"name": poly.name, "angular_rmsd": rmsd})
     results.sort(key=lambda item: item["angular_rmsd"])
     return {
         "coordination_number": cn,
