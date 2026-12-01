@@ -543,6 +543,9 @@ guards these rules.
 
 ## 12. Milestone map
 
+The [acceptance evidence map](kinematics-acceptance.md) relates the #247
+criteria to tests and records the scope transferred to follow-up work.
+
 | Milestone | Content | Where |
 |---|---|---|
 | M0 | this document, layout/state contract, module skeleton | `docs/kinematics.md`, `molcrys_kit/kinematics/` |

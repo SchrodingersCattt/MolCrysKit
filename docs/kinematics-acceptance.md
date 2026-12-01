@@ -1,0 +1,81 @@
+# Kinematics acceptance and follow-up
+
+This is the evidence map for the first implementation in PR #256 and the
+scoped acceptance of [#118](https://github.com/SchrodingersCattt/MolCrysKit/issues/118)
+and [#247](https://github.com/SchrodingersCattt/MolCrysKit/issues/247). Paths
+are geometric initializers; their parameter is not time and no energy, NEB,
+barrier, or transition-state claim follows from these tests. Validation checks
+the sampled images, not every point of a continuous interval.
+
+## Milestones
+
+| Milestone | Evidence and delivered scope |
+| --- | --- |
+| M0: contracts | [Kinematics conventions](kinematics.md), `tests/unit/kinematics/test_tolerance_contract.py`, `test_import_contract.py`, and `tests/unit/contracts/test_dependency_boundary.py`. |
+| M1: core | `test_decomposition.py`, `test_forward.py`, `test_inverse.py`, and `test_benchmark_readiness.py` cover finite components, derivatives, fits, and paths. The body geometry implementation is affine. |
+| M2: constraints | `test_constraints.py`, `test_generic_ik.py`, `test_ring_builder.py`, `test_ring_continuation.py`, and `test_ring_unsaturation.py`; complete endpoint and sampled hard constraints are checked independently. |
+| M3: crystal extension | `test_cartesian_cell_chart.py`, `test_periodic_distance_derivative.py`, `test_review_cellstate_constraints.py`, and `test_benchmark_readiness.py` cover current-cell geometry, Cartesian strain and rigid molecules in skew cells. |
+| M4: optional optimization | `test_optimize.py`, `test_review_optimizer_contacts.py`, `test_review_optimizer_mesh_budget.py`, `test_contact_policy.py`, and the frozen-screen coverage regressions exercise the implemented fixed-cell optimization contract. |
+| M5: integration | `test_bridge.py`, `test_benchmark_readiness.py`, `tests/unit/operations/test_constrained_ring_adapter.py`, `test_kinematic_compat.py`, and [examples](../examples/) cover export, a supported legacy ring route, and fixed-cell path-coordinate targets. |
+
+## The eleven #247 acceptance criteria
+
+1. **Rigid and branched FK:** `test_forward.py` and `test_acceptance_contract.py`
+   check analytic transforms, proper rotations, ownership and tight rigid
+   distance tolerances.
+2. **Derivatives:** `test_forward.py`, `test_cartesian_cell_chart.py`,
+   `test_observables.py`, and `test_periodic_distance_derivative.py` compare
+   representative analytic directional derivatives with independent central
+   differences; singular branches are refused or diagnosed.
+3. **Tolerance classes:** `test_tolerance_contract.py`, `test_inverse.py`,
+   and `test_ring_builder.py` distinguish rigid numerical precision, fit,
+   closure, angular and caller-declared deformation tolerances.
+4. **Endpoint contracts:** `test_review_endpoints_pair.py`,
+   `test_review_flexible_anchors.py`, `test_fit_shared_solver.py`, and
+   `test_approximate_endpoint_contract.py` exercise strict, bounded flexible,
+   rejected and explicitly approximate fits without snapping.
+5. **Hard constraints and rings:** `test_constraint_kind_contract.py`,
+   `test_ring_builder.py`, `test_ring_continuation.py`,
+   `test_ring_review_guards.py`, and `test_ring_unsaturation.py` check hard
+   residuals, simple-ring closure, refusal and declared non-single-bond guards.
+6. **Lifts, equivalence and gauges:** `test_review_endpoints_mic.py`,
+   `test_target_identity_lifting.py`, `test_cartesian_cell_chart.py`, and
+   `test_periodic_distance_derivative.py` cover seams, skew/partial PBC,
+   mappings and right-handed unimodular basis changes. The admissible cell
+   domain remains GL+(3); a left-handed basis must be reoriented before input.
+7. **Nested ownership:** `test_forward.py` and `test_decomposition.py` check
+   composed root/joint motion and reject overlapping ownership.
+8. **Paths, screening and optimization:** `test_paths.py`,
+   `test_contact_policy.py`, `test_review_optimizer_contacts.py`,
+   `test_review_optimizer_mesh_budget.py`, and the fixed-metric/coverage
+   regressions check sampled resampling, contact rules, mesh scaling, frozen
+   lists, restart budgets, and independent final screens. Adaptive interval
+   certification and an analytic whole-path objective gradient are **deferred**
+   to [#269](https://github.com/SchrodingersCattt/MolCrysKit/issues/269);
+   the implemented optimizer uses numerical differentiation. Fixed-cell
+   contact optimization and variable-cell kinematics are supported separately.
+9. **Honest result statuses:** `test_review_contracts.py`, `test_generic_ik.py`,
+   `test_continuation_validation_contract.py`, and `test_scheduled_optimizer_guard.py`
+   distinguish accepted, invalid, incomplete, unsupported, inadequate and
+   budget-limited outcomes. Failure to find a path is not proof of nonexistence.
+10. **Integration, tests and benchmark interface:** `test_import_contract.py`,
+    `test_bridge.py`, `test_benchmark_readiness.py`, the operations adapter
+    tests and documentation contracts exercise the available interfaces. The
+    optional constrained ring mode preserves the legacy default. The intentional
+    `CellChart` change to Cartesian right strain and Frobenius strain limits is
+    a documented numerical-contract change; old left-strain vectors must not be
+    interpreted as new Cartesian strain vectors without conversion.
+11. **Examples:** `examples/kinematic_ring_example.py`,
+    `examples/constrained_ring_example.py`, and
+    `examples/kinematic_path_example.py` demonstrate hinged, ring and explicitly
+    mapped non-reactive crystal paths, respectively.
+
+## Scope that remains open
+
+[#269](https://github.com/SchrodingersCattt/MolCrysKit/issues/269) tracks
+nonlinear body backends, adaptive continuation, fused/spiro/bridged rings,
+analytic full-trajectory gradients, variable-cell/contact co-optimization,
+global or multi-start search, and broader legacy migration. These extensions
+are not claimed as delivered by #256. The independent benchmark and its H1–H5
+hypotheses remain in [#248](https://github.com/SchrodingersCattt/MolCrysKit/issues/248);
+passing these smoke tests is not evidence that any hypothesis has passed.
