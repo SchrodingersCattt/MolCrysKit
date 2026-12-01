@@ -661,6 +661,15 @@ def solve_kinematic_ik(problem: IKProblem) -> IKResult:
                 if not soft_success:
                     termination = str(result.message)
                     numerical_failure = iterations < problem.max_iterations
+        elif not len(active) and not all(
+            report.passed for report in initial[3] if report.mode == "hard"
+        ):
+            termination = (
+                "hard target cannot be reached because there are no active "
+                "degrees of freedom"
+            )
+            soft_success = False
+            numerical_failure = True
         elif soft and not len(active):
             termination = "no active degrees of freedom for soft-objective minimization"
             soft_success = False
