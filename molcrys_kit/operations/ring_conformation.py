@@ -501,7 +501,11 @@ def _frames(
     def annotate(metadata: dict[str, Any], index: int) -> None:
         metadata["kinematic_endpoint_scope"] = scope
         metadata["kinematic_certificate"] = "sampled"
-        for field in ("stereochemistry_verified", "reference_atom_cip_checks"):
+        for field in (
+            "stereochemistry_verified",
+            "reference_atom_cip_checks",
+            "reference_bond_cip_checks",
+        ):
             if field in model_provenance:
                 metadata[f"kinematic_{field}"] = deepcopy(model_provenance[field])
         if verifications:

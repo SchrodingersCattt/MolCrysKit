@@ -285,6 +285,13 @@ def _frame_info(path: "KinematicPath", index: int, lam: float) -> dict[str, Any]
     if scope:
         info["kinematic_endpoint_scope"] = str(scope)
     model_provenance = getattr(path.model, "provenance", {}) or {}
+    for field in (
+        "stereochemistry_verified",
+        "reference_atom_cip_checks",
+        "reference_bond_cip_checks",
+    ):
+        if field in model_provenance:
+            info[f"kinematic_{field}"] = copy.deepcopy(model_provenance[field])
     if "ring_unsaturation_bonds" in model_provenance:
         for field in (
             "ring_unsaturated_torsion_policy",

@@ -139,6 +139,13 @@ CASES: list[CifCase] = [
         minimum_random_replicas=1,
     ),
     CifCase(
+        "synthetic-ez-reference",
+        "synthetic_ez_reference.cif",
+        15,
+        expected_element_totals={"C": 5, "H": 8, "Cl": 1, "N": 1},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
         "synthetic-unsaturated-ring",
         "synthetic_unsaturated_ring.cif",
         15,
@@ -708,6 +715,22 @@ def test_synthetic_analytic_unsaturated_ring_topology(cif_data_dir: str):
         atol=1e-10,
         rtol=0,
     )
+
+
+def test_synthetic_ez_reference_topology(cif_data_dir: str):
+    """The constructed stereochemistry reference retains its formula."""
+    import networkx as nx
+
+    crystal, n_atoms, defects, formulas = _resolve(
+        os.path.join(cif_data_dir, "synthetic_ez_reference.cif")
+    )
+    assert n_atoms == 15
+    assert defects == 0
+    assert formulas == Counter({"C5Cl1H8N1": 1})
+    assert crystal.pbc == (True, True, True)
+    graph = crystal.molecules[0].get_graph()
+    assert graph.number_of_edges() == 15
+    assert sorted(map(len, nx.cycle_basis(graph))) == [6]
 
 
 def test_synthetic_unsaturated_ring_topology(cif_data_dir: str):

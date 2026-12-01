@@ -276,8 +276,19 @@ threshold; with four explicit ligands it conservatively checks each possible
 anchor. The double-bond guard checks every available explicit ligand pair.
 When a complete typed graph permits a coordinate-derived reference R/S
 assignment, a definite conflict with the declared label is refused; unresolved
-cases are marked indeterminate. These checks do not recompute CIP assignments
-for later frames.
+cases are marked indeterminate. Declared E/Z is checked per stable-ID bond
+against a coordinate-derived CIP result only when its graph, bond orders,
+ligand identities and periodic image gauge support one. Adjacent directional
+bond tokens are removed from the temporary CIP input so they cannot stand in
+for a geometric determination. A definite reference E/Z conflict is refused;
+unresolved priorities, missing explicit hydrogen information, unsupported
+cumulenes and unverified image gauges remain indeterminate. `cis`/`trans`
+labels are not equated with CIP E/Z without a ligand mapping. Setting
+`preserve_stereochemistry=False` leaves these labels unverified and records
+that the check was disabled. Reference results are available in
+`reference_bond_cip_checks` and exported as
+`kinematic_reference_bond_cip_checks`. These checks do not recompute CIP
+assignments for later frames or establish absolute planarity.
 
 Recorded double, aromatic and 1.5-order delocalized ring bonds receive hard
 reference-torsion constraints, independently of whether E/Z was specified.

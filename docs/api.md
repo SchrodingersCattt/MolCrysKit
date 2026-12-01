@@ -79,7 +79,7 @@
 | Fit generalized coordinates | `fit_state`, `KinematicModel.fit` | model + target structure or explicit coordinates | `FitResult` with residuals and distinct structure/positional status | [Kinematics](kinematics.md) |
 | Constrain a periodic distance | `DistanceConstraint` | model + atom IDs + optional declared image offset | distance residual and state-lattice derivative | [Kinematics](kinematics.md) |
 | Constrain kinematic symmetry | `SymmetryCouplingConstraint` | model + affine operation + mapped atom pairs | position and state-lattice metric residuals | [Kinematics](kinematics.md) |
-| Build a flexible ring model | `RingPolicy`, `build_ring_model` | ordered 5–7 membered ring + explicit bond policy | model with full-cycle bonds, reference torsion guards for declared non-single ring bonds and transported branches | [Kinematics](kinematics.md) |
+| Build a flexible ring model | `RingPolicy`, `build_ring_model` | ordered 5–7 membered ring + explicit bond policy | full-cycle bonds, reference torsion guards and transported branches; per-bond reference E/Z checks are recorded in provenance | [Kinematics](kinematics.md) |
 | Solve geometric tasks | `IKProblem`, `ObservableTarget`, `solve_kinematic_ik` | model + hard and soft observables + active DOFs | independently verified `IKResult` | [Kinematics](kinematics.md) |
 | Follow an observable schedule | `ObservableSchedule`, `plan_kinematic_continuation` | IK problem + target schedule | corrected samples and typed failure reports | [Kinematics](kinematics.md) |
 | Set or interpolate ring puckering | `set_ring_conformation`, `interpolate_ring_conformation` | ring atoms + CP target or complete endpoint | independently checked structure or sampled path | [Kinematics](kinematics.md) |

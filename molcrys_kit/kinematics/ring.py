@@ -249,6 +249,7 @@ def build_ring_model(
     from .body_geometry import CartesianGeometry
     from ._stereo_geometry import _NormalizedStereoVolume
     from ._stereo_reference import _reference_atom_cip_checks
+    from ._bond_stereo_reference import _graph_stereo_bonds, _reference_bond_cip_checks
     from ._ring_unsaturation import (
         _require_contiguous_periodic_reference,
         _ring_unsaturation_contract,
@@ -334,6 +335,35 @@ def build_ring_model(
     fixed_joints = []
     warnings = []
     typed_bonds = _typed_bond_lookup(view)
+    reference_bond_checks = _reference_bond_cip_checks(
+        view, enabled=policy.preserve_stereochemistry
+    )
+    # A caller-supplied graph can declare E/Z independently of an entity.
+    # Preserve its geometric guard even if CIP cannot be established without
+    # a complete chemical graph; inferred graphs never supply declarations.
+    for declared in _graph_stereo_bonds(view):
+        key = frozenset((declared.atom1_id, declared.atom2_id))
+        existing = typed_bonds.get(key)
+        if existing is None:
+            typed_bonds[key] = declared
+        elif str(getattr(existing, "stereochemistry", "") or "").strip().upper() in {
+            "",
+            ".",
+            "?",
+            "NONE",
+            "UNKNOWN",
+            "UNSPECIFIED",
+        }:
+            from types import SimpleNamespace
+
+            typed_bonds[key] = SimpleNamespace(
+                atom1_id=existing.atom1_id,
+                atom2_id=existing.atom2_id,
+                stereochemistry=declared.stereochemistry,
+                order=getattr(existing, "order", None),
+                kind=getattr(existing, "kind", None),
+                aromatic=getattr(existing, "aromatic", False),
+            )
     for branch_index, (nodes, link) in enumerate(branches):
         local = sorted(nodes)
         atom_ids = tuple(component.atom_ids[index] for index in local)
@@ -680,6 +710,7 @@ def build_ring_model(
             "stereo_bond_ligands": "all_explicit_neighbor_pairs",
             "stereochemistry_verified": False,
             "reference_atom_cip_checks": reference_cip_checks,
+            "reference_bond_cip_checks": reference_bond_checks,
             "fixed_joint_ids": tuple(fixed_joints),
         },
         warnings=tuple(warnings),
