@@ -124,6 +124,9 @@ implicitly. `BodyGeometry` supplies rigid, linear-mode and Cartesian charts.
 The Cartesian chart removes the six local rigid translation and rotation
 directions at a non-degenerate reference geometry. It is a local gauge, not a
 guarantee that every large deformation has a unique parameterisation.
+The current forward backend requires a reference template and a linear mode
+basis: the `BodyGeometry` protocol does not yet make arbitrary nonlinear
+charts pluggable. A general backend dispatch is deferred.
 
 Attachment frames are evaluated from the current body geometry. A three-atom
 frame transports a child branch with its changing parent; an additional joint
@@ -153,6 +156,12 @@ singularities; a solver may not assume differentiability across a minimum-image
 switch. The induced metric `G(q) = J^T W_X J` is a geometric metric in
 Angstrom-equivalent units; it is not a mass metric, and state-dependent metric
 derivatives are out of scope.
+
+IK and observable constraints use the public `GeometrySnapshot` and
+`GeometryTangent` types; independent validation uses the same snapshot type.
+A tangent has no lattice component when the model has no lattice, a zero
+lattice matrix for a fixed lattice, and the chart derivative for a variable
+lattice.
 
 ## 5. Tolerance classes
 
@@ -324,6 +333,12 @@ These are sampled certificates; they do not prove continuity, clearance or
 constraint satisfaction at every unsampled point. The existing M4 trajectory
 optimizer does not enforce changing per-sample targets and therefore refuses
 continuation paths rather than discarding their schedules.
+
+Continuation currently corrects a fixed set of requested progress values; it
+does not adaptively subdivide failed steps or automatically add schedule
+waypoints as internal solve nodes. Callers who need a waypoint explicitly
+sampled can include its progress value in the requested progress sequence.
+Adaptive internal nodes and their budget and branch semantics are deferred.
 
 `validate_kinematic_path` reports, per check, the worst value, units,
 tolerance and the sample where it occurred. Certificates are honest: sampling
