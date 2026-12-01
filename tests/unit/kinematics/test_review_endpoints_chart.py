@@ -117,12 +117,12 @@ def test_reference_lattice_maps_to_zero_strain():
 
 
 def test_rotation_gauge_is_still_refused():
-    """The fix is the extraction factor only; the gauge refusal stays."""
+    """Cartesian cell rotation remains outside the symmetric strain gauge."""
     cell = chart()
     rotation = Rotation.from_rotvec([0.0, 0.0, np.radians(10.0)]).as_matrix()
 
     with pytest.raises(ValueError, match="rotation"):
-        cell.strain_from_lattice(rotation @ np.asarray(cell.reference_lattice))
+        cell.strain_from_lattice(np.asarray(cell.reference_lattice) @ rotation)
 
 
 # ── jvp stays consistent with the generators ────────────────────────
@@ -160,4 +160,4 @@ def test_lattice_jvp_matches_the_strain_tensor_at_zero_strain():
 
     analytic = cell.jvp(np.zeros(6), step)
 
-    assert np.allclose(analytic, cell.strain_tensor(step) @ ORTHORHOMBIC, atol=1e-15)
+    assert np.allclose(analytic, ORTHORHOMBIC @ cell.strain_tensor(step), atol=1e-15)

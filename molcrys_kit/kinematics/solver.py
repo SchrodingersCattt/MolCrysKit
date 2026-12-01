@@ -385,10 +385,12 @@ class _Evaluator:
         ):
             strain = state.values[model.layout.slice_for("cell")]
             limit = float(model.cell_chart.max_strain)
-            ineq.append(np.array([limit * limit - np.dot(strain, strain)]))
+            norm = model.cell_chart.strain_norm(strain)
+            ineq.append(np.array([limit * limit - norm * norm]))
             if jacobian:
                 cell = tangent_slices(model)["cell"]
-                ineq_jac.append((-2 * strain @ self.chart(x)[cell, :]).reshape(1, -1))
+                gradient = model.cell_chart.strain_norm_squared_gradient(strain)
+                ineq_jac.append((-gradient @ self.chart(x)[cell, :]).reshape(1, -1))
 
         def vector(parts):
             return np.concatenate(parts) if parts else np.zeros(0)

@@ -58,11 +58,9 @@ from ._mapping import validate_endpoint_mapping
 #: ``||L(q) - L_target||_F / ||L_ref||_F`` of one fit. ``tolerances.py`` carries
 #: the named tolerance classes of the layer, so the cell tolerance is derived
 #: here from the absolute position tolerance instead of adding a class there:
-#: the same number is read as a *relative* cell tolerance, i.e. a lattice whose
-#: relative mismatch equals the position tolerance class is refused. Over a
-#: reference lattice of norm ``|L|`` the accepted mismatch can displace an atom
-#: by at most ``CELL_STRAIN_REL_TOL * |L|``, which is the honest bound the fit
-#: reports next to the achieved value.
+#: the same number is read as a dimensionless Cartesian deformation tolerance.
+#: The residual ``||solve(L_ref, L - L_target)||_F`` is invariant under a
+#: common lattice-basis change and a common Cartesian rotation.
 CELL_STRAIN_REL_TOL = KINEMATICS_POSITION_TOL_A
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -92,7 +90,7 @@ class FitResiduals:
     each declared local mode (Angstrom) and ``attachment_A`` the largest change
     of a joint anchor length in the target, which a joint that preserves bond
     lengths cannot represent. ``cell_strain_residual`` is the dimensionless
-    lattice mismatch ``||L(q) - L_target||_F / ||L_ref||_F``; it stays ``0.0``
+    lattice mismatch ``||solve(L_ref, L(q) - L_target)||_F``; it stays ``0.0``
     when no target lattice was supplied. Fixed-cell targets are compared with
     the model's fixed reference lattice.
     """
@@ -987,6 +985,17 @@ def _unified_fit_stage(
         from .coordinates import clip_state
 
         clipped_state, clipped_slots = clip_state(state, model.layout)
+        if model.layout.cell is not None:
+            # The cell stage already fitted the target and is intentionally
+            # frozen during positional refinement. Explicit clip_state also
+            # projects the cell, but a fitted value within bound tolerance
+            # must not be silently moved during joint/mode cleanup.
+            block = model.layout.slice_for("cell")
+            if not np.array_equal(clipped_state.values[block], state.values[block]):
+                values = clipped_state.as_array()
+                values[block] = state.values[block]
+                clipped_state = KinematicState(values)
+                clipped_slots = clipped_slots[:-1]  # clip_state appends cell last.
         if clipped_slots:
             state = clipped_state
             before_reports = constraint_residuals(model, state, constraints)
@@ -1264,14 +1273,25 @@ def _attachment_residual(model: "KinematicModel", target: np.ndarray) -> float:
 def _relative_lattice_residual(
     current: np.ndarray | None, target: np.ndarray | None, reference: np.ndarray | None
 ) -> float:
-    """Dimensionless lattice mismatch ``||L - L_target||_F / ||L_ref||_F``."""
+    """Dimensionless, basis-independent Cartesian lattice mismatch."""
     if current is None or target is None or reference is None:
         return 0.0
-    denominator = float(np.linalg.norm(np.asarray(reference, dtype=float)))
-    if denominator <= 0.0:  # pragma: no cover - a chart needs a real lattice
+    reference = np.asarray(reference, dtype=float)
+    current = np.asarray(current, dtype=float)
+    target = np.asarray(target, dtype=float)
+    if any(
+        value.shape != (3, 3) or not np.isfinite(value).all()
+        for value in (reference, current, target)
+    ):
+        return float("inf")
+    difference = current - target
+    if not np.any(difference):
         return 0.0
-    difference = np.asarray(current, dtype=float) - np.asarray(target, dtype=float)
-    return float(np.linalg.norm(difference) / denominator)
+    try:
+        return float(np.linalg.norm(np.linalg.solve(reference, difference)))
+    except np.linalg.LinAlgError:
+        # A singular reference cannot define a Cartesian deformation mismatch.
+        return float("inf")
 
 
 def _cell_strain_residual(
@@ -1608,7 +1628,7 @@ def _cell_stage(
                 "construction, so a rotated target cell is outside the model's scope"
             ),
         )
-    norm = float(np.linalg.norm(strain))
+    norm = chart.strain_norm(strain)
     stage["strain"] = [float(value) for value in strain]
     stage["strain_norm"] = norm
     from ._feasibility import BOUND_TOLERANCE
@@ -1618,7 +1638,7 @@ def _cell_stage(
             base,
             stage,
             (
-                f"the target lattice needs a strain of |s| = {norm:.6e}, beyond the "
+                f"the target lattice needs a strain of ||S||_F = {norm:.6e}, beyond the "
                 f"model's declared max_strain = {float(chart.max_strain):.6e}; the "
                 "bounded cell chart cannot reach it"
             ),

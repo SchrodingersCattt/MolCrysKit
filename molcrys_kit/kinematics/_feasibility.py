@@ -36,14 +36,19 @@ def declared_bounds(model: KinematicModel) -> dict[str, tuple[float, float]]:
             bounds[f"mode:{slot.mode_id}"] = tuple(map(float, slot.bounds))
     if model.cell_chart is not None:
         limit = float(model.cell_chart.max_strain)
-        bounds["cell"] = (-limit, limit)
+        # Engineering shears are twice the off-diagonal tensor entries.  A
+        # Frobenius ball permits each shear up to sqrt(2) times its radius.
+        # This shared scalar box is only a necessary bound; the full ball is
+        # independently enforced by the optimizer, IK and validator.
+        component_limit = np.sqrt(2.0) * limit
+        bounds["cell"] = (-component_limit, component_limit)
     return bounds
 
 
 def state_bound_violations(
     model: KinematicModel, state: KinematicState
 ) -> list[tuple[str, float]]:
-    """Return declared bound excesses, including the full six-dimensional strain norm."""
+    """Return declared excesses, including the Cartesian strain Frobenius norm."""
     violations: list[tuple[str, float]] = []
     for key, (low, high) in declared_bounds(model).items():
         if key == "cell":
@@ -54,7 +59,9 @@ def state_bound_violations(
                 violations.append((f"{key}[{index}]", excess))
     if model.cell_chart is not None:
         strain = state.values[model.layout.slice_for("cell")]
-        excess = float(np.linalg.norm(strain)) - float(model.cell_chart.max_strain)
+        excess = model.cell_chart.strain_norm(strain) - float(
+            model.cell_chart.max_strain
+        )
         if not np.isfinite(excess) or excess > BOUND_TOLERANCE:
             violations.append(("cell strain norm", max(excess, 0.0)))
     return violations

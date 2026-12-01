@@ -129,12 +129,15 @@ def test_cell_residual_is_reported_next_to_the_positional_residual():
     assert residuals.cell_strain_residual == pytest.approx(
         result.diagnostics["cell"]["strain_residual"], abs=1e-15
     )
-    # The reported value is exactly the relative Frobenius mismatch of the
-    # achieved lattice, recomputed independently here.
+    # The reported value is the Cartesian deformation mismatch, recomputed
+    # independently in the reference lattice gauge.
     achieved = current_lattice(model, result.state)
     expected = float(
-        np.linalg.norm(achieved - np.asarray(target.lattice, dtype=float))
-        / np.linalg.norm(model.view.lattice)
+        np.linalg.norm(
+            np.linalg.solve(
+                model.view.lattice, achieved - np.asarray(target.lattice, dtype=float)
+            )
+        )
     )
     assert residuals.cell_strain_residual == pytest.approx(expected, abs=1e-15)
 
@@ -162,11 +165,14 @@ def test_sheared_target_cell_is_fitted_and_accepted():
     assert np.allclose(
         result.state.values[model.layout.slice_for("cell")], strain, atol=1e-12
     )
-    # The reported value is exactly the relative Frobenius mismatch of the
-    # achieved lattice, recomputed independently here.
+    # The reported value is the Cartesian deformation mismatch, recomputed
+    # independently in the reference lattice gauge.
     computed = float(
-        np.linalg.norm(achieved - np.asarray(target.lattice, dtype=float))
-        / np.linalg.norm(model.view.lattice)
+        np.linalg.norm(
+            np.linalg.solve(
+                model.view.lattice, achieved - np.asarray(target.lattice, dtype=float)
+            )
+        )
     )
     assert result.residuals.cell_strain_residual == pytest.approx(computed, rel=1e-9)
 

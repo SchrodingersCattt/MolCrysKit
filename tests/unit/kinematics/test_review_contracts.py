@@ -292,7 +292,8 @@ def test_cell_strain_bound_is_respected_by_a_real_solver():
     assert result.status is not SolverStatus.UNSUPPORTED
     for state in result.states:
         assert (
-            np.linalg.norm(state.values[model.layout.slice_for("cell")]) <= 0.1 + 1e-12
+            model.cell_chart.strain_norm(state.values[model.layout.slice_for("cell")])
+            <= 0.1 + 1e-12
         )
 
 

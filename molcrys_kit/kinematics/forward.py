@@ -24,7 +24,7 @@ The analytic tangent blocks are (see ``docs/kinematics.md``, section 4):
 * rotational joint ``j``: ``dX_i/dtheta_j = axis_world x (X_i - pivot_world)``;
 * Cartesian root translation: identity block;
 * fractional root translation at fixed cell: the row lattice ``L``;
-* cell strain: ``frechet_derivative(expm, A, E_a) @ L_ref`` for the six
+* cell strain: ``L_ref @ frechet_derivative(expm, A, E_a)`` for the six
   symmetric generators;
 * local modes: the body-frame basis rotated into the world frame, plus the
   joint-frame reorientation the mode causes on every joint attached to its body

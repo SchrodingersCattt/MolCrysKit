@@ -495,7 +495,9 @@ KINEMATICS_DERIVATIVE_REL_TOL = 1e-5
 KINEMATICS_RECONSTRUCTION_TOL_A = 1e-6
 KINEMATICS_CARTESIAN_GAUGE_TOL = 1e-10
 KINEMATICS_ATTACHMENT_FRAME_TOL = 1e-12
-# Default maximum Frobenius strain for an optional variable-cell slot.
+# Rotation-gauge rejection tolerance for a dimensionless Cartesian cell map.
+KINEMATICS_CELL_ROTATION_GAUGE_TOL = 1e-10
+# Default maximum Frobenius norm of the Cartesian logarithmic strain tensor.
 KINEMATICS_DEFAULT_MAX_STRAIN = 0.05
 # Contact screen: lower bound on a nonbonded heavy-atom separation, Angstrom.
 KINEMATICS_CONTACT_MIN_SEPARATION_A = 1.6

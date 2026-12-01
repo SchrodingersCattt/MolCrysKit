@@ -1921,11 +1921,7 @@ def optimize_kinematic_states(
         return np.asarray(
             [
                 limit * limit
-                - float(
-                    np.dot(
-                        states_now[index].values[block], states_now[index].values[block]
-                    )
-                )
+                - model.cell_chart.strain_norm(states_now[index].values[block]) ** 2
                 for index in free
             ]
         )

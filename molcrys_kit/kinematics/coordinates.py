@@ -24,6 +24,7 @@ from typing import Iterator, Mapping, Sequence
 
 import numpy as np
 
+from ..constants.config import KINEMATICS_CELL_ROTATION_GAUGE_TOL
 from ..utils.geometry import (
     quaternion_slerp,
     quaternion_to_rotation_matrix,
@@ -31,9 +32,6 @@ from ..utils.geometry import (
 )
 
 ANGULAR_PERIOD = 2.0 * np.pi
-
-#: Frobenius norm below which a cell strain is treated as exactly zero.
-_STRAIN_SINGULAR_TOLERANCE = 1e-12
 
 
 class BranchPolicy(str, Enum):
@@ -123,7 +121,7 @@ def interpolate_rotation(
 
 
 def _strain_generators() -> np.ndarray:
-    """Return the six symmetric strain generators in the reference basis.
+    """Return the six symmetric strain generators in Cartesian coordinates.
 
     Components ``0..2`` are the stretch generators ``E_aa = e_a e_a^T`` and
     components ``3..5`` the engineering-shear generators
@@ -154,9 +152,9 @@ _SHEAR_COMPONENTS = ((0, 1), (0, 2), (1, 2))
 class CellChart:
     """Bounded positive-determinant strain chart around a reference lattice.
 
-    ``lattice(s) = expm(sum_a s_a E_a) @ reference_lattice`` with the six
-    symmetric generators :data:`STRAIN_GENERATORS`. The chart spans
-    ``GL+(3)`` deformations without a rotation component, so the global
+    ``lattice(s) = reference_lattice @ expm(sum_a s_a E_a)`` with the six
+    Cartesian symmetric generators :data:`STRAIN_GENERATORS`. The chart spans
+    positive-definite deformations without a rotation component, so the global
     cell-rotation gauge is removed by construction and basis correspondence is
     the declared reference lattice.
 
@@ -167,7 +165,9 @@ class CellChart:
     the ``(e_a e_b^T + e_b e_a^T) / 2`` generator which contributes ``s_ab / 2``
     to each off-diagonal entry of ``A(s)``. With that convention
     :meth:`strain_tensor` and :meth:`strain_from_lattice` are exact inverse maps
-    on the symmetric part of the logarithm.
+    on the symmetric part of the logarithm. ``max_strain`` bounds the
+    dimensionless Frobenius norm ``||S||_F``, invariant under a Cartesian
+    rotation; it is not the Euclidean norm of the engineering-shear vector.
     """
 
     reference_lattice: np.ndarray
@@ -199,23 +199,32 @@ class CellChart:
         ``A(s)`` is symmetric with ``A(s)_ab = s_ab / 2``.
         """
         values = np.asarray(strain, dtype=float)
-        if values.shape != (6,):
-            raise ValueError("strain must have shape (6,)")
+        if values.shape != (6,) or not np.isfinite(values).all():
+            raise ValueError("strain must be finite and have shape (6,)")
         return np.einsum("a,aij->ij", values, STRAIN_GENERATORS)
+
+    def strain_norm(self, strain: np.ndarray) -> float:
+        """Dimensionless Frobenius norm of the Cartesian logarithmic strain."""
+        return float(np.linalg.norm(self.strain_tensor(strain)))
+
+    def strain_norm_squared_gradient(self, strain: np.ndarray) -> np.ndarray:
+        """Gradient of ``||S||_F**2`` in engineering-shear coordinates."""
+        tensor = self.strain_tensor(strain)
+        return 2.0 * np.einsum("aij,ij->a", STRAIN_GENERATORS, tensor)
 
     def lattice(self, strain: np.ndarray) -> np.ndarray:
         """Evaluate the lattice at a strain value."""
         from scipy.linalg import expm
 
         tensor = self.strain_tensor(strain)
-        if np.linalg.norm(tensor) <= _STRAIN_SINGULAR_TOLERANCE:
+        if not np.any(tensor):
             return np.array(self.reference_lattice, dtype=float, copy=True)
-        return expm(tensor) @ self.reference_lattice
+        return self.reference_lattice @ expm(tensor)
 
     def strain_from_lattice(self, lattice: np.ndarray) -> np.ndarray:
         """Exact chart coordinates of a supplied lattice (symmetric-log branch).
 
-        The deformation is ``F = lattice @ inv(reference)`` and the strain is
+        The deformation is ``F = inv(reference) @ lattice`` and the strain is
         the symmetric part ``S`` of ``logm(F)``; a deformation with a
         non-negligible rotational component is outside this chart's gauge and is
         refused. The three stretch components read the diagonal of ``S`` and the
@@ -234,17 +243,26 @@ class CellChart:
         from scipy.linalg import logm
 
         target = np.asarray(lattice, dtype=float)
-        if target.shape != (3, 3):
-            raise ValueError("lattice must be a (3, 3) row matrix")
-        deformation = target @ np.linalg.inv(self.reference_lattice)
+        if target.shape != (3, 3) or not np.isfinite(target).all():
+            raise ValueError("lattice must be a finite (3, 3) row matrix")
+        if np.array_equal(target, self.reference_lattice):
+            return np.zeros(6, dtype=float)
+        determinant = float(np.linalg.det(target))
+        if not np.isfinite(determinant) or determinant <= 0.0:
+            raise ValueError("target lattice must have positive determinant")
+        deformation = np.linalg.solve(self.reference_lattice, target)
         logarithm = logm(deformation)
+        if not np.isfinite(logarithm).all():
+            raise ValueError("the lattice deformation has a non-finite logarithm")
         if np.iscomplexobj(logarithm):
-            if np.max(np.abs(logarithm.imag)) > 1e-10:
+            if np.max(np.abs(logarithm.imag)) > KINEMATICS_CELL_ROTATION_GAUGE_TOL:
                 raise ValueError("Deformation is not continuously deformable")
             logarithm = logarithm.real
         symmetric = 0.5 * (logarithm + logarithm.T)
         skew = 0.5 * (logarithm - logarithm.T)
-        if np.linalg.norm(skew) > 1e-6 * max(1.0, np.linalg.norm(symmetric)):
+        if np.linalg.norm(skew) > KINEMATICS_CELL_ROTATION_GAUGE_TOL * max(
+            1.0, np.linalg.norm(symmetric)
+        ):
             raise ValueError(
                 "Lattice differs from the reference by a rotation; the strain "
                 "chart does not represent cell rotations"
@@ -264,10 +282,10 @@ class CellChart:
 
         tensor = self.strain_tensor(strain)
         direction = self.strain_tensor(strain_step)
-        if np.linalg.norm(tensor) <= _STRAIN_SINGULAR_TOLERANCE:
-            return direction @ self.reference_lattice
+        if not np.any(tensor):
+            return self.reference_lattice @ direction
         derivative = expm_frechet(tensor, direction, compute_expm=False)
-        return derivative @ self.reference_lattice
+        return self.reference_lattice @ derivative
 
 
 @dataclass(frozen=True)
@@ -481,7 +499,7 @@ def clip_state(
     state: KinematicState,
     layout: CoordinateLayout,
 ) -> tuple[KinematicState, tuple[str, ...]]:
-    """Clip bounded slots onto their declared bounds.
+    """Clip joint/mode boxes and project cell strain onto its Frobenius ball.
 
     Returns the clipped state and the ids of the slots that were clipped.
     Unbounded slots are never modified.
@@ -494,6 +512,13 @@ def clip_state(
         values[block] = np.clip(values[block], bounds[0], bounds[1])
         if not np.array_equal(original, values[block]):
             clipped.append(key.split(":", 1)[1])
+    if layout.cell is not None:
+        block = layout.slice_for("cell")
+        norm = layout.cell.chart.strain_norm(values[block])
+        limit = float(layout.cell.chart.max_strain)
+        if norm > limit:
+            values[block] *= limit / norm
+            clipped.append("cell")
     return KinematicState(values), tuple(clipped)
 
 
