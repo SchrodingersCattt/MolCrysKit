@@ -539,7 +539,7 @@ def sanity_check_cmd(
         loaded = read_extxyz(str(input), index=":")
         frames = loaded if isinstance(loaded, list) else [loaded]
     else:
-        frames = [load_crystal(input)]
+        frames = [load_crystal(input, attach_chemistry=False)]
     if not frames:
         raise click.ClickException(f"No frames found in {input}")
 

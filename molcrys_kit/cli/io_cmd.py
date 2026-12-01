@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import json
 import logging
-from collections import defaultdict
+import os
+import shlex
 from pathlib import Path
 from typing import Any
 
 import click
 
+from molcrys_kit.io.cif import DisorderInfo
+
 from ._common import (
+    ALLOW_LOSSY_OCCUPANCY,
     INDEPENDENT_ASSEMBLIES,
     STRICT_FORMULA,
     load_crystal,
@@ -28,24 +32,16 @@ def _round_triplet(values) -> list[float]:
 
 
 def _species_ids(crystal) -> list[str]:
-    """Assign stable formula/topology species labels to all molecules."""
-    from molcrys_kit.analysis.molecular_identity import ChemicalIdentity
+    """Assign species labels using the shared StoichiometryAnalyzer classifier.
 
-    identities = [
-        ChemicalIdentity.from_molecule(molecule, idx, crystal=crystal)
-        for idx, molecule in enumerate(crystal.molecules)
-    ]
-    species_by_key: dict[tuple[str, str | None], str] = {}
-    counters: dict[str, int] = defaultdict(int)
-    labels: list[str] = []
+    Labels use formula grouping, a graph_invariant prefilter, and
+    element-labeled VF2 isomorphism.  They are local to the current
+    structure and molecule traversal order, not stable cross-structure
+    chemical identifiers.
+    """
+    from molcrys_kit.analysis.stoichiometry import StoichiometryAnalyzer
 
-    for identity in identities:
-        key = (identity.formula, identity.topo_signature)
-        if key not in species_by_key:
-            counters[identity.formula] += 1
-            species_by_key[key] = f"{identity.formula}_{counters[identity.formula]}"
-        labels.append(species_by_key[key])
-    return labels
+    return StoichiometryAnalyzer(crystal).molecule_species_ids()
 
 
 def _molecule_inventory(crystal) -> list[dict[str, Any]]:
@@ -172,6 +168,159 @@ def _write_sidecar(path: Path, row: dict[str, Any], output_path: Path) -> None:
     path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
 
+def _format_occupancy_sum(value: float) -> str:
+    """Format an occupancy total without trailing zeros."""
+    rounded = round(float(value), 6)
+    if abs(rounded - round(rounded)) < 1e-6:
+        return str(int(round(rounded)))
+    return f"{rounded:.6f}".rstrip("0").rstrip(".")
+
+
+def _replace_total_atoms_line(summary: str, replacement_lines: list[str]) -> str:
+    """Swap the summary atom-count line for CLI-specific wording."""
+    lines = summary.splitlines()
+    rewritten: list[str] = []
+    replaced = False
+    for line in lines:
+        if not replaced and line.startswith("  Total atoms:"):
+            rewritten.extend(replacement_lines)
+            replaced = True
+        else:
+            rewritten.append(line)
+    if not replaced:
+        rewritten.extend(replacement_lines)
+    return "\n".join(rewritten)
+
+
+def _loaded_site_count(crystal) -> int:
+    return sum(len(molecule) for molecule in crystal.molecules)
+
+
+def _assembly_labels(assemblies) -> list[str]:
+    return sorted({str(item) for item in assemblies if item and str(item) != "."})
+
+
+def _nonzero_groups(groups) -> list[int]:
+    return sorted({int(item) for item in groups if int(item) != 0})
+
+
+def _source_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int], int]:
+    n_partial = DisorderInfo.count_partial_occupancies(dinfo.occupancies)
+    occupancy_sum = float(sum(dinfo.occupancies))
+    assemblies = _assembly_labels(dinfo.assemblies)
+    groups = _nonzero_groups(dinfo.disorder_groups)
+    special = (
+        sum(1 for order in dinfo.site_symmetry_order if order > 1)
+        if dinfo.site_symmetry_order
+        else 0
+    )
+    return n_partial, occupancy_sum, assemblies, groups, special
+
+
+def _loaded_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int]]:
+    n_partial = DisorderInfo.count_partial_occupancies(dinfo.occupancies)
+    occupancy_sum = float(sum(dinfo.occupancies))
+    assemblies = _assembly_labels(dinfo.assemblies)
+    groups = _nonzero_groups(dinfo.disorder_groups)
+    return n_partial, occupancy_sum, assemblies, groups
+
+
+def _counting_space_label(crystal) -> str:
+    """Return 'unit cell' for a fully periodic crystal, else 'loaded structure'."""
+    pbc = tuple(bool(flag) for flag in crystal.pbc)
+    if pbc == (True, True, True):
+        return "unit cell"
+    return "loaded structure"
+
+
+def _atom_count_lines(
+    *,
+    loaded_sites: int,
+    remaining_partial: int,
+    resolution_applied: bool,
+    unresolved_disorder: bool,
+    source_site_count: int | None,
+    occupancy_sum: float | None,
+    counting_space: str,
+) -> list[str]:
+    # Labels follow the loaded model's actual state, not the CLI flag.
+    # Provenance (resolution applied) and remaining non-unit occupancies
+    # are independent: a selected replica may still carry partial occupancy.
+    if resolution_applied and remaining_partial == 0:
+        lines = [f"  Total atoms (ordered {counting_space}): {loaded_sites}"]
+        if source_site_count is not None:
+            lines.append(
+                f"  Source refined sites ({counting_space}): {source_site_count}"
+            )
+        return lines
+    if resolution_applied:
+        lines = [
+            "  Disorder resolution: applied",
+            f"  Total sites (selected replica): {loaded_sites}",
+            f"  Partial-occupancy sites: {remaining_partial}",
+        ]
+        if occupancy_sum is not None:
+            lines.append(
+                f"  Occupancy sum ({counting_space}): {_format_occupancy_sum(occupancy_sum)}"
+            )
+        return lines
+    if unresolved_disorder:
+        lines = [
+            f"  Total sites (including disorder, {counting_space}): {loaded_sites}"
+        ]
+        if occupancy_sum is not None:
+            lines.append(
+                f"  Occupancy sum ({counting_space}): {_format_occupancy_sum(occupancy_sum)}"
+            )
+        return lines
+    return [f"  Total atoms: {loaded_sites}"]
+
+
+_WINDOWS_CMD_UNSAFE = frozenset(' \t"&|<>^()%!^=;,')
+
+
+def _quote_windows_cmd_path(text: str) -> str:
+    """Quote a path for cmd.exe without treating backslashes as escapes."""
+    if text and not any(ch in _WINDOWS_CMD_UNSAFE for ch in text):
+        return text
+    escaped = text.replace("%", "%%").replace('"', '""')
+    return f'"{escaped}"'
+
+
+def _quote_cli_path(path: Path | str) -> str:
+    """Quote a path so the warning command is copy-pasteable on this platform."""
+    text = os.fspath(path)
+    if os.name == "nt":
+        return _quote_windows_cmd_path(text)
+    return shlex.quote(text)
+
+
+def _supports_disorder_resolution(path: Path) -> bool:
+    return path.suffix.lower() == ".cif"
+
+
+def _unresolved_disorder_warning(path: Path) -> list[str]:
+    lines = [
+        "Warning: The current model contains partial occupancies "
+        "or unresolved disorder metadata. The reported site "
+        "count should not be interpreted as an ordered atom count.",
+    ]
+    if _supports_disorder_resolution(path):
+        lines.append(
+            "To inspect an ordered replica, re-run with --resolve-disorder, "
+            "for example:"
+        )
+        lines.append(f"  mck io info --resolve-disorder {_quote_cli_path(path)}")
+    return lines
+
+
+def _remaining_partial_occupancy_warning() -> list[str]:
+    return [
+        "Warning: The selected replica still contains non-unit occupancies. "
+        "The reported site count is not a fully occupied atom count.",
+    ]
+
+
 @click.command()
 @click.argument("input", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("--resolve-disorder", is_flag=True, default=False,
@@ -190,12 +339,64 @@ def info(
     """Print a concise molecular-crystal summary."""
     crystal = load_crystal(
         input,
+        attach_chemistry=False,
         resolve_disorder=resolve_disorder,
         bond_scale=bond_scale,
         strict_formula=strict_formula,
         independent_assemblies=independent_assemblies,
     )
-    click.echo(crystal.summary().rstrip())
+
+    source_site_count = None
+    occupancy_sum = None
+    source_has_disorder = False
+    dinfo = None
+    n_partial = 0
+    assemblies: list[str] = []
+    groups: list[int] = []
+    special = 0
+
+    if input.suffix.lower() == ".cif":
+        # CIF: use scan_cif_disorder for rich source-file metadata
+        from molcrys_kit.io.cif import scan_cif_disorder
+
+        try:
+            dinfo = scan_cif_disorder(str(input))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Could not scan disorder for %s: %s", input, exc)
+            dinfo = None
+
+        if dinfo is not None:
+            source_site_count = len(dinfo.labels)
+            n_partial, occupancy_sum, assemblies, groups, special = (
+                _source_disorder_stats(dinfo)
+            )
+            source_has_disorder = dinfo.has_disorder
+
+    loaded_info = DisorderInfo.from_crystal(crystal)
+    loaded_partial, loaded_occupancy_sum, loaded_assemblies, loaded_groups = (
+        _loaded_disorder_stats(loaded_info)
+    )
+    loaded_has_disorder = loaded_info.has_disorder
+    # The --resolve-disorder flag is a request, not proof of success.
+    # Provenance records that configuration selection was applied; it does
+    # not imply that every remaining site has unit occupancy. Retained
+    # disorder-group labels on fully occupied sites are source metadata.
+    resolution_applied = crystal.disorder_provenance is not None
+    remaining_partial = loaded_partial
+    unresolved_disorder = loaded_has_disorder and not resolution_applied
+    if resolution_applied or occupancy_sum is None:
+        occupancy_sum = loaded_occupancy_sum
+
+    count_lines = _atom_count_lines(
+        loaded_sites=_loaded_site_count(crystal),
+        remaining_partial=remaining_partial,
+        resolution_applied=resolution_applied,
+        unresolved_disorder=unresolved_disorder,
+        source_site_count=source_site_count,
+        occupancy_sum=occupancy_sum,
+        counting_space=_counting_space_label(crystal),
+    )
+    click.echo(_replace_total_atoms_line(crystal.summary().rstrip(), count_lines))
     try:
         a, b, c, alpha, beta, gamma = crystal.get_lattice_parameters()
         click.echo(
@@ -211,27 +412,8 @@ def info(
         click.echo(f"    [{idx}] {formula} atoms={len(molecule)}")
 
     # ── disorder section ─────────────────────────────────────────────
-    if input.suffix.lower() == ".cif":
-        # CIF: use scan_cif_disorder for rich metadata
-        from molcrys_kit.io.cif import scan_cif_disorder
-
-        try:
-            dinfo = scan_cif_disorder(str(input))
-        except Exception as exc:  # noqa: BLE001
-            logger.debug("Could not scan disorder for %s: %s", input, exc)
-            dinfo = None
-
-        if dinfo is not None and dinfo.has_disorder:
-            n_partial = sum(1 for occ in dinfo.occupancies if occ < 1.0)
-            assemblies = sorted(
-                {a for a in dinfo.assemblies if a and a != "."}
-            )
-            groups = sorted({g for g in dinfo.disorder_groups if g != 0})
-            special = (
-                sum(1 for s in dinfo.site_symmetry_order if s > 1)
-                if dinfo.site_symmetry_order
-                else 0
-            )
+    if dinfo is not None:
+        if source_has_disorder:
             click.echo("  Disorder:")
             click.echo(f"    Atoms with occupancy < 1.0: {n_partial}")
             if assemblies:
@@ -243,18 +425,23 @@ def info(
         else:
             click.echo("  Disorder: none detected")
     else:
-        # Non-CIF: check molecules for partial-occupancy atoms
-        from ..constants.config import KEY_OCCUPANCY
-        n_partial = 0
-        for mol in crystal.molecules:
-            occ = mol.arrays.get(KEY_OCCUPANCY)
-            if occ is not None:
-                n_partial += int((occ < 1.0 - 1e-6).sum())
-        if n_partial:
+        # Non-CIF or a CIF whose disorder scan failed: use loaded arrays.
+        if loaded_has_disorder:
             click.echo("  Disorder:")
-            click.echo(f"    Atoms with occupancy < 1.0: {n_partial}")
+            click.echo(f"    Atoms with occupancy < 1.0: {loaded_partial}")
+            if loaded_assemblies:
+                click.echo(f"    Assemblies: {', '.join(loaded_assemblies)}")
+            if loaded_groups:
+                click.echo(f"    Disorder groups: {loaded_groups}")
         else:
             click.echo("  Disorder: none detected")
+
+    if unresolved_disorder:
+        for line in _unresolved_disorder_warning(input):
+            click.echo(line)
+    elif resolution_applied and remaining_partial:
+        for line in _remaining_partial_occupancy_warning():
+            click.echo(line)
 
 
 @click.command(name="molecules")
@@ -274,7 +461,13 @@ def molecules(
     independent_assemblies: bool,
     bond_scale: float,
 ) -> None:
-    """List molecule inventory for a crystal."""
+    """List molecule inventory for a crystal.
+
+    Species IDs come from the shared StoichiometryAnalyzer classifier used
+    by extract-molecule and operate desolvate.  They are local to the
+    current structure and molecule traversal order, not stable
+    cross-structure chemical IDs.
+    """
     crystal = load_crystal(
         input,
         resolve_disorder=resolve_disorder,
@@ -304,7 +497,7 @@ def molecules(
 @click.option("-o", "--output", required=True, type=click.Path(dir_okay=False, path_type=Path), help="Output path or template. Use {index}, {formula}, or {species_id} with --all.")
 @click.option("--index", type=int, help="0-based molecule index to extract. Defaults to 0 if no selector is given.")
 @click.option("--formula", help="Extract the first molecule matching this formula or Hill formula.")
-@click.option("--species-id", help="Extract the first molecule matching this computed species id.")
+@click.option("--species-id", help="Extract the first molecule matching this species id from the current structure inventory. IDs are local to this structure and traversal order.")
 @click.option("--largest", is_flag=True, help="Extract the molecule with the largest atom count.")
 @click.option("--all", "all_molecules", is_flag=True, help="Extract every molecule; output becomes a template.")
 @click.option("--center-vacuum", type=float, help="Center each molecule in a box with this vacuum padding in angstrom.")
@@ -314,6 +507,7 @@ def molecules(
               help="Resolve crystallographic disorder before molecule identification.")
 @STRICT_FORMULA
 @INDEPENDENT_ASSEMBLIES
+@ALLOW_LOSSY_OCCUPANCY
 @click.option("--bond-scale", type=float, default=1.0, show_default=True,
               help="Scale factor for bonding thresholds (< 1.0 tightens, > 1.0 loosens).")
 def extract_molecule(
@@ -331,6 +525,7 @@ def extract_molecule(
     strict_formula: bool,
     independent_assemblies: bool,
     bond_scale: float,
+    allow_lossy_occupancy: bool,
 ) -> None:
     """Extract one or more molecules from a crystal."""
     if center_vacuum is not None and center_vacuum < 0:
@@ -364,7 +559,7 @@ def extract_molecule(
             molecule.center(vacuum=center_vacuum, axis=(0, 1, 2))
 
         output_path = _format_output_path(output, row, multi=multi)
-        write_structure(molecule, output_path)
+        write_structure(molecule, output_path, allow_lossy_occupancy=allow_lossy_occupancy)
         written.append(output_path)
 
         if json_sidecar is not None:
@@ -386,6 +581,7 @@ def extract_molecule(
               help="Scale factor for bonding thresholds (< 1.0 tightens, > 1.0 loosens).")
 @click.option("--structure-index", type=int, default=0, show_default=True,
               help="Zero-based MRYX structure index; negative indices count from the end.")
+@ALLOW_LOSSY_OCCUPANCY
 def convert(
     input: Path,
     output: Path,
@@ -394,6 +590,7 @@ def convert(
     independent_assemblies: bool,
     bond_scale: float,
     structure_index: int,
+    allow_lossy_occupancy: bool,
 ) -> None:
     """Convert a structure file by output extension."""
     if input.suffix.lower() == ".mryx":
@@ -402,7 +599,7 @@ def convert(
         from molcrys_kit.io import read_mryx
 
         crystal = read_mryx(input, index=structure_index, bond_scale=bond_scale)
-        write_structure(crystal, output)
+        write_structure(crystal, output, allow_lossy_occupancy=allow_lossy_occupancy)
         click.echo(f"Wrote {output}")
         return
     if structure_index != 0:
@@ -414,7 +611,7 @@ def convert(
         strict_formula=strict_formula,
         independent_assemblies=independent_assemblies,
     )
-    write_structure(crystal, output)
+    write_structure(crystal, output, allow_lossy_occupancy=allow_lossy_occupancy)
     click.echo(f"Wrote {output}")
 
 

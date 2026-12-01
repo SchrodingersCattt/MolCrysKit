@@ -6,6 +6,8 @@ import json
 from pathlib import Path
 
 import pytest
+from ase import Atoms
+from ase.io import write
 from click.testing import CliRunner
 
 from molcrys_kit.cli import main
@@ -16,7 +18,9 @@ DATA = Path(__file__).resolve().parents[2] / "data" / "cif"
 DAP4 = DATA / "DAP-4.cif"
 CAFFEINE = DATA / "anhydrousCaffeine_CGD_2007_7_1406.cif"
 PETN = DATA / "PETN_PERYTN10.cif"
+WATER_ORIENTATION = DATA / "synthetic_water_orientation.cif"
 ACETAMINOPHEN = DATA / "Acetaminophen_HXACAN.cif"
+PARENT_SYMMETRY_DISORDER = DATA / "synthetic_parent_symmetry_disorder.cif"
 ONE_HTP = DATA / "1-HTP.cif"
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PERIODIC_REQUEST = REPO_ROOT / "examples" / "periodic_chains" / "periodic_winding_regression.json"
@@ -37,6 +41,206 @@ def test_cli_root_help() -> None:
     assert "io" in result.output
     assert "operate" in result.output
     assert "analyze" in result.output
+
+
+def test_desolvate_uses_inventory_species_id(tmp_path: Path) -> None:
+    source = tmp_path / "hydrate.cif"
+    dry = tmp_path / "dry.cif"
+    write(source, Atoms("COOHH", positions=[
+        (1, 1, 1), (2.2, 1, 1), (7, 7, 7), (7.96, 7, 7), (7, 7.96, 7),
+    ], cell=[12, 12, 12], pbc=True))
+    runner = CliRunner()
+    inventory = runner.invoke(main, ["io", "molecules", str(source), "--json"])
+    assert inventory.exit_code == 0, inventory.output
+    rows = json.loads(inventory.output)
+    target = next(row["species_id"] for row in rows if row["formula"] == "H2O")
+
+    result = runner.invoke(main, ["operate", "desolvate", str(source), "-o", str(dry), "--targets", target])
+
+    assert result.exit_code == 0, result.output
+    assert f"Matched targets: {target}" in result.output
+    assert "Removed 1 molecule(s)." in result.output
+    actual = runner.invoke(main, ["io", "molecules", str(dry), "--json"])
+    assert actual.exit_code == 0, actual.output
+    assert [row["formula"] for row in json.loads(actual.output)] == ["CO"]
+
+
+def test_desolvate_rejects_unmatched_targets_before_deletion(tmp_path: Path) -> None:
+    source = tmp_path / "hydrate.cif"
+    dry = tmp_path / "dry.cif"
+    write(source, Atoms("COOHH", positions=[
+        (1, 1, 1), (2.2, 1, 1), (7, 7, 7), (7.96, 7, 7), (7, 7.96, 7),
+    ], cell=[12, 12, 12], pbc=True))
+    runner = CliRunner()
+    inventory = runner.invoke(main, ["io", "molecules", str(source), "--json"])
+    assert inventory.exit_code == 0, inventory.output
+    rows = json.loads(inventory.output)
+    water_id = next(row["species_id"] for row in rows if row["formula"] == "H2O")
+
+    result = runner.invoke(
+        main,
+        ["operate", "desolvate", str(source), "-o", str(dry), "--targets", water_id, "--targets", "C2H6O_999"],
+    )
+
+    assert result.exit_code != 0
+    assert "Unmatched target selector" in result.output
+    assert "C2H6O_999" in result.output
+    assert not dry.exists()
+    leftover = runner.invoke(main, ["io", "molecules", str(source), "--json"])
+    assert leftover.exit_code == 0, leftover.output
+    assert sorted(row["formula"] for row in json.loads(leftover.output)) == ["CO", "H2O"]
+
+
+def test_desolvate_allow_unmatched_continues_for_loose_behavior(tmp_path: Path) -> None:
+    source = tmp_path / "hydrate.cif"
+    dry = tmp_path / "dry.cif"
+    write(source, Atoms("COOHH", positions=[
+        (1, 1, 1), (2.2, 1, 1), (7, 7, 7), (7.96, 7, 7), (7, 7.96, 7),
+    ], cell=[12, 12, 12], pbc=True))
+    runner = CliRunner()
+    inventory = runner.invoke(main, ["io", "molecules", str(source), "--json"])
+    assert inventory.exit_code == 0, inventory.output
+    water_id = next(row["species_id"] for row in json.loads(inventory.output) if row["formula"] == "H2O")
+
+    result = runner.invoke(
+        main,
+        [
+            "operate",
+            "desolvate",
+            str(source),
+            "-o",
+            str(dry),
+            "--targets",
+            water_id,
+            "--targets",
+            "C2H6O_999",
+            "--allow-unmatched",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "C2H6O_999" in result.stderr
+    assert "Removed 1 molecule(s)." in result.output
+    actual = runner.invoke(main, ["io", "molecules", str(dry), "--json"])
+    assert actual.exit_code == 0, actual.output
+    assert [row["formula"] for row in json.loads(actual.output)] == ["CO"]
+
+
+def test_desolvate_inventory_species_id_distinguishes_cco_coc_isomers(tmp_path: Path) -> None:
+    source = tmp_path / "isomers.cif"
+    dry = tmp_path / "dry.cif"
+    write(source, Atoms("CCOCOC", positions=[
+        (0.0, 0.0, 0.0), (1.5, 0.0, 0.0), (2.9, 0.0, 0.0),
+        (4.0, 5.0, 5.0), (5.4, 5.0, 5.0), (6.8, 5.0, 5.0),
+    ], cell=[12, 12, 12], pbc=True))
+    runner = CliRunner()
+    inventory = runner.invoke(main, ["io", "molecules", str(source), "--json"])
+    assert inventory.exit_code == 0, inventory.output
+    rows = json.loads(inventory.output)
+    assert len(rows) == 2
+    species_ids = [row["species_id"] for row in rows]
+    assert species_ids[0] != species_ids[1]
+    assert sorted(species_ids) == ["C2O_1", "C2O_2"]
+    # Inventory C2O_1 must name only one isomer, not both C–C–O and C–O–C.
+    targeted = [row for row in rows if row["species_id"] == "C2O_1"]
+    leftover = [row for row in rows if row["species_id"] == "C2O_2"]
+    assert len(targeted) == 1
+    assert len(leftover) == 1
+
+    result = runner.invoke(
+        main,
+        ["operate", "desolvate", str(source), "-o", str(dry), "--targets", "C2O_1"],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Removed 1 molecule(s)." in result.output
+
+    actual = runner.invoke(main, ["io", "molecules", str(dry), "--json"])
+    assert actual.exit_code == 0, actual.output
+    after = json.loads(actual.output)
+    assert len(after) == 1
+    assert after[0]["formula"] == leftover[0]["formula"]
+    # CIF write/read can nudge coordinates slightly; the kept molecule must
+    # be the isomer that inventory did not call C2O_1.
+    assert after[0]["centroid"] == pytest.approx(leftover[0]["centroid"], abs=1e-4)
+    assert after[0]["centroid"] != pytest.approx(targeted[0]["centroid"], abs=1e-2)
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        (["io", "info", str(PETN)], "Number of molecules"),
+        (["analyze", "sanity-check", str(PETN), "--json"], '"n_frames": 1'),
+    ],
+)
+def test_geometry_report_uses_cif_without_bond_order_inference(monkeypatch, command, expected):
+    def unexpected_inference(*args, **kwargs):
+        raise AssertionError("A geometry report started bond-order inference")
+
+    monkeypatch.setattr("molcrys_kit.chemistry.infer_chemistry", unexpected_inference)
+    result = CliRunner().invoke(main, command)
+    assert result.exit_code == 0, result.exception
+    assert expected in result.output
+
+
+def _strip_cif_disorder_userwarning_artifact(text: str) -> str:
+    """Remove a captured cif.py disorder UserWarning from CLI output."""
+    cleaned: list[str] = []
+    skip_source_line = False
+    for line in text.splitlines(keepends=True):
+        if skip_source_line:
+            skip_source_line = False
+            if line.startswith("  "):
+                continue
+        if "UserWarning" in line and "cif.py" in line.replace("\\", "/"):
+            skip_source_line = True
+            continue
+        cleaned.append(line)
+    return "".join(cleaned)
+
+
+def _invoke_geometry_report(monkeypatch, command: list[str], *, attach_chemistry: bool) -> str:
+    from molcrys_kit.cli._common import load_crystal as load_crystal_impl
+
+    def load_crystal(*args, **kwargs):
+        kwargs["attach_chemistry"] = attach_chemistry
+        return load_crystal_impl(*args, **kwargs)
+
+    monkeypatch.setattr("molcrys_kit.cli.io_cmd.load_crystal", load_crystal)
+    monkeypatch.setattr("molcrys_kit.cli.analyze_cmd.load_crystal", load_crystal)
+    result = CliRunner().invoke(main, command)
+    assert result.exit_code == 0, result.exception or result.output
+    return _strip_cif_disorder_userwarning_artifact(result.output)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["io", "info", str(PETN)],
+        ["analyze", "sanity-check", str(PETN), "--json"],
+        ["io", "info", str(PARENT_SYMMETRY_DISORDER)],
+        ["analyze", "sanity-check", str(PARENT_SYMMETRY_DISORDER), "--json"],
+        ["io", "info", str(PARENT_SYMMETRY_DISORDER), "--resolve-disorder"],
+    ],
+    ids=[
+        "ordered-io-info",
+        "ordered-sanity-check",
+        "disordered-io-info",
+        "disordered-sanity-check",
+        "resolved-io-info",
+    ],
+)
+def test_geometry_report_equivalent_with_or_without_chemistry_inference(
+    monkeypatch, command
+) -> None:
+    """Geometry reports stay byte-identical when chemistry inference is enabled."""
+    without_inference = _invoke_geometry_report(
+        monkeypatch, command, attach_chemistry=False
+    )
+    with_inference = _invoke_geometry_report(
+        monkeypatch, command, attach_chemistry=True
+    )
+    assert without_inference
+    assert without_inference == with_inference
 
 
 @pytest.mark.parametrize(
@@ -87,7 +291,7 @@ def test_io_info() -> None:
     result = CliRunner().invoke(main, ["io", "info", str(DAP4)])
     assert result.exit_code == 0
     assert "MolecularCrystal" in result.output
-    assert "Total atoms" in result.output
+    assert "Total sites (including disorder, unit cell)" in result.output
 
 
 def test_io_info_shows_disorder_for_disordered_cif() -> None:
@@ -125,6 +329,374 @@ def test_io_info_resolve_disorder_flag() -> None:
     # no tiny single-atom or 2-atom fragments from disorder remnants
     assert "CH2" not in result.output
     assert "MolecularCrystal" in result.output
+    assert "Total atoms (ordered unit cell)" in result.output
+    assert "includes alternate disorder sites" not in result.output
+
+
+def test_io_info_disordered_as_refined_uses_site_wording() -> None:
+    """Unresolved disordered CIFs report refined sites, not ordered atoms."""
+    result = CliRunner().invoke(main, ["io", "info", str(WATER_ORIENTATION)])
+    assert result.exit_code == 0, result.output
+    assert "Total sites (including disorder, unit cell): 5" in result.output
+    assert "Occupancy sum (unit cell): 3" in result.output
+    assert "Total atoms (ordered" not in result.output
+    assert "  Total atoms:" not in result.output
+
+
+def test_io_info_warns_when_resolve_disorder_not_passed() -> None:
+    """Teach the exact flag needed to inspect an ordered replica."""
+    result = CliRunner().invoke(main, ["io", "info", str(WATER_ORIENTATION)])
+    assert result.exit_code == 0, result.output
+    assert "partial occupancies" in result.output
+    assert "unresolved disorder metadata" in result.output
+    assert "should not be interpreted as an ordered atom count" in result.output
+    assert "includes alternate disorder sites" not in result.output
+    assert f"mck io info --resolve-disorder {WATER_ORIENTATION}" in result.output
+
+
+def test_io_info_no_resolve_warning_for_ordered_cif() -> None:
+    """Ordered structures keep a plain atom count and do not warn."""
+    result = CliRunner().invoke(main, ["io", "info", str(PETN)])
+    assert result.exit_code == 0, result.output
+    assert "Total atoms: 42" in result.output
+    assert "Total sites (including disorder" not in result.output
+    assert "Total atoms (ordered" not in result.output
+    assert "includes alternate disorder sites" not in result.output
+    assert "Occupancy sum" not in result.output
+
+
+def test_io_info_resolved_uses_ordered_atom_count() -> None:
+    """After --resolve-disorder, the atom count is the ordered replica."""
+    result = CliRunner().invoke(
+        main, ["io", "info", str(WATER_ORIENTATION), "--resolve-disorder"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "Total atoms (ordered unit cell): 3" in result.output
+    assert "Source refined sites (unit cell): 5" in result.output
+    assert "Total sites (including disorder" not in result.output
+    assert "includes alternate disorder sites" not in result.output
+
+
+def _write_minimal_cif(
+    path: Path,
+    *,
+    data_name: str,
+    space_group: str,
+    it_number: int,
+    symops: list[str],
+    sites: list[str],
+    extra_loop_headers: list[str] | None = None,
+) -> Path:
+    headers = [
+        "_atom_site_label",
+        "_atom_site_type_symbol",
+        "_atom_site_fract_x",
+        "_atom_site_fract_y",
+        "_atom_site_fract_z",
+        "_atom_site_occupancy",
+        *(extra_loop_headers or []),
+    ]
+    symop_lines = "\n".join(f"{idx} {op}" for idx, op in enumerate(symops, start=1))
+    path.write_text(
+        "\n".join(
+            [
+                f"data_{data_name}",
+                f"_space_group_IT_number {it_number}",
+                f"_space_group_name_H-M_alt '{space_group}'",
+                "_cell_length_a 10",
+                "_cell_length_b 10",
+                "_cell_length_c 10",
+                "_cell_angle_alpha 90",
+                "_cell_angle_beta 90",
+                "_cell_angle_gamma 90",
+                "",
+                "loop_",
+                "_space_group_symop_id",
+                "_space_group_symop_operation_xyz",
+                symop_lines,
+                "",
+                "loop_",
+                *headers,
+                *sites,
+                "",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def test_io_info_disordered_extxyz_uses_site_wording(tmp_path: Path) -> None:
+    """ExtXYZ that preserves partial occupancies is reported as unresolved."""
+    from molcrys_kit.io import read_mol_crystal, write_extxyz
+
+    crystal = read_mol_crystal(str(WATER_ORIENTATION), resolve_disorder=False)
+    path = tmp_path / "disordered.extxyz"
+    write_extxyz(crystal, str(path))
+    result = CliRunner().invoke(main, ["io", "info", str(path)])
+    assert result.exit_code == 0, result.output
+    assert "Total sites (including disorder, unit cell): 5" in result.output
+    assert "Occupancy sum (unit cell): 3" in result.output
+    assert "Total atoms (ordered" not in result.output
+    assert "partial occupancies" in result.output
+    assert "should not be interpreted as an ordered atom count" in result.output
+    assert "mck io info --resolve-disorder" not in result.output
+
+
+def test_io_info_rejects_resolve_disorder_for_extxyz(tmp_path: Path) -> None:
+    """ExtXYZ does not implement disorder resolution and must reject the flag."""
+    from molcrys_kit.io import read_mol_crystal, write_extxyz
+
+    crystal = read_mol_crystal(str(WATER_ORIENTATION), resolve_disorder=False)
+    path = tmp_path / "disordered.extxyz"
+    write_extxyz(crystal, str(path))
+    result = CliRunner().invoke(main, ["io", "info", str(path), "--resolve-disorder"])
+    assert result.exit_code != 0
+    assert "ExtXYZ disorder resolution is not supported" in result.output
+    assert "Total atoms (ordered" not in result.output
+
+
+def test_io_info_assembly_only_cif_is_not_disordered(tmp_path: Path) -> None:
+    """Assembly IDs alone are not a disorder criterion."""
+    path = _write_minimal_cif(
+        tmp_path / "assembly_only.cif",
+        data_name="assembly_only",
+        space_group="P 1",
+        it_number=1,
+        symops=["x,y,z"],
+        extra_loop_headers=[
+            "_atom_site_disorder_assembly",
+            "_atom_site_disorder_group",
+        ],
+        sites=["C1 C 0.1 0.1 0.1 1.0 A 0", "O1 O 0.2 0.1 0.1 1.0 A 0"],
+    )
+    runner = CliRunner()
+    unresolved = runner.invoke(main, ["io", "info", str(path)])
+    assert unresolved.exit_code == 0, unresolved.output
+    assert "Total atoms: 2" in unresolved.output
+    assert "Total sites (including disorder" not in unresolved.output
+    assert "Total atoms (ordered" not in unresolved.output
+    assert "Disorder: none detected" in unresolved.output
+    assert "should not be interpreted as an ordered atom count" not in unresolved.output
+
+    resolved = runner.invoke(main, ["io", "info", str(path), "--resolve-disorder"])
+    assert resolved.exit_code == 0, resolved.output
+    assert "Total atoms: 2" in resolved.output
+    assert "Total atoms (ordered" not in resolved.output
+
+
+def test_io_info_near_unity_occupancy_uses_tolerance(tmp_path: Path) -> None:
+    """Occupancy within PARTIAL_OCCUPANCY_TOLERANCE of 1 is not disorder."""
+    from molcrys_kit.constants.config import PARTIAL_OCCUPANCY_TOLERANCE
+
+    runner = CliRunner()
+    near = 1.0 - PARTIAL_OCCUPANCY_TOLERANCE / 10
+    near_path = _write_minimal_cif(
+        tmp_path / "near_unity.cif",
+        data_name="near_unity",
+        space_group="P 1",
+        it_number=1,
+        symops=["x,y,z"],
+        sites=[f"C1 C 0.1 0.1 0.1 {near:.12f}"],
+    )
+    near_result = runner.invoke(main, ["io", "info", str(near_path)])
+    assert near_result.exit_code == 0, near_result.output
+    assert "Total atoms: 1" in near_result.output
+    assert "Total sites (including disorder" not in near_result.output
+    assert "Disorder: none detected" in near_result.output
+
+    partial = 1.0 - 10 * PARTIAL_OCCUPANCY_TOLERANCE
+    partial_path = _write_minimal_cif(
+        tmp_path / "just_partial.cif",
+        data_name="just_partial",
+        space_group="P 1",
+        it_number=1,
+        symops=["x,y,z"],
+        sites=[f"C1 C 0.1 0.1 0.1 {partial:.12f}"],
+    )
+    partial_result = runner.invoke(main, ["io", "info", str(partial_path)])
+    assert partial_result.exit_code == 0, partial_result.output
+    assert "Total sites (including disorder, unit cell): 1" in partial_result.output
+    assert "Occupancy sum (unit cell):" in partial_result.output
+    assert "Total atoms (ordered" not in partial_result.output
+    assert "should not be interpreted as an ordered atom count" in partial_result.output
+
+
+def test_io_info_quotes_path_with_whitespace(tmp_path: Path) -> None:
+    """Warning commands remain copy-pasteable when the CIF path has spaces."""
+    import shlex
+
+    dest = tmp_path / "water orientation.cif"
+    dest.write_text(WATER_ORIENTATION.read_text(encoding="utf-8"), encoding="utf-8")
+    result = CliRunner().invoke(main, ["io", "info", str(dest)])
+    assert result.exit_code == 0, result.output
+    command = f"mck io info --resolve-disorder {shlex.quote(str(dest))}"
+    assert command in result.output
+
+    command_line = next(
+        line.strip()
+        for line in result.output.splitlines()
+        if "mck io info --resolve-disorder" in line
+    )
+    args = shlex.split(command_line)
+    assert args[0] == "mck"
+    rerun = CliRunner().invoke(main, args[1:])
+    assert rerun.exit_code == 0, rerun.output
+    assert "Total atoms (ordered unit cell): 3" in rerun.output
+
+
+def test_io_info_vacancy_partial_occupancy_warning() -> None:
+    """Vacancy-type partial occupancy must not be described as alternate sites."""
+    path = DATA / "issue226_lone_partial_na.cif"
+    result = CliRunner().invoke(main, ["io", "info", str(path)])
+    assert result.exit_code == 0, result.output
+    assert "Total sites (including disorder, unit cell): 2" in result.output
+    assert "Occupancy sum (unit cell): 1.5" in result.output
+    assert "partial occupancies" in result.output
+    assert "should not be interpreted as an ordered atom count" in result.output
+    assert "includes alternate disorder sites" not in result.output
+    assert "Disorder resolution: applied" not in result.output
+    assert f"mck io info --resolve-disorder {path}" in result.output
+
+
+def test_io_info_non_p1_counts_are_unit_cell(tmp_path: Path) -> None:
+    """Site counts come from the symmetry-expanded unit cell, not the ASU loop."""
+    from molcrys_kit.io.cif import scan_cif_disorder
+
+    # Ordered non-P1 fixture: 21 raw _atom_site rows, 6 unique ASU parents,
+    # 42 symmetry-expanded unit-cell sites.
+    petn = CliRunner().invoke(main, ["io", "info", str(PETN)])
+    assert petn.exit_code == 0, petn.output
+    assert "Total atoms: 42" in petn.output
+    dinfo = scan_cif_disorder(str(PETN))
+    assert len(dinfo.labels) == 42
+    assert len(set(dinfo.source_asu_index)) == 6
+    assert len(dinfo.labels) != len(set(dinfo.source_asu_index))
+
+    path = _write_minimal_cif(
+        tmp_path / "p-1_special.cif",
+        data_name="pminus1_special",
+        space_group="P -1",
+        it_number=2,
+        symops=["x,y,z", "-x,-y,-z"],
+        sites=[
+            "C1 C 0.20 0.30 0.40 1.0",
+            "Na1 Na 0.00 0.00 0.00 0.5",
+        ],
+    )
+    asu_rows = 2
+    result = CliRunner().invoke(main, ["io", "info", str(path)])
+    assert result.exit_code == 0, result.output
+    scanned = scan_cif_disorder(str(path))
+    assert len(scanned.labels) == 3
+    assert len(set(scanned.source_asu_index)) == asu_rows
+    assert "Total sites (including disorder, unit cell): 3" in result.output
+    assert "Occupancy sum (unit cell): 2.5" in result.output
+    assert "Source refined sites" not in result.output
+    assert "Total atoms (ordered" not in result.output
+
+
+def test_io_info_resolved_lone_partial_na_reports_remaining_occupancy() -> None:
+    """Resolution applied is independent of remaining non-unit occupancy."""
+    path = DATA / "issue226_lone_partial_na.cif"
+    result = CliRunner().invoke(
+        main, ["io", "info", str(path), "--resolve-disorder"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "Disorder resolution: applied" in result.output
+    assert "Total sites (selected replica): 2" in result.output
+    assert "Partial-occupancy sites: 1" in result.output
+    assert "Occupancy sum (unit cell): 1.5" in result.output
+    assert "Total atoms (ordered" not in result.output
+    assert "still contains non-unit occupancies" in result.output
+    assert "mck io info --resolve-disorder" not in result.output
+
+
+def test_io_info_resolved_explicit_alternatives_is_ordered() -> None:
+    """A fully occupied selected replica keeps the ordered-atom wording."""
+    path = DATA / "issue226_explicit_alternatives.cif"
+    result = CliRunner().invoke(
+        main, ["io", "info", str(path), "--resolve-disorder"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "Total atoms (ordered unit cell): 1" in result.output
+    assert "Source refined sites (unit cell): 2" in result.output
+    assert "Total sites (selected replica)" not in result.output
+    assert "still contains non-unit occupancies" not in result.output
+    assert "mck io info --resolve-disorder" not in result.output
+
+
+def test_io_info_resolved_overlap_uses_loaded_occupancy_stats() -> None:
+    """After resolve, occupancy stats come from the loaded replica, not the source CIF."""
+    path = DATA / "issue226_group0_geometric_overlap.cif"
+    result = CliRunner().invoke(
+        main, ["io", "info", str(path), "--resolve-disorder"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "Disorder resolution: applied" in result.output
+    assert "Total sites (selected replica): 1" in result.output
+    assert "Partial-occupancy sites: 1" in result.output
+    assert "Occupancy sum (unit cell): 0.65" in result.output
+    assert "Total atoms (ordered" not in result.output
+    assert "Occupancy sum (unit cell): 1" not in result.output
+
+
+def test_io_info_nonperiodic_extxyz_uses_loaded_structure_wording(
+    tmp_path: Path,
+) -> None:
+    """A non-periodic ExtXYZ cluster is not described as a unit cell."""
+    from molcrys_kit.io import read_mol_crystal, write_extxyz
+
+    crystal = read_mol_crystal(str(WATER_ORIENTATION), resolve_disorder=False)
+    crystal.pbc = (False, False, False)
+    path = tmp_path / "cluster.extxyz"
+    write_extxyz(crystal, str(path))
+    result = CliRunner().invoke(main, ["io", "info", str(path)])
+    assert result.exit_code == 0, result.output
+    assert "Total sites (including disorder, loaded structure): 5" in result.output
+    assert "Occupancy sum (loaded structure): 3" in result.output
+    assert "unit cell" not in result.output
+    assert "Total atoms (ordered" not in result.output
+    assert "mck io info --resolve-disorder" not in result.output
+
+
+def test_io_info_quote_cli_path_posix_special_characters(monkeypatch) -> None:
+    """POSIX warnings must use shlex.quote so $ and backticks cannot expand."""
+    import shlex
+
+    from molcrys_kit.cli.io_cmd import _quote_cli_path
+
+    monkeypatch.setattr("molcrys_kit.cli.io_cmd.os.name", "posix")
+    assert _quote_cli_path("structure.cif") == "structure.cif"
+    cases = (
+        "water orientation.cif",
+        "foo$bar.cif",
+        "foo`bar.cif",
+        'foo"bar.cif',
+    )
+    for raw in cases:
+        quoted = _quote_cli_path(raw)
+        assert quoted == shlex.quote(raw)
+        assert quoted.startswith("'") and quoted.endswith("'")
+
+
+def test_io_info_quote_cli_path_windows_cmd(monkeypatch) -> None:
+    """Windows warnings quote for cmd.exe and must not double path backslashes."""
+    from molcrys_kit.cli.io_cmd import _quote_cli_path
+
+    monkeypatch.setattr("molcrys_kit.cli.io_cmd.os.name", "nt")
+    assert _quote_cli_path(r"C:\Users\me\file.cif") == r"C:\Users\me\file.cif"
+    spaced = _quote_cli_path(r"C:\Users\me\my file.cif")
+    assert spaced == r'"C:\Users\me\my file.cif"'
+    assert spaced.count("\\") == r"C:\Users\me\my file.cif".count("\\")
+    assert (
+        _quote_cli_path(r'C:\Users\me\foo"bar.cif')
+        == r'"C:\Users\me\foo""bar.cif"'
+    )
+    assert (
+        _quote_cli_path(r"C:\Users\me\%TEMP%\a.cif")
+        == r'"C:\Users\me\%%TEMP%%\a.cif"'
+    )
 
 
 def test_io_info_bond_scale_changes_output() -> None:
@@ -199,6 +771,98 @@ def test_analyze_sanity_check_reads_all_extxyz_frames(tmp_path: Path) -> None:
     assert result.exit_code == 0, result.output
     report = json.loads(result.output)
     assert report["n_frames"] == 2
+
+
+def _two_methane_crystal(*, invert_lattice: bool = False, clash: bool = False):
+    """Simple passing two-methane cell, optionally with a known failure mode."""
+    import numpy as np
+    from ase import Atoms
+    from molcrys_kit.structures.crystal import MolecularCrystal
+
+    cell = np.diag([10.0, 10.0, 10.0])
+    positions_1 = np.array(
+        [
+            [2.0, 2.0, 2.0],
+            [3.09, 2.0, 2.0],
+            [1.64, 3.03, 2.0],
+            [1.64, 1.33, 2.89],
+            [1.64, 1.33, 1.11],
+        ]
+    )
+    if clash:
+        positions_1[1] = positions_1[0]
+    positions = np.vstack([positions_1, positions_1 + 5.0])
+    symbols = ["C", "H", "H", "H", "H"] * 2
+    atoms = Atoms(symbols=symbols, positions=positions, cell=cell, pbc=True)
+    atoms.arrays["molecule_index"] = np.array([0, 0, 0, 0, 0, 1, 1, 1, 1, 1])
+    crystal = MolecularCrystal.from_ase_atoms(atoms)
+    if invert_lattice:
+        crystal.lattice = np.diag([-10.0, 10.0, 10.0])
+    return crystal
+
+
+def test_analyze_sanity_check_reports_failing_middle_extxyz_frame(
+    tmp_path: Path,
+) -> None:
+    from molcrys_kit.io import write_extxyz
+
+    good = _two_methane_crystal()
+    path = tmp_path / "path.extxyz"
+    write_extxyz([good, _two_methane_crystal(clash=True), good], str(path))
+
+    result = CliRunner().invoke(
+        main,
+        ["analyze", "sanity-check", str(path), "--json"],
+    )
+    # Failed frames are reported in JSON; the command still exits 0.
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["n_frames"] == 3
+    assert report["n_passed"] == 2
+    assert report["n_failed"] == 1
+    assert [frame["frame"] for frame in report["frames"]] == [0, 1, 2]
+    assert [frame["passed"] for frame in report["frames"]] == [True, False, True]
+    failed_checks = [
+        item["name"]
+        for item in report["frames"][1]["results"]
+        if not item["passed"]
+    ]
+    assert "hard_clash" in failed_checks
+
+    # cell-integrity reads every ExtXYZ frame but does not treat a hard clash
+    # as a lattice/integrity failure.
+    audited = CliRunner().invoke(
+        main, ["analyze", "cell-integrity", str(path), "--json"]
+    )
+    assert audited.exit_code == 0, audited.output
+    integrity = json.loads(audited.output)
+    assert integrity["n_frames"] == 3
+    assert [frame["passed"] for frame in integrity["frames"]] == [True, True, True]
+
+
+def test_analyze_cell_integrity_reports_failing_middle_extxyz_frame(
+    tmp_path: Path,
+) -> None:
+    from molcrys_kit.io import write_extxyz
+
+    good = _two_methane_crystal()
+    path = tmp_path / "path.extxyz"
+    write_extxyz(
+        [good, _two_methane_crystal(invert_lattice=True), good], str(path)
+    )
+
+    result = CliRunner().invoke(
+        main, ["analyze", "cell-integrity", str(path), "--json"]
+    )
+    # Failed frames are reported in JSON; the command still exits 0 and has
+    # no top-level n_failed field.
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["n_frames"] == 3
+    assert "n_failed" not in report
+    assert [frame["frame"] for frame in report["frames"]] == [0, 1, 2]
+    assert [frame["passed"] for frame in report["frames"]] == [True, False, True]
+    assert report["frames"][1]["checks"]["lattice_right_handed"] is False
 
 
 def test_analyze_sanity_check_fragment_profile_skips_hydrogen(tmp_path: Path) -> None:
@@ -455,13 +1119,13 @@ def test_io_extract_molecule_by_formula(tmp_path: Path) -> None:
 
 
 def test_io_extract_molecule_all(tmp_path: Path) -> None:
-    output = tmp_path / "mol.xyz"
+    output = tmp_path / "mol.extxyz"
     result = CliRunner().invoke(
         main,
         ["io", "extract-molecule", str(DAP4), "-o", str(output), "--all"],
     )
-    assert result.exit_code == 0
-    assert list(tmp_path.glob("mol_*.xyz"))
+    assert result.exit_code == 0, result.output
+    assert list(tmp_path.glob("mol_*.extxyz"))
 
 
 def test_io_extract_molecule_json_sidecar(tmp_path: Path) -> None:
@@ -550,6 +1214,152 @@ def test_operate_supercell_rejects_zero_scale(tmp_path: Path) -> None:
     assert "--scale factors must each be >= 1." in result.output
 
 
+def test_count_partial_occupancies_lives_on_disorder_info() -> None:
+    from molcrys_kit.constants.config import PARTIAL_OCCUPANCY_TOLERANCE
+    from molcrys_kit.io.cif import DisorderInfo
+
+    assert DisorderInfo.count_partial_occupancies([1.0, 0.5, 0.0]) == 2
+    almost_unit = 1.0 - (PARTIAL_OCCUPANCY_TOLERANCE / 2.0)
+    assert DisorderInfo.count_partial_occupancies([almost_unit]) == 0
+    info = DisorderInfo(
+        labels=["C1", "H1"],
+        symbols=["C", "H"],
+        frac_coords=__import__("numpy").array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]]),
+        occupancies=[1.0, 0.5],
+        disorder_groups=[0, 0],
+    )
+    assert info.n_partial_occupancies == 1
+
+
+def test_operate_disorder_reports_remaining_partial_occupancies(tmp_path: Path) -> None:
+    from molcrys_kit.io import scan_cif_disorder
+
+    source = DATA / "synthetic_methyl_rotor.cif"
+    output = tmp_path / "selected.cif"
+    report = tmp_path / "audit.json"
+    result = CliRunner().invoke(
+        main, ["operate", "disorder", str(source), "-o", str(output), "--report", str(report)],
+    )
+    assert result.exit_code == 0
+    assert "Warning: Replica 0 still contains 3 partial-occupancy sites" in result.output
+    rows = json.loads(report.read_text(encoding="utf-8"))
+    assert rows[0]["replica_index"] == 0
+    assert rows[0]["remaining_partial_occupancy_sites"] == 3
+    assert sorted(scan_cif_disorder(str(output)).occupancies) == [0.5, 0.5, 0.5, 1.0, 1.0]
+
+
+def test_operate_disorder_unifies_zero_based_replica_indices(tmp_path: Path) -> None:
+    source = DATA / "synthetic_methyl_rotor.cif"
+    output = tmp_path / "selected.cif"
+    report = tmp_path / "audit.json"
+    result = CliRunner().invoke(
+        main,
+        [
+            "operate",
+            "disorder",
+            str(source),
+            "-o",
+            str(output),
+            "--method",
+            "random",
+            "--count",
+            "2",
+            "--seed",
+            "0",
+            "--report",
+            str(report),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    rows = json.loads(report.read_text(encoding="utf-8"))
+    assert [row["replica_index"] for row in rows] == [0, 1]
+    written = [tmp_path / "selected_replica0.cif", tmp_path / "selected_replica1.cif"]
+    for path in written:
+        assert path.exists(), result.output
+    for index in (0, 1):
+        assert f"Warning: Replica {index} still contains" in result.output
+        assert rows[index]["remaining_partial_occupancy_sites"] == 3
+
+
+def test_operate_disorder_refuses_lossy_poscar_by_default(tmp_path: Path) -> None:
+    source = DATA / "synthetic_methyl_rotor.cif"
+    output = tmp_path / "resolved.poscar"
+    result = CliRunner().invoke(
+        main, ["operate", "disorder", str(source), "-o", str(output)],
+    )
+    assert result.exit_code != 0
+    assert "cannot express occupancy" in result.output
+    assert "--allow-lossy-occupancy" in result.output
+    assert not output.exists()
+
+
+def test_operate_disorder_refuses_plain_xyz_by_default(tmp_path: Path) -> None:
+    source = DATA / "synthetic_methyl_rotor.cif"
+    output = tmp_path / "resolved.xyz"
+    result = CliRunner().invoke(
+        main, ["operate", "disorder", str(source), "-o", str(output)],
+    )
+    assert result.exit_code != 0
+    assert "plain XYZ cannot express occupancy" in result.output
+    assert not output.exists()
+
+
+def test_operate_disorder_lossy_poscar_opt_in_drops_occupancy(tmp_path: Path) -> None:
+    from molcrys_kit.constants.config import KEY_OCCUPANCY
+    from molcrys_kit.io import read_poscar
+
+    source = DATA / "synthetic_methyl_rotor.cif"
+    output = tmp_path / "resolved.poscar"
+    result = CliRunner().invoke(
+        main,
+        [
+            "operate",
+            "disorder",
+            str(source),
+            "-o",
+            str(output),
+            "--allow-lossy-occupancy",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Warning: Replica 0 still contains 3 partial-occupancy sites" in result.output
+    assert output.exists()
+    occupancies = read_poscar(str(output)).to_ase().arrays[KEY_OCCUPANCY]
+    assert occupancies is not None
+    assert all(float(value) == 1.0 for value in occupancies)
+
+
+def test_operate_disorder_preserves_occupancy_in_cif_and_extxyz(tmp_path: Path) -> None:
+    from molcrys_kit.constants.config import KEY_OCCUPANCY
+    from molcrys_kit.io import read_extxyz, scan_cif_disorder
+
+    source = DATA / "synthetic_methyl_rotor.cif"
+    cif_output = tmp_path / "resolved.cif"
+    extxyz_output = tmp_path / "resolved.extxyz"
+    cif_result = CliRunner().invoke(
+        main, ["operate", "disorder", str(source), "-o", str(cif_output)],
+    )
+    extxyz_result = CliRunner().invoke(
+        main, ["operate", "disorder", str(source), "-o", str(extxyz_output)],
+    )
+    assert cif_result.exit_code == 0, cif_result.output
+    assert extxyz_result.exit_code == 0, extxyz_result.output
+    assert sorted(scan_cif_disorder(str(cif_output)).occupancies) == [0.5, 0.5, 0.5, 1.0, 1.0]
+    occupancies = list(read_extxyz(str(extxyz_output)).to_ase().arrays[KEY_OCCUPANCY])
+    assert sorted(occupancies) == [0.5, 0.5, 0.5, 1.0, 1.0]
+
+
+def test_io_convert_refuses_lossy_poscar_by_default(tmp_path: Path) -> None:
+    source = DATA / "synthetic_methyl_rotor.cif"
+    output = tmp_path / "raw.poscar"
+    result = CliRunner().invoke(
+        main, ["io", "convert", str(source), "-o", str(output)],
+    )
+    assert result.exit_code != 0
+    assert "cannot express occupancy" in result.output
+    assert not output.exists()
+
+
 def test_operate_disorder_supercell(tmp_path: Path) -> None:
     from molcrys_kit.io import read_extxyz
 
@@ -581,6 +1391,61 @@ def test_operate_disorder_supercell(tmp_path: Path) -> None:
     assert [
         cell["replica_index"] for cell in crystal.metadata["replica_supercell"]["cells"]
     ] == [0, 1]
+
+
+def test_operate_disorder_supercell_reports_remaining_partial_occupancies(
+    tmp_path: Path,
+) -> None:
+    from molcrys_kit.io import scan_cif_disorder
+
+    source = DATA / "synthetic_methyl_rotor.cif"
+    output = tmp_path / "super.cif"
+    result = CliRunner().invoke(
+        main,
+        [
+            "operate",
+            "disorder-supercell",
+            str(source),
+            "-o",
+            str(output),
+            "--scale",
+            "1",
+            "1",
+            "1",
+            "--method",
+            "optimal",
+            "--replica-index",
+            "0",
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "Warning: The assembled supercell still contains 3 partial-occupancy sites" in result.output
+    assert sorted(scan_cif_disorder(str(output)).occupancies) == [0.5, 0.5, 0.5, 1.0, 1.0]
+
+
+def test_operate_disorder_supercell_refuses_lossy_poscar_by_default(tmp_path: Path) -> None:
+    source = DATA / "synthetic_methyl_rotor.cif"
+    output = tmp_path / "super.poscar"
+    result = CliRunner().invoke(
+        main,
+        [
+            "operate",
+            "disorder-supercell",
+            str(source),
+            "-o",
+            str(output),
+            "--scale",
+            "1",
+            "1",
+            "1",
+            "--replica-index",
+            "0",
+        ],
+    )
+    assert result.exit_code != 0
+    assert "cannot express occupancy" in result.output
+    assert "The assembled supercell still contains" in result.output
+    assert not output.exists()
 
 
 def test_operate_disorder_supercell_rejects_mapping_length(tmp_path: Path) -> None:

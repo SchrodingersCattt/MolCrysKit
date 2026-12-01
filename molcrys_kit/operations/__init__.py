@@ -41,7 +41,7 @@ from .surface import (
 
 from .hydrogen_completion import HydrogenCompleter, add_hydrogens
 
-from .desolvation import Desolvator, remove_solvents
+from .desolvation import Desolvator, DesolvationPlan, remove_solvents, resolve_desolvation_targets
 
 from .defects import VoidCarver, VacancyGenerator, carve_void, generate_vacancy
 
@@ -241,7 +241,9 @@ __all__ = [
     "HydrogenCompleter",
     "add_hydrogens",
     "Desolvator",
+    "DesolvationPlan",
     "remove_solvents",
+    "resolve_desolvation_targets",
     "VacancyGenerator",
     "VoidCarver",
     "carve_void",

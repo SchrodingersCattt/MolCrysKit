@@ -5,7 +5,7 @@ This module provides functionality to parse CIF files into MolecularCrystal obje
 It includes tools for handling disorder information and identifying molecular units.
 """
 
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 import base64
 import copy
 import json
@@ -43,6 +43,7 @@ from ..constants import (
 from ..constants.config import (
     CIF_LEGACY_COINCIDENCE_TOLERANCE_A,
     CIF_SYMMETRY_TOLERANCE,
+    PARTIAL_OCCUPANCY_TOLERANCE,
 )
 from ..utils.geometry import unwrap_positions_along_bonds
 from functools import wraps
@@ -1130,14 +1131,29 @@ class DisorderInfo:
     def has_disorder(self) -> bool:
         """Return *True* if the structure contains any positional disorder.
 
-        Disorder is detected when at least one site has occupancy < 1.0 or
-        belongs to a non-zero disorder group.
+        Disorder is detected when at least one site has occupancy below
+        ``1.0 - PARTIAL_OCCUPANCY_TOLERANCE`` or belongs to a non-zero
+        disorder group. Assembly identifiers alone are not sufficient.
         """
-        if any(occ < 1.0 for occ in self.occupancies):
+        if any(occ < 1.0 - PARTIAL_OCCUPANCY_TOLERANCE for occ in self.occupancies):
             return True
         if any(g != 0 for g in self.disorder_groups):
             return True
         return False
+
+    @staticmethod
+    def count_partial_occupancies(occupancies: Iterable[float]) -> int:
+        """Return the number of sites with subunit occupancy."""
+        return sum(
+            1
+            for occupancy in occupancies
+            if occupancy < 1.0 - PARTIAL_OCCUPANCY_TOLERANCE
+        )
+
+    @property
+    def n_partial_occupancies(self) -> int:
+        """Return the number of sites with subunit occupancy."""
+        return self.count_partial_occupancies(self.occupancies)
 
     @classmethod
     def from_crystal(cls, crystal) -> "DisorderInfo":

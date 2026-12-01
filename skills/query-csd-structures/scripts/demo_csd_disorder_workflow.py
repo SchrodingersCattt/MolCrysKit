@@ -433,6 +433,32 @@ def export_full_cif_from_csd(
     }
 
 
+def _csd_database_version() -> str:
+    """Return the installed CSD database version, or ``unknown``.
+
+    CCDC Python API 3.6+ exposes
+    ``ccdc.io.csd_version(return_current_version=True)`` for the database
+    currently in use. The default ``csd_version()`` call (flag omitted or
+    false) is the latest CSD at API release time and must not be recorded
+    as the installed database version. If the flagged API is missing or
+    fails, record ``unknown``. Never invent a version.
+    """
+    try:
+        from ccdc import io as ccdc_io
+    except Exception:  # noqa: BLE001 - licensed API may be absent
+        return "unknown"
+    csd_version = getattr(ccdc_io, "csd_version", None)
+    if not callable(csd_version):
+        return "unknown"
+    try:
+        version = csd_version(return_current_version=True)
+    except Exception:  # noqa: BLE001 - signature and availability vary
+        return "unknown"
+    if version in (None, ""):
+        return "unknown"
+    return str(version)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--refcodes", nargs="*", default=[], help="Exact CSD refcodes")
@@ -481,6 +507,7 @@ def main(argv: list[str] | None = None) -> int:
         "ccdc_module": "ccdc",
         "ccdc_api_version": str(getattr(ccdc, "__version__", "unknown")),
         "database": "CSD",
+        "csd_database_version": _csd_database_version(),
         "requested_refcodes": refcodes,
         "n_requested": len(refcodes),
         "n_succeeded": sum(record["status"] == "ok" for record in records),

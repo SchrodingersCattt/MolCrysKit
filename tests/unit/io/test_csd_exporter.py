@@ -352,3 +352,134 @@ def test_group_numbering_is_local_to_each_assembly():
         mapping, _ = module._disorder_lookup(crystal)
         assert mapping["C1"] == (1, "0") and mapping["C2"] == (2, "0")
         assert mapping["C3"] == (1, "1") and mapping["C4"] == (2, "1")
+
+
+def test_csd_database_version_uses_current_flag_and_never_invents():
+    import types
+
+    ccdc_io = types.ModuleType("ccdc.io")
+
+    def _csd_version(return_current_version=False):
+        return "6.01" if return_current_version else "5.45"
+
+    ccdc_io.csd_version = _csd_version
+    ccdc = types.ModuleType("ccdc")
+    ccdc.io = ccdc_io
+    import sys
+
+    sys.modules["ccdc"] = ccdc
+    sys.modules["ccdc.io"] = ccdc_io
+    try:
+        assert MODULE._csd_database_version() == "6.01"
+    finally:
+        sys.modules.pop("ccdc", None)
+        sys.modules.pop("ccdc.io", None)
+
+
+def test_csd_database_version_is_unknown_when_flag_is_unavailable():
+    import types
+    import sys
+
+    ccdc_io = types.ModuleType("ccdc.io")
+
+    def _csd_version():
+        return "5.45"
+
+    ccdc_io.csd_version = _csd_version
+    ccdc = types.ModuleType("ccdc")
+    ccdc.io = ccdc_io
+    sys.modules["ccdc"] = ccdc
+    sys.modules["ccdc.io"] = ccdc_io
+    try:
+        # Default, flag-less csd_version() is release-time latest, not the
+        # installed database; do not record it as a substitute.
+        assert MODULE._csd_database_version() == "unknown"
+    finally:
+        sys.modules.pop("ccdc", None)
+        sys.modules.pop("ccdc.io", None)
+
+
+def test_csd_database_version_is_unknown_when_api_is_missing():
+    import types
+    import sys
+
+    ccdc = types.ModuleType("ccdc")
+    ccdc.io = types.ModuleType("ccdc.io")
+    sys.modules["ccdc"] = ccdc
+    sys.modules["ccdc.io"] = ccdc.io
+    try:
+        assert MODULE._csd_database_version() == "unknown"
+    finally:
+        sys.modules.pop("ccdc", None)
+        sys.modules.pop("ccdc.io", None)
+
+
+def test_skill_exporter_records_csd_database_version_in_manifest(tmp_path, monkeypatch):
+    class _EntryReader:
+        def __init__(self, _database):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    ccdc_io = types.ModuleType("ccdc.io")
+    ccdc_io.EntryReader = _EntryReader
+
+    def _csd_version(return_current_version=False):
+        return "6.01" if return_current_version else "5.45"
+
+    ccdc_io.csd_version = _csd_version
+    ccdc = types.ModuleType("ccdc")
+    ccdc.__version__ = "3.8.0"
+    ccdc.io = ccdc_io
+    monkeypatch.setitem(sys.modules, "ccdc", ccdc)
+    monkeypatch.setitem(sys.modules, "ccdc.io", ccdc_io)
+
+    def _export(_reader, refcode, output_path: Path):
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text("data_test\n", encoding="utf-8")
+        return {"refcode": refcode, "status": "ok", "output": output_path.name}
+
+    monkeypatch.setattr(MODULE, "export_full_cif_from_csd", _export)
+    code = MODULE.main(["--refcodes", "ABACIR", "--output-dir", str(tmp_path)])
+    assert code == 0
+    manifest = json.loads((tmp_path / "retrieval_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["csd_database_version"] == "6.01"
+    assert manifest["ccdc_api_version"] == "3.8.0"
+    assert manifest["database"] == "CSD"
+    assert manifest["requested_refcodes"] == ["ABACIR"]
+    assert "csd_database_version" in manifest
+
+
+def test_skill_exporter_manifest_records_unknown_database_version(tmp_path, monkeypatch):
+    class _EntryReader:
+        def __init__(self, _database):
+            pass
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return None
+
+    ccdc_io = types.ModuleType("ccdc.io")
+    ccdc_io.EntryReader = _EntryReader
+    ccdc = types.ModuleType("ccdc")
+    ccdc.__version__ = "3.5.0"
+    ccdc.io = ccdc_io
+    monkeypatch.setitem(sys.modules, "ccdc", ccdc)
+    monkeypatch.setitem(sys.modules, "ccdc.io", ccdc_io)
+
+    def _export(_reader, refcode, output_path: Path):
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        output_path.write_text("data_test\n", encoding="utf-8")
+        return {"refcode": refcode, "status": "ok", "output": output_path.name}
+
+    monkeypatch.setattr(MODULE, "export_full_cif_from_csd", _export)
+    code = MODULE.main(["--refcodes", "ABACIR", "--output-dir", str(tmp_path)])
+    assert code == 0
+    manifest = json.loads((tmp_path / "retrieval_manifest.json").read_text(encoding="utf-8"))
+    assert manifest["csd_database_version"] == "unknown"

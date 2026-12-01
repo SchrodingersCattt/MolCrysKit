@@ -5,7 +5,9 @@ Design rationale and implementation details live in source-code docstrings;
 read the relevant module before modifying it.
 
 > **For AI agents that want to *use* molcrys_kit** (not modify it),
-> see [API & Capabilities](docs/api.md) instead.
+> start with `mck skills list`, then `mck skills show <name>` for the
+> matching bundled skill. Use [API & Capabilities](docs/api.md) as the
+> deep fallback, not the default dump.
 
 ---
 
@@ -33,7 +35,7 @@ tests/unit/           Pytest regression suite
   should prefer `mck` commands and probe the installed command with `--help`.
 - Python examples must import names exported through the target module's
   `__all__`; update `docs/api.md` when changing public exports.
-- Run `pytest tests/unit/contracts/test_docs_api_sync.py tests/unit/contracts/test_skill_docs_sync.py`
+- Run `pytest tests/unit/contracts/test_docs_api_sync.py tests/unit/contracts/test_skill_docs_sync.py tests/unit/contracts/test_skill_instruction_freshness.py`
   after changing CLI commands, public APIs, skills, or bundled skill scripts.
 
 ---

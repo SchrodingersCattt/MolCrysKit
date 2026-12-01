@@ -32,6 +32,15 @@ INDEPENDENT_ASSEMBLIES = click.option(
         "resolution; verify source semantics first."
     ),
 )
+ALLOW_LOSSY_OCCUPANCY = click.option(
+    "--allow-lossy-occupancy",
+    is_flag=True,
+    help=(
+        "Allow writing a structure that still has partial occupancy to a "
+        "format that cannot express occupancy (POSCAR, plain XYZ). "
+        "Occupancy is dropped. The default is to refuse."
+    ),
+)
 
 
 def require_ase(operation: str) -> None:
@@ -53,6 +62,7 @@ def load_crystal(
     bond_scale: float = 1.0,
     strict_formula: bool = False,
     independent_assemblies: bool = False,
+    attach_chemistry: bool = True,
 ) -> MolecularCrystal:
     """Load a MolecularCrystal from a supported structure file.
 
@@ -60,6 +70,7 @@ def load_crystal(
     disorder resolution. Both default to false. They apply only when
     ``resolve_disorder`` is true, so callers that omit them keep legacy
     coupling, geometry heuristics, and soft formula filtering.
+    Geometry-only CIF commands can omit the inferred chemistry snapshot.
     """
     from molcrys_kit.io import read_mol_crystal
 
@@ -84,6 +95,7 @@ def load_crystal(
         try:
             return read_mol_crystal(
                 str(file_path),
+                attach_chemistry=attach_chemistry,
                 resolve_disorder=resolve_disorder,
                 bond_scale=bond_scale,
                 strict_formula=strict_formula,
@@ -96,11 +108,20 @@ def load_crystal(
                 raise click.ClickException(str(exc)) from exc
             raise
     if suffix in {".vasp", ".poscar"} or name in {"poscar", "contcar"}:
+        if resolve_disorder:
+            raise click.UsageError(
+                "POSCAR/CONTCAR disorder resolution is not supported."
+            )
         require_ase("POSCAR input")
         from molcrys_kit.io import read_poscar
 
         return read_poscar(str(file_path), bond_scale=bond_scale)
     if suffix == ".extxyz":
+        if resolve_disorder:
+            raise click.UsageError(
+                "ExtXYZ disorder resolution is not supported; "
+                "raw occupancy and disorder metadata are retained."
+            )
         require_ase("ExtXYZ input")
         from molcrys_kit.io import read_extxyz
 
@@ -116,7 +137,126 @@ def load_crystal(
     )
 
 
-def write_structure(obj: MolecularCrystal | CrystalMolecule | Iterable[MolecularCrystal], path: str | Path) -> None:
+def structure_export_format(path: str | Path) -> str | None:
+    """Return the describe_structure_export key for a CLI output path."""
+    file_path = Path(path)
+    suffix = file_path.suffix.lower()
+    name = file_path.name.lower()
+    if suffix == ".cif":
+        return "cif_p1"
+    if suffix in {".vasp", ".poscar"} or name in {"poscar", "contcar"}:
+        return "poscar"
+    if suffix == ".xyz":
+        return "xyz"
+    if suffix == ".extxyz":
+        return "extxyz"
+    return None
+
+
+def collect_occupancies(obj: MolecularCrystal | CrystalMolecule | Iterable[MolecularCrystal]) -> list[float]:
+    """Collect per-site occupancies from a crystal, molecule, or frame sequence."""
+    from molcrys_kit.constants.config import KEY_OCCUPANCY
+    from molcrys_kit.structures import CrystalMolecule, MolecularCrystal
+
+    if isinstance(obj, MolecularCrystal):
+        occupancies: list[float] = []
+        for molecule in obj.molecules:
+            arrays = getattr(molecule, "arrays", {})
+            values = arrays.get(KEY_OCCUPANCY) if arrays else None
+            if values is None:
+                occupancies.extend(1.0 for _ in range(len(molecule)))
+            else:
+                occupancies.extend(float(value) for value in values)
+        return occupancies
+    if isinstance(obj, CrystalMolecule):
+        arrays = getattr(obj, "arrays", {})
+        values = arrays.get(KEY_OCCUPANCY) if arrays else None
+        if values is None:
+            return []
+        return [float(value) for value in values]
+    occupancies = []
+    for item in obj:
+        occupancies.extend(collect_occupancies(item))
+    return occupancies
+
+
+def format_remaining_partial_occupancy_warning(subject: str, partial_count: int) -> str:
+    """Return the shared residual-occupancy warning for a replica or supercell."""
+    return (
+        f"Warning: {subject} still contains {partial_count} "
+        "partial-occupancy sites. Inspect the source alternatives before using it as "
+        "a fully occupied model."
+    )
+
+
+def _resolve_allow_lossy_occupancy(allow_lossy_occupancy: bool | None) -> bool:
+    if allow_lossy_occupancy is not None:
+        return bool(allow_lossy_occupancy)
+    ctx = click.get_current_context(silent=True)
+    if ctx is None:
+        return False
+    return bool(ctx.params.get("allow_lossy_occupancy", False))
+
+
+def _format_expresses_occupancy(fmt: str) -> bool:
+    """Return whether *fmt* can store occupancy, using describe_structure_export.
+
+    CIF and ExtXYZ are answered without importing the catalogue: that import
+    loads ``operations.forward`` through ``operations/__init__.py`` and
+    requires ASE, which must not happen on a core-profile CIF write.
+    """
+    if fmt in {
+        "cif_p1",
+        "cif_asu",
+        "cif_statistical_p1",
+        "cif_statistical_asu",
+        "extxyz",
+        "ase",
+    }:
+        return True
+    try:
+        from molcrys_kit.io import describe_structure_export
+    except ModuleNotFoundError:
+        return False
+    try:
+        return bool(describe_structure_export(fmt).get("occupancy"))
+    except ModuleNotFoundError as error:
+        if getattr(error, "name", None) == "ase":
+            return False
+        raise
+
+
+def _refuse_unsupported_partial_occupancy(
+    obj: MolecularCrystal | CrystalMolecule | Iterable[MolecularCrystal],
+    path: str | Path,
+    *,
+    allow_lossy_occupancy: bool,
+) -> None:
+    from molcrys_kit.io.cif import DisorderInfo
+
+    fmt = structure_export_format(path)
+    if fmt is None or _format_expresses_occupancy(fmt):
+        return
+    partial_count = DisorderInfo.count_partial_occupancies(collect_occupancies(obj))
+    if not partial_count:
+        return
+    if allow_lossy_occupancy:
+        return
+    pretty = {"poscar": "POSCAR", "xyz": "plain XYZ"}.get(fmt, fmt)
+    raise click.ClickException(
+        f"Refusing to write {partial_count} partial-occupancy site(s) to "
+        f"{Path(path).name}: {pretty} cannot express occupancy. Re-run with "
+        "--allow-lossy-occupancy for a lossy conversion, or choose a format "
+        "that preserves occupancy (CIF, ExtXYZ)."
+    )
+
+
+def write_structure(
+    obj: MolecularCrystal | CrystalMolecule | Iterable[MolecularCrystal],
+    path: str | Path,
+    *,
+    allow_lossy_occupancy: bool | None = None,
+) -> None:
     """Write a crystal, molecule, or frame sequence using the output suffix."""
     import numpy as np
 
@@ -126,6 +266,20 @@ def write_structure(obj: MolecularCrystal | CrystalMolecule | Iterable[Molecular
     file_path = Path(path)
     suffix = file_path.suffix.lower()
     name = file_path.name.lower()
+    # Require ASE before consulting the export catalogue for formats whose
+    # writers already need it, so a core-profile install still gets the
+    # desktop-extra message instead of a raw import traceback.
+    if suffix in {".vasp", ".poscar"} or name in {"poscar", "contcar"}:
+        require_ase("POSCAR output")
+    elif suffix == ".xyz" and isinstance(obj, MolecularCrystal):
+        require_ase("Whole-crystal XYZ output")
+    elif suffix == ".extxyz":
+        require_ase("ExtXYZ output")
+    _refuse_unsupported_partial_occupancy(
+        obj,
+        file_path,
+        allow_lossy_occupancy=_resolve_allow_lossy_occupancy(allow_lossy_occupancy),
+    )
     file_path.parent.mkdir(parents=True, exist_ok=True)
 
     if suffix == ".cif":
@@ -186,15 +340,21 @@ def write_structure(obj: MolecularCrystal | CrystalMolecule | Iterable[Molecular
     )
 
 
-def write_crystal_sequence(crystals: list[MolecularCrystal], output: str | Path) -> list[Path]:
+def write_crystal_sequence(
+    crystals: list[MolecularCrystal],
+    output: str | Path,
+    *,
+    allow_lossy_occupancy: bool | None = None,
+) -> list[Path]:
     """Write one or more crystal frames to a file or a numbered file set."""
     output_path = Path(output)
+    allow = _resolve_allow_lossy_occupancy(allow_lossy_occupancy)
     if len(crystals) == 1:
-        write_structure(crystals[0], output_path)
+        write_structure(crystals[0], output_path, allow_lossy_occupancy=allow)
         return [output_path]
 
     if output_path.suffix.lower() == ".extxyz":
-        write_structure(crystals, output_path)
+        write_structure(crystals, output_path, allow_lossy_occupancy=allow)
         return [output_path]
 
     stem = output_path.with_suffix("")
@@ -202,7 +362,7 @@ def write_crystal_sequence(crystals: list[MolecularCrystal], output: str | Path)
     written: list[Path] = []
     for idx, crystal in enumerate(crystals):
         path = stem.parent / f"{stem.name}_replica{idx}{suffix}"
-        write_structure(crystal, path)
+        write_structure(crystal, path, allow_lossy_occupancy=allow)
         written.append(path)
     return written
 

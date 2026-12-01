@@ -11,7 +11,7 @@ mck --help
 mck io --help
 mck operate cluster --help
 mck skills list --json
-mck skills show analyze-molecular-crystal --file references/cli-analyses.md
+mck skills show analyze-molecular-crystal --file references/readiness.md
 ```
 
 ### `mck build`
@@ -42,8 +42,8 @@ mck validate-periodic-bundle structure.cif --json
 ## `mck skills` — bundled Agent Skills
 
 The read-only `skills` viewer exposes the installed Agent Skills without
-requiring a repository checkout. `list` returns entrypoint names and
-frontmatter descriptions; `show NAME` prints only the raw `SKILL.md`; and
+requiring a repository checkout. Start with `mck skills list` to choose a
+domain skill; then `show NAME` prints only the raw `SKILL.md`, and
 `show NAME --file PATH` reads one resource relative to that skill. `tree NAME`
 reports one skill's local links and assets without outputting bodies; omitting
 the name prints a usage error listing bundled skill names. Use `tree --all` only
@@ -51,7 +51,8 @@ when every bundled skill's link map is needed explicitly. Use
 `show NAME --all` only when the reachable Markdown pages should be expanded in
 deterministic link order. Scripts, binaries, and external URLs are never
 executed or expanded. Add `--json` to any subcommand for machine-readable
-metadata and text.
+metadata and text. The bundled skills are the progressive entry for agents
+using the library; `docs/api.md` remains the deep API fallback.
 
 ```bash
 mck skills list --json
@@ -69,30 +70,30 @@ mck skills show analyze-molecular-crystal --all
 |---------|-------------|-------------|
 | `mck io info INPUT` | Print molecular-crystal summary | `--resolve-disorder`, `--strict-formula`, `--independent-assemblies`, `--bond-scale FLOAT` |
 | `mck io molecules INPUT` | List molecule inventory | `--json`, `--resolve-disorder`, `--strict-formula`, `--independent-assemblies`, `--bond-scale FLOAT` |
-| `mck io extract-molecule INPUT` | Extract molecule(s) to separate file(s) | `-o/--output OUTPUT` (required), `--index INT`, `--formula STR`, `--species-id STR`, `--largest`, `--all`, `--center-vacuum FLOAT`, `--pbc BOOL`, `--json-sidecar PATH`, `--resolve-disorder`, `--strict-formula`, `--independent-assemblies`, `--bond-scale FLOAT` |
-| `mck io convert INPUT` | Convert crystal structure format | `-o/--output OUTPUT` (required), `--structure-index INT` (MRYX only), `--resolve-disorder`, `--strict-formula`, `--independent-assemblies`, `--bond-scale FLOAT` |
+| `mck io extract-molecule INPUT` | Extract molecule(s) to separate file(s) | `-o/--output OUTPUT` (required), `--index INT`, `--formula STR`, `--species-id STR`, `--largest`, `--all`, `--center-vacuum FLOAT`, `--pbc BOOL`, `--json-sidecar PATH`, `--resolve-disorder`, `--strict-formula`, `--independent-assemblies`, `--bond-scale FLOAT`, `--allow-lossy-occupancy` |
+| `mck io convert INPUT` | Convert crystal structure format | `-o/--output OUTPUT` (required), `--structure-index INT` (MRYX only), `--resolve-disorder`, `--strict-formula`, `--independent-assemblies`, `--bond-scale FLOAT`, `--allow-lossy-occupancy` |
 
 Mercury `.mryx` is accepted by the shared IO loader (first stored structure by default).
 `mck io convert document.mryx -o stored.extxyz --structure-index 1` selects a
 zero-based structure; negative indices count from the end. This flag applies only
 to MRYX. CIF/POSCAR/XYZ/ExtXYZ output uses existing writers. Imported sites are
 **not symmetry-expanded**, and occupancy/bond/disorder semantics are not decoded;
-see [Mercury import limitations](mryx.md). `--resolve-disorder` is rejected for MRYX.
+see [Mercury import limitations](mryx.md). `--resolve-disorder` is rejected for MRYX, ExtXYZ, and POSCAR/CONTCAR.
 
 ### `mck operate` — Generate modified structures
 
 | Command | Description | Key Options |
 |---------|-------------|-------------|
-| `mck operate disorder INPUT` | Resolve CIF disorder into ordered replicas | `-o/--output OUTPUT`, `--method {optimal,random,enumerate}`, `--count INT`, `--seed INT`, `--coupled`, `--report PATH`, `--symmetry-consistent`, `--no-symmetry-audit`, `--strict-formula`, `--independent-assemblies` |
+| `mck operate disorder INPUT` | Resolve CIF disorder into ordered replicas | `-o/--output OUTPUT`, `--method {optimal,random,enumerate}`, `--count INT`, `--seed INT`, `--coupled`, `--report PATH`, `--symmetry-consistent`, `--no-symmetry-audit`, `--strict-formula`, `--independent-assemblies`, `--allow-lossy-occupancy` |
 | `mck operate add-h INPUT` | Add missing hydrogen atoms | `-o/--output OUTPUT`, `--bond-scale FLOAT`, `--target-elements STR` (repeatable), `--rule STR` (repeatable), `--optimize-torsion`, `--no-formula-moiety` |
 | `mck operate slab INPUT` | Generate surface slab models | `-o/--output OUTPUT`, `--miller H K L`, `--layers INT`, `--min-thickness FLOAT`, `--vacuum FLOAT`, `--terminations {single,tasker_preferred,all,INDEX}` |
 | `mck operate cluster INPUT` | Carve molecular clusters | `-o/--output OUTPUT`, `--mode {bond_shells,rcut}`, `--seed-element STR`, `--seed-index INT` (repeatable), `--max-atoms INT`, `--cut-cc-bonds I,J;K,L`, `--rcut FLOAT`, `--freeze-shell {0,1,2}`, `--cap-distance FLOAT`, `--cap-bond-length ELEM=DIST` (repeatable), `--seed-merge-radius FLOAT`, `--convention-reference STR`, `--no-stop-at-non-seed-metals` |
 | `mck operate nanocluster INPUT` | Carve a finite nanocluster without cutting molecules | `-o/--output OUTPUT`, `--shape {sphere,box,ellipsoid,cylinder,bfdh}`, `--size X Y Z`, `--radius FLOAT`, `--semi-axes A B C`, `--height FLOAT`, `--axis {x,y,z}`, `--axis-vector X Y Z`, `--max-dimension FLOAT`, `--max-index INT`, `--miller H K L` (repeatable), `--extinction-filter/--no-extinction-filter`, `--topology-unit {molecule,unit_cell}`, `--target-units INT`, `--center X Y Z`, `--center-frac U V W`, `--center-kind {centroid,com}`, `--vacuum FLOAT`, `--batch-size INT`, `--resolve-disorder`, `--strict-formula`, `--independent-assemblies`, `--json-sidecar PATH` |
 | `mck operate void INPUT` | Remove complete molecular/ionic units to form a shaped void | `-o/--output OUTPUT`, `--shape {sphere,box,ellipsoid,cylinder,through-cylinder}`, `--size X Y Z`, `--radius FLOAT`, `--semi-axes A B C`, `--height FLOAT`, `--axis {x,y,z}`, `--axis-vector X Y Z`, `--direction-hkl H K L`, `--center X Y Z`, `--center-frac U V W`, `--hit-mode {centroid,any_atom,all_atoms}`, `--boundary-policy {inside,cover}`, `--target-units INT`, `--species SPECIES_ID COUNT`, `--species-charge SPECIES_ID CHARGE`, `--periodic-images/--no-periodic-images`, `--batch-size INT`, `--resolve-disorder`, `--strict-formula`, `--independent-assemblies`, `--json-sidecar PATH` |
 | `mck operate supercell INPUT` | Create supercells | `-o/--output OUTPUT`, `--scale A B C`, `--resolve-disorder`, `--strict-formula`, `--independent-assemblies` |
-| `mck operate disorder-supercell INPUT` | Assemble selected disorder replicas into translated cells | `-o/--output OUTPUT`, `--scale A B C`, `--replica-index INT` (repeat once per cell), `--method {optimal,random,enumerate}`, `--seed INT`, `--coupled`, `--symmetry-consistent`, `--strict-formula`, `--independent-assemblies` |
+| `mck operate disorder-supercell INPUT` | Assemble selected disorder replicas into translated cells | `-o/--output OUTPUT`, `--scale A B C`, `--replica-index INT` (repeat once per cell), `--method {optimal,random,enumerate}`, `--seed INT`, `--coupled`, `--symmetry-consistent`, `--strict-formula`, `--independent-assemblies`, `--allow-lossy-occupancy` |
 | `mck operate vacancy INPUT` | Generate vacancy defects | `-o/--output OUTPUT`, `--species SPECIES_ID COUNT` (repeatable), `--seed-index INT`, `--method STR`, `--random-seed INT` |
-| `mck operate desolvate INPUT` | Remove solvent molecules | `-o/--output OUTPUT`, `--targets STR` (repeatable, required) |
+| `mck operate desolvate INPUT` | Remove solvent molecules | `-o/--output OUTPUT`, `--targets STR` (repeatable, required), `--allow-unmatched`, `--allow-lossy-occupancy` |
 | `mck operate interpolate START END` | Interpolate between structures | `-o/--output OUTPUT`, `--method {se3_screw,com_so3,slerp}`, `--n-images INT`, `--include-endpoints/--exclude-endpoints` |
 | `mck operate transform-cell INPUT` | Change the periodic cell while keeping molecules intact | `-o/--output OUTPUT`, `--lattice` (9 values) or `--matrix` (9 values), `--position-mode {rigid_molecule,affine}`, `--wrap-mode {centroid,atom,none}`, `--json` |
 | `mck operate reorient INPUT` | Reorient crystal for axis-aligned simulations | `-o/--output OUTPUT`, `--direction H K L`, `--target-axis {x,y,z}` (default: z), `--no-reduce` |
@@ -120,13 +121,54 @@ recognized molecular units alongside cell and disorder details. Use
 `mck analyze summary --json` for the stable, generic structure facts consumed
 by scripts.
 
+`mck io info` reports three facts independently: whether disorder
+resolution (configuration selection) was applied, the site or atom count of
+the current loaded configuration, and whether non-unit occupancies remain
+on that loaded model.
+
+When resolution has not been applied and the loaded model still has
+partial occupancies or unresolved disorder metadata, the current-model
+count is labelled `Total sites (including disorder, unit cell)` for a
+fully periodic crystal, or `Total sites (including disorder, loaded
+structure)` otherwise, together with the corresponding occupancy sum.
+Those periodic counts are symmetry-expanded unit-cell totals, not an
+ordered-atom total and not the raw `_atom_site` ASU loop length. A warning
+explains this and, for CIF input, gives a copy-pasteable command to
+inspect an ordered replica:
+
+```bash
+mck io info --resolve-disorder structure.cif
+```
+
+`--resolve-disorder` is only applied when the input format implements
+disorder resolution (CIF). ExtXYZ, POSCAR/CONTCAR, and MRYX reject the flag
+instead of ignoring it. The summary reports `Total atoms (ordered unit cell)`
+(or `Total atoms (ordered loaded structure)` when the model is not fully
+periodic) only when resolution was actually applied and the loaded model
+has no remaining non-unit occupancies. Retained disorder-group labels on
+fully occupied sites do not change that wording. When the source CIF can
+be scanned, it also prints `Source refined sites (unit cell)` or
+`Source refined sites (loaded structure)`.
+
+If resolution was applied but some loaded sites still have non-unit
+occupancy, the summary reports `Disorder resolution: applied`,
+`Total sites (selected replica)`, `Partial-occupancy sites`, and the
+loaded-model occupancy sum. That is not treated as a solver failure, and
+the warning does not ask the user to re-run `--resolve-disorder`. Fully
+ordered structures with no resolution provenance keep the `Total atoms`
+label and do not warn.
+
 ## Common Patterns
 
 ### Disorder Resolution
 
 ```bash
-# View disorder information
+# View disorder information. If resolution has not been applied and the
+# loaded model still has partial occupancies or unresolved disorder
+# metadata, the site count is not an ordered-atom total and a warning
+# shows this command for CIF input:
 mck io info structure.cif
+mck io info --resolve-disorder structure.cif
 
 # Generate optimal ordered replica
 mck operate disorder structure.cif -o ordered.cif
@@ -150,6 +192,20 @@ mck operate disorder-supercell structure.cif -o supercell.cif \
   --replica-index 0 --replica-index 1 --replica-index 2 --replica-index 3
 ```
 
+`mck operate disorder` reports replicas that retain partial occupancy.
+Warnings, JSON `replica_index` values, and `_replica{idx}` filenames all use
+the same 0-based index. When using `--report`, read each replica's
+`remaining_partial_occupancy_sites` count. A fully occupied result has a
+count of zero. `mck operate disorder-supercell` emits the same residual-
+occupancy warning for the assembled supercell; an MWIS of non-conflicting
+sites is not a fully occupied ordered structure.
+
+POSCAR and plain XYZ cannot express occupancy. The shared export layer
+refuses to write a structure that still has partial occupancy to those
+formats unless you pass `--allow-lossy-occupancy`. CIF and ExtXYZ keep
+occupancy. The same flag is accepted by the other structure-writing
+`operate` and `io` commands that use this export path.
+
 `--coupled` is the legacy group lock described in
 [Disorder integrity](disorder-integrity.md); it is not a parent-group filter.
 Use `--report` / `--symmetry-consistent` for parent
@@ -166,6 +222,16 @@ On the load commands the two flags require `--resolve-disorder`. See
 [Disorder export and ordered-structure integrity](disorder-integrity.md).
 
 ### Molecule Extraction
+
+Species IDs in the molecule inventory are assigned by the same
+`StoichiometryAnalyzer` classifier used by `mck io extract-molecule` and
+`mck operate desolvate`. They are local to the current structure and
+molecule traversal order, not stable cross-structure chemical IDs.
+Reversing the order of two isomers with the same formula (for example
+C–C–O and C–O–C) can swap `C2O_1` and `C2O_2`. Read IDs from
+`mck io molecules` on the same loaded structure you will extract or
+desolvate. `mck operate desolvate` rejects unmatched `--targets`
+selectors before deletion unless `--allow-unmatched` is passed.
 
 ```bash
 # List all molecules with species IDs

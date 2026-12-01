@@ -16,14 +16,33 @@ For explicit install or source-change requests, read
 1. Start from the caller's structure. Do not install packages, read repository
    docs, or run help commands as a preflight.
 2. Read exactly one operation page:
-   - disorder, hydrogen, solvent, guest, or vacancy:
-     [chemical edits](./references/chemical-edits.md);
-   - slab, cluster, supercell, void, reorientation, or interpolation:
-     [geometric edits](./references/geometric-edits.md);
-   - conversion or API-only molecule editing:
-     [I/O and API](./references/io-and-api.md).
-3. Run the documented `mck operate ...` or `mck io ...` command directly.
-   Use `--help` once only if that exact command rejects an option.
+   - inspect, load flags, or `mck io info`: [inspect](./references/inspect.md)
+   - convert, extract, Mercury `.mryx`, or pymatgen:
+     [convert](./references/convert.md)
+   - translate, rotate, replace, `translate_atom`, or bond rotation:
+     [molecule edits](./references/molecule-edits.md)
+   - disorder replicas: [disorder](./references/disorder.md)
+   - disorder supercell assembly:
+     [disorder supercell](./references/disorder-supercell.md)
+   - add hydrogen: [add hydrogen](./references/add-h.md)
+   - remove solvent or guests: [desolvate](./references/desolvate.md)
+   - vacancy: [vacancy](./references/vacancy.md)
+   - slab: [slab](./references/slab.md)
+   - QM cluster: [cluster](./references/cluster.md)
+   - supercell: [supercell](./references/supercell.md)
+   - finite particle or periodic void:
+     [nanocluster and void](./references/nanocluster-and-void.md)
+   - reorientation: [reorient](./references/reorient.md)
+   - interpolation or path refinement:
+     [interpolate](./references/interpolate.md)
+   - transform cell: [transform cell](./references/transform-cell.md)
+   - periodic chains or bundle validation:
+     [periodic chains](./references/periodic-chains.md)
+   - forward construction, packing transfer, or typed chemical edits:
+     [forward construction](./references/forward-construction.md)
+3. Run the documented `mck operate ...`, `mck io ...`, `mck build ...`, or
+   public API directly. Use `--help` once only if that exact command rejects
+   an option.
 4. Read [verification](./references/verification.md), validate the written
    structure, then report the output path and actual composition.
 
@@ -35,7 +54,7 @@ the installed command reports a version/capability error.
 - Resolve disorder before a calculation that requires full occupancy; preserve
   every replica ID, method, count, seed, and coupling choice.
 - Add H only after choosing the intended protonation and charge state.
-- Select removable components by saved topology-aware species IDs.
+- Select removable components by species IDs from the current structure inventory; IDs are local to that structure and traversal order.
 - Slabs and finite models must preserve whole molecular units unless an explicit
   capped-cluster operation defines the cut.
 - Conversion does not repair chemistry.
