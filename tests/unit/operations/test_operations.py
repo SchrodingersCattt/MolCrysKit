@@ -442,6 +442,283 @@ class TestDesolvation:
         )
         assert [mol.get_chemical_formula() for mol in result.molecules] == ["CO"]
 
+    def _water_and_c4_crystal(self, cubic_lattice_10, *, reverse=False):
+        water = CrystalMolecule(
+            Atoms("OHH", positions=[[0, 0, 0], [0.96, 0, 0], [0, 0.96, 0]])
+        )
+        host = CrystalMolecule(
+            Atoms("CCCC", positions=[[5, 0, 0], [6.5, 0, 0], [8.0, 0, 0], [9.5, 0, 0]])
+        )
+        molecules = [host, water] if reverse else [water, host]
+        return MolecularCrystal(cubic_lattice_10, molecules), water, host
+
+    def test_reused_plan_rejected_for_swapped_molecule_order(self, cubic_lattice_10):
+        crystal_a, _, _ = self._water_and_c4_crystal(cubic_lattice_10)
+        crystal_b, _, _ = self._water_and_c4_crystal(cubic_lattice_10, reverse=True)
+
+        plan = resolve_desolvation_targets(crystal_a, ["H2O_1"])
+        plan_b = resolve_desolvation_targets(crystal_b, ["H2O_1"])
+        assert plan.targets == ("H2O_1",)
+        assert plan.molecule_indices == (0,)
+        assert plan.structure_fingerprint != plan_b.structure_fingerprint
+
+        original_formulas = [mol.get_chemical_formula() for mol in crystal_b.molecules]
+        assert original_formulas == ["C4", "H2O"]
+        with pytest.raises(ValueError, match="does not belong to this crystal"):
+            remove_solvents(crystal_b, ["H2O_1"], plan=plan)
+        assert [mol.get_chemical_formula() for mol in crystal_b.molecules] == original_formulas
+
+        result = remove_solvents(crystal_b, ["H2O_1"])
+        assert [mol.get_chemical_formula() for mol in result.molecules] == ["C4"]
+
+    def test_reused_plan_rejected_for_swapped_c2o_isomers(self, cubic_lattice_10):
+        crystal_a, ethanol, ether = self._cco_coc_crystal(cubic_lattice_10)
+        crystal_b, _, _ = self._cco_coc_crystal(cubic_lattice_10, reverse=True)
+
+        plan = resolve_desolvation_targets(crystal_a, ["C2O_1"])
+        plan_b = resolve_desolvation_targets(crystal_b, ["C2O_1"])
+        assert plan.molecule_indices == (0,)
+        assert plan.structure_fingerprint != plan_b.structure_fingerprint
+
+        original_positions = [mol.get_positions().copy() for mol in crystal_b.molecules]
+        with pytest.raises(ValueError, match="does not belong to this crystal"):
+            remove_solvents(crystal_b, ["C2O_1"], plan=plan)
+        assert len(crystal_b.molecules) == 2
+        np.testing.assert_allclose(crystal_b.molecules[0].get_positions(), original_positions[0])
+        np.testing.assert_allclose(crystal_b.molecules[1].get_positions(), original_positions[1])
+        np.testing.assert_allclose(crystal_b.molecules[0].get_positions(), ether.get_positions())
+        np.testing.assert_allclose(crystal_b.molecules[1].get_positions(), ethanol.get_positions())
+
+    def test_reused_plan_rejected_after_inplace_c2o_swap(self, cubic_lattice_10):
+        crystal, ethanol, ether = self._cco_coc_crystal(cubic_lattice_10)
+        plan = resolve_desolvation_targets(crystal, ["C2O_1"])
+        assert plan.molecule_indices == (0,)
+
+        crystal.molecules[:] = list(reversed(crystal.molecules))
+        original_positions = [mol.get_positions().copy() for mol in crystal.molecules]
+        np.testing.assert_allclose(crystal.molecules[0].get_positions(), ether.get_positions())
+        np.testing.assert_allclose(crystal.molecules[1].get_positions(), ethanol.get_positions())
+
+        with pytest.raises(ValueError, match="does not belong to this crystal"):
+            remove_solvents(crystal, ["C2O_1"], plan=plan)
+        assert len(crystal.molecules) == 2
+        np.testing.assert_allclose(crystal.molecules[0].get_positions(), original_positions[0])
+        np.testing.assert_allclose(crystal.molecules[1].get_positions(), original_positions[1])
+
+    def test_same_crystal_precomputed_plan_desolvates(self, cubic_lattice_10):
+        crystal, _, _ = self._water_and_c4_crystal(cubic_lattice_10)
+        plan = resolve_desolvation_targets(crystal, ["H2O_1"])
+
+        result = remove_solvents(crystal, ["H2O_1"], plan=plan)
+        assert [mol.get_chemical_formula() for mol in result.molecules] == ["C4"]
+        assert [mol.get_chemical_formula() for mol in crystal.molecules] == ["H2O", "C4"]
+
+        copied = MolecularCrystal(crystal.lattice, list(crystal.molecules), pbc=crystal.pbc)
+        copied_result = remove_solvents(copied, ["H2O_1"], plan=plan)
+        assert [mol.get_chemical_formula() for mol in copied_result.molecules] == ["C4"]
+
+    @staticmethod
+    def _norm(vector):
+        vector = np.asarray(vector, dtype=float)
+        return vector / np.linalg.norm(vector)
+
+    @classmethod
+    def _perp_basis(cls, axis):
+        axis = cls._norm(axis)
+        helper = np.array([0.0, 0.0, 1.0]) if abs(axis[2]) < 0.9 else np.array([0.0, 1.0, 0.0])
+        x_axis = cls._norm(np.cross(helper, axis))
+        y_axis = np.cross(axis, x_axis)
+        return axis, x_axis, y_axis
+
+    @classmethod
+    def _methyl_hydrogens(cls, carbon, neighbor, bond=1.09):
+        tet = np.deg2rad(109.47)
+        axis, x_axis, y_axis = cls._perp_basis(np.asarray(neighbor) - np.asarray(carbon))
+        axial = bond * np.cos(tet)
+        radial = bond * np.sin(tet)
+        return [
+            np.asarray(carbon) + axial * axis + radial * (
+                np.cos(angle) * x_axis + np.sin(angle) * y_axis
+            )
+            for angle in (0.0, np.deg2rad(120.0), np.deg2rad(240.0))
+        ]
+
+    @classmethod
+    def _methylene_hydrogens(cls, carbon, neighbor_a, neighbor_b, bond=1.09):
+        tet = np.deg2rad(109.47)
+        v1 = cls._norm(np.asarray(neighbor_a) - carbon)
+        v2 = cls._norm(np.asarray(neighbor_b) - carbon)
+        away = -cls._norm(v1 + v2)
+        plane = cls._norm(np.cross(v1, v2))
+        half = tet / 2.0
+        return [
+            np.asarray(carbon) + bond * (np.cos(half) * away + sign * np.sin(half) * plane)
+            for sign in (1.0, -1.0)
+        ]
+
+    @classmethod
+    def _methine_hydrogen(cls, carbon, neighbor_a, neighbor_b, neighbor_c, bond=1.09):
+        away = -(
+            cls._norm(np.asarray(neighbor_a) - carbon)
+            + cls._norm(np.asarray(neighbor_b) - carbon)
+            + cls._norm(np.asarray(neighbor_c) - carbon)
+        )
+        return np.asarray(carbon) + bond * cls._norm(away)
+
+    @classmethod
+    def _hydroxyl_hydrogen(cls, oxygen, carbon, bond=0.96):
+        tet = np.deg2rad(109.47)
+        axis, x_axis, _ = cls._perp_basis(np.asarray(carbon) - np.asarray(oxygen))
+        return np.asarray(oxygen) + bond * np.cos(tet) * axis + bond * np.sin(tet) * x_axis
+
+    @classmethod
+    def _ethanol_molecule(cls, origin=(0.0, 0.0, 0.0)):
+        c0 = np.array([0.0, 0.0, 0.0])
+        c1 = np.array([1.54, 0.0, 0.0])
+        tet = np.deg2rad(109.47)
+        oxygen = c1 + np.array([1.43 * np.cos(np.pi - tet), 1.43 * np.sin(np.pi - tet), 0.0])
+        positions = [
+            c0,
+            c1,
+            oxygen,
+            cls._hydroxyl_hydrogen(oxygen, c1),
+            *cls._methyl_hydrogens(c0, c1),
+            *cls._methylene_hydrogens(c1, c0, oxygen),
+        ]
+        return CrystalMolecule(Atoms("CCOHHHHHH", positions=np.asarray(positions) + origin))
+
+    @classmethod
+    def _dimethyl_ether_molecule(cls, origin=(0.0, 0.0, 0.0)):
+        oxygen = np.array([0.0, 0.0, 0.0])
+        c0 = np.array([-1.43, 0.0, 0.0])
+        tet = np.deg2rad(109.47)
+        c1 = np.array([1.43 * np.cos(np.pi - tet), 1.43 * np.sin(np.pi - tet), 0.0])
+        positions = [
+            c0,
+            oxygen,
+            c1,
+            *cls._methyl_hydrogens(c0, oxygen),
+            *cls._methyl_hydrogens(c1, oxygen),
+        ]
+        return CrystalMolecule(Atoms("COCHHHHHH", positions=np.asarray(positions) + origin))
+
+    @classmethod
+    def _chain_next(cls, previous, current, bond):
+        tet = np.deg2rad(109.47)
+        incoming = cls._norm(np.asarray(previous) - current)
+        rotation = np.array(
+            [
+                [np.cos(tet), -np.sin(tet), 0.0],
+                [np.sin(tet), np.cos(tet), 0.0],
+                [0.0, 0.0, 1.0],
+            ]
+        )
+        return np.asarray(current) + bond * (rotation @ incoming)
+
+    @classmethod
+    def _n_propanol_molecule(cls, origin=(0.0, 0.0, 0.0)):
+        c0 = np.array([0.0, 0.0, 0.0])
+        c1 = np.array([1.54, 0.0, 0.0])
+        c2 = cls._chain_next(c0, c1, 1.54)
+        oxygen = cls._chain_next(c1, c2, 1.43)
+        positions = [
+            c0,
+            c1,
+            c2,
+            oxygen,
+            cls._hydroxyl_hydrogen(oxygen, c2),
+            *cls._methyl_hydrogens(c0, c1),
+            *cls._methylene_hydrogens(c1, c0, c2),
+            *cls._methylene_hydrogens(c2, c1, oxygen),
+        ]
+        return CrystalMolecule(Atoms("CCCOHHHHHHHH", positions=np.asarray(positions) + origin))
+
+    @classmethod
+    def _isopropanol_molecule(cls, origin=(0.0, 0.0, 0.0)):
+        tet = np.deg2rad(109.47)
+        c0 = np.array([0.0, 0.0, 0.0])
+        c1 = np.array([1.54, 0.0, 0.0])
+        axis, x_axis, y_axis = cls._perp_basis(c1 - c0)
+        axial = np.cos(tet)
+        radial = np.sin(tet)
+        c2_dir = cls._norm(axial * axis + radial * x_axis)
+        oxygen_dir = cls._norm(
+            axial * axis
+            + radial * (np.cos(np.deg2rad(120.0)) * x_axis + np.sin(np.deg2rad(120.0)) * y_axis)
+        )
+        c2 = c0 + 1.54 * c2_dir
+        oxygen = c0 + 1.43 * oxygen_dir
+        positions = [
+            c0,
+            c1,
+            c2,
+            oxygen,
+            cls._hydroxyl_hydrogen(oxygen, c0),
+            cls._methine_hydrogen(c0, c1, c2, oxygen),
+            *cls._methyl_hydrogens(c1, c0),
+            *cls._methyl_hydrogens(c2, c0),
+        ]
+        return CrystalMolecule(Atoms("CCCOHHHHHHHH", positions=np.asarray(positions) + origin))
+
+    def _hydrogen_complete_isomer_crystal(self, cubic_lattice_10, first, second, *, reverse=False):
+        molecules = [second, first] if reverse else [first, second]
+        return MolecularCrystal(cubic_lattice_10, molecules)
+
+    def _assert_hcomplete_swap_rejected(self, cubic_lattice_10, first, second, species_id):
+        from molcrys_kit.analysis.stoichiometry import StoichiometryAnalyzer
+        from molcrys_kit.utils.graph import graph_invariant
+
+        assert first.get_chemical_formula() == second.get_chemical_formula()
+        assert graph_invariant(first.graph) == graph_invariant(second.graph)
+        assert first.graph.number_of_nodes() == second.graph.number_of_nodes()
+        assert first.graph.number_of_edges() == second.graph.number_of_edges()
+
+        crystal_a = self._hydrogen_complete_isomer_crystal(cubic_lattice_10, first, second)
+        crystal_b = self._hydrogen_complete_isomer_crystal(
+            cubic_lattice_10, first, second, reverse=True
+        )
+        formula = first.get_chemical_formula()
+        assert StoichiometryAnalyzer(crystal_a).molecule_species_ids() == [
+            f"{formula}_1",
+            f"{formula}_2",
+        ]
+
+        plan = resolve_desolvation_targets(crystal_a, [species_id])
+        plan_b = resolve_desolvation_targets(crystal_b, [species_id])
+        assert plan.molecule_indices == (0,)
+        # The graph-invariant prefilter alone cannot tell these isomers apart.
+        assert plan.structure_fingerprint == plan_b.structure_fingerprint
+
+        original_positions = [mol.get_positions().copy() for mol in crystal_b.molecules]
+        with pytest.raises(ValueError, match="does not belong to this crystal"):
+            remove_solvents(crystal_b, [species_id], plan=plan)
+        assert len(crystal_b.molecules) == 2
+        np.testing.assert_allclose(crystal_b.molecules[0].get_positions(), original_positions[0])
+        np.testing.assert_allclose(crystal_b.molecules[1].get_positions(), original_positions[1])
+        np.testing.assert_allclose(crystal_b.molecules[0].get_positions(), second.get_positions())
+        np.testing.assert_allclose(crystal_b.molecules[1].get_positions(), first.get_positions())
+
+    def test_reused_plan_rejected_for_swapped_ethanol_dimethyl_ether(self, cubic_lattice_10):
+        ethanol = self._ethanol_molecule()
+        ether = self._dimethyl_ether_molecule(origin=(5.0, 5.0, 0.0))
+        self._assert_hcomplete_swap_rejected(cubic_lattice_10, ethanol, ether, "C2H6O_1")
+
+    def test_reused_plan_rejected_for_swapped_n_propanol_isopropanol(self, cubic_lattice_10):
+        n_propanol = self._n_propanol_molecule()
+        isopropanol = self._isopropanol_molecule(origin=(5.0, 5.0, 0.0))
+        self._assert_hcomplete_swap_rejected(
+            cubic_lattice_10, n_propanol, isopropanol, "C3H8O_1"
+        )
+
+    def test_reused_plan_rejected_for_mismatched_targets(self, cubic_lattice_10):
+        crystal, _, _ = self._water_and_c4_crystal(cubic_lattice_10)
+        plan = resolve_desolvation_targets(crystal, ["H2O_1"])
+        original_formulas = [mol.get_chemical_formula() for mol in crystal.molecules]
+        with pytest.raises(ValueError, match="targets do not match"):
+            remove_solvents(crystal, ["Water"], plan=plan)
+        assert [mol.get_chemical_formula() for mol in crystal.molecules] == original_formulas
+        assert original_formulas == ["H2O", "C4"]
+
     def test_empty_result_raises(self, cubic_lattice_10):
         water = CrystalMolecule(
             Atoms("OHH", positions=[[0, 0, 0], [0.96, 0, 0], [0, 0.96, 0]])
