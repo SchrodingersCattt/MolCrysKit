@@ -6,6 +6,7 @@ import pytest
 from ase import Atoms
 
 from molcrys_kit.analysis.ring_conformation import puckering_coordinates
+from molcrys_kit.constants.config import KEY_ATOM_ID
 from molcrys_kit.kinematics.errors import KinematicError, UnsupportedStructureError
 from molcrys_kit.operations import interpolate_molecule_with_internal_dofs
 from molcrys_kit.operations._path_core import interpolate_rigid_positions
@@ -88,6 +89,18 @@ def test_default_still_matches_the_legacy_mode():
     )
     for left, right in zip(implicit, explicit):
         np.testing.assert_array_equal(left.positions, right.positions)
+
+
+def test_ring_policy_accepts_stable_ids_as_well_as_indices():
+    a, b, _ = ring_pair(deform=False)
+    ids = np.array([f"atom-{i}" for i in range(6)])
+    a.set_array(KEY_ATOM_ID, ids.copy())
+    b.set_array(KEY_ATOM_ID, ids.copy())
+    frames = interpolate_molecule_with_internal_dofs(
+        a, b, n_images=2, ring_method="constrained", ring_policy=RingPolicy(tuple(ids))
+    )
+    np.testing.assert_allclose(frames[-1].positions, b.positions, atol=1e-6)
+    assert tuple(frames[-1].arrays[KEY_ATOM_ID]) == tuple(ids)
 
 
 def test_constrained_ring_transports_an_attached_branch():

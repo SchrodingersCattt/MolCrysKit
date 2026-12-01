@@ -240,7 +240,23 @@ def _interpolate_constrained_ring(
             "the constrained legacy ring adapter does not schedule independent "
             "bridge torsions"
         )
-    if ring_atoms is None:
+    source_view = structure_view(mol_a)
+    if ring_policy is not None and not isinstance(ring_policy, RingPolicy):
+        raise KinematicError("ring_policy must be a RingPolicy for the selected ring")
+
+    def policy_index(value):
+        if isinstance(value, str):
+            try:
+                return source_view.index_of[value]
+            except KeyError as exc:
+                raise KinematicError(f"unknown ring atom id {value!r}") from exc
+        if isinstance(value, (bool, np.bool_)) or not isinstance(value, Integral):
+            raise KinematicError("ring atom indices must be integers")
+        return int(value)
+
+    if ring_atoms is None and ring_policy is not None:
+        ring_atoms = tuple(policy_index(value) for value in ring_policy.atom_ids)
+    elif ring_atoms is None:
         simple = [system for system in find_ring_systems(mol_a) if system.is_simple]
         if not simple:
             raise UnsupportedStructureError(
@@ -256,10 +272,9 @@ def _interpolate_constrained_ring(
     # Reuse the existing public validation of cyclic order and atom indices.
     puckering_coordinates(mol_a, ring)
     policy = RingPolicy(ring) if ring_policy is None else ring_policy
-    if not isinstance(policy, RingPolicy) or tuple(policy.atom_ids) != ring:
+    if tuple(policy_index(value) for value in policy.atom_ids) != ring:
         raise KinematicError("ring_policy must be a RingPolicy for the selected ring")
 
-    source_view = structure_view(mol_a)
     target_view = structure_view(mol_b)
     source_ids = mol_a.arrays.get(KEY_ATOM_ID)
     target_ids = mol_b.arrays.get(KEY_ATOM_ID)
@@ -312,7 +327,7 @@ def _interpolate_constrained_ring(
     outcome = interpolate_ring_conformation(
         mol_a,
         target,
-        ring,
+        policy.atom_ids,
         n_images=int(n_images),
         mapping=mapping,
         policy=policy,
