@@ -477,3 +477,33 @@ NET_TOPOLOGY_CONFIG = {
     "FRACTION_RESIDUAL_A": 1e-8,
     "FRACTION_DENOMINATOR_LIMIT": 1000000,
 }
+
+# --- Kinematic layer tolerance classes (see docs/kinematics.md, section 5) ---
+# Analytic FK / rigid-fixture target error, in Angstrom.
+KINEMATICS_RIGID_POSITION_TOL_A = 1e-10
+# General FK and state round-trip agreement, in Angstrom.
+KINEMATICS_POSITION_TOL_A = 1e-8
+# Endpoint fit acceptance under the declared model, in Angstrom.
+KINEMATICS_FIT_POSITION_TOL_A = 1e-6
+# Hard constraint residual classes: positions in Angstrom, angles in radians.
+KINEMATICS_CONSTRAINT_POSITION_TOL_A = 1e-6
+KINEMATICS_CONSTRAINT_ANGLE_TOL_RAD = 1e-6
+KINEMATICS_STEREO_COSINE_TOL = 1e-6
+# Agreement between analytic tangent blocks and central finite differences.
+KINEMATICS_DERIVATIVE_REL_TOL = 1e-5
+# Flexible-body attachment reconstruction and local-mode reconstruction.
+KINEMATICS_RECONSTRUCTION_TOL_A = 1e-6
+KINEMATICS_CARTESIAN_GAUGE_TOL = 1e-10
+KINEMATICS_ATTACHMENT_FRAME_TOL = 1e-12
+# Rotation-gauge rejection tolerance for a dimensionless Cartesian cell map.
+KINEMATICS_CELL_ROTATION_GAUGE_TOL = 1e-10
+# Numerical lower bound for each fixed trajectory-metric scale, Angstrom per
+# unit tangent coordinate. This is a gauge regularizer, not a physical energy.
+KINEMATICS_REFERENCE_METRIC_FLOOR_A = KINEMATICS_POSITION_TOL_A
+# Fraction of a frozen contact screen's per-atom skin bound used when
+# backtracking an uncovered optimizer trial to a safe restart point.
+KINEMATICS_CONTACT_RESTART_FRACTION = 0.9
+# Default maximum Frobenius norm of the Cartesian logarithmic strain tensor.
+KINEMATICS_DEFAULT_MAX_STRAIN = 0.05
+# Contact screen: lower bound on a nonbonded heavy-atom separation, Angstrom.
+KINEMATICS_CONTACT_MIN_SEPARATION_A = 1.6

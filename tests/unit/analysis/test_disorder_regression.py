@@ -301,6 +301,55 @@ CASES: list[CifCase] = [
         "NOKGIH01", "NOKGIH01.cif", 90,
         expected_element_totals={"C": 28, "Fe": 2, "H": 40, "N": 16, "O": 4},
     ),
+    CifCase(
+        "kinematic-self-image-strain",
+        "kinematic_self_image_strain.cif",
+        1,
+        expected_element_totals={"Na": 1},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
+        "synthetic-analytic-unsaturated-ring",
+        "synthetic_analytic_unsaturated_ring.cif",
+        16,
+        expected_element_totals={"C": 6, "H": 8, "F": 2},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
+        "synthetic-ez-reference",
+        "synthetic_ez_reference.cif",
+        15,
+        expected_element_totals={"C": 5, "H": 8, "Cl": 1, "N": 1},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
+        "synthetic-unsaturated-ring",
+        "synthetic_unsaturated_ring.cif",
+        15,
+        expected_element_totals={"C": 5, "H": 8, "F": 1, "N": 1},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
+        "synthetic-substituted-heterocycle",
+        "synthetic_substituted_heterocycle.cif",
+        8,
+        expected_element_totals={"C": 5, "N": 1, "F": 1, "H": 1},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
+        "kinematic-symmetry-metric",
+        "kinematic_symmetry_metric.cif",
+        2,
+        expected_element_totals={"C": 2},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
+        "kinematic-bonded-image",
+        "kinematic_bonded_image.cif",
+        2,
+        expected_element_totals={"C": 2},
+        minimum_random_replicas=1,
+    ),
 ]
 
 
@@ -937,3 +986,165 @@ def test_synthetic_bonded_assemblies_topology():
     assert len(crystals) == 4
     for crystal in crystals:
         assert Counter(m.get_chemical_formula() for m in crystal.molecules) == Counter({"C2": 1})
+
+
+def test_synthetic_analytic_unsaturated_ring_topology(cif_data_dir: str):
+    """The synthetic equal-bond reference keeps its atom and bond declarations."""
+    from molcrys_kit.io.cif import read_mol_crystal
+
+    filename = os.path.join(cif_data_dir, "synthetic_analytic_unsaturated_ring.cif")
+    crystal, n_atoms, defects, formulas = _resolve(filename)
+    assert n_atoms == 16 and defects == 0
+    assert formulas == Counter({"C6F2H8": 1})
+    assert crystal.pbc == (True, True, True)
+    reference = read_mol_crystal(filename)
+    assert len(reference.molecules) == 1
+    molecule = reference.molecules[0]
+    entity = molecule.chemical_entity
+    assert entity is not None and len(entity.bonds) == 16
+    assert len([bond for bond in entity.bonds if bond.order == 2.0]) == 1
+    points = molecule.positions[:6]
+    np.testing.assert_allclose(
+        np.linalg.norm(np.roll(points, -1, axis=0) - points, axis=1),
+        np.full(6, 1.4),
+        atol=1e-10,
+        rtol=0,
+    )
+
+
+def test_synthetic_ez_reference_topology(cif_data_dir: str):
+    """The constructed stereochemistry reference retains its formula."""
+    import networkx as nx
+
+    crystal, n_atoms, defects, formulas = _resolve(
+        os.path.join(cif_data_dir, "synthetic_ez_reference.cif")
+    )
+    assert n_atoms == 15
+    assert defects == 0
+    assert formulas == Counter({"C5Cl1H8N1": 1})
+    assert crystal.pbc == (True, True, True)
+    graph = crystal.molecules[0].get_graph()
+    assert graph.number_of_edges() == 15
+    assert sorted(map(len, nx.cycle_basis(graph))) == [6]
+
+
+def test_synthetic_unsaturated_ring_topology(cif_data_dir: str):
+    """The constructed, explicitly typed ring keeps its molecular formula."""
+    crystal, n_atoms, defects, formulas = _resolve(
+        os.path.join(cif_data_dir, "synthetic_unsaturated_ring.cif")
+    )
+    assert n_atoms == 15
+    assert defects == 0
+    assert formulas == Counter({"C5F1H8N1": 1})
+    assert crystal.pbc == (True, True, True)
+
+
+def test_synthetic_substituted_heterocycle_topology(cif_data_dir: str):
+    """A constructed crystal retains formula, cycle invariants and identity."""
+    from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
+    from molcrys_kit.kinematics import constraint_residuals
+    from molcrys_kit.kinematics.ring import RingPolicy, build_ring_model
+    from molcrys_kit.operations.kinematic_bridge import crystal_frames_from_path
+    from molcrys_kit.operations.kinematic_path import interpolate_kinematic
+
+    crystal, n_atoms, defects, formulas = _resolve(
+        os.path.join(cif_data_dir, "synthetic_substituted_heterocycle.cif")
+    )
+    assert n_atoms == 8
+    assert defects == 0
+    assert formulas == Counter({"C5F1H1N1": 1})
+    assert crystal.pbc == (True, True, True)
+    ring = build_ring_model(crystal, RingPolicy(range(6), stereo_centers=(0,)))
+    model = ring.model
+    reference = model.reference_state()
+    assert (
+        len([item for item in model.invariants if item.name.startswith("ring_bond_")])
+        == 6
+    )
+    assert not any(
+        item.violated()
+        for item in constraint_residuals(model, reference, model.invariants)
+    )
+    assert np.allclose(model.forward(reference), model.view.positions, atol=1e-12)
+    path = interpolate_kinematic(model, reference, reference, n_images=2)
+    assert validate_kinematic_path(path).accepted
+    frames = crystal_frames_from_path(path)
+    for frame in frames:
+        assert frame.pbc == crystal.pbc
+        assert np.allclose(frame.lattice, crystal.lattice, atol=1e-12)
+        assert tuple(frame.to_ase().arrays["mck_atom_id"]) == model.atom_ids
+
+
+def test_kinematic_symmetry_metric_topology(cif_data_dir: str):
+    """The same C2 topology cannot make an anisotropic cell admit x/y swap."""
+    from molcrys_kit.kinematics import (
+        CellPolicy,
+        KinematicModel,
+        SymmetryCouplingConstraint,
+        constraint_residuals,
+    )
+
+    crystal, n_atoms, _, formulas = _resolve(
+        os.path.join(cif_data_dir, "kinematic_symmetry_metric.cif")
+    )
+    assert n_atoms == 2
+    assert formulas == Counter({"C2": 1})
+    model = KinematicModel.from_structure(crystal, cell=CellPolicy(max_strain=0.1))
+    swap = np.array([[0, 1, 0], [1, 0, 0], [0, 0, 1]])
+    constraint = SymmetryCouplingConstraint(
+        pairs=(), operation=(swap, np.zeros(3)), tolerance=1e-6
+    )
+    reference = model.reference_state()
+    assert not constraint_residuals(model, reference, (constraint,))[0].violated()
+    values = reference.as_array()
+    values[model.layout.slice_for("cell")][0] = 0.02
+    assert constraint_residuals(model, model.state_from_array(values), (constraint,))[
+        0
+    ].violated()
+
+
+def test_kinematic_self_image_strain_topology(cif_data_dir: str):
+    """An isolated Na site has a cell-dependent self-image distance."""
+    from molcrys_kit.kinematics import (
+        CellPolicy,
+        DistanceConstraint,
+        KinematicModel,
+        constraint_jacobian,
+        tangent_slices,
+    )
+
+    crystal, n_atoms, defects, formulas = _resolve(
+        os.path.join(cif_data_dir, "kinematic_self_image_strain.cif")
+    )
+    assert n_atoms == 1
+    assert defects == 0
+    assert formulas == Counter({"Na1": 1})
+    model = KinematicModel.from_structure(crystal, cell=CellPolicy(max_strain=0.2))
+    atom = model.atom_ids[0]
+    constraint = DistanceConstraint(atom, atom, 1e-8, target=10.0, image_shift=(1, 0, 0))
+    reference = model.reference_state()
+    assert constraint.residual(model, reference) == pytest.approx([0.0], abs=1e-12)
+    cell = tangent_slices(model)["cell"]
+    assert constraint_jacobian(model, reference, constraint)[0, cell] == pytest.approx(
+        [10, 0, 0, 0, 0, 0], abs=1e-12
+    )
+
+
+def test_kinematic_bonded_image_topology(cif_data_dir: str):
+    """A bonded C2 molecule remains whole while its periodic image collides."""
+    from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
+    from molcrys_kit.kinematics import CellPolicy, KinematicModel
+    from molcrys_kit.operations.kinematic_path import interpolate_kinematic
+
+    path = os.path.join(cif_data_dir, "kinematic_bonded_image.cif")
+    crystal, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 2
+    assert formulas == Counter({"C2": 1})
+    model = KinematicModel.from_structure(crystal, cell=CellPolicy(max_strain=2.0))
+    values = model.reference_state().as_array()
+    values[model.layout.slice_for("cell")][0] = np.log(2.6 / 8.0)
+    state = model.state_from_array(values)
+    path = interpolate_kinematic(model, state, state, n_images=2)
+    contact = validate_kinematic_path(path).check("periodic_contact")
+    assert not contact.passed
+    assert contact.worst_value == pytest.approx(1.2, abs=1e-8)

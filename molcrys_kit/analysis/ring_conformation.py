@@ -25,8 +25,14 @@ from typing import Sequence
 import networkx as nx
 import numpy as np
 
-from ..constants.config import RING_CONFORMATION_TOLERANCE_FACTOR
 from ..structures.molecule import CrystalMolecule
+from ..utils.puckering import (
+    DegeneratePuckeringGeometryError,
+    cp_to_polar,
+    fourier_matrix,
+    polar_to_cp,
+    reference_plane,
+)
 
 
 # ---------------------------------------------------------------------------
@@ -203,51 +209,10 @@ def _mean_ring_plane(
     center is the geometric centroid, and centered contains translation-stable
     coordinates relative to that centroid.
     """
-    n = len(positions)
-    relative = positions - positions[0]
-    center_offset = relative.mean(axis=0)
-    center = positions[0] + center_offset
-    centered = relative - center_offset
-    scale = float(np.max(np.abs(centered)))
-    if scale == 0.0:
-        raise DegenerateRingGeometryError(
-            "All ring atoms are coincident; cannot define a ring plane."
-        )
-    normalized = centered / scale
-    tolerance = RING_CONFORMATION_TOLERANCE_FACTOR * np.finfo(float).eps * max(n, 3)
-
-    singular_values = np.linalg.svd(normalized, compute_uv=False)
-    if singular_values[0] == 0.0:
-        raise DegenerateRingGeometryError(
-            "All ring atoms are coincident; cannot define a ring plane."
-        )
-    if singular_values[1] <= tolerance * singular_values[0]:
-        raise DegenerateRingGeometryError(
-            "Ring atoms are collinear; cannot define a ring plane."
-        )
-
-    # CP reference vectors (Eq. 4 in Cremer & Pople 1975)
-    j_arr = np.arange(n)
-    sin_coeffs = np.sin(2.0 * np.pi * j_arr / n)
-    cos_coeffs = np.cos(2.0 * np.pi * j_arr / n)
-
-    r1 = sin_coeffs @ normalized  # shape (3,)
-    r2 = cos_coeffs @ normalized  # shape (3,)
-
-    normal = np.cross(r1, r2)
-    norm = np.linalg.norm(normal)
-    r1_norm = np.linalg.norm(r1)
-    r2_norm = np.linalg.norm(r2)
-    if (
-        r1_norm <= tolerance
-        or r2_norm <= tolerance
-        or norm <= tolerance * r1_norm * r2_norm
-    ):
-        raise DegenerateRingGeometryError(
-            "Cremer-Pople reference plane is undefined for this ordered geometry."
-        )
-
-    return normal / norm, center, centered
+    try:
+        return reference_plane(positions)
+    except DegeneratePuckeringGeometryError as exc:
+        raise DegenerateRingGeometryError(str(exc)) from exc
 
 
 def puckering_coordinates(
@@ -291,38 +256,7 @@ def puckering_coordinates(
     # Total puckering amplitude
     total_q = float(np.sqrt(np.sum(z**2)))
 
-    # Fourier decomposition into modes m = 2, 3, ..., floor((N-1)/2)
-    # plus the terminal alternating mode for even N (m = N/2)
-    amplitudes = []
-    phases = []
-    # Paired modes: m = 2, ..., floor((N-1)/2)
-    max_paired_m = (n - 1) // 2
-    for m in range(2, max_paired_m + 1):
-        cos_sum = np.sqrt(2.0 / n) * np.sum(
-            z * np.cos(2.0 * np.pi * m * np.arange(n) / n)
-        )
-        sin_sum = -np.sqrt(2.0 / n) * np.sum(
-            z * np.sin(2.0 * np.pi * m * np.arange(n) / n)
-        )
-        q_m = np.sqrt(cos_sum**2 + sin_sum**2)
-        if q_m == 0.0:
-            phi_m = 0.0
-        else:
-            phi_m = np.arctan2(sin_sum, cos_sum)
-        amplitudes.append(float(q_m))
-        phases.append(float(phi_m))
-
-    # Terminal alternating mode for even N: m = N/2
-    # Store signed amplitude since there is no phase degree of freedom
-    if n % 2 == 0:
-        q_term = (1.0 / np.sqrt(n)) * np.sum(
-            z * np.array([(-1) ** j for j in range(n)])
-        )
-        amplitudes.append(float(q_term))
-        phases.append(float(np.nan))  # No phase for this mode
-
-    amplitudes_array = np.array(amplitudes, dtype=float)
-    phases_array = np.array(phases, dtype=float)
+    amplitudes_array, phases_array = cp_to_polar(n, fourier_matrix(n) @ z)
     return PuckeringCoordinates(
         ring_size=n,
         z_displacements=z.copy(),
@@ -397,24 +331,7 @@ def reconstruct_z_from_modes(
             "The even-ring terminal mode has no phase; its phase must be NaN."
         )
 
-    z = np.zeros(n)
-    j_arr = np.arange(n)
-
-    # Paired modes
-    max_paired_m = (n - 1) // 2
-    mode_idx = 0
-    for m in range(2, max_paired_m + 1):
-        q_m = amplitudes[mode_idx]
-        phi_m = phases[mode_idx]
-        z += q_m * np.sqrt(2.0 / n) * np.cos(2.0 * np.pi * m * j_arr / n + phi_m)
-        mode_idx += 1
-
-    # Terminal mode for even N (signed amplitude, no phase)
-    if n % 2 == 0:
-        q_term = amplitudes[mode_idx]
-        z += q_term * (1.0 / np.sqrt(n)) * np.array([(-1) ** j for j in range(n)])
-
-    return z
+    return fourier_matrix(n).T @ polar_to_cp(n, amplitudes, phases)
 
 
 # ---------------------------------------------------------------------------

@@ -1,0 +1,640 @@
+# Kinematics: conventions and contracts (M0)
+
+This page records the frozen contracts behind `molcrys_kit.kinematics`, the
+geometry-only kinematic layer for molecular and molecular-crystal structures.
+It is the reference for every later milestone; behaviour that is not stated
+here is an implementation detail of a module docstring.
+
+The layer answers one question: *how is this structure allowed to move?* It
+does not add forces, energies, reaction discovery or a replacement for the
+Cartesian structure model.
+
+Related documents: [Architecture](architecture.md), [API index](api.md),
+[Crystal interpolation workflows](tutorials.md).
+
+---
+
+## 1. Frame and lattice conventions
+
+MolCrysKit uses **row** lattice vectors everywhere.
+
+| Quantity | Convention |
+|---|---|
+| Lattice | `L` is `(3, 3)`, rows are the lattice vectors. |
+| Fractional to Cartesian | `x_row = u_row @ L` (never `L @ u`). |
+| Cartesian to fractional | `u_row = x_row @ inv(L)`. |
+| Proper rotation on row vectors | `x' = x @ R.T + t` with `R` in `SO(3)`. |
+| Column form (for reading literature) | `H = L.T`; `x_col = H @ u_col`. |
+| Body composition | `A_p o A_c = (R_p @ R_c, t_c @ R_p.T + t_p)`. |
+
+Every rotational quantity in the package is a proper rotation in `SO(3)`;
+improper operations (mirrors, inversions, rotoinversions) are never silently
+replaced by proper rotations. Where a crystallographic operation is improper
+the caller receives a typed failure or an explicit coupling declaration.
+
+`kinematics` reuses `molcrys_kit.utils.geometry` for `SO(3)`/`SE(3)`
+exponentials, logarithms, quaternions and SLERP; it must not create a
+competing geometry module.
+
+### 1.1 Body frames
+
+Every body carries an identity-oriented local frame whose origin is the body
+centroid at the reference structure:
+
+```
+r_i^local = x_i^ref - c_b^ref          # local template, Cartesian, Angstrom
+A_b^ref   = (I, c_b^ref)               # world = local @ R.T + t
+```
+
+Consequences that later milestones rely on:
+
+* the reference structure is reproduced exactly at the reference state;
+* local templates are Cartesian, so a variable-cell update moves a body
+  through its root translation only and never affinely shears a strict rigid
+  body;
+* joint axes and pivots are stored in the parent body frame, and are therefore
+  invariant under root motion.
+
+## 2. State space
+
+A model `K` exposes a product manifold
+
+```
+Q = product_m (root_m) x product_j (joint_j) x product_b (flexible_b) x cell
+```
+
+realised as a **flat float64 vector plus a `CoordinateLayout`**. Layout slots
+are always visited in the same deterministic order: roots (model body order),
+joints, local modes, cell. The vector is the only mutable-looking part of a
+state; `KinematicState` is immutable and always stores **lifted (unwrapped)**
+coordinate values.
+
+| Slot | Chart | Notes |
+|---|---|---|
+| `RootSlot(periodic=False)` | `R` in `SO(3)`, `t` in `R^3` (Cartesian) | 12 numbers; quaternion tangent updates are internal |
+| `RootSlot(periodic=True)` | `R` in `SO(3)`, `u` in `R^3` unwrapped fractional | wrapping is an output convention, never a state change |
+| `JointSlot(kind="torsion")` | angle in `R`, period `2*pi` | the stored value is continuous; winding is derived, not stored |
+| `JointSlot(kind="revolute")` | angle in `R`, optional bounds, no period | |
+| `JointSlot(kind="prismatic")` | length in Angstrom, optional bounds | |
+| `LocalModeSlot(bounded=True)` | `eta` in `[lo, hi]` per component | pair-derived shape mode, standard endpoint workflow |
+| `LocalModeSlot` for a free mode | free local displacement, caller-declared | unbounded by default; `free_bounds` declares limits for each component |
+| `CellSlot` | 6 Cartesian logarithmic strain components | `L(s) = L_ref @ expm(sum_a s_a E_a)` |
+
+Cell generators are the six symmetric matrices
+`E_aa = e_a e_a^T`, `E_ab = (e_a e_b^T + e_b e_a^T) / 2`. The chart therefore
+spans positive-definite Cartesian deformations with no rotation component: the global
+cell-rotation gauge is removed by construction, and basis correspondence is the
+declared reference lattice. The dimensionless tensor `S = sum_a s_a E_a`
+must satisfy `||S||_F <= max_strain`; fitting, optimization and path validation
+check the same bound. In engineering-shear coordinates the squared norm is
+`s_xx² + s_yy² + s_zz² + (s_xy² + s_xz² + s_yz²) / 2`.
+Forward evaluation and tangent retraction do not clip states; explicit
+`clip_state` projects a cell strain onto the declared Frobenius ball.
+This chart is used only when the caller asks for a variable cell; a fixed cell
+is the default and no cell slot is created.
+
+The strain tensor is Cartesian: a right-handed unimodular lattice re-basing
+`L_ref' = U L_ref` gives `L'(s) = U L(s)` with the same `s`. For partial PBC,
+the basis change must preserve the periodic translation subgroup. A common
+Cartesian rotation transforms `S` by orthogonal conjugation and leaves its
+Frobenius bound unchanged. The chart requires a positive-determinant reference
+cell; orientation-reversing basis changes fall outside that existing contract.
+The inverse rejects a target carrying a global cell rotation beyond the
+`1e-10` dimensionless rotation-gauge tolerance rather than rotating the cell
+or atomic positions to force a fit.
+
+This changes the previous strain contract: coordinates used to describe a
+symmetric left-acting, lattice-basis deformation and `max_strain` bounded the
+six-vector's Euclidean norm. They now describe a right-acting Cartesian tensor
+and `max_strain` bounds its Frobenius norm. Stored nonzero strain vectors and
+shear-bound decisions must therefore be reinterpreted when upgrading.
+
+Torsions are stored lifted. `wrap_angle` and `lift_angle` exist for output
+conventions and for reading external trajectories; they are never applied
+implicitly inside evaluation, so `f_K` stays single valued on the chart and
+`pi` (the ambiguous half-turn) is representable without sign flipping.
+
+## 3. Forward kinematics
+
+For an atom `i` owned by body `b`:
+
+```
+X_i(q) = A_root(q) o ( product over the root-to-body joint path of K_j(q_j) )
+         * ( r_i^0 + phi_i(eta_b) )
+```
+
+with joint transforms expressed in the parent body frame:
+
+```
+K_j(theta) = Rot(axis_j, pivot_j, theta) o (I, c_child^ref - c_parent^ref)
+K_j(l)     = Trans(axis_j * l)           o (I, c_child^ref - c_parent^ref)
+```
+
+`phi_i` is zero for a strict rigid body. Flexible bodies declare an explicit
+reconstruction map `phi_i(eta_b)`; a Cartesian residual is never added
+implicitly. `BodyGeometry` supplies rigid, linear-mode and Cartesian charts.
+The Cartesian chart removes the six local rigid translation and rotation
+directions at a non-degenerate reference geometry. It is a local gauge, not a
+guarantee that every large deformation has a unique parameterisation.
+The current forward backend requires a reference template and a linear mode
+basis: the `BodyGeometry` protocol does not yet make arbitrary nonlinear
+charts pluggable. A general backend dispatch is deferred.
+
+Attachment frames are evaluated from the current body geometry. A three-atom
+frame transports a child branch with its changing parent; an additional joint
+may describe a permitted rotation about the attachment. Degenerate frame anchors
+and inconsistent ownership are refused. The forward derivatives include the
+motion of the attachments.
+
+`f_K` is single valued: templates never depend on path progress. Evaluating
+the same state always returns the same positions, whether that state came from
+a fit, an interpolation or an optimizer.
+
+## 4. Derivatives and metric
+
+`jvp` and `vjp` are the derivative interfaces for bodies and observables. The
+current SciPy constrained solver assembles the task and constraint Jacobians
+for its active degrees of freedom; it is not a sparse large-system solver.
+
+```
+d X_i / d theta_j = axis_world x (X_i - pivot_world)      # rotational joints
+d X_i / d t_root  = I                                     # Cartesian root
+d X_i / d u_root  = L                                     # row-lattice, fixed cell
+d L  / d s_a      = L_ref @ frechet_derivative(expm, A, E_a)
+```
+
+Derivatives are validated against central finite differences away from
+singularities; a solver may not assume differentiability across a minimum-image
+switch. The induced metric `G(q) = J^T W_X J` is a geometric metric in
+Angstrom-equivalent units; it is not a mass metric, and state-dependent metric
+derivatives are out of scope.
+
+IK and observable constraints use the public `GeometrySnapshot` and
+`GeometryTangent` types; independent validation uses the same snapshot type.
+A tangent has no lattice component when the model has no lattice, a zero
+lattice matrix for a fixed lattice, and the chart derivative for a variable
+lattice.
+
+## 5. Tolerance classes
+
+Tolerance classes are separate and are never collapsed into one number:
+
+| Class | Default | Meaning |
+|---|---|---|
+| `rigid_position_A` | `1e-10` | analytic FK / rigid-fixture target error |
+| `position_A` | `1e-8` | general FK and state round-trip error |
+| `fit_position_A` | `1e-6` | endpoint fit acceptance (user-configurable) |
+| `constraint_position_A` | `1e-6` | hard equality/inequality residual in Angstrom |
+| `constraint_angle_rad` | `1e-6` | hard angular residual |
+| `derivative_rel` | `1e-5` | finite-difference agreement |
+| `reconstruction_position_A` | `1e-6` | body/attachment reconstruction in flexible models |
+
+`KinematicTolerances` is the single place these defaults live. Every report
+carries the *achieved* residual next to the tolerance it was compared with.
+Every tolerance must be a finite, non-negative real number; zero is valid and
+boolean values are rejected.
+Invalid values are rejected on construction or override and rechecked when a
+path validator or path comparison consumes an existing instance.
+
+## 6. Endpoint contracts
+
+Three named policies decide what "the endpoints are representable" means.
+
+1. **`strict_rigid`** - fixed local templates. A target whose mapped fit
+   residual exceeds the tolerance is refused. No Cartesian residual correction
+   is ever added.
+2. **`bounded_flexibility`** - the standard pair-based endpoint workflow.
+   `KinematicModel.from_structure_pair` builds one common model from both
+   mapped endpoints and adds declared bounded local modes
+   `phi_i(eta) = eta * Delta r_i^local` with `eta` in `[0, 1]` (or the caller's
+   bounds). Bounds, residuals, gauge and provenance are stored in the model;
+   `eta` is an independently evaluable state variable and is *not* tied to the
+   path parameter. A local displacement bound is a geometric allowance, not a
+   chemical certification.
+3. **`bounded_approximation`** - opt-in. A rigid best fit is accepted together
+   with explicit per-body and global reconstruction residuals, and the path
+   ends at the reconstructed structures. The result is labelled approximate,
+   the actual reconstructed endpoints and the residuals against the original
+   targets are reported, and endpoints are never snapped.
+
+`strict=True` in `fit` requires accurate reconstruction *under the declared
+model* (which may itself be flexible); it does not require every body to be
+rigid. `EndpointRepresentationError` is raised only when the caller asks for
+representation that the model cannot provide; the underlying `FitResult`
+objects carry the residuals and the reason.
+
+For a complete structure target, `fit_state` requires a bijection covering all
+atoms in both structures, matching elements, compatible supplied molecular
+graphs, identical PBC, and a matching lattice. A fixed-cell model refuses a
+different lattice; a variable-cell model fits the target lattice inside its
+strain bound. Cell residuals use the dimensionless Cartesian mismatch
+`||solve(L_ref, L_achieved - L_target)||_F`, invariant under a common basis
+change or Cartesian rotation. This replaces the previous ratio of lattice
+matrix norms, so its numerical values and fixed-cell threshold decisions can
+change. Endpoint position residuals use the maximum per-atom Euclidean
+displacement with minimum images on periodic axes of the **current** lattice.
+Periodic root translations are lifted with the exact Cartesian minimum image,
+including for skewed cells; non-periodic fractional components are not wrapped.
+Stored molecular graphs are compared when available; otherwise the same
+covalent-distance rules used by decomposition infer connectivity from each
+structure. Such inferred connectivity depends on the endpoint geometry. The explicit
+`(atom_ids, positions)` target form requests a positional-only fit and carries
+no independent cell, PBC, element or topology claim; its successful status is
+`POSITIONALLY_REPRESENTABLE`, distinct from complete `REPRESENTABLE`. Partial-atom
+fitting is not provided by this interface.
+
+## 7. Constraint semantics
+
+```
+C(q) = 0            equality constraints   (hard inside named tolerance)
+g(q) >= 0           inequality constraints (hard inside named tolerance)
+diagnostics         reported, never enforced
+```
+
+* Hard constraints are verified independently on accepted samples; optimizer
+  success or a small penalty value is never accepted as constraint
+  satisfaction.
+* `DistanceConstraint` uses its declared integer image offset, not a
+  minimum-image substitution. The offset must be zero along non-periodic axes.
+  Its analytic derivative includes motion of the current lattice, including
+  when an atom is compared with its own image. Symmetry coupling applies the
+  same image-offset restriction; a general geometric map may still translate
+  along a non-periodic direction.
+* `RingClosureConstraint` remains available for a cut-bond representation.
+  The flexible-ring builder instead uses a gauge-fixed Cartesian body and
+  explicitly constrains all ring bonds; it uses the same task solver as other
+  geometry problems. Fused, spiro and bridged rings are refused by this builder.
+* Crystallographic coupling accepts a verifiable fractional affine operation
+  and checks both the selected atom-pair maps and the state-lattice metric:
+  `W.T @ (L @ L.T) @ W = L @ L.T`. Independent metric residuals carry units
+  of `A^2` and are enforced alongside positional residuals. This is a necessary
+  compatibility check for an individual operation and selected atoms; it does
+  not establish full space-group closure or map every atom automatically.
+  Improper operations are never replaced by proper rotations. Opaque callables
+  require `crystallographic=False` and are reported as general geometric
+  coupling, with no space-group claim. Full crystallographic mode requires
+  three periodic axes. The local optimizer may fail on redundant positional
+  equalities, such as a symmetry-fixed atom; that failure does not establish
+  that no feasible path exists.
+* Constraints carry `units` and finite non-negative tolerances; residuals must
+  be finite. Mixed units are reported per residual rather than in one norm.
+
+## 7.1 Flexible monocyclic rings and general geometry tasks
+
+The existing `interpolate_molecule_with_internal_dofs` entry point retains its
+`ring_method="legacy"` default. Opt in to `ring_method="constrained"` for an
+isolated, supported five- to seven-membered simple ring: the kinematic ring
+solver constructs and independently checks each sampled internal conformation,
+and the selected rigid interpolation transports it to the target pose. The
+adapter requires two or more images and complete, compatible endpoints; it
+refuses periodic molecules and explicit independent bridge-torsion schedules.
+Ring-attached branches are carried by their attachment frames. A `RingPolicy`
+can specify the supported ring contract. Unsupported or infeasible targets
+raise a typed error rather than silently reverting to legacy interpolation.
+
+`RingPolicy` builds a model for one ordered five-, six- or seven-membered
+cycle. Every ring atom has one owner. Three-atom attachment frames transport
+connected branches, with fixed joints for known non-single bonds and, by
+default, bonds whose order is unknown. Callers may explicitly permit an
+untyped attachment joint. Declared atom and supported bond stereochemistry are
+preserved as geometric invariants relative to the reference geometry. The
+tetrahedral test uses the chemistry module's scale-independent degeneracy
+threshold; with four explicit ligands it conservatively checks each possible
+anchor. The double-bond guard checks every available explicit ligand pair.
+When a complete typed graph permits a coordinate-derived reference R/S
+assignment, a definite conflict with the declared label is refused; unresolved
+cases are marked indeterminate. Declared E/Z is checked per stable-ID bond
+against a coordinate-derived CIP result only when its graph, bond orders,
+ligand identities and periodic image gauge support one. Adjacent directional
+bond tokens are removed from the temporary CIP input so they cannot stand in
+for a geometric determination. A definite reference E/Z conflict is refused;
+unresolved priorities, missing explicit hydrogen information, unsupported
+cumulenes and unverified image gauges remain indeterminate. `cis`/`trans`
+labels are not equated with CIP E/Z without a ligand mapping. Setting
+`preserve_stereochemistry=False` leaves these labels unverified and records
+that the check was disabled. Reference results are available in
+`reference_bond_cip_checks` and exported as
+`kinematic_reference_bond_cip_checks`. These checks do not recompute CIP
+assignments for later frames or establish absolute planarity.
+
+Recorded double, aromatic and 1.5-order delocalized ring bonds receive hard
+reference-torsion constraints, independently of whether E/Z was specified.
+For every explicit neighbor on each side of such a bond, the default requires
+the wrapped dihedral to remain at its reference value within the existing
+`KINEMATICS_CONSTRAINT_ANGLE_TOL_RAD` tolerance. A caller can set
+`unsaturated_torsion_max_deviation_rad` to a positive bound below π, or choose
+`unsaturated_torsion_policy="free"` to disable these guards explicitly.
+The bound applies to change from the reference, not to absolute planarity;
+the reference can itself be strained or chemically incorrect. These are
+geometric constraints, not a model of electronic structure or energies.
+Known single bonds are recorded as not applicable; absent/unknown bond orders
+are recorded as unknown and never inferred from distances. Declared triple and
+unsupported bond orders are refused by the reference policy because this
+torsion contract does not model their geometry; `free` records the explicit
+omission. The model's per-bond provenance and exported frame metadata retain
+the declared source, classification, action and neighboring torsions.
+`kinematic_ring_unsaturation_verified=False` makes clear that frame export
+alone does not certify chemical correctness or independent validation;
+`kinematic_ring_unsaturation_reference_assessment="not_evaluated"` records
+that the reference geometry itself was not chemically assessed.
+Ordinary single bonds are not frozen merely because they neighbor a multiple
+bond; no conjugation is inferred from topology. Periodic reference coordinates
+must currently form a contiguous, unique nearest-image molecular embedding.
+Independently wrapped atoms, ambiguous bonded images and explicitly non-nearest
+bond images are refused rather than silently assigned a different torsion;
+nonzero periodic winding is also refused. Supporting those reference gauges
+without losing declared bond-image meaning is a separate extension.
+
+The bond policy is explicit:
+
+* `fixed`: every ring bond remains at its reference length.
+* `scheduled`: every bond has declared bounds and an independently verified
+  hard target at each scheduled sample.
+* `bounded`: every bond stays within declared bounds and has a soft stretch
+  objective. Angles also have a default soft objective unless disabled.
+
+The trajectory optimizer cannot enforce a different bond target at each
+sample. `optimize_kinematic_states` therefore returns `SolverStatus.UNSUPPORTED`
+for scheduled ring models; `optimize_kinematic_path` raises `KinematicError`.
+Use continuation to construct or resample a path with scheduled bond targets.
+
+The [ring operations](api.md) return `RingVerification` reports when called
+with `return_result=True`: `verification` for a single structure and one entry
+in `verifications` per stored path sample. In angstroms,
+`bond_length_rms_deviation_A` is the RMS of `actual_length - target_length`
+over all ring edges; `closure_residual_A` is that signed difference for the
+edge from the last declared ring atom back to the first. Fixed targets are the
+reference lengths; scheduled targets are the hard targets for that sample;
+bounded targets are the declared soft lengths, defaulting to the reference
+lengths. Bounded deviations from soft targets can be nonzero within the hard
+bounds: `max_bond_error_A` instead measures the largest bound excess in that
+policy and remains the quantity used for the bond acceptance check. The ring
+operations' verified frame exports retain these measurements as
+`kinematic_ring_bond_length_rms_deviation_A` and
+`kinematic_ring_closure_residual_A`. A failed single-target solve retains its
+independent report when its last state remains geometrically evaluable; the
+failure remains unaccepted and does not produce a structure.
+
+`GeometryObservable` supplies values, residuals and derivatives for atom
+positions, distances, angles, dihedrals, signed volumes and Cremer–Pople (CP)
+coordinates. `ObservableTarget` selects hard, soft or diagnostic semantics;
+`IKProblem` combines these with model invariants and optional constraints.
+`solve_kinematic_ik` reports both solver status and independently checked
+residuals. The same solver handles non-ring observables and CP targets. It is a
+local numerical method: failure to converge does not prove infeasibility.
+
+## 8. Continuous paths
+
+`KinematicPath` stores the model, sampled states, parameters and provenance
+(direct / resampled / optimized, branch and embedding choices). Complete
+structure endpoints and observable-only targets have different acceptance
+scopes; a CP target alone does not certify the rest of a structure.
+
+Paths built for a bounded-approximation model are labelled approximate at
+construction and retain reconstructed endpoint coordinates and maximum-atom
+residuals against available mapped targets. Resampling and optimization retain
+that label; ASE and crystal-frame exports include the label and endpoint
+metadata so those frames cannot be mistaken for exact-endpoint results.
+Validation requires both stored reconstructed endpoints to be finite, in
+model atom order and consistent with the corresponding FK samples. Their
+reported maximum-atom residuals must be finite, non-negative and match a fresh
+comparison with both mapped original targets using the state lattice and PBC.
+This verifies the approximation metadata, not that the endpoint residuals
+meet the strict-fit tolerance. Missing targets leave residuals declared only;
+missing, unverifiable or explicitly skipped metadata yields `incomplete`
+rather than an accepted path. Per-endpoint verification status is recorded in
+`approximate_endpoint_residual_verification` in report provenance and
+`to_dict()`.
+
+The direct planner interpolates each slot on its own chart - `SO(3)` geodesic
+for rotations, linear interpolation of lifted torsion values, linear unwrapped
+fractional translations, linear strain - and evaluates `f_K`. Resampling is
+reproducible and never introduces a branch change.
+
+`plan_kinematic_continuation` follows an observable schedule with a predictor
+and constrained correction. Each stored sample is checked against every hard
+task and model invariant. Evaluation and resampling between stored nodes solve
+again instead of treating an interpolated prediction as constraint preserving.
+These are sampled certificates; they do not prove continuity, clearance or
+constraint satisfaction at every unsampled point. The existing M4 trajectory
+optimizer does not enforce changing per-sample targets and therefore refuses
+continuation paths rather than discarding their schedules.
+
+Continuation currently corrects a fixed set of requested progress values; it
+does not adaptively subdivide failed steps or automatically add schedule
+waypoints as internal solve nodes. Callers who need a waypoint explicitly
+sampled can include its progress value in the requested progress sequence.
+Adaptive internal nodes and their budget and branch semantics are deferred.
+
+`validate_kinematic_path` reports, per check, the worst value, units,
+tolerance and the sample where it occurred. Certificates are honest: sampling
+the mesh can only produce `sampled` clearance, never a proof of continuous
+clearance.
+
+By default validation checks all applicable hard checks. For continuation paths,
+it independently checks model invariants, problem constraints, constraints
+stored on the path, and any additional caller constraints, deduplicating the
+same constraint object. The scheduled task and all other hard tasks are
+re-evaluated at every sample. Missing or malformed continuation problem,
+schedule or task-selection metadata yields an incomplete, unaccepted report;
+it cannot downgrade a continuation to an ordinary path. If one problem
+constraint entry is damaged, other evaluable entries are still checked and
+reported while the result remains incomplete. Pair-built
+models retain endpoint positions, lattices and PBC for independent checking.
+Selecting `checks` can narrow a diagnostic run, but omitting an applicable hard
+check produces `accepted=False` and `status="incomplete"` rather than claiming
+complete validation. Periodic contact screening includes self-images and other
+images of bonded atoms; bond-graph exclusions apply to the zero image only.
+It re-enumerates images on each sampled state's lattice, independent of the
+optimizer's frozen list.
+The validator separately screens severe atomic overlaps, including atom pairs
+excluded from the ordinary non-bonded contact check by graph distance.
+
+`ContactPolicy` defines one set of rules for both `TrajectoryObjective` and
+`validate_kinematic_path(contact_screen=...)`: a default minimum distance,
+unordered atom-pair threshold overrides, a zero-image graph-distance exclusion,
+all-image atom-pair exclusions and explicit atom/image exclusions. An image
+shift moves the first named atom by `m @ L`; swapping atom order reverses the
+shift, and self-image `m` and `-m` are equivalent. Atom IDs and periodic axes
+are checked against the model. Thresholds may be zero, but no ordinary rule
+suppresses the independent severe-overlap check. Reversed duplicate thresholds
+must agree. Legacy `TrajectoryObjective` fields and validator `contact_screen`
+mappings retain their defaults; conflicting explicit legacy fields and a policy
+are rejected. A trajectory objective's cutoff must cover every policy threshold.
+`image_offsets` limits a frozen search list and is not an exclusion rule: the
+validator independently searches each frame's current lattice.
+An optimized `KinematicPath` carries its objective's contact policy; a
+`ContinuationPath` can also carry one via `plan_kinematic_continuation`. The
+continuation solver does not enforce contacts itself: its policy is used for
+independent validation. Resampling retains the policy and validation uses it by
+default. A caller-supplied `contact_screen`
+fully overrides the carried policy and the report records the origin. Likewise,
+an explicitly supplied optimization objective overrides a path's carried policy;
+an omitted objective inherits it. The output path records the rules actually used.
+ASE frames and crystal-frame metadata record a path-declared policy as
+`kinematic_contact_policy` using `ContactPolicy.to_dict()`, with origin `path`.
+This is the path's declaration, not a claim that a frame has been validated.
+`PathValidationReport.to_dict()['contact_screen']` separately records the
+effective rules and whether validation used the path, a caller override, or the
+default. ExtXYZ preserves these frame fields, but fitting exported structures
+back into states does not restore a path or automatically reapply its rules;
+the caller must explicitly supply the desired `ContactPolicy` when rebuilding.
+For example, after obtaining `model` and independently fitted `states`:
+
+```python
+from molcrys_kit.kinematics import ContactPolicy
+from molcrys_kit.operations import path_from_states
+
+rules = images[0].info["kinematic_contact_policy"]
+policy = ContactPolicy(
+    default_min_separation_A=rules["default_min_separation_A"],
+    graph_distance_exclusion=rules["graph_distance_exclusion"],
+    pair_thresholds={tuple(item["atom_ids"]): item["min_separation_A"]
+                     for item in rules["pair_thresholds"]},
+    excluded_atom_pairs=rules["excluded_atom_pairs"],
+    excluded_atom_image_pairs=[(*item["atom_ids"], item["shift"])
+                               for item in rules["excluded_atom_image_pairs"]],
+)
+rebuilt_path = path_from_states(model, states, contact_policy=policy)
+```
+
+For trajectory optimization, the diagonal reference metric is computed once
+at the supplied start state from the atomic displacement term
+`diag(J(q0).T @ W_X @ J(q0))`. Each cell direction also receives the
+unit-weight lattice contribution `a0² ||solve(L(q0), dL(q0))||_F²`, where
+`a0 = det(L(q0))**(1/3)` in Angstrom. This cell term is unchanged by a common
+right-handed unimodular lattice re-basing or Cartesian rotation. The complete
+diagonal approximation omits cross-terms and its full path objective is not
+generally invariant when a change of coordinates mixes tangent components.
+The diagonal approximation and floor are coordinate-wise regularization, not
+a rank test or pseudoinverse of the full pullback: linearly dependent nonzero
+columns need not appear among the reported floor-limited directions.
+
+Each resulting scale has a positive numerical lower bound of `1e-8` Angstrom
+per unit tangent coordinate. Directions at this floor, including gauge or
+otherwise unobserved directions, are reported in the optimization result; the
+metric weights them only by that numerical regularizer, not by a physical force.
+Nonnegative atom weights, including zero weights for deformation masks, remain
+supported. The scale does not change when later images or solver trial states
+move. With interval widths `h_k`, the length term is
+`sum(||W0**0.5 Δq_k||² / h_k)`; the smoothness term integrates
+the squared change in interval velocity over the corresponding dual widths,
+extending the nearest interior acceleration across each endpoint half-interval.
+Deformation and contact use trapezoidal node weights, including the fixed
+endpoints. Thus endpoint terms contribute constants to the optimizer and
+breakdown, and there is no hidden mean-width factor tied to image count.
+
+Each actual contact objective evaluation first checks the frozen pair/image
+list's skin and active-pair coverage. A trial outside that envelope is not
+scored with the stale list: the current inner solve is stopped, the proposed
+step is shortened to a covered point that improves the objective or the hard
+constraint residuals, or the last accepted point is recentered, and a fresh list
+is built there before the solve restarts within the remaining global iteration,
+rebuild and wall-clock budgets. The inner
+solver conditions its variables using the unweighted reference JVP scales, so a
+unit search step has comparable Cartesian effects even for fractional roots in
+a large cell. The change of variables leaves the objective and the coverage
+guard unchanged. The inner solver uses three-point numerical differences, and
+each difference probe is checked for coverage before scoring; analytic
+trajectory gradients remain future work. A budget-limited or uncovered result is
+not reported as converged. Fixed-cell screens are independently rebuilt for
+final checks; variable-cell optimization with contact remains unsupported.
+If SLSQP reports success while a movable frame still violates a hard constraint,
+the solver may retry once with a tighter numerical stopping tolerance, within
+the same iteration and wall-clock budgets. The tightened scalar is only a
+solver target: each residual is still verified in its own unit against its own
+declared tolerance, including zero tolerance, before reporting convergence.
+The whole-trajectory objective gradient is still numerically differentiated;
+analytic gradients are a follow-up rather than an asserted capability.
+
+The optional optimizer's contact energy is the squared hinge
+`max(0, contact_min_separation_A - d)^2` per atom/image pair. It is monotone
+repulsive and continuously differentiable at the minimum separation. The
+same minimum separation defines a hard collision in independent checks;
+`contact_cutoff_A` and `contact_skin_A` define the neighbor-search envelope,
+with the cutoff required to cover the minimum separation.
+
+## 9. Module DAG and import rules
+
+```
+operations / analysis (workflow adapters)
+        |
+        v
+   kinematics  --->  structures / chemistry / periodic
+        |
+        v
+utils.geometry, constants
+```
+
+* `kinematics` must not import `molcrys_kit.operations` (including private
+  submodules) at any time.
+* `operations.kinematic_path` and `analyis.path_diagnostics` may import
+  `kinematics`; the reverse is a cycle and is forbidden.
+* The representation, decomposition and forward evaluation are NumPy-only at
+  runtime plus the package's declared dependencies. ASE objects appear only in
+  adapters (`to_ase_images`, `crystal_frames_from_path`).
+* `import molcrys_kit` must not import `kinematics`: top-level names stay in
+  the lazy import map.
+
+A fresh-process import-order test (`tests/unit/kinematics/test_import_contract.py`)
+guards these rules.
+
+## 10. Ownership, identity and provenance
+
+* Atom ownership is disjoint and total: every atom ID of the source structure
+  is owned by exactly one body; overlapping declarations fail.
+* Atom IDs are the stable `mck_atom_id` values; element order, cell/pbc and
+  source mapping are preserved by every adapter.
+* `KinematicModel` records provenance: decomposition policy, joint rationale,
+  forced/forbidden overrides, flexibility bounds, and the reference structure
+  identity.
+* Coordinate-dependent caches are invalidated by adapters that materialise
+  structures. Typed chemistry retained by crystal-frame adapters is associated
+  with the current frame's coordinates, and reference stereochemistry is not
+  presented as a newly verified assignment. Export metadata records the
+  certificate and endpoint scope; revalidation requires the model.
+* ASE/ExtXYZ round trips can preserve a complete finite typed chemical graph,
+  including stable atom IDs and declared atom/bond stereochemistry. A typed
+  frame used as a model input is independently decoded and validated, so its
+  declared bonds and stereochemistry govern the new model. The
+  graph-only representation does not retain source evidence, alternatives or
+  embeddings. Partial or non-finite chemistry is explicitly marked as
+  unsupported for graph reconstruction instead of being silently treated as a
+  complete typed graph.
+* Kinematic edges are parameterisations, not chemical assertions. The chemical
+  graph stays authoritative.
+
+## 11. Explicitly unsupported (typed refusals, never silent approximations)
+
+* infinite covalent / coordination networks without a declared periodic
+  constraint representation;
+* automatic reaction discovery, bond-breaking or electronic-state inference;
+* mechanisms, transition states, barriers, dynamics or free-energy claims;
+* universal deformation tolerances for flexible bodies;
+* improper-operation symmetries expressed as proper rotations;
+* arbitrary non-positive-determinant cell updates.
+* fused, spiro and bridged ring models, and cycles outside the five- to
+  seven-membered scope of `RingPolicy`.
+
+## 12. Milestone map
+
+The [acceptance evidence map](kinematics-acceptance.md) relates the #247
+criteria to tests and records the scope transferred to follow-up work.
+
+| Milestone | Content | Where |
+|---|---|---|
+| M0 | this document, layout/state contract, module skeleton | `docs/kinematics.md`, `molcrys_kit/kinematics/` |
+| M1 | decomposition, model construction, FK, tangent derivatives | `kinematics/decomposition.py`, `model.py`, `forward.py` |
+| M2 | constraint protocol, endpoint fitting and policies | `kinematics/constraints.py`, `inverse.py` |
+| M3 | direct paths, validation, resampling, periodic composition | `operations/kinematic_path.py`, `analysis/path_diagnostics.py` |
+| M4 | optional fixed-topology trajectory optimizer | `kinematics/optimize.py` |
+| M5 | adapters, examples and integration with existing workflows | `operations/kinematic_bridge.py`, `examples/`, `docs/tutorials.md` |
+
+## 13. Implementation status
+
+M0 through M5 are implemented on `feat/kinematic-model`. Core readiness
+(decomposition, forward kinematics, tangent derivatives, endpoint fitting,
+constraints, direct paths, validation, adapters) is covered by
+`tests/unit/kinematics`; M4 stays an optional, separately callable solver and is
+not a prerequisite for the core. Unfinished scope and deferrals are tracked in
+issue #247 rather than in this document.

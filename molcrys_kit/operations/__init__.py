@@ -117,6 +117,7 @@ from .path_constraints import (
     SignedPlaneDistanceCoordinate,
     SignedVolumeCoordinate,
 )
+from .kinematic_compat import PathCoordinateObservable, path_restraint_target
 from .idpp import IDPPRefinementResult, refine_idpp_path
 
 from .periodic_path import (
@@ -127,6 +128,29 @@ from .periodic_path import (
     interpolate_periodic_paths,
 )
 from .periodic_chain import build_periodic_chains
+from .kinematic_path import (
+    KinematicOptimizationResult,
+    KinematicPath,
+    interpolate_kinematic,
+    optimize_kinematic_path,
+    path_from_states,
+    resample_kinematic_path,
+)
+from .kinematic_bridge import (
+    crystal_frames_from_path,
+    path_to_ase_images,
+    positions_for_state,
+    states_from_crystal_frames,
+)
+from .ring_conformation import (
+    RingConformationResult,
+    RingConformationSolveError,
+    RingEndpointMismatchError,
+    RingInterpolationResult,
+    RingVerification,
+    interpolate_ring_conformation,
+    set_ring_conformation,
+)
 
 from .forward import (
     AverageAtomSite,
@@ -283,6 +307,8 @@ __all__ = [
     "LinearCombinationCoordinate",
     "PathCoordinate",
     "PathRestraint",
+    "PathCoordinateObservable",
+    "path_restraint_target",
     "SignedPlaneDistanceCoordinate",
     "SignedVolumeCoordinate",
     "IDPPRefinementResult",
@@ -322,4 +348,21 @@ __all__ = [
     "prepare_context_from_cif",
     "read_statistical_disorder_companion",
     "select_ordered_realization",
+    "KinematicOptimizationResult",
+    "KinematicPath",
+    "interpolate_kinematic",
+    "optimize_kinematic_path",
+    "path_from_states",
+    "resample_kinematic_path",
+    "crystal_frames_from_path",
+    "path_to_ase_images",
+    "positions_for_state",
+    "states_from_crystal_frames",
+    "RingConformationResult",
+    "RingConformationSolveError",
+    "RingEndpointMismatchError",
+    "RingInterpolationResult",
+    "RingVerification",
+    "interpolate_ring_conformation",
+    "set_ring_conformation",
 ]

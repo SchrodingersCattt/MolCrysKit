@@ -401,6 +401,10 @@ class CrystalMolecule(Atoms):
 
     def _build_graph(self, neighbor_cutoff: float = DEFAULT_NEIGHBOR_CUTOFF):
         self._graph = nx.Graph()
+        # This cache is inferred from the current *nonperiodic* coordinates.
+        # Consumers must not mistake it for explicitly supplied bond topology,
+        # especially after atoms have been wrapped independently into a cell.
+        self._graph.graph["_molcrys_geometry_inferred"] = True
         symbols = self.get_chemical_symbols()
         for i, symbol in enumerate(symbols):
             self._graph.add_node(i, symbol=symbol)

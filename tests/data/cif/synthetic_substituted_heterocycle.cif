@@ -1,0 +1,32 @@
+# Synthetic puckered six-membered heterocycle with two substituents.
+# Coordinates are constructed for regression tests and are not experimental.
+data_synthetic_substituted_heterocycle
+_chemical_formula_moiety 'C5 H F N'
+_cell_formula_units_Z 1
+_space_group_IT_number 1
+_space_group_name_H-M_alt 'P 1'
+_cell_length_a 20
+_cell_length_b 20
+_cell_length_c 20
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+loop_
+_space_group_symop_id
+_space_group_symop_operation_xyz
+1 x,y,z
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+C1 C 0.57400000 0.50000000 0.51000000 1.0
+C2 C 0.53700000 0.56408588 0.49000000 1.0
+N3 N 0.46300000 0.56408588 0.51000000 1.0
+C4 C 0.42600000 0.50000000 0.49000000 1.0
+C5 C 0.46300000 0.43591412 0.51000000 1.0
+C6 C 0.53700000 0.43591412 0.49000000 1.0
+F7 F 0.61650000 0.50000000 0.56750000 1.0
+H8 H 0.61900000 0.50000000 0.48000000 1.0

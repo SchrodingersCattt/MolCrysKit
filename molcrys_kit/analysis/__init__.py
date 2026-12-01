@@ -108,6 +108,17 @@ _EXPORTS = {
     "SiteSymmetryAnalysis": (".site_symmetry", "SiteSymmetryAnalysis"),
     "analyze_molecular_pose": (".site_symmetry", "analyze_molecular_pose"),
     "analyze_site_symmetry": (".site_symmetry", "analyze_site_symmetry"),
+    "CHECK_KIND_DIAGNOSTIC": (".path_diagnostics", "CHECK_KIND_DIAGNOSTIC"),
+    "CHECK_KIND_HARD": (".path_diagnostics", "CHECK_KIND_HARD"),
+    "FrameDescription": (".path_diagnostics", "FrameDescription"),
+    "PathCheck": (".path_diagnostics", "PathCheck"),
+    "PathComparison": (".path_diagnostics", "PathComparison"),
+    "PathValidationReport": (".path_diagnostics", "PathValidationReport"),
+    "TrajectoryDescription": (".path_diagnostics", "TrajectoryDescription"),
+    "compare_kinematic_paths": (".path_diagnostics", "compare_kinematic_paths"),
+    "describe_trajectory": (".path_diagnostics", "describe_trajectory"),
+    "nearest_image_report": (".path_diagnostics", "nearest_image_report"),
+    "validate_kinematic_path": (".path_diagnostics", "validate_kinematic_path"),
 }
 
 __all__ = list(_EXPORTS)

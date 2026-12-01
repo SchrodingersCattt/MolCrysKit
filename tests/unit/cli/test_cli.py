@@ -523,14 +523,16 @@ def test_io_info_near_unity_occupancy_uses_tolerance(tmp_path: Path) -> None:
 
 
 def test_io_info_quotes_path_with_whitespace(tmp_path: Path) -> None:
-    """Warning commands remain copy-pasteable when the CIF path has spaces."""
+    """Warning commands preserve shell-sensitive characters on each platform."""
+    import os
     import shlex
 
-    dest = tmp_path / "water orientation.cif"
+    dest = tmp_path / "water $& orientation.cif"
     dest.write_text(WATER_ORIENTATION.read_text(encoding="utf-8"), encoding="utf-8")
     result = CliRunner().invoke(main, ["io", "info", str(dest)])
     assert result.exit_code == 0, result.output
-    command = f"mck io info --resolve-disorder {shlex.quote(str(dest))}"
+    encoded = f'"{dest}"' if os.name == "nt" else shlex.quote(str(dest))
+    command = f"mck io info --resolve-disorder {encoded}"
     assert command in result.output
 
     command_line = next(
@@ -538,8 +540,27 @@ def test_io_info_quotes_path_with_whitespace(tmp_path: Path) -> None:
         for line in result.output.splitlines()
         if "mck io info --resolve-disorder" in line
     )
-    args = shlex.split(command_line)
-    assert args[0] == "mck"
+    if os.name == "nt":
+        # cmd.exe hands the quoted command line to the native Windows parser;
+        # POSIX shlex would treat backslashes as escapes outside its shell.
+        import ctypes
+
+        parse = ctypes.windll.shell32.CommandLineToArgvW
+        parse.argtypes = (ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int))
+        parse.restype = ctypes.POINTER(ctypes.c_wchar_p)
+        count = ctypes.c_int()
+        argv = parse(command_line, ctypes.byref(count))
+        assert argv
+        try:
+            args = [argv[index] for index in range(count.value)]
+        finally:
+            free = ctypes.windll.kernel32.LocalFree
+            free.argtypes = (ctypes.c_void_p,)
+            free.restype = ctypes.c_void_p
+            free(ctypes.cast(argv, ctypes.c_void_p))
+    else:
+        args = shlex.split(command_line)
+    assert args == ["mck", "io", "info", "--resolve-disorder", str(dest)]
     rerun = CliRunner().invoke(main, args[1:])
     assert rerun.exit_code == 0, rerun.output
     assert "Total atoms (ordered unit cell): 3" in rerun.output
@@ -672,12 +693,15 @@ def test_io_info_quote_cli_path_posix_special_characters(monkeypatch) -> None:
         "water orientation.cif",
         "foo$bar.cif",
         "foo`bar.cif",
+        "foo&bar.cif",
+        "foo'bar.cif",
         'foo"bar.cif',
     )
     for raw in cases:
         quoted = _quote_cli_path(raw)
         assert quoted == shlex.quote(raw)
         assert quoted.startswith("'") and quoted.endswith("'")
+        assert shlex.split(quoted) == [raw]
 
 
 def test_io_info_quote_cli_path_windows_cmd(monkeypatch) -> None:
@@ -689,6 +713,10 @@ def test_io_info_quote_cli_path_windows_cmd(monkeypatch) -> None:
     spaced = _quote_cli_path(r"C:\Users\me\my file.cif")
     assert spaced == r'"C:\Users\me\my file.cif"'
     assert spaced.count("\\") == r"C:\Users\me\my file.cif".count("\\")
+    assert (
+        _quote_cli_path(r"C:\Users\me\$charge&data.cif")
+        == r'"C:\Users\me\$charge&data.cif"'
+    )
     assert (
         _quote_cli_path(r'C:\Users\me\foo"bar.cif')
         == r'"C:\Users\me\foo""bar.cif"'
