@@ -269,9 +269,9 @@ def test_three_ring_bridge_and_optional_cross_ring():
         )
 
 
-def test_four_membered_ring_is_refused():
+def test_unbonded_four_membered_index_list_is_refused():
     structure, _rings = fused_naphthalene()
-    with pytest.raises(UnsupportedStructureError, match="fused"):
+    with pytest.raises(KinematicError, match="bonded cyclic order"):
         build_ring_system_model(
             structure,
             RingSystemPolicy((RingPolicy(range(4)), RingPolicy(range(6))), "fused"),

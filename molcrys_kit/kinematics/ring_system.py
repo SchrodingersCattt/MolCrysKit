@@ -7,7 +7,7 @@ lengths, reference torsions, and declared stereochemical guards. It is not an
 energy, a nudged elastic band, or a transition-state prediction, and
 ``stereochemistry_verified`` stays false.
 
-Supported topologies, each ring 5, 6, or 7 atoms, one molecular component:
+Supported topologies, each ring at least three atoms, one molecular component:
 
 * ``fused`` — exactly two rings whose atom-set intersection is exactly two
   atoms that are adjacent in both cycles and share that graph edge.
@@ -24,7 +24,7 @@ Supported topologies, each ring 5, 6, or 7 atoms, one molecular component:
   above. The recorded kind is the classification, never the alias. A fused
   system is not relabelled as bridged.
 
-Still refused: any other kind string, a ring outside 5--7, atoms in different
+Still refused: any other kind string, a ring shorter than three atoms, atoms in different
 components, a missing cycle bond, an extra chord inside a declared ring, an
 undeclared bond whose both ends lie in the ring-system union, a branch with
 two or more links into the union, a periodic reference that fails the
@@ -567,9 +567,9 @@ def build_ring_system_model(
     _reject_non_finite(view, DecompositionPolicy())
     ring_ids = tuple(_ids(view, ring.atom_ids) for ring in policy.rings)
     for ids in ring_ids:
-        if len(ids) not in (5, 6, 7):
+        if len(ids) < 3:
             raise UnsupportedStructureError(
-                f"ring system topology {requested!r} supports only 5--7 membered rings"
+                f"ring system topology {requested!r} needs cycles of at least three atoms"
             )
     component = view.component_of_atom(ring_ids[0][0])
     if any(
@@ -938,6 +938,20 @@ def build_ring_system_model(
         modes=(mode,),
         cell_chart=cell_chart,
         provenance={
+            "ring_size": len(union_ids_t),
+            "shape_dimension": 3 * len(union_ids_t) - 6,
+            "bond_constraint_count": len(edges),
+            "feasible_dimension": (
+                3 * len(union_ids_t) - 6 - len(edges)
+                if primary.bond_policy == "fixed"
+                else None
+            ),
+            "feasible_dimension_assumption": (
+                "independent fixed bond-length constraints"
+                if primary.bond_policy == "fixed"
+                else "bond lengths are not all fixed equality constraints"
+            ),
+            "ring_chart": "cartesian",
             "ring_atoms": union_ids_t,
             "ring_bond_edges": edges,
             "ring_system_kind": classified,
