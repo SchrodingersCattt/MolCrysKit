@@ -560,6 +560,28 @@ def _frames(
     return tuple(images)
 
 
+def _contact_policy(contact_screen: Any) -> Any:
+    """Resolve a caller contact screen to a ``ContactPolicy``, or ``None``.
+
+    Newly created ring paths bind this policy so export, resampling and later
+    validation keep the same rules. ``None`` leaves the path unbound, and
+    independent validation then applies the default screen.
+    """
+    if contact_screen is None:
+        return None
+    from ..kinematics.contact_policy import ContactPolicy
+
+    if isinstance(contact_screen, ContactPolicy):
+        return contact_screen
+    from ..analysis.path_diagnostics import _resolve_contact_screen
+
+    threshold, exclusion, _source = _resolve_contact_screen(contact_screen)
+    return ContactPolicy(
+        default_min_separation_A=threshold,
+        graph_distance_exclusion=exclusion,
+    )
+
+
 def set_ring_conformation(
     molecule: Any,
     ring_atoms: Sequence[str | int],
@@ -671,6 +693,7 @@ def set_ring_conformation(
                 constraints=merge_model_constraints(ring.model, constraints),
                 source="ring_target_verification",
                 provenance=provenance,
+                contact_policy=_contact_policy(contact_screen),
             )
         else:
             check_path = path_from_states(
@@ -679,6 +702,7 @@ def set_ring_conformation(
                 constraints=tuple(constraints),
                 source="ring_target_verification",
                 provenance=provenance,
+                contact_policy=_contact_policy(contact_screen),
             )
         validation = validate_kinematic_path(check_path, contact_screen=contact_screen)
         if verification.passed and validation.accepted:
@@ -855,7 +879,12 @@ def interpolate_ring_conformation(
         max_iterations=max_iterations,
         max_wall_seconds=max_wall_seconds,
     )
-    continuation = plan_kinematic_continuation(problem, schedule, n_images=n_images)
+    continuation = plan_kinematic_continuation(
+        problem,
+        schedule,
+        n_images=n_images,
+        contact_policy=_contact_policy(contact_screen),
+    )
     path = continuation.path
     initial_fit = None
     endpoint_fit = None

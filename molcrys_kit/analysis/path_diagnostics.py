@@ -2623,12 +2623,13 @@ def _objective_text(
     model: "KinematicModel",
     states: Sequence[KinematicState],
     objective: Any,
+    lambdas: Sequence[float] | np.ndarray | None = None,
 ) -> str:
     """Declared objective terms of one path, or why they are unavailable."""
     try:
         from ..kinematics.optimize import objective_breakdown
 
-        breakdown = objective_breakdown(model, states, objective)
+        breakdown = objective_breakdown(model, states, objective, lambdas=lambdas)
         terms = ", ".join(
             f"{str(key)} = {float(value):.6e}" for key, value in dict(breakdown).items()
         )
@@ -2813,11 +2814,25 @@ def compare_kinematic_paths(
 
     objective_note = ""
     if objective is not None:
-        reference_text = _objective_text(reference_model, reference_states, objective)
+        if aligned_states is not None:
+            reference_lambdas_for_terms = reference_lambdas
+            candidate_states_for_terms = aligned_states
+            candidate_lambdas_for_terms = reference_lambdas
+        else:
+            reference_lambdas_for_terms = reference_lambdas
+            candidate_states_for_terms = candidate_states
+            candidate_lambdas_for_terms = candidate_lambdas
+        reference_text = _objective_text(
+            reference_model,
+            reference_states,
+            objective,
+            reference_lambdas_for_terms,
+        )
         candidate_text = _objective_text(
             candidate_model,
-            aligned_states if aligned_states is not None else candidate_states,
+            candidate_states_for_terms,
             objective,
+            candidate_lambdas_for_terms,
         )
         objective_note = f"; reference {reference_text}; candidate {candidate_text}"
         checks.append(

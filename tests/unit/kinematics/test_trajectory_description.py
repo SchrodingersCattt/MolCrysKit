@@ -544,7 +544,7 @@ def test_tolerance_override_controls_the_sample_deviation_check():
 def test_objective_breakdowns_are_attached_without_claiming_validity(monkeypatch):
     from molcrys_kit.kinematics.optimize import TrajectoryObjective
 
-    def fake_breakdown(model, states, objective):
+    def fake_breakdown(model, states, objective, *, lambdas=None):
         return {"length": 1.5, "smoothness": 0.25, "total": 1.75}
 
     monkeypatch.setattr(
@@ -560,6 +560,51 @@ def test_objective_breakdowns_are_attached_without_claiming_validity(monkeypatch
     assert check.kind == CHECK_KIND_DIAGNOSTIC
     assert "1.500000e+00" in check.detail
     assert "not validity" in check.detail
+
+
+def test_path_comparison_uses_the_actual_nonuniform_lambda_mesh():
+    """Objective terms must follow the stored or aligned mesh, not a uniform one."""
+    from molcrys_kit.kinematics import apply_tangent, tangent_size, tangent_slices
+    from molcrys_kit.kinematics.optimize import TrajectoryObjective, objective_breakdown
+
+    model = rigid_model()
+    initial = model.reference_state()
+    root = model.layout.roots[0].body_id
+    index = tangent_slices(model)[f"root:{root}"].start + 3
+    mesh = np.array([0.0, 0.1, 0.2, 0.6, 1.0])
+    stop_step = np.zeros(tangent_size(model))
+    stop_step[index] = 1.0
+    stop = apply_tangent(model, initial, stop_step)
+    reference = interpolate_kinematic(model, initial, stop, schedule=mesh)
+    candidate = interpolate_kinematic(model, initial, stop, n_images=5)
+    objective = TrajectoryObjective(
+        w_length=1, w_smoothness=1, w_deformation=0, w_contact=0
+    )
+    expected = objective_breakdown(
+        model, reference.states, objective, lambdas=reference.lambdas
+    )
+    ignored = objective_breakdown(model, reference.states, objective)
+    assert expected["length"] == pytest.approx(4.0, abs=1e-10)
+    assert expected["smoothness"] == pytest.approx(0.0, abs=1e-20)
+    assert [expected[f"interval_width_{k}"] for k in range(4)] == pytest.approx(
+        [0.1, 0.1, 0.4, 0.4]
+    )
+    assert ignored["length"] == pytest.approx(5.44, abs=1e-10)
+    assert ignored["smoothness"] == pytest.approx(23.04, abs=1e-10)
+
+    def terms_text(breakdown):
+        return ", ".join(
+            f"{str(key)} = {float(value):.6e}" for key, value in dict(breakdown).items()
+        )
+
+    comparison = compare_kinematic_paths(reference, candidate, objective=objective)
+    check = next(
+        item for item in comparison.checks if item.name == "objective_comparison"
+    )
+    expected_text = terms_text(expected)
+    assert f"reference objective terms: {expected_text}" in check.detail
+    assert f"candidate objective terms: {expected_text}" in check.detail
+    assert terms_text(ignored) not in check.detail
 
 
 def test_objective_breakdown_is_reported_when_the_solver_is_available():

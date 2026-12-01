@@ -7,10 +7,13 @@ import pytest
 from ase import Atoms
 
 from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
+from molcrys_kit.constants.config import KEY_ATOM_ID
+from molcrys_kit.kinematics.contact_policy import ContactPolicy
 from molcrys_kit.kinematics.continuation import resample_continuation
 from molcrys_kit.kinematics.errors import KinematicError
 from molcrys_kit.kinematics.observables import GeometrySnapshot
 from molcrys_kit.kinematics.ring import RingPolicy, build_ring_model
+from molcrys_kit.operations.kinematic_bridge import path_to_ase_images
 from molcrys_kit.operations.ring_conformation import (
     RingConformationSolveError,
     RingEndpointMismatchError,
@@ -18,6 +21,7 @@ from molcrys_kit.operations.ring_conformation import (
     set_ring_conformation,
 )
 from molcrys_kit.structures.crystal import MolecularCrystal
+from molcrys_kit.structures.molecule import CrystalMolecule
 from molcrys_kit.utils.puckering import cp_to_polar
 
 
@@ -43,6 +47,28 @@ def reference_cp(structure: Atoms, n: int) -> np.ndarray:
 def bonds(positions: np.ndarray, n: int) -> np.ndarray:
     points = np.asarray(positions)[:n]
     return np.linalg.norm(np.roll(points, -1, axis=0) - points, axis=1)
+
+
+def close_contact_ring() -> CrystalMolecule:
+    """C5 ring plus a graph-distance-4 tip 1.35 A from ring atom a2.
+
+    The covalent graph is cached before the tip is moved, so the approach is a
+    contact rather than a bond. The 1.35 A distance is below the 1.6 A default
+    contact cutoff and above the C-C severe-overlap limit.
+    """
+    ring = ring_structure(5)
+    positions = ring.get_positions()
+    a5 = positions[0] + np.array([1.45, 0.0, 0.0])
+    a6 = a5 + np.array([1.45, 0.0, 0.0])
+    atoms = Atoms("C7", positions=np.vstack((positions, a5, a6)))
+    atoms.set_array(KEY_ATOM_ID, np.asarray([f"a{i}" for i in range(7)], dtype=str))
+    molecule = CrystalMolecule(atoms, check_pbc=False)
+    molecule.get_graph()
+    offset = (a5 - positions[2]) + np.array([0.0, 0.0, 1.6])
+    coords = molecule.get_positions()
+    coords[6] = positions[2] + 1.35 * offset / np.linalg.norm(offset)
+    molecule.set_positions(coords)
+    return molecule
 
 
 @pytest.mark.parametrize(
@@ -1043,3 +1069,55 @@ def test_bounded_full_path_keeps_exact_initial_structure_despite_soft_target():
     assert result.validation.check("endpoints").passed
     np.testing.assert_allclose(result.frames[0].positions, source.positions, atol=1e-6)
     np.testing.assert_allclose(result.frames[-1].positions, source.positions, atol=1e-6)
+
+
+def test_ring_ops_bind_contact_policy_on_created_paths():
+    """Caller contact screens are stored on new paths and survive export."""
+    source = close_contact_ring()
+    policy = ContactPolicy(excluded_atom_pairs=(("a2", "a6"),))
+    target = reference_cp(source, 5)
+    interpolated = interpolate_ring_conformation(
+        source,
+        None,
+        range(5),
+        3,
+        target_cp=target,
+        contact_screen=policy,
+        return_result=True,
+    )
+    assert interpolated.accepted, interpolated.message
+    assert interpolated.path is not None
+    assert interpolated.path.contact_policy == policy
+    assert (
+        interpolated.validation.provenance["contact_screen"]["policy_origin"]
+        == "caller"
+    )
+    exported = path_to_ase_images(interpolated.path)
+    assert exported
+    for frame in exported:
+        assert frame.info["kinematic_contact_policy"] == policy.to_dict()
+        assert frame.info["kinematic_contact_policy_origin"] == "path"
+    resampled = resample_continuation(interpolated.path, n_images=4)
+    assert resampled.contact_policy == policy
+    carried = validate_kinematic_path(resampled)
+    assert carried.accepted, carried.message
+    assert carried.provenance["contact_screen"]["policy_origin"] == "path"
+    defaulted = validate_kinematic_path(resampled, contact_screen=ContactPolicy())
+    assert defaulted.accepted is False
+    assert defaulted.provenance["contact_screen"]["policy_origin"] == "caller"
+    assert defaulted.check("periodic_contact").passed is False
+
+    set_result = set_ring_conformation(
+        source,
+        range(5),
+        target_cp=target,
+        contact_screen=policy,
+        return_result=True,
+    )
+    assert set_result.accepted, set_result.message
+    assert (
+        set_result.validation.provenance["contact_screen"]["policy_origin"] == "caller"
+    )
+    assert set_result.structure is not None
+    assert set_result.structure.info["kinematic_contact_policy"] == policy.to_dict()
+    assert set_result.structure.info["kinematic_contact_policy_origin"] == "path"
