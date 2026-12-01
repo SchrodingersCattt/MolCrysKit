@@ -351,6 +351,7 @@ def info(
     """Print a concise molecular-crystal summary."""
     crystal = load_crystal(
         input,
+        attach_chemistry=False,
         resolve_disorder=resolve_disorder,
         bond_scale=bond_scale,
         strict_formula=strict_formula,

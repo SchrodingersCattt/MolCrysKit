@@ -18,6 +18,7 @@ CAFFEINE = DATA / "anhydrousCaffeine_CGD_2007_7_1406.cif"
 PETN = DATA / "PETN_PERYTN10.cif"
 WATER_ORIENTATION = DATA / "synthetic_water_orientation.cif"
 ACETAMINOPHEN = DATA / "Acetaminophen_HXACAN.cif"
+PARENT_SYMMETRY_DISORDER = DATA / "synthetic_parent_symmetry_disorder.cif"
 ONE_HTP = DATA / "1-HTP.cif"
 REPO_ROOT = Path(__file__).resolve().parents[3]
 PERIODIC_REQUEST = REPO_ROOT / "examples" / "periodic_chains" / "periodic_winding_regression.json"
@@ -38,6 +39,84 @@ def test_cli_root_help() -> None:
     assert "io" in result.output
     assert "operate" in result.output
     assert "analyze" in result.output
+
+
+@pytest.mark.parametrize(
+    "command, expected",
+    [
+        (["io", "info", str(PETN)], "Number of molecules"),
+        (["analyze", "sanity-check", str(PETN), "--json"], '"n_frames": 1'),
+    ],
+)
+def test_geometry_report_uses_cif_without_bond_order_inference(monkeypatch, command, expected):
+    def unexpected_inference(*args, **kwargs):
+        raise AssertionError("A geometry report started bond-order inference")
+
+    monkeypatch.setattr("molcrys_kit.chemistry.infer_chemistry", unexpected_inference)
+    result = CliRunner().invoke(main, command)
+    assert result.exit_code == 0, result.exception
+    assert expected in result.output
+
+
+def _strip_cif_disorder_userwarning_artifact(text: str) -> str:
+    """Remove a captured cif.py disorder UserWarning from CLI output."""
+    cleaned: list[str] = []
+    skip_source_line = False
+    for line in text.splitlines(keepends=True):
+        if skip_source_line:
+            skip_source_line = False
+            if line.startswith("  "):
+                continue
+        if "UserWarning" in line and "cif.py" in line.replace("\\", "/"):
+            skip_source_line = True
+            continue
+        cleaned.append(line)
+    return "".join(cleaned)
+
+
+def _invoke_geometry_report(monkeypatch, command: list[str], *, attach_chemistry: bool) -> str:
+    from molcrys_kit.cli._common import load_crystal as load_crystal_impl
+
+    def load_crystal(*args, **kwargs):
+        kwargs["attach_chemistry"] = attach_chemistry
+        return load_crystal_impl(*args, **kwargs)
+
+    monkeypatch.setattr("molcrys_kit.cli.io_cmd.load_crystal", load_crystal)
+    monkeypatch.setattr("molcrys_kit.cli.analyze_cmd.load_crystal", load_crystal)
+    result = CliRunner().invoke(main, command)
+    assert result.exit_code == 0, result.exception or result.output
+    return _strip_cif_disorder_userwarning_artifact(result.output)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["io", "info", str(PETN)],
+        ["analyze", "sanity-check", str(PETN), "--json"],
+        ["io", "info", str(PARENT_SYMMETRY_DISORDER)],
+        ["analyze", "sanity-check", str(PARENT_SYMMETRY_DISORDER), "--json"],
+        ["io", "info", str(PARENT_SYMMETRY_DISORDER), "--resolve-disorder"],
+    ],
+    ids=[
+        "ordered-io-info",
+        "ordered-sanity-check",
+        "disordered-io-info",
+        "disordered-sanity-check",
+        "resolved-io-info",
+    ],
+)
+def test_geometry_report_equivalent_with_or_without_chemistry_inference(
+    monkeypatch, command
+) -> None:
+    """Geometry reports stay byte-identical when chemistry inference is enabled."""
+    without_inference = _invoke_geometry_report(
+        monkeypatch, command, attach_chemistry=False
+    )
+    with_inference = _invoke_geometry_report(
+        monkeypatch, command, attach_chemistry=True
+    )
+    assert without_inference
+    assert without_inference == with_inference
 
 
 @pytest.mark.parametrize(
