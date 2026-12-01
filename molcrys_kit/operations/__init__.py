@@ -117,6 +117,7 @@ from .path_constraints import (
     SignedPlaneDistanceCoordinate,
     SignedVolumeCoordinate,
 )
+from .kinematic_compat import PathCoordinateObservable, path_restraint_target
 from .idpp import IDPPRefinementResult, refine_idpp_path
 
 from .periodic_path import (
@@ -306,6 +307,8 @@ __all__ = [
     "LinearCombinationCoordinate",
     "PathCoordinate",
     "PathRestraint",
+    "PathCoordinateObservable",
+    "path_restraint_target",
     "SignedPlaneDistanceCoordinate",
     "SignedVolumeCoordinate",
     "IDPPRefinementResult",

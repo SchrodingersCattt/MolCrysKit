@@ -265,6 +265,17 @@ diagnostics         reported, never enforced
 
 ## 7.1 Flexible monocyclic rings and general geometry tasks
 
+The existing `interpolate_molecule_with_internal_dofs` entry point retains its
+`ring_method="legacy"` default. Opt in to `ring_method="constrained"` for an
+isolated, supported five- to seven-membered simple ring: the kinematic ring
+solver constructs and independently checks each sampled internal conformation,
+and the selected rigid interpolation transports it to the target pose. The
+adapter requires two or more images and complete, compatible endpoints; it
+refuses periodic molecules and explicit independent bridge-torsion schedules.
+Ring-attached branches are carried by their attachment frames. A `RingPolicy`
+can specify the supported ring contract. Unsupported or infeasible targets
+raise a typed error rather than silently reverting to legacy interpolation.
+
 `RingPolicy` builds a model for one ordered five-, six- or seven-membered
 cycle. Every ring atom has one owner. Three-atom attachment frames transport
 connected branches, with fixed joints for known non-single bonds and, by

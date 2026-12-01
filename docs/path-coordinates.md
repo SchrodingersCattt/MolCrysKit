@@ -141,3 +141,25 @@ be booleans. No reaction-specific endpoint constructor is required.
 
 A runnable, project-neutral example composing a moving subset and coupled
 coordinates is available at `examples/composed_geometry_path.py`.
+
+## Fixed-cell kinematic targets
+
+`PathCoordinateObservable` wraps any existing `PathCoordinate` as a scalar
+kinematic observable. `path_restraint_target` converts the target and weight
+for one image of a `PathRestraint` into a soft `ObservableTarget`; it preserves
+the original quadratic objective and its gradient. Construct the adapter from
+a `GeometrySnapshot` with the intended atom order, PBC and lattice, and give
+its scalar unit explicitly. Atomic positions may change, but changing the
+lattice or passing a nonzero lattice tangent is refused: legacy coordinates
+do not provide cell derivatives. An explicit periodic image avoids MIC branch
+switches. Image endpoint freezing remains the caller's responsibility.
+
+```python
+from molcrys_kit.kinematics import GeometrySnapshot, IKProblem, solve_kinematic_ik
+from molcrys_kit.operations import DistanceCoordinate, PathRestraint, path_restraint_target
+
+snapshot = GeometrySnapshot.from_state(model, state)
+restraint = PathRestraint(DistanceCoordinate(0, 1), targets=2.0, weights=1.0)
+target = path_restraint_target(restraint, snapshot, image_index=0, n_images=1, unit="A")
+result = solve_kinematic_ik(IKProblem(model, state, objectives=(target,)))
+```

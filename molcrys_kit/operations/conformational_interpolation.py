@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from math import pi
+from numbers import Integral
 from typing import Sequence
 
 import networkx as nx
@@ -203,6 +204,161 @@ def _center_positions(
     return coords - current + np.asarray(center, dtype=float)
 
 
+def _interpolate_constrained_ring(
+    mol_a: CrystalMolecule,
+    mol_b: CrystalMolecule,
+    n_images: int,
+    *,
+    method,
+    ring_atoms: Sequence[int] | None,
+    torsion_bonds: Sequence[tuple[int, int]] | None,
+    ring_policy,
+) -> list[CrystalMolecule]:
+    """Route an isolated ring through constrained IK and compose its rigid pose."""
+    from ..constants.config import KEY_ATOM_ID, KINEMATICS_FIT_POSITION_TOL_A
+    from ..kinematics.decomposition import structure_view
+    from ..kinematics.errors import KinematicError, UnsupportedStructureError
+    from ..kinematics.ring import RingPolicy, build_ring_model
+    from .interpolation import best_atom_mapping
+    from .kinematic_bridge import _refresh_atom_entity
+    from .ring_conformation import (
+        RingConformationSolveError,
+        interpolate_ring_conformation,
+    )
+
+    if int(n_images) < 2:
+        raise UnsupportedStructureError(
+            "constrained ring interpolation requires at least two endpoint images"
+        )
+    if np.any(mol_a.pbc) or np.any(mol_b.pbc):
+        raise UnsupportedStructureError(
+            "the constrained legacy ring adapter supports isolated molecules; "
+            "use the kinematic crystal path interface for periodic structures"
+        )
+    if torsion_bonds is not None and len(torsion_bonds):
+        raise UnsupportedStructureError(
+            "the constrained legacy ring adapter does not schedule independent "
+            "bridge torsions"
+        )
+    if ring_atoms is None:
+        simple = [system for system in find_ring_systems(mol_a) if system.is_simple]
+        if not simple:
+            raise UnsupportedStructureError(
+                "constrained ring interpolation requires a supported simple ring"
+            )
+        ring_atoms = simple[0].ring_atoms
+    if any(
+        isinstance(index, (bool, np.bool_)) or not isinstance(index, Integral)
+        for index in ring_atoms
+    ):
+        raise KinematicError("ring atom indices must be integers")
+    ring = tuple(int(index) for index in ring_atoms)
+    # Reuse the existing public validation of cyclic order and atom indices.
+    puckering_coordinates(mol_a, ring)
+    policy = RingPolicy(ring) if ring_policy is None else ring_policy
+    if not isinstance(policy, RingPolicy) or tuple(policy.atom_ids) != ring:
+        raise KinematicError("ring_policy must be a RingPolicy for the selected ring")
+
+    source_view = structure_view(mol_a)
+    target_view = structure_view(mol_b)
+    source_ids = mol_a.arrays.get(KEY_ATOM_ID)
+    target_ids = mol_b.arrays.get(KEY_ATOM_ID)
+    if source_ids is not None and target_ids is not None:
+        lookup = {str(atom_id): index for index, atom_id in enumerate(target_ids)}
+        if len(lookup) != len(mol_b) or set(map(str, source_ids)) != set(lookup):
+            raise KinematicError(
+                "endpoint stable atom ids must form a complete bijection"
+            )
+        order_b = np.asarray(
+            [lookup[str(atom_id)] for atom_id in source_ids], dtype=int
+        )
+    else:
+        order_b = np.asarray(best_atom_mapping(mol_a, mol_b), dtype=int)
+    if order_b.shape != (len(mol_a),) or set(order_b.tolist()) != set(
+        range(len(mol_b))
+    ):
+        raise KinematicError("endpoint atom mapping must be a complete bijection")
+    if tuple(mol_a.get_chemical_symbols()) != tuple(
+        mol_b.get_chemical_symbols()[int(index)] for index in order_b
+    ):
+        raise KinematicError("endpoint atom mapping contains an element mismatch")
+    mapping = {
+        source_view.atom_ids[index]: target_view.atom_ids[int(target)]
+        for index, target in enumerate(order_b)
+    }
+
+    positions_a = np.asarray(mol_a.get_positions(), dtype=float)
+    positions_b = np.asarray(mol_b.get_positions(), dtype=float)[order_b]
+    center_a = positions_a[list(ring)].mean(axis=0)
+    center_b = positions_b[list(ring)].mean(axis=0)
+    rotation, _ = kabsch_align(
+        positions_a[list(ring)] - center_a,
+        positions_b[list(ring)] - center_b,
+    )
+    # Fit the ring in A's frame. The explicit atom mapping remains in B order.
+    aligned = (positions_b - center_b) @ rotation + center_a
+    native = np.empty_like(aligned)
+    native[order_b] = aligned
+    target = mol_b.copy()
+    target_images = _embedded_image_shifts(target)
+    target.set_positions(native)
+    _strip_stale_frac_arrays(target)
+    target._calc_results = None
+    target.calc = None
+    _refresh_contiguous_bond_geometry(target, image_shifts=target_images)
+    _refresh_atom_entity(target, None, target_view.atom_ids)
+
+    ring_model = build_ring_model(mol_a, policy)
+    outcome = interpolate_ring_conformation(
+        mol_a,
+        target,
+        ring,
+        n_images=int(n_images),
+        mapping=mapping,
+        policy=policy,
+        active_dofs=ring_model.active_dofs(),
+        return_result=True,
+    )
+    if not outcome.accepted:
+        raise RingConformationSolveError(
+            f"constrained ring interpolation not accepted: {outcome.message}", outcome
+        )
+
+    frames = []
+    for fraction, local_frame in zip(outcome.path.lambdas, outcome.frames):
+        frame = local_frame.copy()
+        image_shifts = _embedded_image_shifts(frame)
+        positions = interpolate_rigid_positions(
+            frame.positions,
+            center=center_a,
+            rotation=rotation,
+            translation=center_b - center_a,
+            lam=float(fraction),
+            method=method,
+        )
+        frame.set_positions(positions)
+        _strip_stale_frac_arrays(frame)
+        frame._calc_results = None
+        frame.calc = None
+        _refresh_contiguous_bond_geometry(frame, image_shifts=image_shifts)
+        _refresh_atom_entity(frame, None, source_view.atom_ids)
+        frame.info["kinematic_legacy_ring_method"] = "constrained"
+        frame.info["kinematic_rigid_method"] = method.value
+        frames.append(frame)
+    for label, frame, target_positions in (
+        ("initial", frames[0], positions_a),
+        ("final", frames[-1], positions_b),
+    ):
+        error = float(
+            np.max(np.linalg.norm(frame.positions - target_positions, axis=1))
+        )
+        if not np.isfinite(error) or error > KINEMATICS_FIT_POSITION_TOL_A:
+            raise RingConformationSolveError(
+                f"{label} mapped endpoint exceeds its positional tolerance", outcome
+            )
+    return frames
+
+
 def interpolate_molecule_with_internal_dofs(
     mol_a: CrystalMolecule,
     mol_b: CrystalMolecule,
@@ -211,6 +367,8 @@ def interpolate_molecule_with_internal_dofs(
     rigid_method: str = "se3_screw",
     ring_atoms: Sequence[int] | None = None,
     torsion_bonds: Sequence[tuple[int, int]] | None = None,
+    ring_method: str = "legacy",
+    ring_policy=None,
 ) -> list[CrystalMolecule]:
     """Interpolate two conformers using rigid and internal coordinates.
 
@@ -220,15 +378,33 @@ def interpolate_molecule_with_internal_dofs(
     its Cremer-Pople amplitudes and phases are interpolated for the ring
     coordinates.  If omitted, the first simple ring is used when one exists.
 
-    Ring closure is deliberately not optimized here; callers needing exact
-    constrained closure can pass the intermediate frames to the solver tracked
-    in issue #118.
+    ``ring_method="legacy"`` preserves the existing coordinate interpolation.
+    ``"constrained"`` uses the shared kinematic ring solver for an isolated
+    simple ring, transports its branches, and composes the selected rigid pose.
+    Independent bridge-torsion schedules and periodic structures are not yet
+    supported by that adapter and are explicitly refused. A ``ring_policy``
+    can only be supplied for the constrained backend. Frame validity is
+    independently checked at the sampled images, not between them.
     """
     if not isinstance(mol_a, CrystalMolecule) or not isinstance(mol_b, CrystalMolecule):
         raise TypeError("mol_a and mol_b must be CrystalMolecule instances.")
     method = coerce_interpolation_method(rigid_method)
     if isinstance(n_images, bool) or int(n_images) != n_images or n_images < 1:
         raise ValueError("n_images must be an integer >= 1")
+    if ring_method not in {"legacy", "constrained"}:
+        raise ValueError("ring_method must be 'legacy' or 'constrained'")
+    if ring_method == "constrained":
+        return _interpolate_constrained_ring(
+            mol_a,
+            mol_b,
+            n_images,
+            method=method,
+            ring_atoms=ring_atoms,
+            torsion_bonds=torsion_bonds,
+            ring_policy=ring_policy,
+        )
+    if ring_policy is not None:
+        raise ValueError("ring_policy requires ring_method='constrained'")
 
     from .interpolation import best_atom_mapping
 

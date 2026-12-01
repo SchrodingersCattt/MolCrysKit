@@ -68,11 +68,11 @@
 | Polyhedron network | `molecular_polyhedron_network`, `polyhedron_network_from_shells` | crystal + central/ligand moieties, or explicit shells | one network per ordered replica | integer image shifts, Hermite translation basis, and an independent shell-boundary diff; `exclusive` stays a set of local networks |
 | Collective symmetry path | `build_symmetry_path_plan`, `generate_collective_symmetry_path` | crystal + affine operation | validated rigid path | [Tutorials](tutorials.md) |
 | Interpolation | `interpolate_crystal`, `interpolate_molecule`, `interpolate_pose` | two states | path/frames | source docstring |
-| Composite conformational interpolation | `interpolate_molecule_with_internal_dofs` | two `CrystalMolecule` conformers | rigid + bridge-torsion/Cremer–Pople frames | source docstring |
+| Composite conformational interpolation | `interpolate_molecule_with_internal_dofs` | two `CrystalMolecule` conformers | legacy rigid + bridge-torsion/Cremer–Pople frames, or opt-in constrained isolated ring frames | [Kinematics](kinematics.md#71-flexible-monocyclic-rings-and-general-geometry-tasks) |
 | Reactive initial path | `interpolate_reactive_path` | atom-mapped endpoints + rigid groups | flat ASE frames + result metadata | [Tutorials](tutorials.md) |
 | Periodic geometric paths | `interpolate_periodic_paths` | mapped `MolecularCrystal` endpoints | screened candidates and periodic topology snapshots | purely geometric; bounded winding search |
 | Compose mapped path layers | `PathLayer`, `compose_path_images` | base images + explicit mapped subsets | composed images + mapping diagnostics | [Path coordinates](path-coordinates.md) |
-| Composable path restraints | `PathRestraint`, `DistanceCoordinate`, `AngleCoordinate`, `SignedVolumeCoordinate`, `SignedPlaneDistanceCoordinate`, `LinearCombinationCoordinate` | user-defined coordinate targets and weights | generic soft objectives for path refiners | [Path coordinates](path-coordinates.md) |
+| Composable path restraints | `PathRestraint`, `DistanceCoordinate`, `AngleCoordinate`, `SignedVolumeCoordinate`, `SignedPlaneDistanceCoordinate`, `LinearCombinationCoordinate`, `PathCoordinateObservable`, `path_restraint_target` | user-defined coordinate targets and weights | generic soft objectives for path refiners and fixed-cell kinematic IK | [Path coordinates](path-coordinates.md) |
 | Build periodic fragment chains | `build_periodic_chains` | templates, connection rules, cell, and closure | `PeriodicBundle` | [Periodic chains](periodic-chains.md) |
 | Validate periodic bundle | `validate_periodic_bundle` | bundle structure and sidecar metadata | integrity, graph, and periodic-distance report | [Periodic chains](periodic-chains.md) |
 | Build a kinematic model | `KinematicModel.from_structure`, `KinematicModel.from_structure_pair` | structure or mapped endpoint pair | rigid or bounded-flexibility model | [Kinematics](kinematics.md) |
@@ -158,7 +158,7 @@ Structure-changing workflows. Prefer functional helpers for simple tasks and cla
 - Internal DOF interpolation: `interpolate_molecule_with_internal_dofs`
 - Reactive paths: `RigidGroup`, `BondChange`, `FreeAtomArc`, `ReactivePathConfig`, `ReactivePathResult`, `interpolate_reactive_path`, `write_reactive_path`
 - Path composition: `PathLayer`, `ComposedPathResult`, `compose_path_images`; see [path coordinates](path-coordinates.md).
-- Composable path coordinates: `PathCoordinate`, `DistanceCoordinate`, `AngleCoordinate`, `SignedVolumeCoordinate`, `SignedPlaneDistanceCoordinate`, `LinearCombinationCoordinate`, `PathRestraint`; see [path coordinates](path-coordinates.md).
+- Composable path coordinates: `PathCoordinate`, `DistanceCoordinate`, `AngleCoordinate`, `SignedVolumeCoordinate`, `SignedPlaneDistanceCoordinate`, `LinearCombinationCoordinate`, `PathRestraint`, `PathCoordinateObservable`, `path_restraint_target`; see [path coordinates](path-coordinates.md).
 - Kinematic paths: `KinematicPath`, `KinematicOptimizationResult`, `interpolate_kinematic`, `resample_kinematic_path`, `optimize_kinematic_path`, `path_from_states`, `path_to_ase_images`, `crystal_frames_from_path`, `states_from_crystal_frames`, `positions_for_state`; see [kinematics contracts](kinematics.md).
 - Constrained ring operations: `RingConformationResult`, `RingConformationSolveError`, `RingEndpointMismatchError`, `RingInterpolationResult`, `RingVerification`, `set_ring_conformation`, `interpolate_ring_conformation`
 - Geometry-only IDPP refinement: `IDPPRefinementResult`, `refine_idpp_path`; see [IDPP refinement](idpp-refinement.md).
