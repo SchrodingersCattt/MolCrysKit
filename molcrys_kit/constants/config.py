@@ -509,3 +509,6 @@ KINEMATICS_DEFAULT_MAX_STRAIN = 0.05
 KINEMATICS_CONTACT_MIN_SEPARATION_A = 1.6
 # Solve-node budget for adaptive continuation, not a continuous certificate.
 KINEMATICS_CONTINUATION_MAX_SUBDIVISIONS = 8
+# Dimensionless Frobenius radius of the frozen-screen strain ball.
+# It is a coverage bound, not a chemical strain limit.
+KINEMATICS_CELL_CONTACT_STRAIN_SKIN = 1e-2

@@ -118,10 +118,14 @@ indices and integer image offsets with these documented rules:
   frozen signature of the list itself still needs the coverage machinery
   below for motion during the solve. If every atom stays within
   ``contact_skin_A / 2`` of the state the list was frozen at, every pair that
-  later reaches the cut-off was already in the list. Each objective evaluation
-  and each analytic-gradient evaluation is checked before scoring; exhausted
-  coverage interrupts the inner solve and restarts it on a newly built list
-  within the global budgets;
+  later reaches the cut-off was already in the list. On a variable cell that
+  half-skin budget is shared with the frozen-image drift
+  ``max_m ||m (L - L_anchor)||`` and the strain must stay inside
+  ``KINEMATICS_CELL_CONTACT_STRAIN_SKIN`` of the anchor; the integer offsets
+  stay the ones frozen at the anchor. Each objective evaluation and each
+  analytic-gradient evaluation is checked before scoring; exhausted coverage
+  interrupts the inner solve and restarts it on a newly built list within the
+  global budgets;
 * **declared offsets**: when ``image_offsets`` is supplied the screen may only
   score those offsets. The solver first verifies that the declared offsets reach
   every pair/image the automatic screen would find on the input path; a declared
@@ -178,11 +182,13 @@ Status mapping
   disagrees with the scoring screen or finds a coincidence, or the final
   objective is not reproduced by the rebuilt screen although coverage holds.
 * ``UNSUPPORTED``: the request cannot be honoured - fewer than three frames, no
-  movable interior frame, a variable-cell strain slot combined with an active
-  contact screen (the coverage bound of a frozen image list on a changing
-  lattice is not statable), weights that leave only the second-difference term,
-  an input path that already violates a declared chart bound, or a declared
-  ``image_offsets`` set that does not cover the periodic screen.
+  movable interior frame, weights that leave only the second-difference term,
+  an input path that already violates a declared chart bound, a declared
+  ``image_offsets`` set that does not cover the periodic screen, or an input
+  path that does not fit in one frozen contact-screen coverage ball. A
+  variable-cell strain slot with an active contact screen is admitted inside
+  the strain-ball and image-drift bound on :class:`_ContactScreen`; a trial
+  that leaves that bound rebuilds the list instead of being refused up front.
 
 Declared bounds are enforced
 ----------------------------
@@ -239,6 +245,7 @@ from typing import TYPE_CHECKING, Any, Mapping, Sequence
 import numpy as np
 
 from ..constants.config import (
+    KINEMATICS_CELL_CONTACT_STRAIN_SKIN,
     KINEMATICS_CONTACT_MIN_SEPARATION_A,
     KINEMATICS_CONTACT_RESTART_FRACTION,
     KINEMATICS_POSITION_TOL_A,
@@ -976,12 +983,20 @@ class _ContactScreen:
     """Frozen pair/image list plus the state it was frozen at.
 
     ``lattice`` is the anchor lattice of the list: the offsets are integer
-    vectors of that lattice, and every distance of the frozen list is evaluated
-    against it. It is the state lattice of the first screened frame
-    (:func:`~molcrys_kit.kinematics.forward.current_lattice`), which equals the
-    reference lattice whenever the model has no cell slot; a variable cell is
-    reported (``lattice_source``) and is refused by the solver for an active
-    contact screen.
+    vectors of that lattice. A fixed-cell screen evaluates every distance on
+    this anchor. A variable-cell screen keeps those offsets and evaluates
+    distances on each frame's current lattice
+    (:func:`~molcrys_kit.kinematics.forward.current_lattice`).
+
+    Coverage on a variable cell is sufficient, not a claim that every
+    intermediate cell on a segment is covered. It requires
+    ``||S(strain) - S(anchor_strain)||_F <= cell_strain_skin`` (``S`` is the
+    symmetric logarithmic strain, the same Frobenius norm as
+    :meth:`~molcrys_kit.kinematics.coordinates.CellChart.strain_norm`), image
+    drift ``max_m ||m (L_current - L_anchor)||_2 <= skin / 2``, and atom motion
+    at most ``skin / 2 - drift`` so atoms and images share the skin. A pair
+    inside the policy threshold on the current lattice whose key is not frozen
+    is not covered.
     """
 
     pairs: tuple[_Pair, ...]
@@ -992,6 +1007,9 @@ class _ContactScreen:
     frames: tuple[int, ...] = ()
     lattice: np.ndarray | None = None
     lattice_source: str = "cell_slot_absent"
+    variable_cell: bool = False
+    anchor_strain: np.ndarray | None = None
+    cell_strain_skin: float = KINEMATICS_CELL_CONTACT_STRAIN_SKIN
 
     @property
     def coverage_bound_A(self) -> float:
@@ -1009,6 +1027,67 @@ def _screen_anchor_lattice(
     if model.layout.cell is None:
         return lattice, "cell_slot_absent"
     return lattice, "first_screened_frame_of_a_cell_slot"
+
+
+def _anchor_strain(
+    model: "KinematicModel", frames: Sequence[_Frame]
+) -> np.ndarray | None:
+    """Strain of the first screened frame, or none when the model has no cell."""
+    if model.layout.cell is None or not frames:
+        return None
+    block = model.layout.slice_for("cell")
+    strain = np.array(frames[0][1].values[block], dtype=float, copy=True)
+    strain.setflags(write=False)
+    return strain
+
+
+def _strain_outside_frozen_ball(
+    model: "KinematicModel", screen: _ContactScreen, state: KinematicState
+) -> bool:
+    """True when the frame's strain leaves the frozen-screen Frobenius ball."""
+    chart = None if model.layout.cell is None else model.layout.cell.chart
+    if screen.anchor_strain is None or chart is None:
+        return True
+    block = model.layout.slice_for("cell")
+    strain = np.asarray(state.values[block], dtype=float)
+    excursion = chart.strain_norm(
+        strain - np.asarray(screen.anchor_strain, dtype=float)
+    )
+    return bool(excursion > float(screen.cell_strain_skin))
+
+
+def _frozen_offset_drift(screen: _ContactScreen, lattice: np.ndarray | None) -> float:
+    """Largest Cartesian shift of a frozen offset under a lattice change.
+
+    ``drift = max_m ||m @ (L_current - L_anchor)||_2``. An empty offset set
+    drifts by zero. A missing lattice cannot certify that bound.
+    """
+    offsets = {pair.offset for pair in screen.pairs}
+    if not offsets:
+        return 0.0
+    if screen.lattice is None or lattice is None:
+        return float("inf")
+    delta_l = np.asarray(lattice, dtype=float) - np.asarray(screen.lattice, dtype=float)
+    drift = 0.0
+    for offset in offsets:
+        shift = np.asarray(offset, dtype=float) @ delta_l
+        drift = max(drift, float(np.linalg.norm(shift)))
+    return drift
+
+
+def _shared_skin_exhausted(
+    screen: _ContactScreen, lattice: np.ndarray | None, moved: float
+) -> bool:
+    """True when image drift and atom motion no longer share half the skin.
+
+    Coverage needs ``drift <= skin / 2`` and ``moved <= skin / 2 - drift``.
+    Drift alone above half the skin is uncovered even if no atom moved.
+    """
+    drift = _frozen_offset_drift(screen, lattice)
+    half = 0.5 * float(screen.skin_A)
+    if drift > half:
+        return True
+    return moved > half - drift
 
 
 def _offsets_cover_screen(
@@ -1070,14 +1149,17 @@ def _build_screen(
     """Freeze the conservative pair/image list from the screened frames.
 
     The list is anchored at the state lattice of the first screened frame: an
-    offset ``m`` is an integer vector of that lattice, and both the enumeration
-    (``||delta + m L|| < cutoff + skin``) and every later distance of the frozen
-    list use it, so an offset can never describe an image the evaluated distance
-    does not measure.
+    offset ``m`` is an integer vector of that lattice, and the enumeration
+    (``||delta + m L|| < cutoff + skin``) uses it. A fixed-cell screen also
+    evaluates later distances on that lattice. A variable-cell screen keeps the
+    same integer offsets and evaluates later distances on each frame's current
+    lattice, so an offset is never silently replaced by a new minimum image.
     """
     radius = _screen_radius(objective)
     explicit = _explicit_pairs(model, objective)
     lattice, lattice_source = _screen_anchor_lattice(model, frames)
+    variable_cell = model.layout.cell is not None
+    anchor_strain = _anchor_strain(model, frames)
     declared = _declared_offsets(model, lattice, objective)
     cache: dict[_IndexPair, bool] = {}
     merged: dict[tuple[int, int, tuple[int, int, int]], None] = {}
@@ -1113,6 +1195,8 @@ def _build_screen(
         frames=tuple(index for index, _state, _positions in frames),
         lattice=lattice,
         lattice_source=lattice_source,
+        variable_cell=variable_cell,
+        anchor_strain=anchor_strain,
     )
 
 
@@ -1127,9 +1211,10 @@ def _contact_sum(
 ) -> tuple[float, dict[str, Any]]:
     """Contact energy over the supplied frames, frozen or rebuilt per frame.
 
-    A frozen screen is evaluated on its anchor lattice (the lattice its integer
-    offsets belong to); without a screen every frame is screened on its own
-    state lattice, so a variable cell never silently uses the reference lattice.
+    A fixed-cell frozen screen is evaluated on its anchor lattice. A
+    variable-cell frozen screen keeps those integer offsets and evaluates them
+    on each frame's current lattice, the same images the coverage test uses.
+    Without a screen every frame is screened on its own state lattice.
     """
     cutoff = float(objective.contact_cutoff_A)
     separation = float(objective.contact_min_separation_A)
@@ -1153,9 +1238,10 @@ def _contact_sum(
             raise KinematicError(
                 "contact quadrature weights must be finite and non-negative"
             )
-        frame_lattice = (
-            screen.lattice if screen is not None else current_lattice(model, state)
-        )
+        if screen is None or screen.variable_cell:
+            frame_lattice = current_lattice(model, state)
+        else:
+            frame_lattice = screen.lattice
         if screen is None:
             frame_pairs = _screen_pairs(
                 model,
@@ -1174,7 +1260,12 @@ def _contact_sum(
                 difference = positions - screen.reference_positions[slot]
                 moved = float(np.sqrt(np.max(np.sum(difference * difference, axis=1))))
                 max_moved = max(max_moved, moved)
-                if moved > screen.coverage_bound_A:
+                if screen.variable_cell:
+                    if _strain_outside_frozen_ball(
+                        model, screen, state
+                    ) or _shared_skin_exhausted(screen, frame_lattice, moved):
+                        displacement_exhausted = True
+                elif moved > screen.coverage_bound_A:
                     displacement_exhausted = True
         for pair in frame_pairs:
             distance = _pair_distance(pair, positions, frame_lattice)
@@ -1940,16 +2031,6 @@ def optimize_kinematic_states(
             "second-difference penalty alone never bounds motion",
             budget=resolved_budget,
         )
-    if model.layout.cell is not None and resolved_objective.w_contact > 0.0:
-        return _unsupported(
-            model,
-            state_tuple,
-            resolved_objective,
-            lam,
-            "a variable-cell strain slot with an active contact screen has no "
-            "statable coverage bound for a frozen image list",
-            budget=resolved_budget,
-        )
     if resolved_objective.w_contact > 0.0 and resolved_objective.image_offsets:
         covered, why = _offsets_cover_screen(
             model, resolved_objective, _path_frames(model, state_tuple)
@@ -2257,6 +2338,18 @@ def optimize_kinematic_states(
         )
     try:
         initial_value = evaluate(x0)
+    except _CoverageExhausted as exhausted:
+        return _unsupported(
+            model,
+            state_tuple,
+            resolved_objective,
+            lam,
+            "the input path does not fit in one frozen contact-screen coverage "
+            f"ball ({exhausted})",
+            budget=resolved_budget,
+            metric_scale=_interval_scales(model, state_tuple, weighting),
+            reason="input_outside_contact_coverage",
+        )
     except _BudgetExhausted as exhausted:
         return _early_result(
             model,
@@ -2713,6 +2806,13 @@ def optimize_kinematic_states(
             "check is not a proof of continuous clearance"
         ),
     }
+    if (
+        model.layout.cell is not None
+        and resolved_objective.w_contact > 0.0
+        and screen is not None
+    ):
+        contact_report["lattice_source"] = "current_state_lattice"
+        contact_report["cell_strain_skin"] = float(screen.cell_strain_skin)
     reasons: list[str] = []
     if "coverage_unsupported" in termination:
         status = SolverStatus.UNSUPPORTED
@@ -2844,10 +2944,12 @@ def _screen_coverage(
     further than half the skin from that frozen state, and no pair/image now
     inside the contact penalty range is missing from the list. The search
     cutoff and outer skin are buffers; missing pairs outside the penalty range
-    do not affect the current objective.
-    The re-screen of each frame enumerates offsets on the *anchor lattice of the
-    frozen list* with the same convention and the same exact shell kernel as the
-    list itself, so "missing" is measured in the list's own frames.
+    do not affect the current objective. On a variable cell the half-skin budget
+    is shared with image drift and the strain must stay inside the frozen
+    Frobenius ball; that certificate does not cover intermediate cells.
+    A fixed-cell re-screen enumerates offsets on the anchor lattice. A
+    variable-cell re-screen uses each frame's current lattice with the same
+    shell kernel, and still scores the frozen integer offsets.
     """
     frozen_keys = {pair.key for pair in screen.pairs}
     policy = _contact_policy(objective).bind(model)
@@ -2857,21 +2959,34 @@ def _screen_coverage(
     # inside the cutoff; this test does not evaluate the actual objective.
     no_possible_pairs = _nonperiodic_contact_topology_empty(model, objective, screen)
     max_moved = 0.0
-    for index, _state, positions in frames:
+    for index, state, positions in frames:
         if index not in screen.frames:
             return False, max_moved
         slot = screen.frames.index(index)
         difference = positions - screen.reference_positions[slot]
         moved = float(np.sqrt(np.max(np.sum(difference * difference, axis=1))))
         max_moved = max(max_moved, moved)
-        if moved > screen.coverage_bound_A and not no_possible_pairs:
+        if screen.variable_cell:
+            lattice_now = current_lattice(model, state)
+            if _strain_outside_frozen_ball(model, screen, state):
+                return False, max_moved
+            drift = _frozen_offset_drift(screen, lattice_now)
+            half = 0.5 * float(screen.skin_A)
+            if drift > half:
+                return False, max_moved
+            if moved > half - drift and not no_possible_pairs:
+                return False, max_moved
+        elif moved > screen.coverage_bound_A and not no_possible_pairs:
             return False, max_moved
     if no_possible_pairs:
         return True, max_moved
     for _index, state, positions in frames:
-        lattice = screen.lattice
-        if lattice is None:
+        if screen.variable_cell:
             lattice = current_lattice(model, state)
+        else:
+            lattice = screen.lattice
+            if lattice is None:
+                lattice = current_lattice(model, state)
         for pair in _screen_pairs(
             model,
             objective,

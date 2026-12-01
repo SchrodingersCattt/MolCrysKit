@@ -868,7 +868,7 @@ def test_optimizer_reports_unsupported_for_second_difference_only_weights():
     assert "second-difference penalty alone" in result.message
 
 
-def test_optimizer_reports_unsupported_for_cell_strain_with_contact():
+def test_optimizer_accepts_cell_strain_with_an_active_contact_screen():
     model = periodic_chain_model(with_cell=True)
     reference = model.reference_state()
     key = joint_key(model)
@@ -876,9 +876,13 @@ def test_optimizer_reports_unsupported_for_cell_strain_with_contact():
         apply_tangent(model, reference, step_vector(model, **{key: value}))
         for value in (0.0, 0.4, 1.0)
     )
-    refused = optimize_kinematic_states(model, states)
-    assert refused.status is SolverStatus.UNSUPPORTED
-    assert "variable-cell strain slot" in refused.message
+    result = optimize_kinematic_states(
+        model, states, budget=SolverBudget(max_iterations=4)
+    )
+    assert "statable coverage bound" not in result.message
+    assert "variable-cell strain slot" not in result.message
+    assert result.contact_report["lattice_source"] == "current_state_lattice"
+    assert result.contact_report["clearance_certificate"] == "sampled_mesh_only"
     allowed = optimize_kinematic_states(
         model, states, objective=TrajectoryObjective(w_contact=0.0)
     )
