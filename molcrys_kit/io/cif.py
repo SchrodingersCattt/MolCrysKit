@@ -5,7 +5,7 @@ This module provides functionality to parse CIF files into MolecularCrystal obje
 It includes tools for handling disorder information and identifying molecular units.
 """
 
-from typing import Dict, Iterator, List, Optional, Tuple
+from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 import base64
 import copy
 import json
@@ -1140,6 +1140,20 @@ class DisorderInfo:
         if any(g != 0 for g in self.disorder_groups):
             return True
         return False
+
+    @staticmethod
+    def count_partial_occupancies(occupancies: Iterable[float]) -> int:
+        """Return the number of sites with subunit occupancy."""
+        return sum(
+            1
+            for occupancy in occupancies
+            if occupancy < 1.0 - PARTIAL_OCCUPANCY_TOLERANCE
+        )
+
+    @property
+    def n_partial_occupancies(self) -> int:
+        """Return the number of sites with subunit occupancy."""
+        return self.count_partial_occupancies(self.occupancies)
 
     @classmethod
     def from_crystal(cls, crystal) -> "DisorderInfo":

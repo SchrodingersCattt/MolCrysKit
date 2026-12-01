@@ -6,13 +6,15 @@ import json
 import logging
 import os
 import shlex
-from collections import defaultdict
 from pathlib import Path
 from typing import Any
 
 import click
 
+from molcrys_kit.io.cif import DisorderInfo
+
 from ._common import (
+    ALLOW_LOSSY_OCCUPANCY,
     INDEPENDENT_ASSEMBLIES,
     STRICT_FORMULA,
     load_crystal,
@@ -30,24 +32,16 @@ def _round_triplet(values) -> list[float]:
 
 
 def _species_ids(crystal) -> list[str]:
-    """Assign stable formula/topology species labels to all molecules."""
-    from molcrys_kit.analysis.molecular_identity import ChemicalIdentity
+    """Assign species labels using the shared StoichiometryAnalyzer classifier.
 
-    identities = [
-        ChemicalIdentity.from_molecule(molecule, idx, crystal=crystal)
-        for idx, molecule in enumerate(crystal.molecules)
-    ]
-    species_by_key: dict[tuple[str, str | None], str] = {}
-    counters: dict[str, int] = defaultdict(int)
-    labels: list[str] = []
+    Labels use formula grouping, a graph_invariant prefilter, and
+    element-labeled VF2 isomorphism.  They are local to the current
+    structure and molecule traversal order, not stable cross-structure
+    chemical identifiers.
+    """
+    from molcrys_kit.analysis.stoichiometry import StoichiometryAnalyzer
 
-    for identity in identities:
-        key = (identity.formula, identity.topo_signature)
-        if key not in species_by_key:
-            counters[identity.formula] += 1
-            species_by_key[key] = f"{identity.formula}_{counters[identity.formula]}"
-        labels.append(species_by_key[key])
-    return labels
+    return StoichiometryAnalyzer(crystal).molecule_species_ids()
 
 
 def _molecule_inventory(crystal) -> list[dict[str, Any]]:
@@ -202,12 +196,6 @@ def _loaded_site_count(crystal) -> int:
     return sum(len(molecule) for molecule in crystal.molecules)
 
 
-def _partial_occupancy_count(occupancies) -> int:
-    from ..constants.config import PARTIAL_OCCUPANCY_TOLERANCE
-
-    return sum(1 for occ in occupancies if occ < 1.0 - PARTIAL_OCCUPANCY_TOLERANCE)
-
-
 def _assembly_labels(assemblies) -> list[str]:
     return sorted({str(item) for item in assemblies if item and str(item) != "."})
 
@@ -217,7 +205,7 @@ def _nonzero_groups(groups) -> list[int]:
 
 
 def _source_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int], int]:
-    n_partial = _partial_occupancy_count(dinfo.occupancies)
+    n_partial = DisorderInfo.count_partial_occupancies(dinfo.occupancies)
     occupancy_sum = float(sum(dinfo.occupancies))
     assemblies = _assembly_labels(dinfo.assemblies)
     groups = _nonzero_groups(dinfo.disorder_groups)
@@ -230,7 +218,7 @@ def _source_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int], int
 
 
 def _loaded_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int]]:
-    n_partial = _partial_occupancy_count(dinfo.occupancies)
+    n_partial = DisorderInfo.count_partial_occupancies(dinfo.occupancies)
     occupancy_sum = float(sum(dinfo.occupancies))
     assemblies = _assembly_labels(dinfo.assemblies)
     groups = _nonzero_groups(dinfo.disorder_groups)
@@ -351,6 +339,7 @@ def info(
     """Print a concise molecular-crystal summary."""
     crystal = load_crystal(
         input,
+        attach_chemistry=False,
         resolve_disorder=resolve_disorder,
         bond_scale=bond_scale,
         strict_formula=strict_formula,
@@ -365,8 +354,6 @@ def info(
     assemblies: list[str] = []
     groups: list[int] = []
     special = 0
-
-    from molcrys_kit.io.cif import DisorderInfo
 
     if input.suffix.lower() == ".cif":
         # CIF: use scan_cif_disorder for rich source-file metadata
@@ -474,7 +461,13 @@ def molecules(
     independent_assemblies: bool,
     bond_scale: float,
 ) -> None:
-    """List molecule inventory for a crystal."""
+    """List molecule inventory for a crystal.
+
+    Species IDs come from the shared StoichiometryAnalyzer classifier used
+    by extract-molecule and operate desolvate.  They are local to the
+    current structure and molecule traversal order, not stable
+    cross-structure chemical IDs.
+    """
     crystal = load_crystal(
         input,
         resolve_disorder=resolve_disorder,
@@ -504,7 +497,7 @@ def molecules(
 @click.option("-o", "--output", required=True, type=click.Path(dir_okay=False, path_type=Path), help="Output path or template. Use {index}, {formula}, or {species_id} with --all.")
 @click.option("--index", type=int, help="0-based molecule index to extract. Defaults to 0 if no selector is given.")
 @click.option("--formula", help="Extract the first molecule matching this formula or Hill formula.")
-@click.option("--species-id", help="Extract the first molecule matching this computed species id.")
+@click.option("--species-id", help="Extract the first molecule matching this species id from the current structure inventory. IDs are local to this structure and traversal order.")
 @click.option("--largest", is_flag=True, help="Extract the molecule with the largest atom count.")
 @click.option("--all", "all_molecules", is_flag=True, help="Extract every molecule; output becomes a template.")
 @click.option("--center-vacuum", type=float, help="Center each molecule in a box with this vacuum padding in angstrom.")
@@ -514,6 +507,7 @@ def molecules(
               help="Resolve crystallographic disorder before molecule identification.")
 @STRICT_FORMULA
 @INDEPENDENT_ASSEMBLIES
+@ALLOW_LOSSY_OCCUPANCY
 @click.option("--bond-scale", type=float, default=1.0, show_default=True,
               help="Scale factor for bonding thresholds (< 1.0 tightens, > 1.0 loosens).")
 def extract_molecule(
@@ -531,6 +525,7 @@ def extract_molecule(
     strict_formula: bool,
     independent_assemblies: bool,
     bond_scale: float,
+    allow_lossy_occupancy: bool,
 ) -> None:
     """Extract one or more molecules from a crystal."""
     if center_vacuum is not None and center_vacuum < 0:
@@ -564,7 +559,7 @@ def extract_molecule(
             molecule.center(vacuum=center_vacuum, axis=(0, 1, 2))
 
         output_path = _format_output_path(output, row, multi=multi)
-        write_structure(molecule, output_path)
+        write_structure(molecule, output_path, allow_lossy_occupancy=allow_lossy_occupancy)
         written.append(output_path)
 
         if json_sidecar is not None:
@@ -586,6 +581,7 @@ def extract_molecule(
               help="Scale factor for bonding thresholds (< 1.0 tightens, > 1.0 loosens).")
 @click.option("--structure-index", type=int, default=0, show_default=True,
               help="Zero-based MRYX structure index; negative indices count from the end.")
+@ALLOW_LOSSY_OCCUPANCY
 def convert(
     input: Path,
     output: Path,
@@ -594,6 +590,7 @@ def convert(
     independent_assemblies: bool,
     bond_scale: float,
     structure_index: int,
+    allow_lossy_occupancy: bool,
 ) -> None:
     """Convert a structure file by output extension."""
     if input.suffix.lower() == ".mryx":
@@ -602,7 +599,7 @@ def convert(
         from molcrys_kit.io import read_mryx
 
         crystal = read_mryx(input, index=structure_index, bond_scale=bond_scale)
-        write_structure(crystal, output)
+        write_structure(crystal, output, allow_lossy_occupancy=allow_lossy_occupancy)
         click.echo(f"Wrote {output}")
         return
     if structure_index != 0:
@@ -614,7 +611,7 @@ def convert(
         strict_formula=strict_formula,
         independent_assemblies=independent_assemblies,
     )
-    write_structure(crystal, output)
+    write_structure(crystal, output, allow_lossy_occupancy=allow_lossy_occupancy)
     click.echo(f"Wrote {output}")
 
 

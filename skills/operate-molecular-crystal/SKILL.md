@@ -54,7 +54,7 @@ the installed command reports a version/capability error.
 - Resolve disorder before a calculation that requires full occupancy; preserve
   every replica ID, method, count, seed, and coupling choice.
 - Add H only after choosing the intended protonation and charge state.
-- Select removable components by saved topology-aware species IDs.
+- Select removable components by species IDs from the current structure inventory; IDs are local to that structure and traversal order.
 - Slabs and finite models must preserve whole molecular units unless an explicit
   capped-cluster operation defines the cut.
 - Conversion does not repair chemistry.

@@ -41,6 +41,10 @@ Also run `mck io molecules output.cif --json` when component identity or count
 is part of the operation. After a cell change, run
 `mck analyze cell-integrity output.cif --json`.
 
+For custom Python checks that only use CIF coordinates and molecular
+connectivity, read with `read_mol_crystal(path, attach_chemistry=False)`.
+Use the default chemistry snapshot when the check needs inferred bond orders.
+
 ### Multi-frame path
 
 The typical CLI interpolate product is a multi-frame ExtXYZ file
