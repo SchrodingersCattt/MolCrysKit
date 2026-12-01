@@ -12,7 +12,7 @@ Semantics are fixed by ``docs/kinematics.md`` (section 7):
 * a declared periodic image offset is an integer triple whose Cartesian image
   ``m @ L(q)`` is formed on the *state* lattice (``current_lattice``), so a
   bounded cell-strain slot keeps one periodic distance convention:
-  ``d = ||x_j(q) - x_i(q) + m @ L(q)||``.
+  ``d = ||x_j(q) - x_i(q) + m @ L(q)||``; non-periodic axes have zero offset.
 
 This module provides the generic protocol and the minimal cut-bond closure set
 (one length, two angles, one chirality diagnostic). The flexible-ring builder
@@ -24,6 +24,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from enum import Enum
 from functools import lru_cache
+from numbers import Integral
 from typing import TYPE_CHECKING, Protocol, Sequence, runtime_checkable
 
 import numpy as np
@@ -294,32 +295,6 @@ def _spatial_jacobian(model: "KinematicModel", state: KinematicState) -> np.ndar
     return jacobian.reshape(model.view.n_atoms, 3, -1)
 
 
-def _image_lattice(
-    model: "KinematicModel", state: KinematicState, shift: Sequence[int]
-) -> np.ndarray:
-    """State lattice used to convert one declared integer image shift.
-
-    A declared image offset is an integer combination of *lattice* vectors and
-    is part of the constraint declaration, so the integer triple never changes
-    when the cell strains. Its Cartesian image, however, is ``m @ L(q)`` on the
-    **state** lattice returned by
-    :func:`~molcrys_kit.kinematics.forward.current_lattice`, so the periodic
-    distance contract ``d = ||x_j(q) - x_i(q) + m @ L(q)||`` holds for a
-    bounded cell-strain slot as well. A model without a cell slot reports its
-    reference lattice, so the fixed-cell case is the degenerate case of this
-    one convention rather than a separate one. Non-zero shifts on a
-    non-periodic model are refused instead of being silently dropped.
-    """
-    if not any(int(value) != 0 for value in shift):
-        return np.zeros((0, 0), dtype=float)
-    lattice = current_lattice(model, state)
-    if lattice is None:
-        raise ConstraintError(
-            f"image shift {tuple(int(v) for v in shift)} needs a periodic model"
-        )
-    return np.asarray(lattice, dtype=float)
-
-
 def _interval_angle(first: np.ndarray, second: np.ndarray, label: str) -> float:
     """Angle in ``[0, pi]`` between two vectors, refusing degenerate triples."""
     norm_first = float(np.linalg.norm(first))
@@ -462,12 +437,19 @@ class DistanceConstraint:
     name: str = "distance"
 
     def __post_init__(self) -> None:
+        from .observables import AtomDistance, ObservableError
+
         if (self.target is None) == (self.bounds is None):
             raise ConstraintError(
                 "DistanceConstraint needs exactly one of target or bounds"
             )
         if self.bounds is not None and self.bounds[0] >= self.bounds[1]:
             raise ConstraintError("distance bounds must be non-empty")
+        try:
+            observable = AtomDistance(self.atom_id_a, self.atom_id_b, self.image_shift)
+        except (ObservableError, TypeError) as exc:
+            raise ConstraintError(str(exc)) from exc
+        object.__setattr__(self, "image_shift", observable.image_shift)
 
     @property
     def kind(self) -> ConstraintKind:
@@ -492,10 +474,8 @@ class DistanceConstraint:
             return (f"distance({pair})",)
         return (f"min_distance({pair})", f"max_distance({pair})")
 
-    def _geometry(
-        self, model: "KinematicModel", state: KinematicState
-    ) -> tuple[float, np.ndarray, np.ndarray]:
-        """``(distance, b - a offset, unit vector a -> b)`` in Angstrom.
+    def _observation(self, model: "KinematicModel", state: KinematicState):
+        """Evaluate the shared distance observable on the current state.
 
         The declared ``image_shift`` is authoritative and is applied to atom
         ``b`` as ``m @ L(q)``: the integer triple is fixed by the declaration
@@ -505,23 +485,24 @@ class DistanceConstraint:
         reference lattice when the model has no cell slot. The shortest-image
         convention is never substituted for the declaration.
         """
-        indices = _atom_indices(model, (self.atom_id_a, self.atom_id_b))
-        positions = _flat_positions(model, state)
-        offset = positions[indices[1]] - positions[indices[0]]
-        lattice = _image_lattice(model, state, self.image_shift)
-        if lattice.size:
-            offset = offset + np.asarray(self.image_shift, dtype=float) @ lattice
-        distance = float(np.linalg.norm(offset))
+        from .observables import AtomDistance, GeometrySnapshot, ObservableError
+
+        observable = AtomDistance(self.atom_id_a, self.atom_id_b, self.image_shift)
+        try:
+            geometry = GeometrySnapshot.from_state(model, state)
+            distance = float(observable.value(geometry)[0])
+        except ObservableError as exc:
+            raise ConstraintError(str(exc)) from exc
         if distance <= _DEGENERATE_LENGTH_A:
             raise ConstraintError(
                 f"distance {self.atom_id_a}-{self.atom_id_b} is zero; its "
                 "gradient is undefined"
             )
-        return distance, offset, offset / distance
+        return observable, geometry, distance
 
     def residual(self, model: "KinematicModel", state: KinematicState) -> np.ndarray:
         """Distance residual(s) including the declared image offset."""
-        distance, _, _ = self._geometry(model, state)
+        _observable, _geometry, distance = self._observation(model, state)
         if self.target is not None:
             return np.array([distance - float(self.target)], dtype=float)
         assert self.bounds is not None
@@ -531,11 +512,29 @@ class DistanceConstraint:
     def jacobian(
         self, model: "KinematicModel", state: KinematicState
     ) -> np.ndarray | None:
-        """Analytic distance derivatives."""
-        indices = _atom_indices(model, (self.atom_id_a, self.atom_id_b))
-        _, _, unit = self._geometry(model, state)
-        blocks = _spatial_jacobian(model, state)
-        gradient = unit @ (blocks[indices[1]] - blocks[indices[0]])
+        """Analytic derivatives including image motion under cell strain."""
+        from .forward import tangent_slices
+        from .observables import ObservableError
+
+        observable, geometry, _distance = self._observation(model, state)
+        try:
+            cotangent = observable.vjp(geometry, np.ones(1))
+        except ObservableError as exc:
+            raise ConstraintError(str(exc)) from exc
+        gradient = model.vjp(state, cotangent.positions)
+        if (
+            model.layout.cell is not None
+            and cotangent.lattice is not None
+            and np.any(cotangent.lattice)
+        ):
+            chart = model.layout.cell.chart
+            strain = state.values[model.layout.slice_for("cell")]
+            block = tangent_slices(model)["cell"]
+            for index, direction in enumerate(np.eye(chart.size)):
+                lattice_step = chart.jvp(strain, direction)
+                gradient[block.start + index] += np.sum(
+                    cotangent.lattice * lattice_step
+                )
         if self.target is not None:
             return gradient.reshape(1, gradient.shape[0])
         return np.vstack([gradient, -gradient])
@@ -753,9 +752,20 @@ class SymmetryCouplingConstraint:
                 f"symmetry coupling declares {len(self.image_shifts)} image "
                 f"shifts for {len(self.pairs)} pairs"
             )
-        return tuple(
-            tuple(int(value) for value in shift) for shift in self.image_shifts
-        )
+        shifts = []
+        for shift in self.image_shifts:
+            try:
+                valid = len(shift) == 3 and all(
+                    isinstance(value, Integral)
+                    and not isinstance(value, (bool, np.bool_))
+                    for value in shift
+                )
+            except TypeError:
+                valid = False
+            if not valid:
+                raise ConstraintError("symmetry image shifts must be integer triples")
+            shifts.append(tuple(int(value) for value in shift))
+        return tuple(shifts)
 
     def _operation(self):
         """Resolve the declared operation into a fractional affine map.
@@ -829,6 +839,13 @@ class SymmetryCouplingConstraint:
             raise ConstraintError(
                 "crystallographic symmetry requires three periodic axes"
             )
+        shifts = self._shifts()
+        if any(
+            value and not periodic
+            for shift in shifts
+            for value, periodic in zip(shift, model.pbc)
+        ):
+            raise ConstraintError("image shifts must be zero on non-periodic axes")
         inverse = np.linalg.inv(lattice)
         indices = _atom_indices(
             model, tuple(atom_id for pair in self.pairs for atom_id in pair)
@@ -836,9 +853,7 @@ class SymmetryCouplingConstraint:
         positions = _flat_positions(model, state)
         apply_operation = self._operation()
         residuals = np.zeros((len(self.pairs), 3), dtype=float)
-        for row, ((source, target), shift) in enumerate(
-            zip(self.pairs, self._shifts())
-        ):
+        for row, ((source, target), shift) in enumerate(zip(self.pairs, shifts)):
             source_index = indices[2 * row]
             target_index = indices[2 * row + 1]
             source_fractional = positions[source_index] @ inverse

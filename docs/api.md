@@ -77,6 +77,7 @@
 | Validate periodic bundle | `validate_periodic_bundle` | bundle structure and sidecar metadata | integrity, graph, and periodic-distance report | [Periodic chains](periodic-chains.md) |
 | Build a kinematic model | `KinematicModel.from_structure`, `KinematicModel.from_structure_pair` | structure or mapped endpoint pair | rigid or bounded-flexibility model | [Kinematics](kinematics.md) |
 | Fit generalized coordinates | `fit_state`, `KinematicModel.fit` | model + target structure or explicit coordinates | `FitResult` with residuals and distinct structure/positional status | [Kinematics](kinematics.md) |
+| Constrain a periodic distance | `DistanceConstraint` | model + atom IDs + optional declared image offset | distance residual and state-lattice derivative | [Kinematics](kinematics.md) |
 | Constrain kinematic symmetry | `SymmetryCouplingConstraint` | model + affine operation + mapped atom pairs | position and state-lattice metric residuals | [Kinematics](kinematics.md) |
 | Build a flexible ring model | `RingPolicy`, `build_ring_model` | ordered 5–7 membered ring + explicit bond policy | model with full-cycle bonds, reference torsion guards for declared non-single ring bonds and transported branches | [Kinematics](kinematics.md) |
 | Solve geometric tasks | `IKProblem`, `ObservableTarget`, `solve_kinematic_ik` | model + hard and soft observables + active DOFs | independently verified `IKResult` | [Kinematics](kinematics.md) |
@@ -240,6 +241,8 @@ Geometry-only kinematic intermediate representation: how a structure is allowed 
 - Charts and state: `CoordinateLayout`, `KinematicState`, `RootSlot`, `JointSlot`, `LocalModeSlot`, `CellSlot`, `CellChart`, `BranchPolicy`, `ANGULAR_PERIOD`, `STRAIN_GENERATORS`, `build_layout`, `clip_state`, `coerce_branch_policy`, `interpolate_states`, `interpolate_rotation`, `interpolate_scalar`, `lift_angle`, `wrap_angle`, `replace_root_pose`, `root_rotation`, `root_slot`, `root_translation`
 - Forward kinematics and tangent derivatives: `evaluate_positions`, `body_transforms`, `current_lattice`, `JointFrame`, `joint_world_frame`, `jvp`, `vjp`, `materialize_jacobian`, `apply_tangent`, `tangent_size`, `tangent_slices`, `finite_difference_positions`, `local_mode_displacements`, `validate_state`
 - Constraints: `KinematicConstraint`, `ConstraintKind`, `ConstraintResidual`, `FixedAtomsConstraint`, `DistanceConstraint`, `RingClosureConstraint`, `SymmetryCouplingConstraint`, `evaluate_constraint`, `constraint_residuals`, `constraint_jacobian`, `constraints_satisfied`, `ring_closure_constraints`
+  Image offsets are integer triples restricted to periodic axes; distance
+  derivatives include the motion of the current lattice.
   Crystallographic coupling checks the state-lattice metric; opaque callables
   require explicit general-geometric coupling mode.
 - Endpoint fitting: `FitResult`, `FitResiduals`, `FitStatus`, `fit_state`, `fit_reference`, `resolve_atom_mapping`, `require_endpoints`

@@ -125,6 +125,13 @@ class CifCase:
 
 CASES: list[CifCase] = [
     CifCase(
+        "kinematic-self-image-strain",
+        "kinematic_self_image_strain.cif",
+        1,
+        expected_element_totals={"Na": 1},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
         "synthetic-unsaturated-ring",
         "synthetic_unsaturated_ring.cif",
         15,
@@ -745,6 +752,33 @@ def test_kinematic_symmetry_metric_topology(cif_data_dir: str):
     assert constraint_residuals(model, model.state_from_array(values), (constraint,))[
         0
     ].violated()
+
+
+def test_kinematic_self_image_strain_topology(cif_data_dir: str):
+    """An isolated Na site has a cell-dependent self-image distance."""
+    from molcrys_kit.kinematics import (
+        CellPolicy,
+        DistanceConstraint,
+        KinematicModel,
+        constraint_jacobian,
+        tangent_slices,
+    )
+
+    crystal, n_atoms, defects, formulas = _resolve(
+        os.path.join(cif_data_dir, "kinematic_self_image_strain.cif")
+    )
+    assert n_atoms == 1
+    assert defects == 0
+    assert formulas == Counter({"Na1": 1})
+    model = KinematicModel.from_structure(crystal, cell=CellPolicy(max_strain=0.2))
+    atom = model.atom_ids[0]
+    constraint = DistanceConstraint(atom, atom, 1e-8, target=10.0, image_shift=(1, 0, 0))
+    reference = model.reference_state()
+    assert constraint.residual(model, reference) == pytest.approx([0.0], abs=1e-12)
+    cell = tangent_slices(model)["cell"]
+    assert constraint_jacobian(model, reference, constraint)[0, cell] == pytest.approx(
+        [10, 0, 0, 0, 0, 0], abs=1e-12
+    )
 
 
 def test_kinematic_bonded_image_topology(cif_data_dir: str):

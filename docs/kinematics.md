@@ -238,6 +238,12 @@ diagnostics         reported, never enforced
 * Hard constraints are verified independently on accepted samples; optimizer
   success or a small penalty value is never accepted as constraint
   satisfaction.
+* `DistanceConstraint` uses its declared integer image offset, not a
+  minimum-image substitution. The offset must be zero along non-periodic axes.
+  Its analytic derivative includes motion of the current lattice, including
+  when an atom is compared with its own image. Symmetry coupling applies the
+  same image-offset restriction; a general geometric map may still translate
+  along a non-periodic direction.
 * `RingClosureConstraint` remains available for a cut-bond representation.
   The flexible-ring builder instead uses a gauge-fixed Cartesian body and
   explicitly constrains all ring bonds; it uses the same task solver as other
