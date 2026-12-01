@@ -4,76 +4,51 @@ This module is separately callable and never a prerequisite for using the
 core. It minimises a discrete geometric objective over interior states of a
 fixed-topology path with frozen endpoints::
 
-    J = w_l * h_ref * sum_k h_k ||u_k / h_k||^2
-      + w_s * h_ref * sum_k ((h_k + h_{k+1}) / 2) ||r_{k+1} - r_k||^2
-      + sum_{k=1..K-1} [ w_d * E_deform(q_k) + w_c * E_contact(f_K(q_k), H_k) ]
+    J = w_l * sum_k ||u_k||^2 / h_k
+      + w_s * sum_k a_k ||(r_{k+1} - r_k) / b_k||^2
+      + sum_i w_i [w_d E_deform(q_i) + w_c E_contact(f_K(q_i), H_i)]
 
-where ``u_k = S(q_k) . increment(K, q_k, q_{k+1})`` is the Angstrom-scaled
-coordinate increment between consecutive frames, ``r_k = u_k / h_k`` is the
-increment *rate* in the mesh's own parameter and ``h_k = lambda[k+1] -
-lambda[k]`` is the width of interval ``k`` with ``h_ref = mean(h)`` (see
-`Mesh weights`_ below). First differences
-(``length``), second differences (``smoothness``) and deformation-from-reference
-(``deformation``) are distinct terms and are reported separately; a
-second-difference penalty is never the only term that limits motion - a weight
-set that would leave motion bounded by curvature alone is refused with
-:attr:`SolverStatus.UNSUPPORTED`.
+Here ``u_k = S(q_0) * increment(K, q_k, q_{k+1})``, ``r_k = u_k / h_k``,
+``h_k = lambda[k+1] - lambda[k]``, and ``b_k`` is the mean adjacent interval
+width. The ``w_i`` are trapezoidal node weights including both fixed endpoints;
+``a_k`` are dual-cell acceleration weights with the nearest acceleration extended
+to each endpoint half-interval. The scale ``S(q_0)`` is computed once at the
+input start state and remains fixed for the entire solve.
 
 Mesh weights
 ------------
-The two interval terms are quadrature terms in the mesh's own parameter: each
-interval contributes its metric-scaled increment divided by its own width,
-weighted by that width and scaled by the mesh's mean width ``h_ref``. A uniform
-mesh (``h_k == h_ref``) therefore reproduces exactly the pre-mesh sums
-``w_l * sum_k ||u_k||^2`` and ``w_s * sum_k ||u_{k+1} - u_k||^2``, while a
-non-uniform mesh weights a narrow interval by ``h_ref / h_k`` instead of
-silently treating every interval as equal. ``lambdas`` are still provenance
-(returned unchanged) - they are *additionally* the quadrature weights of the
-objective, and the per-interval widths are reported as ``interval_widths`` in
-the result diagnostics and as one float per interval in
-:func:`objective_breakdown`. A zero or negative interval width is a typed error
-(:class:`~molcrys_kit.kinematics.errors.KinematicError`). The per-frame terms
-(``deformation`` and the contact screen) stay plain sums over the sampled
-interior frames: they are node quantities of the sampling, not densities in the
-path parameter, so a mesh refinement never rescales a physical per-frame energy.
+Length approximates the squared path velocity. Smoothness approximates the
+squared acceleration and is exact for a quadratic coordinate path on any
+strictly increasing mesh. Deformation and contact are trapezoidal node
+integrals; the fixed endpoints contribute constants to the objective. There
+is no mean-mesh multiplier, so refinement does not artificially scale the
+weights. ``lambdas`` and interval widths remain explicit in the diagnostics.
+Zero or negative widths are rejected as typed errors.
 
 Design constraints fixed by ``docs/kinematics.md``:
 
-* the metric `W_0` is a fixed positive geometric weighting in Angstrom units;
-  Angstrom-equivalent coordinate scaling comes from the diagonal of the induced
-  metric ``J^T W_0 J`` so rotations, torsions and translations are comparable
-  instead of mixing radians and Angstrom;
-* rotation increments use one convention only: the spatial (left-trivialised)
-  increment ``omega_k = Log(R_{k+1} R_k^T)^v``, matching the retraction used by
-  :func:`~molcrys_kit.kinematics.forward.apply_tangent`;
-* first differences, second differences and deformation-from-reference are
-  distinct terms; a second-difference penalty alone never limits motion;
+* the fixed reference metric is the diagonal of ``J(q_0)^T W_X J(q_0)``;
+  Angstrom-equivalent scaling makes rotations, torsions and translations
+  comparable without claiming off-diagonal coupling;
+* rotation increments use the spatial (left-trivialised) logarithm
+  ``Log(R_{k+1} R_k^T)^v``, matching the retraction;
+* first differences, second differences and deformation are distinct terms;
+  a second-difference penalty alone never bounds motion;
 * periodic contacts use a frozen pair/image list per inner solve, a C1
-  repulsive penalty at the minimum separation, a conservative skin bound and an
-  explicit rebuild-and-restart path, and the final path is re-evaluated with the
-  authoritative periodic distance routine;
-* no local solver proves that no path exists. Statuses distinguish
-  convergence, budget exhaustion, constraint infeasibility, model inadequacy
-  and unsupported input.
+  repulsive penalty, a conservative skin bound and an explicit rebuild and
+  restart, followed by an independent fresh screen;
+* local convergence is not proof that no other path exists.
 
 Metric scaling
 --------------
-For every interval the diagonal of the induced metric is assembled from
-unit-tangent-direction Jacobian-vector products::
+At the fixed input start state ``q_0``, the diagonal scale is assembled once
+from unit-tangent Jacobian-vector products::
 
-    S_ii(q) = sqrt( sum_atoms w_a * || jvp(K, q, e_i)_atom ||^2 )
+    S_ii(q_0) = sqrt(sum_atoms w_a * ||jvp(K, q_0, e_i)_atom||^2)
 
-``S(q)`` has units of Angstrom per generalized coordinate (per radian for
-rotations, per unit for joints, modes and the strain chart), so a metric-scaled
-increment is Angstrom-equivalent and a radian of rotation is weighted by the
-displacement it actually produces. ``S`` is evaluated at the start frame of each
-interval, is a pure function of the states, and is reported per slot in
-:attr:`OptimizationResult.metric_scale_A` (the scale of the *returned* path, per
-slot maximum over its intervals) and by :func:`objective_breakdown` as
-``metric_scale:<slot>`` (slot maximum over the sampled intervals). The scalingis the documented *diagonal approximation* of ``J^T W_0 J``: off-diagonal
-coupling between the coordinates of one frame is not modelled, and that
-approximation is part of the objective definition rather than a hidden
-numerical detail.
+``S(q_0)`` has units of Angstrom per generalized coordinate. It is retained
+for every interval and reported per slot in ``metric_scale_A`` and the
+objective breakdown. Off-diagonal metric coupling is not modelled.
 
 The increment helper ``tangent_increment``
 ------------------------------------------
@@ -138,9 +113,9 @@ indices and integer image offsets with these documented rules:
   frozen signature of the list itself still needs the coverage machinery
   below for motion during the solve. If every atom stays within
   ``contact_skin_A / 2`` of the state the list was frozen at, every pair that
-  later reaches the cut-off was already in the list: that is the documented
-  coverage bound. The outer loop re-screens after each inner solve, counts
-  ``pair_list_rebuilds`` and stops at ``SolverBudget.max_pair_list_rebuilds``;
+  later reaches the cut-off was already in the list. Each objective/finite-
+  difference trial is checked before scoring; exhausted coverage interrupts the
+  inner solve and restarts it on a newly built list within the global budgets;
 * **declared offsets**: when ``image_offsets`` is supplied the screen may only
   score those offsets. The solver first verifies that the declared offsets reach
   every pair/image the automatic screen would find on the input path; a declared
@@ -437,7 +412,7 @@ def _weighting(model: "KinematicModel", objective: TrajectoryObjective) -> np.nd
     declared = objective.reference_weighting
     if declared is None:
         return np.ones(n_atoms, dtype=float)
-    weighting = np.asarray(declared, dtype=float).reshape(-1)
+    weighting = np.array(declared, dtype=float, copy=True).reshape(-1)
     if weighting.shape != (n_atoms,):
         raise KinematicError(
             f"reference_weighting has {weighting.size} entries, the model has "
@@ -447,6 +422,7 @@ def _weighting(model: "KinematicModel", objective: TrajectoryObjective) -> np.nd
         raise KinematicError("reference_weighting must be finite")
     if np.any(weighting < 0.0):
         raise KinematicError("reference_weighting must be non-negative")
+    weighting.setflags(write=False)
     return weighting
 
 
@@ -576,26 +552,41 @@ def _scaled_increments(
     model: "KinematicModel",
     states: Sequence[KinematicState],
     weighting: np.ndarray,
+    *,
+    reference_scale: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray, tuple[str, ...]]:
-    """Angstrom-scaled increments ``(K, tangent_size)``, scales and notes."""
+    """Scale every increment by the same diagonal metric evaluated at q0."""
     count = max(len(states) - 1, 0)
     size = tangent_size(model)
     increments = np.zeros((count, size), dtype=float)
     scales = np.zeros((count, size), dtype=float)
     notes: list[str] = []
+    if count:
+        fixed_scale = (
+            _metric_scale(model, states[0], weighting)
+            if reference_scale is None
+            else np.asarray(reference_scale, dtype=float)
+        )
+        if (
+            fixed_scale.shape != (size,)
+            or not np.isfinite(fixed_scale).all()
+            or np.any(fixed_scale < 0)
+        ):
+            raise KinematicError(
+                "reference metric scale must be finite and match the tangent size"
+            )
+        scales[:] = fixed_scale
     for index in range(count):
         increment, branch_notes = _chart_increment(
             model, states[index], states[index + 1]
         )
-        scale = _metric_scale(model, states[index], weighting)
-        increments[index] = scale * increment
-        scales[index] = scale
+        increments[index] = scales[index] * increment
         notes.extend(branch_notes)
     return increments, scales, tuple(notes)
 
 
 def _slot_scales(model: "KinematicModel", scales: np.ndarray) -> dict[str, float]:
-    """Per-slot maximum of the diagonal step scale over sampled intervals."""
+    """Per-slot maximum of the fixed reference diagonal scale."""
     if scales.shape[0] == 0:
         return {key: 0.0 for key in tangent_slices(model)}
     return _scale_by_key(model, np.max(scales, axis=0))
@@ -1067,6 +1058,7 @@ def _contact_sum(
     screen: _ContactScreen | None,
     *,
     include_pairs: bool = False,
+    frame_weights: Mapping[int, float] | None = None,
 ) -> tuple[float, dict[str, Any]]:
     """Contact energy over the supplied frames, frozen or rebuilt per frame.
 
@@ -1091,6 +1083,11 @@ def _contact_sum(
     displacement_exhausted = False
     missing_pair = False
     for index, state, positions in frames:
+        frame_weight = 1.0 if frame_weights is None else float(frame_weights[index])
+        if not np.isfinite(frame_weight) or frame_weight < 0.0:
+            raise KinematicError(
+                "contact quadrature weights must be finite and non-negative"
+            )
         frame_lattice = (
             screen.lattice if screen is not None else current_lattice(model, state)
         )
@@ -1131,7 +1128,7 @@ def _contact_sum(
                     atom_ids[pair.second],
                     pair.offset,
                 )
-            total += _pair_energy(
+            total += frame_weight * _pair_energy(
                 _coincidence_floor(distance), policy.threshold(pair.first, pair.second)
             )
             evaluated += 1
@@ -1142,12 +1139,16 @@ def _contact_sum(
                 objective,
                 frame_lattice,
                 positions,
-                radius=radius,
+                radius=policy.policy.max_threshold_A,
                 explicit=explicit,
                 declared=(),
                 cache=cache,
             ):
-                if pair.key not in frozen_keys:
+                if (
+                    _pair_distance(pair, positions, frame_lattice)
+                    < policy.threshold(pair.first, pair.second)
+                    and pair.key not in frozen_keys
+                ):
                     missing_pair = True
                     break
         if screen is not None and index not in screen.frames:
@@ -1213,6 +1214,9 @@ def contact_energy(
     positions = evaluate_positions(model, state)
     frame = (0, state, positions)
     screen = _build_screen(model, resolved, (frame,))
+    covered, _ = _screen_coverage(model, resolved, screen, (frame,))
+    if not covered:
+        raise KinematicError("declared contact screen does not cover the input state")
     energy, diagnostics = _contact_sum(
         model, resolved, (frame,), screen, include_pairs=include_pairs
     )
@@ -1322,17 +1326,13 @@ def _authoritative_screen(
     }
 
 
-def _interior_indices(count: int) -> tuple[int, ...]:
-    return tuple(range(1, max(count - 1, 0)))
-
-
-def _interior_frames(
+def _path_frames(
     model: "KinematicModel", states: Sequence[KinematicState]
 ) -> tuple[_Frame, ...]:
-    """Interior frames as ``(index, state, positions)`` triples."""
+    """Every sampled frame as ``(index, state, positions)`` triples."""
     return tuple(
         (index, states[index], evaluate_positions(model, states[index]))
-        for index in _interior_indices(len(states))
+        for index in range(len(states))
     )
 
 
@@ -1342,10 +1342,8 @@ def _mesh_widths(
 ) -> np.ndarray:
     """Strictly positive interval widths ``lambda[k+1] - lambda[k]``.
 
-    ``None`` selects the uniform reference mesh ``linspace(0, 1, count)``, for
-    which the mesh-weighted objective reproduces the pre-mesh values exactly. A
-    zero (or negative) width is a typed error: an interval without extent has no
-    defined increment rate.
+    ``None`` selects ``linspace(0, 1, count)``. A zero (or negative) width is a
+    typed error: an interval without extent has no defined increment rate.
     """
     if lambdas is None:
         values = np.linspace(0.0, 1.0, count)
@@ -1366,11 +1364,13 @@ def _mesh_widths(
     return widths
 
 
-def _mesh_reference_width(widths: np.ndarray) -> float:
-    """Uniform reference width of a mesh (the mean interval width)."""
-    if widths.size == 0:  # pragma: no cover - guarded by the callers
-        return 0.0
-    return float(widths.sum() / widths.size)
+def _mesh_node_weights(widths: np.ndarray) -> np.ndarray:
+    """Trapezoidal node weights for the complete sampled path."""
+    weights = np.zeros(widths.size + 1, dtype=float)
+    if widths.size:
+        weights[:-1] += 0.5 * widths
+        weights[1:] += 0.5 * widths
+    return weights
 
 
 def _mesh_is_uniform(widths: np.ndarray) -> bool:
@@ -1390,60 +1390,55 @@ def _path_terms(
     *,
     lambdas: Sequence[float] | np.ndarray | None,
     screen: _ContactScreen | None,
+    reference_scale: np.ndarray | None = None,
 ) -> tuple[
     dict[str, float], tuple[str, ...], np.ndarray, Mapping[str, Any], np.ndarray
 ]:
     """Weighted objective terms, branch notes, interval scales and contacts.
 
-    The interval terms are quadrature terms in the mesh's own parameter: the
-    metric-scaled increment of an interval is divided by that interval's width
-    (the increment *rate* per unit progress), and each interval then contributes
-    its width relative to the mesh's mean width, scaled by that mean width::
-
-        length     = w_length * h_ref * sum_k h_k * ||u_k / h_k||^2
-        smoothness = w_smoothness * h_ref
-                     * sum_k ((h_k + h_{k+1}) / 2) * ||v_{k+1} - v_k||^2
-
-    with ``u_k`` the metric-scaled increment, ``v_k = u_k / h_k``,
-    ``h_k = lambda[k+1] - lambda[k]`` and ``h_ref = mean(h)``. A uniform mesh has
-    ``h_k == h_ref`` and reduces exactly to the pre-mesh sums
-    ``w_length * sum_k ||u_k||^2`` and ``w_smoothness * sum_k ||u_{k+1} - u_k||^2``.
-    The per-frame terms (deformation and the contact screen) stay plain sums
-    over the sampled interior frames: they are node-quantities of the sampling,
-    not densities in the path parameter, and a mesh refinement must not rescale
-    a physical per-frame energy.
+    ``length`` integrates squared velocity, ``smoothness`` integrates squared
+    acceleration using centered differences on the nonuniform mesh, and both
+    per-frame terms use trapezoidal weights including the frozen endpoints.
     """
-    increments, scales, notes = _scaled_increments(model, states, weighting)
-    widths = _mesh_widths(lambdas, len(states))
-    reference = _mesh_reference_width(widths)
-    rates = increments / widths[:, None]
-    length = float(
-        objective.w_length * reference * np.sum(widths[:, None] * rates * rates)
+    increments, scales, notes = _scaled_increments(
+        model, states, weighting, reference_scale=reference_scale
     )
+    widths = _mesh_widths(lambdas, len(states))
+    rates = increments / widths[:, None]
+    length = float(objective.w_length * np.sum(widths[:, None] * rates * rates))
     if widths.size > 1:
         second = rates[1:] - rates[:-1]
         node_widths = 0.5 * (widths[1:] + widths[:-1])
+        acceleration = second / node_widths[:, None]
+        quadrature = node_widths.copy()
+        quadrature[0] += 0.5 * widths[0]
+        quadrature[-1] += 0.5 * widths[-1]
         smoothness = float(
             objective.w_smoothness
-            * reference
-            * np.sum(node_widths[:, None] * second * second)
+            * np.sum(quadrature[:, None] * acceleration * acceleration)
         )
     else:
         smoothness = 0.0
-    index_list = _interior_indices(len(states))
+    node_weights = _mesh_node_weights(widths)
     deformation = float(
         objective.w_deformation
         * sum(
-            _deformation_of_state(model, states[index], weighting)
-            for index in index_list
+            node_weights[index] * _deformation_of_state(model, state, weighting)
+            for index, state in enumerate(states)
         )
     )
     contact = 0.0
     contact_diagnostics: Mapping[str, Any] = {}
-    if index_list and objective.w_contact > 0.0:
-        frames = _interior_frames(model, states)
+    if widths.size and objective.w_contact > 0.0:
+        frames = _path_frames(model, states)
         contact_sum, contact_diagnostics = _contact_sum(
-            model, objective, frames, screen
+            model,
+            objective,
+            frames,
+            screen,
+            frame_weights={
+                index: float(weight) for index, weight in enumerate(node_weights)
+            },
         )
         contact = float(objective.w_contact * contact_sum)
     terms = {
@@ -1467,10 +1462,9 @@ def objective_breakdown(
     """Per-term objective values of a sampled path (length, smoothness,
     deformation, contact, total) used by tests and reports.
 
-    ``lambdas`` is the mesh of the supplied states: the interval terms are
-    interval-normalised and weighted by the interval widths (see
-    :func:`_path_terms`), and ``None`` selects the uniform reference mesh
-    ``linspace(0, 1, len(states))`` whose values are the pre-mesh sums. The
+    ``lambdas`` is the mesh of the supplied states. Interval terms approximate
+    velocity and acceleration integrals, and per-frame terms use trapezoidal
+    weights including endpoints. ``None`` selects ``linspace(0, 1, len(states))``. The
     per-interval widths are reported as one float per interval
     (``interval_width_<k>``, plus ``interval_width_count``,
     ``interval_width_min``, ``interval_width_max``, ``interval_width_mean`` and
@@ -1478,7 +1472,7 @@ def objective_breakdown(
     path-comparison report formats each entry with ``float()``, so a
     non-uniform mesh is never hidden behind a nested object.
 
-    The screen is frozen from the path's interior frames (deterministically, in
+    The screen is frozen from all path frames (deterministically, in
     frame order) and its size is reported as ``frozen_pair_count``;
     ``contact_rebuild_required`` reports honestly when that frozen list is not
     covered by the sampled frames. With ``w_contact == 0`` the contact screen is
@@ -1494,15 +1488,15 @@ def objective_breakdown(
     state_tuple = tuple(states)
     _validate_states(model, state_tuple)
     weighting = _weighting(model, resolved)
-    index_list = _interior_indices(len(state_tuple))
     screen: _ContactScreen | None = None
     if resolved.w_contact > 0.0:
-        screened: tuple[_Frame, ...] = (
-            _interior_frames(model, state_tuple)
-            if index_list
-            else ((0, state_tuple[0], evaluate_positions(model, state_tuple[0])),)
-        )
+        screened = _path_frames(model, state_tuple)
         screen = _build_screen(model, resolved, screened)
+        covered, _ = _screen_coverage(model, resolved, screen, screened)
+        if not covered:
+            raise KinematicError(
+                "declared contact screen does not cover the input path"
+            )
     terms, notes, scales, diagnostics, widths = _path_terms(
         model, state_tuple, resolved, weighting, lambdas=lambdas, screen=screen
     )
@@ -1521,7 +1515,7 @@ def objective_breakdown(
     values["interval_width_count"] = float(widths.size)
     values["interval_width_min"] = float(np.min(widths)) if widths.size else 0.0
     values["interval_width_max"] = float(np.max(widths)) if widths.size else 0.0
-    values["interval_width_mean"] = _mesh_reference_width(widths)
+    values["interval_width_mean"] = float(np.mean(widths)) if widths.size else 0.0
     values["mesh_uniform"] = float(_mesh_is_uniform(widths))
     for index, width in enumerate(widths):
         values[f"interval_width_{index}"] = float(width)
@@ -1549,6 +1543,15 @@ class _BudgetExhausted(RuntimeError):
 
 class _ModelInadequate(RuntimeError):
     """Internal marker for a model/objective that cannot be evaluated."""
+
+
+class _CoverageExhausted(RuntimeError):
+    """An inner trial left the frozen contact-list coverage envelope."""
+
+    def __init__(self, offsets: np.ndarray, max_moved: float) -> None:
+        super().__init__("trial states exceed frozen contact-list coverage")
+        self.offsets = np.array(offsets, dtype=float, copy=True)
+        self.max_moved = float(max_moved)
 
 
 def _constraint_entries(
@@ -1801,6 +1804,7 @@ def optimize_kinematic_states(
     point accepts only constraints shared by all frames and cannot enforce the
     distinct hard bond targets carried by a continuation schedule.
     """
+    call_started = time.monotonic()
     resolved_objective = objective if objective is not None else TrajectoryObjective()
     resolved_budget = budget if budget is not None else SolverBudget()
     state_tuple = tuple(states)
@@ -1835,6 +1839,7 @@ def optimize_kinematic_states(
         )
     free = _resolve_free_indices(len(state_tuple), free_indices)
     weighting = _weighting(model, resolved_objective)
+    reference_scale = _metric_scale(model, state_tuple[0], weighting)
     if not free:
         return _unsupported(
             model,
@@ -1866,7 +1871,7 @@ def optimize_kinematic_states(
         )
     if resolved_objective.w_contact > 0.0 and resolved_objective.image_offsets:
         covered, why = _offsets_cover_screen(
-            model, resolved_objective, _interior_frames(model, state_tuple)
+            model, resolved_objective, _path_frames(model, state_tuple)
         )
         if not covered:
             return _unsupported(
@@ -1996,13 +2001,16 @@ def optimize_kinematic_states(
     deadline = (
         None
         if resolved_budget.max_wall_seconds is None
-        else time.monotonic() + float(resolved_budget.max_wall_seconds)
+        else call_started + float(resolved_budget.max_wall_seconds)
     )
     history: list[float] = []
     screen: _ContactScreen | None = None
     termination: dict[str, str] = {}
     coverage_events = 0
     inner_iterations: list[int] = []
+    inner_callback_count = 0
+    accepted_x = np.array(x0, dtype=float, copy=True)
+    accepted_value: float | None = None
     bounds_events: list[tuple[int, float]] = []
     if start_clipped:
         bounds_events.append((start_clipped, start_excess))
@@ -2011,6 +2019,12 @@ def optimize_kinematic_states(
         if deadline is not None and time.monotonic() > deadline:
             raise _BudgetExhausted("max_wall_seconds exceeded")
         states_now = states_from(x)
+        if screen is not None:
+            covered, moved = _screen_coverage(
+                model, resolved_objective, screen, _path_frames(model, states_now)
+            )
+            if not covered:
+                raise _CoverageExhausted(x, moved)
         terms, _notes, _scales, _diagnostics, _widths = _path_terms(
             model,
             states_now,
@@ -2018,6 +2032,7 @@ def optimize_kinematic_states(
             weighting,
             lambdas=lam,
             screen=screen,
+            reference_scale=reference_scale,
         )
         value = float(terms["total"])
         if not np.isfinite(value):
@@ -2026,8 +2041,13 @@ def optimize_kinematic_states(
 
     def record(x: np.ndarray) -> None:
         """Objective history entry per inner iteration."""
+        nonlocal accepted_x, accepted_value, inner_callback_count
+        inner_callback_count += 1
         try:
-            history.append(float(evaluate(x)))
+            value = float(evaluate(x))
+            history.append(value)
+            accepted_x = np.array(x, dtype=float, copy=True)
+            accepted_value = value
         except _BudgetExhausted:
             raise
         except _ModelInadequate:
@@ -2038,7 +2058,7 @@ def optimize_kinematic_states(
     if resolved_objective.w_contact > 0.0:
         start_states = states_from(x0)
         screen = _build_screen(
-            model, resolved_objective, _interior_frames(model, start_states)
+            model, resolved_objective, _path_frames(model, start_states)
         )
     try:
         initial_value = evaluate(x0)
@@ -2068,6 +2088,7 @@ def optimize_kinematic_states(
             reason="model",
         )
     x_current = np.array(x0, dtype=float, copy=True)
+    accepted_value = float(initial_value)
     rebuilds = 0
     iterations = 0
     inner_success = False
@@ -2083,6 +2104,7 @@ def optimize_kinematic_states(
                 f"{resolved_budget.max_iterations} is exhausted"
             )
             break
+        inner_callback_count = 0
         options: dict[str, Any] = {"maxiter": remaining}
         scipy_constraints: list[dict[str, Any]] = []
         cell_constrained = (
@@ -2112,6 +2134,7 @@ def optimize_kinematic_states(
         else:
             method = "L-BFGS-B"
             options["ftol"] = float(resolved_budget.convergence_tol)
+        outcome_iterations = 0
         try:
             outcome = minimize(
                 evaluate,
@@ -2123,60 +2146,138 @@ def optimize_kinematic_states(
                 callback=record,
                 options=options,
             )
+            outcome_iterations = max(0, int(getattr(outcome, "nit", 0) or 0))
+            candidate, clipped_variables, clip_excess = _clip_offsets_to_bounds(
+                np.asarray(outcome.x, dtype=float), offset_bounds
+            )
+            if clipped_variables:
+                bounds_events.append((clipped_variables, clip_excess))
+            if screen is not None:
+                covered, moved = _screen_coverage(
+                    model,
+                    resolved_objective,
+                    screen,
+                    _path_frames(model, states_from(candidate)),
+                )
+                if not covered:
+                    raise _CoverageExhausted(candidate, moved)
+            candidate_value = float(
+                evaluate(candidate) if clipped_variables else outcome.fun
+            )
+            if not np.isfinite(candidate_value):
+                raise _ModelInadequate(
+                    "the inner solver returned a non-finite objective"
+                )
+        except _CoverageExhausted as exhausted:
+            # A trial never reaches the energy calculation outside its frozen
+            # envelope. Restart on a fresh list at that trial; every aborted
+            # inner solve consumes at least one iteration of the global budget.
+            used = min(remaining, max(1, inner_callback_count, outcome_iterations))
+            inner_iterations.append(used)
+            iterations += used
+            coverage_events += 1
+            inner_success = False
+            inner_message = str(exhausted)
+            if rebuilds >= int(resolved_budget.max_pair_list_rebuilds):
+                termination["rebuild_budget"] = (
+                    "pair_list_rebuilds reached max_pair_list_rebuilds="
+                    f"{resolved_budget.max_pair_list_rebuilds}"
+                )
+                x_current = np.array(accepted_x, copy=True)
+                final_value = float(accepted_value)
+                break
+            if iterations >= int(resolved_budget.max_iterations):
+                termination["iteration_budget"] = (
+                    "the accumulated iteration budget max_iterations="
+                    f"{resolved_budget.max_iterations} is exhausted"
+                )
+                x_current = np.array(accepted_x, copy=True)
+                final_value = float(accepted_value)
+                break
+            x_current, clipped_variables, clip_excess = _clip_offsets_to_bounds(
+                exhausted.offsets, offset_bounds
+            )
+            if clipped_variables:
+                bounds_events.append((clipped_variables, clip_excess))
+            trial_frames = _path_frames(model, states_from(x_current))
+            screen = _build_screen(model, resolved_objective, trial_frames)
+            rebuilds += 1
+            covered, _moved = _screen_coverage(
+                model, resolved_objective, screen, trial_frames
+            )
+            if not covered:
+                termination["coverage_unsupported"] = (
+                    "a rebuilt pair list cannot cover the trial, for example because "
+                    "the declared image offsets omit an active pair"
+                )
+                x_current = np.array(accepted_x, copy=True)
+                final_value = float(accepted_value)
+                break
+            try:
+                trial_value = evaluate(x_current)
+            except _BudgetExhausted as exhausted_time:
+                termination["wall_clock"] = str(exhausted_time)
+                x_current = np.array(accepted_x, copy=True)
+                final_value = float(accepted_value)
+                break
+            except _ModelInadequate as inadequate:
+                termination["model"] = str(inadequate)
+                x_current = np.array(accepted_x, copy=True)
+                final_value = float(accepted_value)
+                break
+            final_value = float(trial_value)
+            if trial_value <= float(accepted_value):
+                accepted_x = np.array(x_current, copy=True)
+                accepted_value = float(trial_value)
+            continue
         except _BudgetExhausted as exhausted:
+            used = min(remaining, max(inner_callback_count, outcome_iterations))
+            if used:
+                inner_iterations.append(used)
+                iterations += used
             inner_message = str(exhausted)
             termination["wall_clock"] = inner_message
+            x_current = np.array(accepted_x, copy=True)
+            final_value = float(accepted_value)
             break
         except _ModelInadequate as inadequate:
+            used = min(remaining, max(inner_callback_count, outcome_iterations))
+            if used:
+                inner_iterations.append(used)
+                iterations += used
             inner_message = str(inadequate)
             termination["model"] = inner_message
+            x_current = np.array(accepted_x, copy=True)
+            final_value = float(accepted_value)
             break
-        x_current = np.array(outcome.x, dtype=float, copy=True)
-        final_value = float(outcome.fun)
-        used = int(getattr(outcome, "nit", 0) or 0)
+        x_current = np.array(candidate, dtype=float, copy=True)
+        final_value = candidate_value
+        used = min(remaining, max(inner_callback_count, outcome_iterations))
         inner_iterations.append(used)
         iterations += used
         inner_success = bool(outcome.success)
         inner_message = str(getattr(outcome, "message", "") or "")
-        x_current, clipped_variables, clip_excess = _clip_offsets_to_bounds(
-            x_current, offset_bounds
-        )
-        if clipped_variables:
-            # A declared chart bound the inner solver did not honour is
-            # retracted here and the objective is re-evaluated at the retracted
-            # point, so no returned state is left off its declared chart and the
-            # reported objective belongs to the returned states.
-            bounds_events.append((clipped_variables, clip_excess))
-            try:
-                final_value = evaluate(x_current)
-            except _BudgetExhausted as exhausted:
-                inner_success = False
-                inner_message = str(exhausted)
-                termination["wall_clock"] = inner_message
-            except _ModelInadequate as inadequate:
-                inner_success = False
-                inner_message = str(inadequate)
-                termination["model"] = inner_message
-        if screen is None:
-            break
-        final_frames = _interior_frames(model, states_from(x_current))
-        covered, _moved = _screen_coverage(
-            model, resolved_objective, screen, final_frames
-        )
-        if covered:
-            break
-        if rebuilds >= int(resolved_budget.max_pair_list_rebuilds):
-            termination["rebuild_budget"] = (
-                "pair_list_rebuilds reached max_pair_list_rebuilds="
-                f"{resolved_budget.max_pair_list_rebuilds}"
-            )
-            break
-        coverage_events += 1
-        rebuilds += 1
-        screen = _build_screen(model, resolved_objective, final_frames)
+        break
 
     final_states = states_from(x_current)
-    final_frames = _interior_frames(model, final_states)
+    final_frames = _path_frames(model, final_states)
+    from ._contact_geometry import severe_overlap_report
+
+    severe_frames = []
+    severe_error = None
+    for index, state, positions in final_frames:
+        try:
+            entry = dict(severe_overlap_report(model, state, positions))
+        except Exception as exc:  # noqa: BLE001 - an unverifiable result fails closed
+            severe_error = (
+                f"independent severe-overlap check failed at frame {index}: {exc}"
+            )
+            break
+        for key in ("minimum_margin_A", "distance_A"):
+            if not np.isfinite(entry[key]):
+                entry[key] = None
+        severe_frames.append({"frame": index, **entry})
+    severe_violations = sum(int(entry["violation_count"]) for entry in severe_frames)
     reports, _penalty, _worst, _frames = _constraint_entries(
         model, final_states, resolved_constraints
     )
@@ -2199,6 +2300,7 @@ def optimize_kinematic_states(
         weighting,
         lambdas=lam,
         screen=None,
+        reference_scale=reference_scale,
     )
     consistency = abs(independent_terms["total"] - final_value) <= (
         _OBJECTIVE_CONSISTENCY_RTOL * max(1.0, abs(final_value))
@@ -2212,7 +2314,7 @@ def optimize_kinematic_states(
     violations = int(authoritative["violation_count"])
     coincidences = int(authoritative["coincidence_count"])
     branch_notes = _branch_notes(model, final_states)
-    metric_scale = _interval_scales(model, final_states, weighting)
+    metric_scale = _scale_by_key(model, reference_scale)
     remaining_bounds, remaining_bound_excess = _bound_violations(
         model, final_states, tuple(range(len(final_states)))
     )
@@ -2222,6 +2324,10 @@ def optimize_kinematic_states(
         "pair_list_rebuilds": rebuilds,
         "max_pair_list_rebuilds": int(resolved_budget.max_pair_list_rebuilds),
         "coverage_valid": bool(coverage_valid),
+        "coverage_trivial_no_pairs": bool(
+            screen is not None
+            and _nonperiodic_contact_topology_empty(model, resolved_objective, screen)
+        ),
         "coverage_bound_A": 0.5 * float(resolved_objective.contact_skin_A),
         "max_atom_displacement_A": float(max_moved),
         "screen_radius_A": _screen_radius(resolved_objective),
@@ -2230,6 +2336,9 @@ def optimize_kinematic_states(
         "objective_consistent": bool(consistency),
         "independent_violations": violations,
         "independent_coincidences": coincidences,
+        "independent_severe_overlap_violations": severe_violations,
+        "independent_severe_overlap_frames": tuple(severe_frames),
+        "independent_severe_overlap_error": severe_error,
         "authoritative": authoritative,
         "frozen_rebuild_required": bool(
             independent_diagnostics.get("rebuild_required", False)
@@ -2270,8 +2379,8 @@ def optimize_kinematic_states(
         "mesh_uniform": _mesh_is_uniform(widths),
         "mesh_note": (
             "lambdas are provenance (returned unchanged) and the quadrature "
-            "weights of the mesh; the interval terms are interval-normalised and "
-            "width-weighted, the per-frame terms stay per-frame sums"
+            "weights of the mesh; velocity and acceleration are integrated "
+            "on the mesh, and per-frame terms use trapezoidal node weights"
         ),
         "clearance_certificate": "sampled_mesh_only",
         "clearance_note": (
@@ -2280,7 +2389,19 @@ def optimize_kinematic_states(
         ),
     }
     reasons: list[str] = []
-    if not satisfied:
+    if "coverage_unsupported" in termination:
+        status = SolverStatus.UNSUPPORTED
+        reasons.append(termination["coverage_unsupported"])
+    elif severe_error is not None:
+        status = SolverStatus.MODEL_INADEQUATE
+        reasons.append(severe_error)
+    elif severe_violations:
+        status = SolverStatus.MODEL_INADEQUATE
+        reasons.append(
+            f"the independent severe-overlap screen found {severe_violations} "
+            "violating atom/image pair(s), including ordinary contact exclusions"
+        )
+    elif not satisfied:
         status = SolverStatus.INFEASIBLE_CONSTRAINTS
         reasons.append(
             "hard constraints are still violated at the returned states; a local "
@@ -2372,6 +2493,24 @@ class _ModelInadequate(RuntimeError):
     """Internal marker for a model/objective that cannot be evaluated."""
 
 
+def _nonperiodic_contact_topology_empty(
+    model: "KinematicModel", objective: TrajectoryObjective, screen: _ContactScreen
+) -> bool:
+    """Prove that no eligible nonperiodic pair can ever enter the screen."""
+    if screen.pairs or any(model.pbc):
+        return False
+    return not _screen_pairs(
+        model,
+        objective,
+        None,
+        np.zeros((model.view.n_atoms, 3)),
+        radius=_contact_policy(objective).max_threshold_A,
+        explicit=_explicit_pairs(model, objective),
+        declared=(),
+        cache={},
+    )
+
+
 def _screen_coverage(
     model: "KinematicModel",
     objective: TrajectoryObjective,
@@ -2382,12 +2521,20 @@ def _screen_coverage(
 
     Covered means: the frames are the ones the list was frozen at, no atom moved
     further than half the skin from that frozen state, and no pair/image now
-    inside the screening envelope (cut-off plus skin) is missing from the list.
+    inside the contact penalty range is missing from the list. The search
+    cutoff and outer skin are buffers; missing pairs outside the penalty range
+    do not affect the current objective.
     The re-screen of each frame enumerates offsets on the *anchor lattice of the
     frozen list* with the same convention and the same exact shell kernel as the
     list itself, so "missing" is measured in the list's own frames.
     """
     frozen_keys = {pair.key for pair in screen.pairs}
+    policy = _contact_policy(objective).bind(model)
+    explicit = _explicit_pairs(model, objective)
+    cache: dict[_IndexPair, bool] = {}
+    # Coinciding synthetic positions place every possible nonperiodic pair
+    # inside the cutoff; this test does not evaluate the actual objective.
+    no_possible_pairs = _nonperiodic_contact_topology_empty(model, objective, screen)
     max_moved = 0.0
     for index, _state, positions in frames:
         if index not in screen.frames:
@@ -2396,10 +2543,10 @@ def _screen_coverage(
         difference = positions - screen.reference_positions[slot]
         moved = float(np.sqrt(np.max(np.sum(difference * difference, axis=1))))
         max_moved = max(max_moved, moved)
-        if moved > screen.coverage_bound_A:
+        if moved > screen.coverage_bound_A and not no_possible_pairs:
             return False, max_moved
-    explicit = _explicit_pairs(model, objective)
-    cache: dict[_IndexPair, bool] = {}
+    if no_possible_pairs:
+        return True, max_moved
     for _index, state, positions in frames:
         lattice = screen.lattice
         if lattice is None:
@@ -2409,12 +2556,16 @@ def _screen_coverage(
             objective,
             lattice,
             positions,
-            radius=screen.radius_A,
+            radius=policy.policy.max_threshold_A,
             explicit=explicit,
             declared=(),
             cache=cache,
         ):
-            if pair.key not in frozen_keys:
+            if (
+                _pair_distance(pair, positions, lattice)
+                < policy.threshold(pair.first, pair.second)
+                and pair.key not in frozen_keys
+            ):
                 return False, max_moved
     return True, max_moved
 

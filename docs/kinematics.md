@@ -472,6 +472,26 @@ fully overrides the carried policy and the report records the origin. Likewise,
 an explicitly supplied optimization objective overrides a path's carried policy;
 an omitted objective inherits it. The output path records the rules actually used.
 
+For trajectory optimization, the diagonal reference metric is computed once
+from `J(q0).T @ W_X @ J(q0)` at the supplied start state. It does not change
+when later images or solver trial states move. With interval widths `h_k`, the
+length term is `sum(||W0**0.5 Δq_k||² / h_k)`; the smoothness term integrates
+the squared change in interval velocity over the corresponding dual widths,
+extending the nearest interior acceleration across each endpoint half-interval.
+Deformation and contact use trapezoidal node weights, including the fixed
+endpoints. Thus endpoint terms contribute constants to the optimizer and
+breakdown, and there is no hidden mean-width factor tied to image count.
+
+Each actual contact objective evaluation first checks the frozen pair/image
+list's skin and active-pair coverage. A trial outside that envelope is not
+scored with the stale list: the current inner solve is stopped, a fresh list is
+built at the trial, and the solve restarts within the remaining global
+iteration, rebuild and wall-clock budgets. A budget-limited or uncovered result
+is not reported as converged. Fixed-cell screens are independently rebuilt for
+final checks; variable-cell optimization with contact remains unsupported.
+The whole-trajectory objective gradient is still numerically differentiated;
+analytic gradients are a follow-up rather than an asserted capability.
+
 The optional optimizer's contact energy is the squared hinge
 `max(0, contact_min_separation_A - d)^2` per atom/image pair. It is monotone
 repulsive and continuously differentiable at the minimum separation. The

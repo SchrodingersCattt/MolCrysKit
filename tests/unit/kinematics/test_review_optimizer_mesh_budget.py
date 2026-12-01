@@ -1,8 +1,7 @@
 """Review regressions for the mesh weights and the solver budget (P2-3/P2-7).
 
-* A non-uniform mesh is no longer hidden: the interval terms are
-  interval-normalised (increments per unit progress) and weighted by their
-  interval width, and a uniform mesh reproduces the pre-mesh sums exactly.
+* A non-uniform mesh integrates squared velocity and acceleration without an
+  artificial image-count multiplier.
 * ``max_iterations`` is a budget of the whole call, not of one inner solve, so a
   pair-list rebuild can no longer multiply the declared ceiling; the wall-clock
   deadline is anchored at the start of the call.
@@ -100,15 +99,23 @@ REBUILD_OBJECTIVE = TrajectoryObjective(w_contact=1.0, w_length=0.05, w_smoothne
 # ── P2-3: mesh weights ───────────────────────────────────────────────
 
 
-def test_uniform_mesh_reproduces_the_pre_mesh_values():
+def test_uniform_mesh_integrates_velocity_and_acceleration():
     model = chain_model()
     states = torsion_path(model, (0.0, 0.3, 0.9, 1.0))
     objective = TrajectoryObjective(w_length=0.7, w_smoothness=1.3)
     values = objective_breakdown(model, states, objective)
     increments = interval_increments(model, states, objective)
-    expected_length = 0.7 * float(np.sum(increments * increments))
-    second = increments[1:] - increments[:-1]
-    expected_smoothness = 1.3 * float(np.sum(second * second))
+    widths = np.full(3, 1.0 / 3.0)
+    rates = increments / widths[:, None]
+    expected_length = 0.7 * float(np.sum(widths[:, None] * rates * rates))
+    dual = 0.5 * (widths[:-1] + widths[1:])
+    acceleration = (rates[1:] - rates[:-1]) / dual[:, None]
+    quadrature = dual.copy()
+    quadrature[0] += widths[0] / 2
+    quadrature[-1] += widths[-1] / 2
+    expected_smoothness = 1.3 * float(
+        np.sum(quadrature[:, None] * acceleration * acceleration)
+    )
     assert values["length"] == pytest.approx(expected_length, rel=1e-12)
     assert values["smoothness"] == pytest.approx(expected_smoothness, rel=1e-12)
     assert values["mesh_uniform"] == 1.0
@@ -127,12 +134,14 @@ def test_narrow_interval_scales_its_own_terms_by_its_width():
     values = objective_breakdown(model, states, objective, lambdas=lambdas)
     increments = interval_increments(model, states, objective)
     widths = np.array([0.05, 0.95])
-    reference = float(widths.mean())
     rates = increments / widths[:, None]
-    expected_length = reference * float(np.sum(widths[:, None] * rates * rates))
+    expected_length = float(np.sum(widths[:, None] * rates * rates))
     node_width = 0.5 * float(widths.sum())
     second = rates[1:] - rates[:-1]
-    expected_smoothness = reference * node_width * float(np.sum(second * second))
+    # One interior acceleration covers both endpoint half intervals as well.
+    expected_smoothness = float(widths.sum()) * float(
+        np.sum((second / node_width) ** 2)
+    )
     assert values["length"] == pytest.approx(expected_length, rel=1e-12)
     assert values["smoothness"] == pytest.approx(expected_smoothness, rel=1e-12)
     assert values["interval_width_0"] == pytest.approx(0.05, rel=1e-15)
@@ -141,8 +150,8 @@ def test_narrow_interval_scales_its_own_terms_by_its_width():
     assert values["mesh_uniform"] == 0.0
     uniform = objective_breakdown(model, states, objective)
     assert values["length"] > uniform["length"]
-    narrow_share = reference * 0.05 * float(np.sum(rates[0] * rates[0]))
-    uniform_share = float(np.sum(increments[0] * increments[0]))
+    narrow_share = 0.05 * float(np.sum(rates[0] * rates[0]))
+    uniform_share = float(np.sum(increments[0] * increments[0])) / 0.5
     assert narrow_share > uniform_share
 
 
@@ -211,9 +220,11 @@ def test_every_inner_solve_receives_the_remaining_budget(monkeypatch):
     result = optimize_kinematic_states(
         model, states, objective=REBUILD_OBJECTIVE, budget=budget
     )
-    assert captured == [5, 3, 1]
+    # Each attempted step is aborted before the old frozen energy is called;
+    # without an optimizer callback it still consumes one iteration budget.
+    assert captured == [5, 4, 3, 2, 1]
     report = result.contact_report
-    assert report["inner_solve_iterations"] == (2, 2, 1)
+    assert report["inner_solve_iterations"] == (1, 1, 1, 1, 1)
     assert result.iterations == 5
     assert result.iterations <= budget.max_iterations
     assert "iteration_budget" in report["termination_reasons"]
