@@ -311,8 +311,10 @@ the union, or a requested kind that does not match the graph is refused.
 one Cartesian body on the union of the ring atoms, and each unique cycle bond
 is constrained once. Provenance `ring_bond_edges` is that ordered edge list.
 Scheduled-task checks, endpoint fitting, and continuation use it. They do not
-recover bonds by walking the atom union as one cycle. A monocyclic model
-stores the same field as its cycle, including the closing bond. Reference unsaturation and stereochemistry guards are the
+recover bonds by walking the atom union as one cycle. A missing, empty, or
+inconsistent edge list on a multi-ring model is refused. A monocyclic model
+stores the same field as its cycle, including the closing bond. A legacy
+monocycle that has no edge field still walks that one cycle. Reference unsaturation and stereochemistry guards are the
 same geometric checks as the monocyclic builder. Provenance stores
 `ring_system_kind`, `chemical_scope`, and `stereochemistry_verified=False`.
 Cremer–Pople coordinates on the result describe the first ring. This is not
@@ -456,7 +458,10 @@ Internal nodes are stored and independently checked, and they are not output
 samples. `path_to_ase_images` and `crystal_frames_from_path` default to
 `nodes="output"`, which keeps the requested grid, waypoints, and resampled
 knots. Waypoints are additional output nodes and are not absorbed into
-`n_images`. `nodes="stored"` exports internal nodes as well. An output export
+`n_images`. `nodes="stored"` exports internal nodes as well. Resampling promotes a
+requested progress value that lands on a former internal knot to an output
+sample. An internal knot that the new request did not ask for stays internal
+when preserved. An output export
 keeps the sampled certificate and does not upgrade it to continuous clearance. A spent budget returns no accepted path. The message names the budget
 and says that the failure is not a proof of infeasibility. Provenance keeps
 `certificate="sampled"` and `continuous_certificate=False` for every

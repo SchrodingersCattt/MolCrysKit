@@ -185,6 +185,94 @@ def test_crystal_export_keeps_waypoints_and_drops_internal_nodes():
     assert len(crystal_frames_from_path(marked.path)) == 3
 
 
+def test_requested_resample_keeps_a_former_internal_knot():
+    """An exact image count that lands on an internal knot is still exported."""
+    from molcrys_kit.operations.kinematic_bridge import (
+        crystal_frames_from_path,
+        path_to_ase_images,
+    )
+    from molcrys_kit.structures.crystal import MolecularCrystal
+
+    crystal = MolecularCrystal(
+        np.eye(3) * 20.0,
+        [Atoms("C", positions=[[1.0, 0.0, 0.0]])],
+        pbc=(False, False, False),
+    )
+    model = KinematicModel.from_structure(crystal)
+    observable = AtomPosition(model.atom_ids[0])
+    root = tangent_slices(model)[f"root:{model.layout.roots[0].body_id}"]
+    task = ObservableTarget(observable, [1.0, 0.0, 0.0], tolerance=1e-8, mode="hard")
+    problem = IKProblem(
+        model,
+        model.reference_state(),
+        tasks=(task,),
+        active_dofs=tuple(range(root.start + 3, root.start + 6)),
+        max_iterations=2,
+    )
+    schedule = ObservableSchedule(
+        observable, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], method="arc"
+    )
+    adaptive = plan_kinematic_continuation(
+        problem, schedule, n_images=2, adaptive=True, max_subdivisions=1
+    )
+    path = adaptive.path
+    assert path is not None
+    assert path.node_roles == ("output", "internal", "output")
+    np.testing.assert_allclose(path.lambdas, [0.0, 0.5, 1.0])
+
+    def exported_count(resampled) -> tuple[int, int]:
+        return (
+            len(path_to_ase_images(resampled)),
+            len(crystal_frames_from_path(resampled)),
+        )
+
+    for preserve in (False, True):
+        resampled = resample_continuation(path, n_images=3, preserve_knots=preserve)
+        assert resampled.n_frames == 3
+        assert resampled.node_roles == ("output", "resampled", "output")
+        assert 0.5 in resampled.provenance["promoted_internal_progress"]
+        assert "internal" not in resampled.node_roles
+        assert exported_count(resampled) == (3, 3)
+        assert len(path_to_ase_images(resampled, nodes="stored")) == 3
+        assert (
+            path_to_ase_images(resampled)[1].info["kinematic_clearance_certificate"]
+            == "sampled"
+        )
+        assert (
+            path_to_ase_images(resampled)[1].info["kinematic_continuous_certificate"]
+            is False
+        )
+
+    wider = resample_continuation(path, n_images=4, preserve_knots=False)
+    assert wider.node_roles == ("output", "resampled", "resampled", "output")
+    assert exported_count(wider) == (4, 4)
+
+    kept = resample_continuation(path, n_images=4, preserve_knots=True)
+    assert kept.node_roles == (
+        "output",
+        "resampled",
+        "internal",
+        "resampled",
+        "output",
+    )
+    assert exported_count(kept) == (4, 4)
+    assert len(path_to_ase_images(kept, nodes="stored")) == 5
+
+    near = resample_continuation(
+        path, progress=(0.0, 0.5 + 1e-12, 1.0), preserve_knots=False
+    )
+    assert near.node_roles[1] == "resampled"
+    assert exported_count(near) == (3, 3)
+
+    plain = plan_kinematic_continuation(
+        replace(problem, max_iterations=200), schedule, n_images=2
+    ).path
+    assert plain is not None and "internal" not in plain.node_roles
+    dense = resample_continuation(plain, n_images=3, preserve_knots=False)
+    assert dense.n_frames == 3
+    assert exported_count(dense) == (3, 3)
+
+
 def test_adaptive_default_budget_is_the_solve_node_constant():
     assert KINEMATICS_CONTINUATION_MAX_SUBDIVISIONS == 8
     problem, schedule = position_problem()

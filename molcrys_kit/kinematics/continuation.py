@@ -611,6 +611,30 @@ def plan_kinematic_continuation(
     )
 
 
+def _resample_role(
+    value: float,
+    original: np.ndarray,
+    original_roles: Sequence[str],
+    requested: np.ndarray,
+) -> tuple[str, bool]:
+    """Role of one resampled node, and whether a requested internal knot was promoted.
+
+    A progress value the caller asked for is an output sample even when it
+    lands on a former internal knot. An internal knot that was not requested
+    keeps that role when ``preserve_knots`` retains it.
+    """
+    stored = np.flatnonzero(original == value)
+    asked = bool(np.any(requested == value))
+    if stored.size and not asked:
+        return original_roles[int(stored[0])], False
+    if not stored.size:
+        return "resampled", False
+    historical = original_roles[int(stored[0])]
+    if historical == "internal":
+        return "resampled", True
+    return historical, False
+
+
 def resample_continuation(
     path: ContinuationPath,
     *,
@@ -620,9 +644,12 @@ def resample_continuation(
 ) -> ContinuationPath:
     """Re-solve new samples; optionally keep original knots or request an exact count.
 
-    A kept knot retains its role. A progress value that was not on the source
-    path is marked ``resampled``. Resampling keeps the sampled certificate and
-    does not issue a continuous clearance certificate.
+    A knot that the caller did not request retains its role, including
+    ``internal``. A requested progress value is an output sample: a new value
+    is ``resampled``, and a requested value that coincides with a former
+    internal knot is promoted to ``resampled`` so default export keeps it.
+    Resampling keeps the sampled certificate and does not issue a continuous
+    clearance certificate.
     """
     requested = _progress_values(n_images, progress)
     values = (
@@ -632,12 +659,14 @@ def resample_continuation(
     )
     original = np.asarray(path.lambdas, dtype=float)
     roles: list[str] = []
+    promoted: list[float] = []
     for value in values:
-        matches = np.flatnonzero(original == value)
-        if matches.size:
-            roles.append(path.node_roles[int(matches[0])])
-        else:
-            roles.append("resampled")
+        role, was_internal = _resample_role(
+            float(value), original, path.node_roles, requested
+        )
+        roles.append(role)
+        if was_internal:
+            promoted.append(float(value))
     reports = tuple(path.evaluate_result(float(value)) for value in values)
     for value, report in zip(values, reports):
         if not report.accepted:
@@ -659,5 +688,6 @@ def resample_continuation(
             "stored_frame_count": len(values),
             "output_progress": output_progress,
             "internal_progress": internal_progress,
+            "promoted_internal_progress": tuple(promoted),
         },
     )

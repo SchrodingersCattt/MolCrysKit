@@ -14,8 +14,11 @@ from molcrys_kit.kinematics import (
 from molcrys_kit.kinematics.constraints import DistanceConstraint
 from molcrys_kit.kinematics.errors import KinematicError, UnsupportedStructureError
 from molcrys_kit.kinematics.ring import RingPolicy, build_ring_model
+from dataclasses import replace
+
 from molcrys_kit.kinematics._task_contracts import (
     missing_scheduled_bond_tasks,
+    ring_bond_edge_pairs,
     scheduled_ring_bonds,
 )
 from molcrys_kit.kinematics.inverse import _scheduled_bond_contract
@@ -380,3 +383,71 @@ def test_scheduled_fused_bonds_follow_unique_edges_not_the_atom_union():
     assert produced == required
     assert len(checks) == 11
     assert all(check.target > 0.0 for check in checks)
+
+
+def _scheduled_system(structure, rings, kind: str, n_edges: int):
+    bounds = tuple((1.1, 1.9) for _ in range(n_edges))
+    return build_ring_system_model(
+        structure,
+        RingSystemPolicy(
+            (
+                RingPolicy(rings[0], bond_policy="scheduled", bond_bounds_A=bounds),
+                RingPolicy(
+                    rings[1],
+                    bond_policy="scheduled",
+                    bond_bounds_A=tuple((1.1, 1.9) for _ in range(len(rings[1]))),
+                ),
+            ),
+            kind,
+        ),
+    ).model
+
+
+def _drop_edges(model, edges):
+    provenance = dict(model.provenance)
+    if edges is None:
+        provenance.pop("ring_bond_edges", None)
+    else:
+        provenance["ring_bond_edges"] = edges
+    return replace(model, provenance=provenance)
+
+
+def test_multi_ring_scheduled_edges_fail_closed_and_monocycles_keep_the_cycle():
+    fused = _scheduled_system(*fused_naphthalene(), "fused", 11)
+    real = tuple(tuple(pair) for pair in fused.provenance["ring_bond_edges"])
+    assert len(ring_bond_edge_pairs(fused)) == 11
+    for empty in (None, (), []):
+        broken = _drop_edges(fused, empty)
+        with pytest.raises(ValueError, match="ring_bond_edges"):
+            ring_bond_edge_pairs(broken)
+    incomplete = real[:-1]
+    with pytest.raises(ValueError, match="invariants"):
+        ring_bond_edge_pairs(_drop_edges(fused, incomplete))
+    union = tuple(fused.provenance["ring_atoms"])
+    walked = {
+        frozenset((union[index], union[(index + 1) % len(union)]))
+        for index in range(len(union))
+    }
+    fictitious = next(iter(walked - {frozenset(pair) for pair in real}))
+    replaced = real[:-1] + (tuple(fictitious),)
+    with pytest.raises(ValueError, match="invariants"):
+        ring_bond_edge_pairs(_drop_edges(fused, replaced))
+
+    spiro = _scheduled_system(*spiro_pentagons(), "spiro", 10)
+    with pytest.raises(ValueError, match="ring_bond_edges"):
+        ring_bond_edge_pairs(_drop_edges(spiro, ()))
+
+    angles = np.arange(6) * 2.0 * np.pi / 6.0
+    radius = 1.5 / (2.0 * np.sin(np.pi / 6.0))
+    xyz = np.column_stack(
+        (radius * np.cos(angles), radius * np.sin(angles), np.zeros(6))
+    )
+    mono = build_ring_model(
+        Atoms("C6", positions=xyz),
+        RingPolicy(range(6), bond_policy="scheduled", bond_bounds_A=((1.2, 1.8),) * 6),
+    ).model
+    legacy = _drop_edges(mono, None)
+    recovered = ring_bond_edge_pairs(legacy)
+    atoms = tuple(legacy.provenance["ring_atoms"])
+    assert len(recovered) == 6
+    assert frozenset((atoms[-1], atoms[0])) in {frozenset(pair) for pair in recovered}

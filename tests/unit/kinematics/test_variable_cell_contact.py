@@ -248,6 +248,72 @@ def test_endpoint_cell_breathing_uses_each_frames_own_anchor():
     assert result.contact_report["clearance_certificate"] == "sampled_mesh_only"
 
 
+def test_variable_cell_contact_optimization_clears_a_midframe_conflict():
+    """Legal endpoints, a close middle image, then a converged independent check."""
+    from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
+    from molcrys_kit.operations.kinematic_path import (
+        optimize_kinematic_path,
+        path_from_states,
+    )
+    from molcrys_kit.utils.lattice_mic import minimum_image_cartesian
+
+    lattice = np.array(
+        [[12.0, 0.0, 0.0], [1.4, 10.0, 0.0], [0.3, 0.5, 9.0]], dtype=float
+    )
+    gap = 3.0
+    crystal = MolecularCrystal(
+        lattice,
+        [
+            Atoms("C", positions=[[0.2, 1.0, 0.4]]),
+            Atoms("C", positions=[[0.2 - gap + 12.0, 1.2, 0.4]]),
+        ],
+    )
+    model = KinematicModel.from_structure(crystal, cell=CellPolicy(max_strain=0.2))
+    start = model.reference_state()
+    end = _strain_state(model, 0.05)
+    middle = _strain_state(model, 0.02)
+    root = model.layout.roots[1].body_id
+    step = np.zeros(tangent_size(model))
+    step[tangent_slices(model)[f"root:{root}"].start + 3] = 1.7 / 12.0
+    middle = apply_tangent(model, middle, step)
+
+    def separation(state) -> float:
+        positions = evaluate_positions(model, state)
+        cell = current_lattice(model, state)
+        return float(
+            np.linalg.norm(
+                minimum_image_cartesian(positions[0] - positions[1], cell, model.pbc)
+            )
+        )
+
+    assert separation(start) > 2.4
+    assert separation(end) > 2.4
+    assert 1.05 < separation(middle) < 1.6
+    assert 0.05 > KINEMATICS_CELL_CONTACT_STRAIN_SKIN
+    objective = TrajectoryObjective(
+        w_length=0.05,
+        w_smoothness=0.0,
+        w_deformation=0.0,
+        w_contact=30.0,
+        contact_min_separation_A=1.6,
+        contact_cutoff_A=4.0,
+        contact_skin_A=2.0,
+    )
+    path = path_from_states(model, (start, middle, end))
+    result = optimize_kinematic_path(
+        path,
+        objective=objective,
+        budget=SolverBudget(max_iterations=80, max_pair_list_rebuilds=8),
+    )
+    assert result.converged, result.message
+    assert separation(result.path.states[1]) >= 1.6
+    report = validate_kinematic_path(result.path)
+    assert report.accepted, report.summary()
+    assert report.certificate == "sampled"
+    assert report.check("periodic_contact").passed
+    assert report.check("severe_overlap").passed
+
+
 def test_variable_cell_distances_use_the_current_lattice():
     model = _image_pair_model(length=10.0, gap=0.4)
     reference = model.reference_state()
