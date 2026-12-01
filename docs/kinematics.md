@@ -273,6 +273,34 @@ assignment, a definite conflict with the declared label is refused; unresolved
 cases are marked indeterminate. These checks do not recompute CIP assignments
 for later frames.
 
+Recorded double, aromatic and 1.5-order delocalized ring bonds receive hard
+reference-torsion constraints, independently of whether E/Z was specified.
+For every explicit neighbor on each side of such a bond, the default requires
+the wrapped dihedral to remain at its reference value within the existing
+`KINEMATICS_CONSTRAINT_ANGLE_TOL_RAD` tolerance. A caller can set
+`unsaturated_torsion_max_deviation_rad` to a positive bound below π, or choose
+`unsaturated_torsion_policy="free"` to disable these guards explicitly.
+The bound applies to change from the reference, not to absolute planarity;
+the reference can itself be strained or chemically incorrect. These are
+geometric constraints, not a model of electronic structure or energies.
+Known single bonds are recorded as not applicable; absent/unknown bond orders
+are recorded as unknown and never inferred from distances. Declared triple and
+unsupported bond orders are refused by the reference policy because this
+torsion contract does not model their geometry; `free` records the explicit
+omission. The model's per-bond provenance and exported frame metadata retain
+the declared source, classification, action and neighboring torsions.
+`kinematic_ring_unsaturation_verified=False` makes clear that frame export
+alone does not certify chemical correctness or independent validation;
+`kinematic_ring_unsaturation_reference_assessment="not_evaluated"` records
+that the reference geometry itself was not chemically assessed.
+Ordinary single bonds are not frozen merely because they neighbor a multiple
+bond; no conjugation is inferred from topology. Periodic reference coordinates
+must currently form a contiguous, unique nearest-image molecular embedding.
+Independently wrapped atoms, ambiguous bonded images and explicitly non-nearest
+bond images are refused rather than silently assigned a different torsion;
+nonzero periodic winding is also refused. Supporting those reference gauges
+without losing declared bond-image meaning is a separate extension.
+
 The bond policy is explicit:
 
 * `fixed`: every ring bond remains at its reference length.

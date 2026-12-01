@@ -284,6 +284,19 @@ def _frame_info(path: "KinematicPath", index: int, lam: float) -> dict[str, Any]
     scope = (getattr(path, "provenance", {}) or {}).get("endpoint_scope")
     if scope:
         info["kinematic_endpoint_scope"] = str(scope)
+    model_provenance = getattr(path.model, "provenance", {}) or {}
+    if "ring_unsaturation_bonds" in model_provenance:
+        for field in (
+            "ring_unsaturated_torsion_policy",
+            "ring_unsaturated_torsion_max_deviation_rad",
+            "ring_unsaturation_bonds",
+            "ring_unsaturation_reference_assessment",
+            "ring_periodic_reference_contract",
+        ):
+            info[f"kinematic_{field}"] = copy.deepcopy(model_provenance[field])
+        # Frame materialisation is not validation, and a reference-torsion
+        # guard is not a complete electronic-chemistry assessment.
+        info["kinematic_ring_unsaturation_verified"] = False
     schedule = getattr(path, "schedule", None)
     problem = getattr(path, "problem", None)
     selected = getattr(path, "task_index", None)

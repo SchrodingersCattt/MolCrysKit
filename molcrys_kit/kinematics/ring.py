@@ -9,6 +9,7 @@ spiro and bridged connections are refused before a model is built.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from numbers import Real
 from typing import Any, Sequence
 
 import numpy as np
@@ -50,6 +51,12 @@ class RingPolicy:
     all four anchors when four neighbours are explicit. Double-bond guards
     check every explicit ligand pair. They preserve the reference orientation;
     they do not assign or reassign CIP descriptors.
+
+    Declared double, aromatic and delocalized ring bonds also keep each
+    explicit neighboring torsion at its reference value by default. Set
+    ``unsaturated_torsion_max_deviation_rad`` to a positive bound to permit
+    a controlled deviation, or explicitly choose ``"free"`` to disable this
+    guard. Unknown bond orders are reported, not inferred from geometry.
     """
 
     atom_ids: Sequence[str | int]
@@ -65,6 +72,8 @@ class RingPolicy:
     bond_tolerance_A: float = KINEMATICS_CONSTRAINT_POSITION_TOL_A
     bond_weight: float = 1.0
     bond_targets_A: Sequence[float] | None = None
+    unsaturated_torsion_policy: str = "reference"
+    unsaturated_torsion_max_deviation_rad: float = 0.0
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "atom_ids", tuple(self.atom_ids))
@@ -83,6 +92,30 @@ class RingPolicy:
             )
         if self.untyped_attachment_policy not in {"fixed", "allow"}:
             raise KinematicError("untyped_attachment_policy must be fixed or allow")
+        if not isinstance(
+            self.unsaturated_torsion_policy, str
+        ) or self.unsaturated_torsion_policy not in {"reference", "free"}:
+            raise KinematicError("unsaturated_torsion_policy must be reference or free")
+        raw_deviation = self.unsaturated_torsion_max_deviation_rad
+        if (
+            isinstance(raw_deviation, (bool, np.bool_))
+            or not isinstance(raw_deviation, Real)
+            or not np.isfinite(raw_deviation)
+            or not 0 <= raw_deviation < np.pi
+        ):
+            raise KinematicError(
+                "unsaturated_torsion_max_deviation_rad must be finite and in [0, pi)"
+            )
+        object.__setattr__(
+            self, "unsaturated_torsion_max_deviation_rad", float(raw_deviation)
+        )
+        if (
+            self.unsaturated_torsion_policy == "free"
+            and self.unsaturated_torsion_max_deviation_rad != 0.0
+        ):
+            raise KinematicError(
+                "free unsaturated torsions cannot also declare a deviation bound"
+            )
         if not np.isfinite(self.angle_weight) or self.angle_weight < 0:
             raise KinematicError("ring angle_weight must be finite and non-negative")
         if not np.isfinite(self.bond_weight) or self.bond_weight <= 0:
@@ -216,6 +249,10 @@ def build_ring_model(
     from .body_geometry import CartesianGeometry
     from ._stereo_geometry import _NormalizedStereoVolume
     from ._stereo_reference import _reference_atom_cip_checks
+    from ._ring_unsaturation import (
+        _require_contiguous_periodic_reference,
+        _ring_unsaturation_contract,
+    )
     from .observables import (
         AtomDistance,
         BondAngle,
@@ -251,6 +288,7 @@ def build_ring_model(
     graph = _component_graph(
         view, component, require_finite=True, allow_image_shifts=True
     )
+    _require_contiguous_periodic_reference(view, component, graph)
     ring_local = tuple(component.local_index(atom_id) for atom_id in ring_ids)
     ring_set = set(ring_local)
     edges = tuple(
@@ -544,6 +582,21 @@ def build_ring_model(
                 )
             invariants.extend(guards)
             guarded_bonds.append((first, second, label))
+    unsaturated_invariants, unsaturated_records, unsaturated_warnings = (
+        _ring_unsaturation_contract(
+            view,
+            component,
+            graph,
+            ring_ids,
+            ring_local,
+            typed_bonds,
+            snapshot,
+            policy=policy.unsaturated_torsion_policy,
+            max_deviation_rad=float(policy.unsaturated_torsion_max_deviation_rad),
+        )
+    )
+    invariants.extend(unsaturated_invariants)
+    warnings.extend(unsaturated_warnings)
     reference_cip_checks = (
         _reference_atom_cip_checks(view) if policy.preserve_stereochemistry else {}
     )
@@ -604,6 +657,17 @@ def build_ring_model(
         provenance={
             "ring_atoms": ring_ids,
             "ring_bond_policy": policy.bond_policy,
+            "ring_unsaturated_torsion_policy": policy.unsaturated_torsion_policy,
+            "ring_unsaturated_torsion_max_deviation_rad": float(
+                policy.unsaturated_torsion_max_deviation_rad
+            ),
+            "ring_unsaturation_bonds": unsaturated_records,
+            "ring_unsaturation_reference_assessment": "not_evaluated",
+            "ring_periodic_reference_contract": (
+                "contiguous_unique_nearest_image_required"
+                if any(view.pbc)
+                else "not_periodic"
+            ),
             "ring_stereo_centers": tuple(sorted(centers)),
             "ring_bond_stereochemistry": tuple(guarded_bonds),
             "stereo_volume_normalization": "all_explicit_neighbor_anchors",

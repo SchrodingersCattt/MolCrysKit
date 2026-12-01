@@ -159,7 +159,7 @@ def test_declared_bond_stereochemistry_is_an_independent_invariant():
         invariants=tuple(
             item
             for item in model.invariants
-            if not item.name.startswith("bond_stereo_")
+            if not item.name.startswith(("bond_stereo_", "ring_unsaturated_"))
         ),
     )
     task = ObservableTarget(observable, target, tolerance=1e-5)

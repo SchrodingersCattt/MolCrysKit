@@ -125,6 +125,13 @@ class CifCase:
 
 CASES: list[CifCase] = [
     CifCase(
+        "synthetic-unsaturated-ring",
+        "synthetic_unsaturated_ring.cif",
+        15,
+        expected_element_totals={"C": 5, "H": 8, "F": 1, "N": 1},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
         "synthetic-substituted-heterocycle",
         "synthetic_substituted_heterocycle.cif",
         8,
@@ -663,6 +670,17 @@ def _assert_matches_optimal(case: CifCase, crystal, context: str) -> None:
 # ---------------------------------------------------------------------------
 # Targeted formula assertions (catch silent topology drift)
 # ---------------------------------------------------------------------------
+
+
+def test_synthetic_unsaturated_ring_topology(cif_data_dir: str):
+    """The constructed, explicitly typed ring keeps its molecular formula."""
+    crystal, n_atoms, defects, formulas = _resolve(
+        os.path.join(cif_data_dir, "synthetic_unsaturated_ring.cif")
+    )
+    assert n_atoms == 15
+    assert defects == 0
+    assert formulas == Counter({"C5F1H8N1": 1})
+    assert crystal.pbc == (True, True, True)
 
 
 def test_synthetic_substituted_heterocycle_topology(cif_data_dir: str):
