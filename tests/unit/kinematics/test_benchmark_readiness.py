@@ -1,5 +1,7 @@
 """Small end-to-end structures exercise the geometric benchmark interface."""
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -8,10 +10,14 @@ from scipy.linalg import expm
 
 from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
 from molcrys_kit.constants.config import KEY_ATOM_ID
+from molcrys_kit.io.cif import read_mol_crystal
 from molcrys_kit.kinematics import (
     CellPolicy,
+    ContactPolicy,
     DecompositionPolicy,
     KinematicModel,
+    SolverBudget,
+    TrajectoryObjective,
     current_lattice,
     fit_state,
 )
@@ -19,8 +25,13 @@ from molcrys_kit.operations.kinematic_bridge import (
     crystal_frames_from_path,
     path_to_ase_images,
 )
-from molcrys_kit.operations.kinematic_path import interpolate_kinematic
+from molcrys_kit.operations.kinematic_path import (
+    interpolate_kinematic,
+    optimize_kinematic_path,
+)
 from molcrys_kit.structures.crystal import MolecularCrystal
+
+pytestmark = pytest.mark.filterwarnings("ignore::UserWarning")
 
 
 def water_crystal():
@@ -34,6 +45,42 @@ def water_crystal():
         ],
         pbc=(True, True, True),
     )
+
+
+def test_experimental_molecule_with_independent_small_endpoint_deformation(
+    data_dir,
+):
+    """A real molecular geometry with a deliberately synthetic target change."""
+    crystal = read_mol_crystal(Path(data_dir) / "cif" / "Acetaminophen_HXACAN.cif")
+    initial = crystal.molecules[0].copy()
+    initial.set_pbc(False)
+    final = initial.copy()
+    oxygen = initial.get_chemical_symbols().index("O")
+    neighbor = next(iter(initial.get_graph().neighbors(oxygen)))
+    final.positions[oxygen] += [0.06, -0.02, 0.01]
+    assert (
+        abs(
+            initial.get_distance(oxygen, neighbor)
+            - final.get_distance(oxygen, neighbor)
+        )
+        > 1e-3
+    )
+
+    decomposition = DecompositionPolicy(rotatable_policy="none")
+    rigid = KinematicModel.from_structure(initial, decomposition=decomposition)
+    assert not fit_state(rigid, final).accepted
+    model = KinematicModel.from_structure_pair(
+        initial, final, decomposition=decomposition
+    )
+    assert model.modes
+    first, last = fit_state(model, initial), fit_state(model, final)
+    assert first.accepted and last.accepted
+    path = interpolate_kinematic(model, first.state, last.state, n_images=3)
+    report = validate_kinematic_path(path)
+    assert report.accepted, report.summary()
+    images = path_to_ase_images(path)
+    np.testing.assert_allclose(images[0].positions, initial.positions, atol=1e-6)
+    np.testing.assert_allclose(images[-1].positions, final.positions, atol=1e-6)
 
 
 def test_flexible_isolated_molecule_endpoints_path_validation_and_export(tmp_path):
@@ -103,6 +150,18 @@ def test_skew_crystal_fit_validate_and_export_with_rigid_molecules(
     path = interpolate_kinematic(model, fits[0].state, fits[1].state, n_images=4)
     report = validate_kinematic_path(path)
     assert report.accepted, report.summary()
+    if not variable_cell:
+        policy = ContactPolicy(default_min_separation_A=1.5)
+        optimized = optimize_kinematic_path(
+            path,
+            objective=TrajectoryObjective(contact_policy=policy),
+            budget=SolverBudget(max_iterations=20),
+        )
+        assert optimized.converged, optimized.solver.message
+        assert optimized.path.contact_policy == policy
+        optimized_report = validate_kinematic_path(optimized.path)
+        assert optimized_report.accepted, optimized_report.summary()
+        path = optimized.path
     images = path_to_ase_images(path)
     np.testing.assert_allclose(images[-1].cell, expected_cell, atol=1e-10)
     np.testing.assert_allclose(

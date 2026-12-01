@@ -15,7 +15,7 @@ the sampled images, not every point of a continuous interval.
 | M1: core | `test_decomposition.py`, `test_forward.py`, `test_inverse.py`, and `test_benchmark_readiness.py` cover finite components, derivatives, fits, and paths. The body geometry implementation is affine. |
 | M2: constraints | `test_constraints.py`, `test_generic_ik.py`, `test_ring_builder.py`, `test_ring_continuation.py`, and `test_ring_unsaturation.py`; complete endpoint and sampled hard constraints are checked independently. |
 | M3: crystal extension | `test_cartesian_cell_chart.py`, `test_periodic_distance_derivative.py`, `test_review_cellstate_constraints.py`, and `test_benchmark_readiness.py` cover current-cell geometry, Cartesian strain and rigid molecules in skew cells. |
-| M4: optional optimization | `test_optimize.py`, `test_review_optimizer_contacts.py`, `test_review_optimizer_mesh_budget.py`, `test_contact_policy.py`, and `test_optimizer_reference_contract.py` exercise the implemented fixed-cell optimization contract. |
+| M4: optional optimization | `test_optimize.py`, `test_review_optimizer_contacts.py`, `test_review_optimizer_mesh_budget.py`, `test_contact_policy.py`, `test_optimizer_reference_contract.py`, and `test_reference_metric_positive.py` exercise the implemented fixed-cell optimization contract. Automatic bounded alternative-branch search is deferred to #269. |
 | M5: integration | `test_bridge.py`, `test_benchmark_readiness.py`, `tests/unit/operations/test_constrained_ring_adapter.py`, `test_kinematic_compat.py`, and [examples](../examples/) cover export, a supported legacy ring route, and fixed-cell path-coordinate targets. |
 
 ## The eleven #247 acceptance criteria
@@ -26,14 +26,20 @@ the sampled images, not every point of a continuous interval.
 2. **Derivatives:** `test_forward.py`, `test_cartesian_cell_chart.py`,
    `test_observables.py`, and `test_periodic_distance_derivative.py` compare
    representative analytic directional derivatives with independent central
-   differences; singular branches are refused or diagnosed.
+   differences; singular branches are refused or diagnosed. The reproducible
+   `test_derivative_step_study.py` uses steps from 1e-2 to 1e-5 on a coupled
+   joint/root/cell chart, checks second-order convergence before roundoff, and
+   applies a mixed error threshold of 1e-5 to the two smallest steps.
 3. **Tolerance classes:** `test_tolerance_contract.py`, `test_inverse.py`,
    and `test_ring_builder.py` distinguish rigid numerical precision, fit,
    closure, angular and caller-declared deformation tolerances.
 4. **Endpoint contracts:** `test_review_endpoints_pair.py`,
    `test_review_flexible_anchors.py`, `test_fit_shared_solver.py`, and
    `test_approximate_endpoint_contract.py` exercise strict, bounded flexible,
-   rejected and explicitly approximate fits without snapping.
+   rejected and explicitly approximate fits without snapping. The benchmark
+   readiness test also uses an experimentally sourced acetaminophen molecule
+   and a deliberately synthetic small endpoint deformation; it is not an
+   independent pair of experimental polymorph endpoints.
 5. **Hard constraints and rings:** `test_constraint_kind_contract.py`,
    `test_ring_builder.py`, `test_ring_continuation.py`,
    `test_ring_review_guards.py`, and `test_ring_unsaturation.py` check hard
@@ -41,8 +47,10 @@ the sampled images, not every point of a continuous interval.
 6. **Lifts, equivalence and gauges:** `test_review_endpoints_mic.py`,
    `test_target_identity_lifting.py`, `test_cartesian_cell_chart.py`, and
    `test_periodic_distance_derivative.py` cover seams, skew/partial PBC,
-   mappings and right-handed unimodular basis changes. The admissible cell
-   domain remains GL+(3); a left-handed basis must be reoriented before input.
+   mappings and right-handed unimodular basis changes; for partial PBC the
+   change must preserve the periodic sublattice. The admissible cell domain
+   remains GL+(3); a left-handed basis must be reoriented before input. A
+   general root-choice invariance study remains part of #248 H5.
 7. **Nested ownership:** `test_forward.py` and `test_decomposition.py` check
    composed root/joint motion and reject overlapping ownership.
 8. **Paths, screening and optimization:** `test_paths.py`,
@@ -61,6 +69,10 @@ the sampled images, not every point of a continuous interval.
 10. **Integration, tests and benchmark interface:** `test_import_contract.py`,
     `test_bridge.py`, `test_benchmark_readiness.py`, the operations adapter
     tests and documentation contracts exercise the available interfaces. The
+    import contract also blocks all optional desktop packages in a fresh process
+    while building and evaluating fixed-cell molecular models. The benchmark
+    test is an interface smoke test; it does not execute the #248 harness, which
+    remains to be integrated there. The
     optional constrained ring mode preserves the legacy default. The intentional
     `CellChart` change to Cartesian right strain and Frobenius strain limits is
     a documented numerical-contract change; old left-strain vectors must not be

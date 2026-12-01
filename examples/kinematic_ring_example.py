@@ -175,7 +175,7 @@ def ring_workflow() -> None:
     )
     print(
         "  closure set, so a pucker is second-order and needs a declared flexible",
-        "parameterisation or the ring-specific solver tracked in #118.",
+        "parameterisation or the available constrained ring solver.",
     )
 
     joint_block = tangent_slices(model)[f"joint:{model.joints[0].joint_id}"].start
@@ -244,7 +244,7 @@ def ring_workflow() -> None:
     )
     print(
         "  a local solver cannot prove infeasibility; a pucker needs the ring",
-        "solver in #118 or an explicit flexible coordinate.",
+        "solver or an explicit flexible coordinate.",
     )
 
 
