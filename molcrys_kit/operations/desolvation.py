@@ -16,6 +16,7 @@ from typing import List, Sequence
 from ..structures.crystal import MolecularCrystal
 from ..analysis.stoichiometry import StoichiometryAnalyzer
 from ..constants.config import COMMON_SOLVENTS
+from ..utils.graph import graph_invariant
 
 
 @dataclass(frozen=True)
@@ -24,9 +25,12 @@ class DesolvationPlan:
 
     A plan is valid only for the structure and selectors it was resolved
     from. ``structure_fingerprint`` is a content fingerprint of that
-    structure (molecule count and species IDs in molecule order), not an
-    object identity. ``targets`` stores the selectors passed to
-    :func:`resolve_desolvation_targets`.
+    structure: molecule count plus a topology-stable per-molecule key
+    (``graph_invariant`` of each molecule's labeled graph) in molecule
+    order. Local species-ID strings are not used, because those labels
+    are numbered by first encounter within a formula group. Object
+    identity is not used either. ``targets`` stores the selectors passed
+    to :func:`resolve_desolvation_targets`.
 
     ``available_species`` and ``species_to_remove`` use species IDs that are
     local to the current structure and molecule traversal order.
@@ -38,25 +42,26 @@ class DesolvationPlan:
     molecule_indices: tuple[int, ...]
     available_species: tuple[str, ...]
     targets: tuple[str, ...]
-    structure_fingerprint: tuple[int, tuple[str, ...]]
+    structure_fingerprint: tuple[int, tuple[tuple, ...]]
 
 
 def _structure_fingerprint(
     crystal: MolecularCrystal,
-    analyzer: StoichiometryAnalyzer | None = None,
-) -> tuple[int, tuple[str, ...]]:
+) -> tuple[int, tuple[tuple, ...]]:
     """Return a content fingerprint for desolvation-plan binding.
 
-    The fingerprint is ``(molecule_count, species_ids_in_molecule_order)``.
-    Species IDs come from :class:`StoichiometryAnalyzer` and therefore
-    distinguish structures whose molecules are the same species in a
-    different order. Object identity is not used, so a copy of the same
-    structure is accepted and an in-place mutation of the molecule list is
-    rejected.
+    The fingerprint is ``(molecule_count, topology_keys_in_molecule_order)``.
+    Each per-molecule key is :func:`~molcrys_kit.utils.graph.graph_invariant`
+    of that molecule's element-labeled graph, the same invariant
+    :class:`StoichiometryAnalyzer` already uses to distinguish isomers.
+    Local species-ID strings are not used: those labels are assigned by
+    first encounter within a formula group, so ``[ethanol, ether]`` and
+    ``[ether, ethanol]`` would otherwise share ``('C2O_1', 'C2O_2')``.
+    Object identity is not used, so a copy of the same structure is
+    accepted and an in-place mutation of the molecule list is rejected.
     """
-    if analyzer is None:
-        analyzer = StoichiometryAnalyzer(crystal)
-    return (len(crystal.molecules), tuple(analyzer.molecule_species_ids()))
+    keys = tuple(graph_invariant(molecule.graph) for molecule in crystal.molecules)
+    return (len(crystal.molecules), keys)
 
 
 def _validate_plan_for_crystal(
@@ -155,7 +160,7 @@ def resolve_desolvation_targets(
         molecule_indices=tuple(sorted(molecule_indices)),
         available_species=tuple(analyzer.species_map.keys()),
         targets=tuple(targets),
-        structure_fingerprint=_structure_fingerprint(crystal, analyzer),
+        structure_fingerprint=_structure_fingerprint(crystal),
     )
 
 

@@ -453,19 +453,14 @@ class TestDesolvation:
         return MolecularCrystal(cubic_lattice_10, molecules), water, host
 
     def test_reused_plan_rejected_for_swapped_molecule_order(self, cubic_lattice_10):
-        from molcrys_kit.analysis.stoichiometry import StoichiometryAnalyzer
-
         crystal_a, _, _ = self._water_and_c4_crystal(cubic_lattice_10)
         crystal_b, _, _ = self._water_and_c4_crystal(cubic_lattice_10, reverse=True)
 
         plan = resolve_desolvation_targets(crystal_a, ["H2O_1"])
+        plan_b = resolve_desolvation_targets(crystal_b, ["H2O_1"])
         assert plan.targets == ("H2O_1",)
         assert plan.molecule_indices == (0,)
-        assert plan.structure_fingerprint == (2, ("H2O_1", "C4_1"))
-        assert plan.structure_fingerprint != (
-            len(crystal_b.molecules),
-            tuple(StoichiometryAnalyzer(crystal_b).molecule_species_ids()),
-        )
+        assert plan.structure_fingerprint != plan_b.structure_fingerprint
 
         original_formulas = [mol.get_chemical_formula() for mol in crystal_b.molecules]
         assert original_formulas == ["C4", "H2O"]
@@ -475,6 +470,40 @@ class TestDesolvation:
 
         result = remove_solvents(crystal_b, ["H2O_1"])
         assert [mol.get_chemical_formula() for mol in result.molecules] == ["C4"]
+
+    def test_reused_plan_rejected_for_swapped_c2o_isomers(self, cubic_lattice_10):
+        crystal_a, ethanol, ether = self._cco_coc_crystal(cubic_lattice_10)
+        crystal_b, _, _ = self._cco_coc_crystal(cubic_lattice_10, reverse=True)
+
+        plan = resolve_desolvation_targets(crystal_a, ["C2O_1"])
+        plan_b = resolve_desolvation_targets(crystal_b, ["C2O_1"])
+        assert plan.molecule_indices == (0,)
+        assert plan.structure_fingerprint != plan_b.structure_fingerprint
+
+        original_positions = [mol.get_positions().copy() for mol in crystal_b.molecules]
+        with pytest.raises(ValueError, match="does not belong to this crystal"):
+            remove_solvents(crystal_b, ["C2O_1"], plan=plan)
+        assert len(crystal_b.molecules) == 2
+        np.testing.assert_allclose(crystal_b.molecules[0].get_positions(), original_positions[0])
+        np.testing.assert_allclose(crystal_b.molecules[1].get_positions(), original_positions[1])
+        np.testing.assert_allclose(crystal_b.molecules[0].get_positions(), ether.get_positions())
+        np.testing.assert_allclose(crystal_b.molecules[1].get_positions(), ethanol.get_positions())
+
+    def test_reused_plan_rejected_after_inplace_c2o_swap(self, cubic_lattice_10):
+        crystal, ethanol, ether = self._cco_coc_crystal(cubic_lattice_10)
+        plan = resolve_desolvation_targets(crystal, ["C2O_1"])
+        assert plan.molecule_indices == (0,)
+
+        crystal.molecules[:] = list(reversed(crystal.molecules))
+        original_positions = [mol.get_positions().copy() for mol in crystal.molecules]
+        np.testing.assert_allclose(crystal.molecules[0].get_positions(), ether.get_positions())
+        np.testing.assert_allclose(crystal.molecules[1].get_positions(), ethanol.get_positions())
+
+        with pytest.raises(ValueError, match="does not belong to this crystal"):
+            remove_solvents(crystal, ["C2O_1"], plan=plan)
+        assert len(crystal.molecules) == 2
+        np.testing.assert_allclose(crystal.molecules[0].get_positions(), original_positions[0])
+        np.testing.assert_allclose(crystal.molecules[1].get_positions(), original_positions[1])
 
     def test_same_crystal_precomputed_plan_desolvates(self, cubic_lattice_10):
         crystal, _, _ = self._water_and_c4_crystal(cubic_lattice_10)
