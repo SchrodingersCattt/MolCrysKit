@@ -497,6 +497,9 @@ KINEMATICS_CARTESIAN_GAUGE_TOL = 1e-10
 KINEMATICS_ATTACHMENT_FRAME_TOL = 1e-12
 # Rotation-gauge rejection tolerance for a dimensionless Cartesian cell map.
 KINEMATICS_CELL_ROTATION_GAUGE_TOL = 1e-10
+# Numerical lower bound for each fixed trajectory-metric scale, Angstrom per
+# unit tangent coordinate. This is a gauge regularizer, not a physical energy.
+KINEMATICS_REFERENCE_METRIC_FLOOR_A = KINEMATICS_POSITION_TOL_A
 # Default maximum Frobenius norm of the Cartesian logarithmic strain tensor.
 KINEMATICS_DEFAULT_MAX_STRAIN = 0.05
 # Contact screen: lower bound on a nonbonded heavy-atom separation, Angstrom.

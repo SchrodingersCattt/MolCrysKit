@@ -473,9 +473,25 @@ an explicitly supplied optimization objective overrides a path's carried policy;
 an omitted objective inherits it. The output path records the rules actually used.
 
 For trajectory optimization, the diagonal reference metric is computed once
-from `J(q0).T @ W_X @ J(q0)` at the supplied start state. It does not change
-when later images or solver trial states move. With interval widths `h_k`, the
-length term is `sum(||W0**0.5 Δq_k||² / h_k)`; the smoothness term integrates
+at the supplied start state from the atomic displacement term
+`diag(J(q0).T @ W_X @ J(q0))`. Each cell direction also receives the
+unit-weight lattice contribution `a0² ||solve(L(q0), dL(q0))||_F²`, where
+`a0 = det(L(q0))**(1/3)` in Angstrom. This cell term is unchanged by a common
+right-handed unimodular lattice re-basing or Cartesian rotation. The complete
+diagonal approximation omits cross-terms and its full path objective is not
+generally invariant when a change of coordinates mixes tangent components.
+The diagonal approximation and floor are coordinate-wise regularization, not
+a rank test or pseudoinverse of the full pullback: linearly dependent nonzero
+columns need not appear among the reported floor-limited directions.
+
+Each resulting scale has a positive numerical lower bound of `1e-8` Angstrom
+per unit tangent coordinate. Directions at this floor, including gauge or
+otherwise unobserved directions, are reported in the optimization result; the
+metric weights them only by that numerical regularizer, not by a physical force.
+Nonnegative atom weights, including zero weights for deformation masks, remain
+supported. The scale does not change when later images or solver trial states
+move. With interval widths `h_k`, the length term is
+`sum(||W0**0.5 Δq_k||² / h_k)`; the smoothness term integrates
 the squared change in interval velocity over the corresponding dual widths,
 extending the nearest interior acceleration across each endpoint half-interval.
 Deformation and contact use trapezoidal node weights, including the fixed

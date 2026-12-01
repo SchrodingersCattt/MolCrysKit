@@ -27,9 +27,9 @@ Zero or negative widths are rejected as typed errors.
 
 Design constraints fixed by ``docs/kinematics.md``:
 
-* the fixed reference metric is the diagonal of ``J(q_0)^T W_X J(q_0)``;
-  Angstrom-equivalent scaling makes rotations, torsions and translations
-  comparable without claiming off-diagonal coupling;
+* the fixed reference metric uses the diagonal of ``J(q_0)^T W_X J(q_0)``,
+  an explicit lattice term and a positive numerical floor; it makes rotations,
+  torsions and translations comparable without claiming off-diagonal coupling;
 * rotation increments use the spatial (left-trivialised) logarithm
   ``Log(R_{k+1} R_k^T)^v``, matching the retraction;
 * first differences, second differences and deformation are distinct terms;
@@ -44,11 +44,16 @@ Metric scaling
 At the fixed input start state ``q_0``, the diagonal scale is assembled once
 from unit-tangent Jacobian-vector products::
 
-    S_ii(q_0) = sqrt(sum_atoms w_a * ||jvp(K, q_0, e_i)_atom||^2)
+    atom_i = sum_atoms w_a * ||jvp(K, q_0, e_i)_atom||^2
+    cell_i = a0^2 * ||solve(L(q_0), dL(q_0)[e_i])||_F^2
+    S_ii(q_0) = max(floor_A, sqrt(atom_i + cell_i))
 
-``S(q_0)`` has units of Angstrom per generalized coordinate. It is retained
-for every interval and reported per slot in ``metric_scale_A`` and the
-objective breakdown. Off-diagonal metric coupling is not modelled.
+Here ``a0 = det(L(q_0))**(1/3)`` in Angstrom, and the lattice contribution is
+zero for non-cell directions. The floor is a numerical gauge regularizer,
+not a physical prior; floor-limited directions are reported. ``S(q_0)`` has
+units of Angstrom per generalized coordinate. It is retained for every
+interval and reported per slot in ``metric_scale_A`` and the objective
+breakdown. Off-diagonal metric coupling is not modelled.
 
 The increment helper ``tangent_increment``
 ------------------------------------------
@@ -219,6 +224,7 @@ import numpy as np
 from ..constants.config import (
     KINEMATICS_CONTACT_MIN_SEPARATION_A,
     KINEMATICS_POSITION_TOL_A,
+    KINEMATICS_REFERENCE_METRIC_FLOOR_A,
 )
 from ..utils.geometry import quaternion_to_rotation_matrix, rotation_log_vector
 from ..utils.lattice_mic import translations_within_cartesian
@@ -431,15 +437,53 @@ def _metric_scale(
     state: KinematicState,
     weighting: np.ndarray,
 ) -> np.ndarray:
-    """Diagonal step scale ``S_ii`` in Angstrom per unit coordinate."""
+    """Fixed positive diagonal scale in Angstrom per unit tangent coordinate."""
     size = tangent_size(model)
     scale = np.empty(size, dtype=float)
+    cell_block = tangent_slices(model).get("cell")
+    if cell_block is not None:
+        lattice = current_lattice(model, state)
+        determinant = float(np.linalg.det(lattice))
+        if not np.isfinite(determinant) or determinant <= 0:
+            raise KinematicError("reference metric needs a positive cell volume")
+        lattice_length = float(np.cbrt(determinant))
+        chart = model.layout.cell.chart
+        strain = state.values[model.layout.slice_for("cell")]
     for index in range(size):
         displacement = jvp(model, state, _unit_tangent(size, index))
-        scale[index] = float(
-            np.sqrt(np.sum(weighting[:, None] * displacement * displacement))
-        )
+        squared = float(np.sum(weighting[:, None] * displacement * displacement))
+        if cell_block is not None and cell_block.start <= index < cell_block.stop:
+            cell_direction = np.eye(chart.size)[index - cell_block.start]
+            lattice_step = chart.jvp(strain, cell_direction)
+            relative_step = np.linalg.solve(lattice, lattice_step)
+            squared += lattice_length**2 * float(np.sum(relative_step * relative_step))
+        if not np.isfinite(squared) or squared < 0:
+            raise KinematicError(
+                "reference metric scale is not finite and non-negative"
+            )
+        scale[index] = max(float(np.sqrt(squared)), KINEMATICS_REFERENCE_METRIC_FLOOR_A)
     return scale
+
+
+def _floored_metric_indices(scale: np.ndarray) -> tuple[int, ...]:
+    """Indices whose fixed scale is at the declared numerical floor."""
+    return tuple(
+        int(index)
+        for index in np.flatnonzero(scale <= KINEMATICS_REFERENCE_METRIC_FLOOR_A)
+    )
+
+
+def _floored_metric_labels(
+    model: "KinematicModel", scale: np.ndarray
+) -> tuple[str, ...]:
+    """Named tangent coordinates at the floor, including within mixed slots."""
+    indices = set(_floored_metric_indices(scale))
+    return tuple(
+        f"{key}[{index - block.start}]"
+        for key, block in tangent_slices(model).items()
+        for index in range(block.start, block.stop)
+        if index in indices
+    )
 
 
 def _scale_by_key(model: "KinematicModel", scale: np.ndarray) -> dict[str, float]:
@@ -570,10 +614,10 @@ def _scaled_increments(
         if (
             fixed_scale.shape != (size,)
             or not np.isfinite(fixed_scale).all()
-            or np.any(fixed_scale < 0)
+            or np.any(fixed_scale <= 0)
         ):
             raise KinematicError(
-                "reference metric scale must be finite and match the tangent size"
+                "reference metric scale must be finite, positive and match the tangent size"
             )
         scales[:] = fixed_scale
     for index in range(count):
@@ -1507,6 +1551,14 @@ def objective_breakdown(
     reported = np.asarray(list(slot_scales.values()), dtype=float)
     values["metric_scale_min"] = float(np.min(reported)) if reported.size else 0.0
     values["metric_scale_max"] = float(np.max(reported)) if reported.size else 0.0
+    reference_scale = scales[0] if scales.shape[0] else np.empty(0)
+    values["metric_scale_floor_A"] = float(KINEMATICS_REFERENCE_METRIC_FLOOR_A)
+    values["metric_scale_floor_count"] = float(
+        len(_floored_metric_indices(reference_scale))
+    )
+    values["metric_scale_min_dof_A"] = (
+        float(np.min(reference_scale)) if reference_scale.size else 0.0
+    )
     values["frozen_pair_count"] = float(0 if screen is None else len(screen.pairs))
     values["rotation_log_branch_count"] = float(len(notes))
     values["contact_rebuild_required"] = float(
@@ -2320,6 +2372,15 @@ def optimize_kinematic_states(
     )
     clipped_variables = int(sum(moved for moved, _excess in bounds_events))
     contact_report: dict[str, Any] = {
+        "reference_metric_floor_A": float(KINEMATICS_REFERENCE_METRIC_FLOOR_A),
+        "reference_metric_floor_indices": _floored_metric_indices(reference_scale),
+        "reference_metric_floor_labels": _floored_metric_labels(model, reference_scale),
+        "reference_metric_scales_A": tuple(float(value) for value in reference_scale),
+        "reference_lattice_metric": (
+            "a0^2 * ||solve(L(q0), dL)||_F^2; a0=det(L(q0))^(1/3)"
+            if model.layout.cell is not None
+            else "not_applicable"
+        ),
         "frozen_pair_count": 0 if screen is None else len(screen.pairs),
         "pair_list_rebuilds": rebuilds,
         "max_pair_list_rebuilds": int(resolved_budget.max_pair_list_rebuilds),
