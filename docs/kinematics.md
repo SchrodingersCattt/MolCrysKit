@@ -179,6 +179,10 @@ Tolerance classes are separate and are never collapsed into one number:
 
 `KinematicTolerances` is the single place these defaults live. Every report
 carries the *achieved* residual next to the tolerance it was compared with.
+Every tolerance must be a finite, non-negative real number; zero is valid and
+boolean values are rejected.
+Invalid values are rejected on construction or override and rechecked when a
+path validator or path comparison consumes an existing instance.
 
 ## 6. Endpoint contracts
 

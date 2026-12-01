@@ -94,6 +94,20 @@ def test_forged_reconstructed_endpoint_is_invalid():
     assert not report.check("approximate_endpoints").passed
 
 
+@pytest.mark.parametrize("invalid_tolerance", [np.nan, np.inf])
+def test_invalid_tolerance_cannot_accept_forged_approximate_metadata(invalid_tolerance):
+    from molcrys_kit.kinematics.errors import KinematicError
+    from molcrys_kit.kinematics.tolerances import KinematicTolerances
+
+    path = copied_path()
+    path.actual_endpoints["final"][0, 0] += 5.0
+    path.endpoint_residuals["final"] += 5.0
+    corrupt = KinematicTolerances()
+    object.__setattr__(corrupt, "position_A", invalid_tolerance)
+    with pytest.raises(KinematicError, match="position_A"):
+        validate_kinematic_path(path, tolerances=corrupt)
+
+
 @pytest.mark.parametrize("bad_value", [None, np.nan, np.inf, -0.01, [0.0, 0.0]])
 def test_invalid_declared_residual_is_incomplete(bad_value):
     path = copied_path()

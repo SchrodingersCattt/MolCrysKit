@@ -9,7 +9,9 @@ achieved residual next to the tolerance it was compared with.
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, fields, replace
+from math import isfinite
+from numbers import Real
 
 from ..constants.config import (
     KINEMATICS_CONSTRAINT_ANGLE_TOL_RAD,
@@ -20,11 +22,12 @@ from ..constants.config import (
     KINEMATICS_RECONSTRUCTION_TOL_A,
     KINEMATICS_RIGID_POSITION_TOL_A,
 )
+from .errors import KinematicError
 
 
 @dataclass(frozen=True)
 class KinematicTolerances:
-    """Named tolerance classes used across fitting, paths and validation."""
+    """Named finite, non-negative tolerances used across the kinematic layer."""
 
     #: Analytic ``SO(3)``/``SE(3)`` fixtures and exact rigid FK targets.
     rigid_position_A: float = KINEMATICS_RIGID_POSITION_TOL_A
@@ -41,12 +44,34 @@ class KinematicTolerances:
     #: Flexible-body attachment and local-mode reconstruction.
     reconstruction_position_A: float = KINEMATICS_RECONSTRUCTION_TOL_A
 
+    def __post_init__(self) -> None:
+        _validate_tolerances(self)
+
     def with_overrides(self, **overrides: float) -> "KinematicTolerances":
         """Return a copy with selected tolerance classes replaced."""
         unknown = set(overrides) - set(self.__dataclass_fields__)
         if unknown:
             raise ValueError(f"Unknown tolerance classes: {sorted(unknown)}")
         return replace(self, **overrides)
+
+
+def _validate_tolerances(tolerances: KinematicTolerances) -> None:
+    """Reject corrupted instances as well as invalid newly constructed ones."""
+    for item in fields(KinematicTolerances):
+        value = getattr(tolerances, item.name)
+        try:
+            valid = (
+                isinstance(value, Real)
+                and not isinstance(value, bool)
+                and isfinite(float(value))
+                and value >= 0
+            )
+        except (OverflowError, TypeError, ValueError):
+            valid = False
+        if not valid:
+            raise KinematicError(
+                f"kinematic tolerance {item.name} must be finite and non-negative"
+            )
 
 
 DEFAULT_TOLERANCES = KinematicTolerances()

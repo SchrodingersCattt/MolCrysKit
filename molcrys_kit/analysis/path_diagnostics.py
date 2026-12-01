@@ -43,7 +43,11 @@ from ..kinematics.inverse import (
     _relative_lattice_residual,
 )
 from ..kinematics.model import EndpointPolicy, _path_is_approximate
-from ..kinematics.tolerances import DEFAULT_TOLERANCES, KinematicTolerances
+from ..kinematics.tolerances import (
+    DEFAULT_TOLERANCES,
+    KinematicTolerances,
+    _validate_tolerances,
+)
 from ..utils.lattice_mic import periodic_mask
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -2081,6 +2085,7 @@ def validate_kinematic_path(
             "tolerances must be a KinematicTolerances instance, got "
             f"{type(resolved_tolerances).__name__}"
         )
+    _validate_tolerances(resolved_tolerances)
     requested = _resolve_checks(checks)
     requested_set = set(requested)
     from ..kinematics._feasibility import merge_model_constraints
@@ -2595,6 +2600,7 @@ def compare_kinematic_paths(
             "tolerances must be a KinematicTolerances instance, got "
             f"{type(resolved).__name__}"
         )
+    _validate_tolerances(resolved)
     mismatches = _model_mismatches(reference_model, candidate_model)
     compatible = not mismatches
     checks: list[PathCheck] = [
