@@ -12,7 +12,10 @@ from typing import Any
 
 import click
 
+from molcrys_kit.io.cif import DisorderInfo
+
 from ._common import (
+    ALLOW_LOSSY_OCCUPANCY,
     INDEPENDENT_ASSEMBLIES,
     STRICT_FORMULA,
     load_crystal,
@@ -202,12 +205,6 @@ def _loaded_site_count(crystal) -> int:
     return sum(len(molecule) for molecule in crystal.molecules)
 
 
-def _partial_occupancy_count(occupancies) -> int:
-    from ..constants.config import PARTIAL_OCCUPANCY_TOLERANCE
-
-    return sum(1 for occ in occupancies if occ < 1.0 - PARTIAL_OCCUPANCY_TOLERANCE)
-
-
 def _assembly_labels(assemblies) -> list[str]:
     return sorted({str(item) for item in assemblies if item and str(item) != "."})
 
@@ -217,7 +214,7 @@ def _nonzero_groups(groups) -> list[int]:
 
 
 def _source_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int], int]:
-    n_partial = _partial_occupancy_count(dinfo.occupancies)
+    n_partial = DisorderInfo.count_partial_occupancies(dinfo.occupancies)
     occupancy_sum = float(sum(dinfo.occupancies))
     assemblies = _assembly_labels(dinfo.assemblies)
     groups = _nonzero_groups(dinfo.disorder_groups)
@@ -230,7 +227,7 @@ def _source_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int], int
 
 
 def _loaded_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int]]:
-    n_partial = _partial_occupancy_count(dinfo.occupancies)
+    n_partial = DisorderInfo.count_partial_occupancies(dinfo.occupancies)
     occupancy_sum = float(sum(dinfo.occupancies))
     assemblies = _assembly_labels(dinfo.assemblies)
     groups = _nonzero_groups(dinfo.disorder_groups)
@@ -366,8 +363,6 @@ def info(
     assemblies: list[str] = []
     groups: list[int] = []
     special = 0
-
-    from molcrys_kit.io.cif import DisorderInfo
 
     if input.suffix.lower() == ".cif":
         # CIF: use scan_cif_disorder for rich source-file metadata
@@ -515,6 +510,7 @@ def molecules(
               help="Resolve crystallographic disorder before molecule identification.")
 @STRICT_FORMULA
 @INDEPENDENT_ASSEMBLIES
+@ALLOW_LOSSY_OCCUPANCY
 @click.option("--bond-scale", type=float, default=1.0, show_default=True,
               help="Scale factor for bonding thresholds (< 1.0 tightens, > 1.0 loosens).")
 def extract_molecule(
@@ -532,6 +528,7 @@ def extract_molecule(
     strict_formula: bool,
     independent_assemblies: bool,
     bond_scale: float,
+    allow_lossy_occupancy: bool,
 ) -> None:
     """Extract one or more molecules from a crystal."""
     if center_vacuum is not None and center_vacuum < 0:
@@ -565,7 +562,7 @@ def extract_molecule(
             molecule.center(vacuum=center_vacuum, axis=(0, 1, 2))
 
         output_path = _format_output_path(output, row, multi=multi)
-        write_structure(molecule, output_path)
+        write_structure(molecule, output_path, allow_lossy_occupancy=allow_lossy_occupancy)
         written.append(output_path)
 
         if json_sidecar is not None:
@@ -587,6 +584,7 @@ def extract_molecule(
               help="Scale factor for bonding thresholds (< 1.0 tightens, > 1.0 loosens).")
 @click.option("--structure-index", type=int, default=0, show_default=True,
               help="Zero-based MRYX structure index; negative indices count from the end.")
+@ALLOW_LOSSY_OCCUPANCY
 def convert(
     input: Path,
     output: Path,
@@ -595,6 +593,7 @@ def convert(
     independent_assemblies: bool,
     bond_scale: float,
     structure_index: int,
+    allow_lossy_occupancy: bool,
 ) -> None:
     """Convert a structure file by output extension."""
     if input.suffix.lower() == ".mryx":
@@ -603,7 +602,7 @@ def convert(
         from molcrys_kit.io import read_mryx
 
         crystal = read_mryx(input, index=structure_index, bond_scale=bond_scale)
-        write_structure(crystal, output)
+        write_structure(crystal, output, allow_lossy_occupancy=allow_lossy_occupancy)
         click.echo(f"Wrote {output}")
         return
     if structure_index != 0:
@@ -615,7 +614,7 @@ def convert(
         strict_formula=strict_formula,
         independent_assemblies=independent_assemblies,
     )
-    write_structure(crystal, output)
+    write_structure(crystal, output, allow_lossy_occupancy=allow_lossy_occupancy)
     click.echo(f"Wrote {output}")
 
 

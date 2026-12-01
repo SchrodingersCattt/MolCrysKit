@@ -183,3 +183,16 @@ exists outside the beam.
 notes make that explicit. `--no-symmetry-audit` skips the audit object.
 `--report` still runs the audit, because the JSON is the audit. The
 `method=optimal` note is attached either way.
+
+## Residual occupancy and lossy export
+
+An MWIS of non-conflicting sites is not a fully occupied ordered structure.
+`mck operate disorder` and `mck operate disorder-supercell` report remaining
+partial-occupancy sites. Replica warnings, JSON `replica_index` values, and
+`_replica{idx}` filenames use the same 0-based index.
+
+The shared `write_structure` export path consults `describe_structure_export`.
+If the structure still has partial occupancy and the format cannot express it
+(POSCAR, plain XYZ), the write is refused unless `--allow-lossy-occupancy` is
+set. CIF and ExtXYZ preserve occupancy. A permitted lossy write still warns
+when occupancy is dropped.

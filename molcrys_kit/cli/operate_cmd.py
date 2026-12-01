@@ -11,12 +11,15 @@ import click
 from molcrys_kit.constants.config import (
     DEFAULT_NANOCLUSTER_BATCH_SIZE,
     DEFAULT_SHAPE_BATCH_SIZE,
+    KEY_OCCUPANCY,
 )
 
 from ._common import (
+    ALLOW_LOSSY_OCCUPANCY,
     INDEPENDENT_ASSEMBLIES,
     STRICT_FORMULA,
     echo_paths,
+    format_remaining_partial_occupancy_warning,
     load_crystal,
     rows_to_json,
     write_crystal_sequence,
@@ -109,6 +112,7 @@ def _parse_cap_bond_lengths(entries: tuple[str, ...]) -> dict[str, float]:
 )
 @STRICT_FORMULA
 @INDEPENDENT_ASSEMBLIES
+@ALLOW_LOSSY_OCCUPANCY
 def disorder(
     input: Path,
     output: Path,
@@ -121,6 +125,7 @@ def disorder(
     no_symmetry_audit: bool,
     strict_formula: bool,
     independent_assemblies: bool,
+    allow_lossy_occupancy: bool,
 ) -> None:
     """Resolve CIF disorder into ordered replica structures."""
     import json
@@ -142,24 +147,39 @@ def disorder(
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     crystals = [item[0] if isinstance(item, tuple) else item for item in replicas]
+    from molcrys_kit.io.cif import DisorderInfo
+
+    partial_counts = [
+        DisorderInfo.count_partial_occupancies(
+            crystal.to_ase().arrays.get(KEY_OCCUPANCY, ())
+        )
+        for crystal in crystals
+    ]
+    for index, partial_count in enumerate(partial_counts):
+        if partial_count:
+            click.echo(
+                format_remaining_partial_occupancy_warning(
+                    f"Replica {index}", partial_count
+                ),
+                err=True,
+            )
     if report_path is not None:
         rows = []
-        for index, crystal in enumerate(crystals):
+        for index, (crystal, partial_count) in enumerate(zip(crystals, partial_counts)):
             provenance = crystal.disorder_provenance
             if provenance is None:
-                rows.append({"replica_index": index, "symmetry_audit": None})
-                continue
-            if hasattr(provenance, "to_dict"):
+                payload = {"symmetry_audit": None}
+            elif hasattr(provenance, "to_dict"):
                 payload = provenance.to_dict()
             elif isinstance(provenance, dict):
                 payload = dict(provenance)
             else:
                 payload = {"repr": str(provenance)}
-            rows.append({"replica_index": index, **payload})
+            rows.append({"replica_index": index, **payload, "remaining_partial_occupancy_sites": partial_count})
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(json.dumps(rows, indent=2), encoding="utf-8")
         click.echo(f"Wrote {report_path}")
-    echo_paths(write_crystal_sequence(crystals, output))
+    echo_paths(write_crystal_sequence(crystals, output, allow_lossy_occupancy=allow_lossy_occupancy))
 
 
 def _parse_rule(rule_str: str) -> Dict:
@@ -219,6 +239,7 @@ def _parse_rule(rule_str: str) -> Dict:
                    "Keys: target_coordination (int), geometry (str), neighbors (elem+elem).")
 @click.option("--optimize-torsion", is_flag=True, help="Enable torsion optimization during placement.")
 @click.option("--no-formula-moiety", is_flag=True, help="Disable CIF formula-moiety H-count correction.")
+@ALLOW_LOSSY_OCCUPANCY
 def add_h(
     input: Path,
     output: Path,
@@ -227,6 +248,7 @@ def add_h(
     rules_raw: tuple[str, ...],
     optimize_torsion: bool,
     no_formula_moiety: bool,
+    allow_lossy_occupancy: bool,
 ) -> None:
     """Add missing hydrogen atoms."""
     from molcrys_kit.operations import add_hydrogens
@@ -240,7 +262,7 @@ def add_h(
         use_formula_moiety=not no_formula_moiety,
         rules=rules,
     )
-    write_structure(result, output)
+    write_structure(result, output, allow_lossy_occupancy=allow_lossy_occupancy)
     click.echo(f"Wrote {output}")
 
 
@@ -252,7 +274,8 @@ def add_h(
 @click.option("--min-thickness", type=float, default=None, help="Minimum slab thickness in Angstrom.")
 @click.option("--vacuum", type=float, default=10.0, show_default=True, help="Vacuum thickness in Angstrom.")
 @click.option("--terminations", default="single", show_default=True, help="single, tasker_preferred, all, or a termination index.")
-def slab(input: Path, output: Path, miller: tuple[int, int, int], layers: int | None, min_thickness: float | None, vacuum: float, terminations: str) -> None:
+@ALLOW_LOSSY_OCCUPANCY
+def slab(input: Path, output: Path, miller: tuple[int, int, int], layers: int | None, min_thickness: float | None, vacuum: float, terminations: str, allow_lossy_occupancy: bool) -> None:
     """Generate a topology-preserving surface slab."""
     if layers is None and min_thickness is None:
         raise click.UsageError("Specify --layers N or --min-thickness T (at least one is required).")
@@ -271,7 +294,7 @@ def slab(input: Path, output: Path, miller: tuple[int, int, int], layers: int | 
 
     if terminations == "single":
         result = generate_topological_slab(crystal, miller, layers=layers, min_thickness=min_thickness, vacuum=vacuum)
-        write_structure(result, output)
+        write_structure(result, output, allow_lossy_occupancy=allow_lossy_occupancy)
         click.echo(f"Wrote {output}")
         return
 
@@ -296,7 +319,7 @@ def slab(input: Path, output: Path, miller: tuple[int, int, int], layers: int | 
     suffix = output.suffix or ".cif"
     for slab_crystal, info in results:
         path = stem.parent / f"{stem.name}_term{info.termination_index}{suffix}"
-        write_structure(slab_crystal, path)
+        write_structure(slab_crystal, path, allow_lossy_occupancy=allow_lossy_occupancy)
         written.append(path)
     echo_paths(written)
 
@@ -560,6 +583,7 @@ def _write_stats_sidecar(path: Path | None, info: Mapping[str, object]) -> None:
     default=None,
     help="Write nanocluster statistics as JSON.",
 )
+@ALLOW_LOSSY_OCCUPANCY
 def nanocluster(
     input: Path,
     output: Path,
@@ -585,6 +609,7 @@ def nanocluster(
     strict_formula: bool,
     independent_assemblies: bool,
     json_sidecar: Path | None,
+    allow_lossy_occupancy: bool,
 ) -> None:
     """Carve a topology-preserving nanocluster without cutting molecules."""
     from molcrys_kit.io import read_cif_symmetry
@@ -637,7 +662,7 @@ def nanocluster(
     except (TypeError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
-    write_structure(result, output)
+    write_structure(result, output, allow_lossy_occupancy=allow_lossy_occupancy)
     info = result.metadata["nanocluster"]
     _write_stats_sidecar(json_sidecar, info)
     click.echo(
@@ -695,6 +720,7 @@ def nanocluster(
     default=None,
     help="Write void statistics as JSON.",
 )
+@ALLOW_LOSSY_OCCUPANCY
 def void(
     input: Path,
     output: Path,
@@ -719,6 +745,7 @@ def void(
     strict_formula: bool,
     independent_assemblies: bool,
     json_sidecar: Path | None,
+    allow_lossy_occupancy: bool,
 ) -> None:
     """Remove complete molecular/ionic units to form an implicit-shape void."""
     from molcrys_kit.operations import VoidCarver
@@ -757,7 +784,7 @@ def void(
     except (TypeError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
 
-    write_structure(result, output)
+    write_structure(result, output, allow_lossy_occupancy=allow_lossy_occupancy)
     info = result.metadata["void"]
     _write_stats_sidecar(json_sidecar, info)
     click.echo(
@@ -774,6 +801,7 @@ def void(
 @click.option("--resolve-disorder", is_flag=True, help="Resolve CIF disorder before replication.")
 @STRICT_FORMULA
 @INDEPENDENT_ASSEMBLIES
+@ALLOW_LOSSY_OCCUPANCY
 def supercell(
     input: Path,
     output: Path,
@@ -781,6 +809,7 @@ def supercell(
     resolve_disorder: bool,
     strict_formula: bool,
     independent_assemblies: bool,
+    allow_lossy_occupancy: bool,
 ) -> None:
     """Create a supercell."""
     from molcrys_kit.operations import create_supercell
@@ -796,7 +825,7 @@ def supercell(
         ),
         scale,
     )
-    write_structure(result, output)
+    write_structure(result, output, allow_lossy_occupancy=allow_lossy_occupancy)
     click.echo(f"Wrote {output}")
 
 
@@ -847,6 +876,7 @@ def supercell(
 )
 @STRICT_FORMULA
 @INDEPENDENT_ASSEMBLIES
+@ALLOW_LOSSY_OCCUPANCY
 def disorder_supercell(
     input: Path,
     output: Path,
@@ -858,6 +888,7 @@ def disorder_supercell(
     symmetry_consistent: bool,
     strict_formula: bool,
     independent_assemblies: bool,
+    allow_lossy_occupancy: bool,
 ) -> None:
     """Assemble explicitly selected disorder replicas into a supercell."""
     from molcrys_kit.analysis.disorder import generate_ordered_replicas_from_disordered_sites
@@ -893,7 +924,19 @@ def disorder_supercell(
         result = assemble_replica_supercell(crystals, scale, replica_indices)
     except (TypeError, ValueError) as exc:
         raise click.ClickException(str(exc)) from exc
-    write_structure(result, output)
+    from molcrys_kit.io.cif import DisorderInfo
+
+    partial_count = DisorderInfo.count_partial_occupancies(
+        result.to_ase().arrays.get(KEY_OCCUPANCY, ())
+    )
+    if partial_count:
+        click.echo(
+            format_remaining_partial_occupancy_warning(
+                "The assembled supercell", partial_count
+            ),
+            err=True,
+        )
+    write_structure(result, output, allow_lossy_occupancy=allow_lossy_occupancy)
     click.echo(f"Wrote {output}")
 
 
@@ -905,7 +948,8 @@ def disorder_supercell(
 @click.option("--seed-index", type=int, default=None, help="Seed molecule index.")
 @click.option("--method", default="spatial_cluster", show_default=True)
 @click.option("--random-seed", type=int, default=None)
-def vacancy(input: Path, output: Path, species: tuple[tuple[str, str], ...], seed_index: int | None, method: str, random_seed: int | None) -> None:
+@ALLOW_LOSSY_OCCUPANCY
+def vacancy(input: Path, output: Path, species: tuple[tuple[str, str], ...], seed_index: int | None, method: str, random_seed: int | None, allow_lossy_occupancy: bool) -> None:
     """Generate a vacancy by removing a molecule cluster."""
     from molcrys_kit.operations import generate_vacancy
 
@@ -923,7 +967,7 @@ def vacancy(input: Path, output: Path, species: tuple[tuple[str, str], ...], see
                 raise click.UsageError(f"--species COUNT must be >= 1, got {count}.")
             species_list.append({"species_id": sid, "count": count})
     result = generate_vacancy(load_crystal(input), species_list=species_list, seed_index=seed_index, method=method, random_seed=random_seed)
-    write_structure(result, output)
+    write_structure(result, output, allow_lossy_occupancy=allow_lossy_occupancy)
     click.echo(f"Wrote {output}")
 
 
@@ -931,12 +975,13 @@ def vacancy(input: Path, output: Path, species: tuple[tuple[str, str], ...], see
 @click.argument("input", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("-o", "--output", required=True, type=click.Path(dir_okay=False, path_type=Path))
 @click.option("--targets", multiple=True, required=True, help="Solvent species identifiers to remove; repeatable.")
-def desolvate(input: Path, output: Path, targets: tuple[str, ...]) -> None:
+@ALLOW_LOSSY_OCCUPANCY
+def desolvate(input: Path, output: Path, targets: tuple[str, ...], allow_lossy_occupancy: bool) -> None:
     """Remove solvent species from a crystal."""
     from molcrys_kit.operations import remove_solvents
 
     result = remove_solvents(load_crystal(input), list(targets))
-    write_structure(result, output)
+    write_structure(result, output, allow_lossy_occupancy=allow_lossy_occupancy)
     click.echo(f"Wrote {output}")
 
 
@@ -947,14 +992,15 @@ def desolvate(input: Path, output: Path, targets: tuple[str, ...]) -> None:
 @click.option("--method", type=click.Choice(["se3_screw", "com_so3", "slerp"]), default="se3_screw", show_default=True)
 @click.option("--n-images", type=int, default=11, show_default=True)
 @click.option("--include-endpoints/--exclude-endpoints", default=True, show_default=True)
-def interpolate(start: Path, end: Path, output: Path, method: str, n_images: int, include_endpoints: bool) -> None:
+@ALLOW_LOSSY_OCCUPANCY
+def interpolate(start: Path, end: Path, output: Path, method: str, n_images: int, include_endpoints: bool, allow_lossy_occupancy: bool) -> None:
     """Interpolate crystal images between two endpoints."""
     from molcrys_kit.operations import interpolate_crystal
 
     if n_images < 1:
         raise click.UsageError("--n-images must be >= 1.")
     frames = interpolate_crystal(load_crystal(start), load_crystal(end), method=method, n_images=n_images, include_endpoints=include_endpoints)
-    echo_paths(write_crystal_sequence(frames, output))
+    echo_paths(write_crystal_sequence(frames, output, allow_lossy_occupancy=allow_lossy_occupancy))
 
 
 @click.command("transform-cell")
@@ -975,6 +1021,7 @@ def interpolate(start: Path, end: Path, output: Path, method: str, n_images: int
     show_default=True,
 )
 @click.option("--json", "as_json", is_flag=True, help="Print the integrity report as JSON.")
+@ALLOW_LOSSY_OCCUPANCY
 def transform_cell(
     input: Path,
     output: Path,
@@ -983,6 +1030,7 @@ def transform_cell(
     position_mode: str,
     wrap_mode: str,
     as_json: bool,
+    allow_lossy_occupancy: bool,
 ) -> None:
     """Transform a periodic cell while preserving molecular units."""
     import json as json_mod
@@ -1006,7 +1054,7 @@ def transform_cell(
     if not report.passed:
         failed = ", ".join(name for name, passed in report.checks.items() if not passed)
         raise click.ClickException(f"Cell transform failed integrity checks: {failed}")
-    write_structure(target, output)
+    write_structure(target, output, allow_lossy_occupancy=allow_lossy_occupancy)
     if as_json:
         click.echo(json_mod.dumps(report.to_dict(), indent=2, default=str))
     else:
@@ -1019,7 +1067,8 @@ def transform_cell(
 @click.option("--direction", nargs=3, type=int, required=True, metavar="H K L", help="Miller indices of the direction to align.")
 @click.option("--target-axis", type=click.Choice(["x", "y", "z"]), default="z", show_default=True, help="Cartesian axis to align the direction to.")
 @click.option("--no-reduce", is_flag=True, default=False, help="Skip 2D Gauss reduction of in-plane vectors.")
-def reorient(input: Path, output: Path, direction: tuple[int, int, int], target_axis: str, no_reduce: bool) -> None:
+@ALLOW_LOSSY_OCCUPANCY
+def reorient(input: Path, output: Path, direction: tuple[int, int, int], target_axis: str, no_reduce: bool, allow_lossy_occupancy: bool) -> None:
     """Reorient a crystal so that a Miller direction aligns with a Cartesian axis.
 
     Useful for setting up MSST shock simulations or strain loading along
@@ -1031,7 +1080,7 @@ def reorient(input: Path, output: Path, direction: tuple[int, int, int], target_
     from molcrys_kit.operations import reorient_crystal
 
     result, info = reorient_crystal(crystal, direction, target_axis=target_axis, reduce_2d=not no_reduce)
-    write_structure(result, output)
+    write_structure(result, output, allow_lossy_occupancy=allow_lossy_occupancy)
     click.echo(
         f"Wrote {output}  |  d-spacing: {info.d_spacing:.4f} Å  |  "
         f"supercell factor: {info.supercell_factor}x  |  "
