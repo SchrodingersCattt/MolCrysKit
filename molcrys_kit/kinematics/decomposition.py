@@ -410,8 +410,12 @@ def _graph_from_geometry(component: ComponentView):
     helper here would reverse the documented module DAG.
     """
     import networkx as nx
-    from ase import Atoms
-    from ase.neighborlist import neighbor_list
+
+    try:
+        from ase import Atoms
+        from ase.neighborlist import neighbor_list
+    except ImportError:  # lightweight installation without the desktop stack
+        from ..compat.atoms import Atoms, neighbor_list
 
     from ..constants import (
         DEFAULT_NEIGHBOR_CUTOFF,

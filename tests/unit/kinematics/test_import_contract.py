@@ -92,3 +92,78 @@ def test_kinematics_imports_and_evaluates_without_operations():
         """
     )
     assert result.returncode == 0, result.stderr
+
+
+def test_lightweight_model_fk_and_jvp_without_desktop_packages():
+    """Build and evaluate a real hinged model while optional imports are blocked."""
+    result = _run_snippet(
+        """\
+        import importlib.abc
+        import sys
+        import networkx as nx
+        import numpy as np
+
+        class BlockDesktop(importlib.abc.MetaPathFinder):
+            def find_spec(self, fullname, path=None, target=None):
+                if fullname.split('.')[0] in {
+                    'ase', 'scipy', 'pymatgen', 'spglib', 'defusedxml'
+                }:
+                    raise ModuleNotFoundError(fullname, name=fullname)
+
+        sys.meta_path.insert(0, BlockDesktop())
+
+        class MinimalMolecule:
+            pbc = (False, False, False)
+            info = {}
+            arrays = {}
+            def __init__(self):
+                self.positions = np.array([
+                    [0., 0., 0.], [1.5, 0., 0.],
+                    [2.1, 1.3, 0.], [3.2, 1.8, 1.],
+                ])
+            def __len__(self):
+                return len(self.positions)
+            def get_positions(self):
+                return self.positions.copy()
+            def get_chemical_symbols(self):
+                return ['C'] * len(self.positions)
+            def get_graph(self):
+                return nx.path_graph(len(self.positions))
+
+        from molcrys_kit.kinematics import (
+            DecompositionPolicy, KinematicModel, apply_tangent, tangent_size,
+        )
+        from molcrys_kit.compat.atoms import Atoms as CoreAtoms
+        from molcrys_kit.structures.crystal import MolecularCrystal
+        from molcrys_kit.structures.molecule import CrystalMolecule
+        explicit_graph = MinimalMolecule()
+        inferred_graph = CoreAtoms(['C'] * 4, positions=explicit_graph.positions)
+        public_molecule = CrystalMolecule(inferred_graph)
+        for molecule in (explicit_graph, inferred_graph, public_molecule):
+            model = KinematicModel.from_structure(
+                molecule, decomposition=DecompositionPolicy(rotatable_policy='all_bridges')
+            )
+            assert model.layout.joints
+            state = model.reference_state()
+            np.testing.assert_allclose(model.forward(state), molecule.positions, atol=1e-12)
+            direction = np.linspace(-0.3, 0.4, tangent_size(model))
+            analytic = model.jvp(state, direction)
+            h = 1e-6
+            numeric = (
+                model.forward(apply_tangent(model, state, h * direction))
+                - model.forward(apply_tangent(model, state, -h * direction))
+            ) / (2 * h)
+            np.testing.assert_allclose(analytic, numeric, rtol=1e-5, atol=1e-7)
+        crystal = MolecularCrystal(np.eye(3) * 18, [inferred_graph])
+        model = KinematicModel.from_structure(
+            crystal, decomposition=DecompositionPolicy(rotatable_policy='none')
+        )
+        state = model.reference_state()
+        np.testing.assert_allclose(model.forward(state), crystal.molecules[0].positions, atol=1e-12)
+        assert np.isfinite(model.jvp(state, np.ones(tangent_size(model)))).all()
+        assert not any(name.split('.')[0] in {
+            'ase', 'scipy', 'pymatgen', 'spglib', 'defusedxml'
+        } for name in sys.modules)
+        """
+    )
+    assert result.returncode == 0, result.stderr
