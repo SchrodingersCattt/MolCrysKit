@@ -678,7 +678,9 @@ def test_restart_can_improve_infeasible_hard_constraint_uphill(monkeypatch):
         objective=TrajectoryObjective(w_contact=1),
         budget=SolverBudget(max_iterations=4, max_pair_list_rebuilds=2),
     )
-    assert len(calls) == 2
+    assert len(calls) == 3
+    np.testing.assert_array_equal(calls[2], calls[1])
+    assert result.contact_report["constraint_precision_refinements"] == 1
     assert result.pair_list_rebuilds == 1
     assert result.final_value > result.initial_value
     assert model.forward(result.states[1])[1, 0] > 7.0

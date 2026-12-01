@@ -2102,6 +2102,8 @@ def optimize_kinematic_states(
     termination: dict[str, str] = {}
     coverage_events = 0
     coverage_backtracks = 0
+    constraint_precision_refinements = 0
+    slsqp_ftol = float(resolved_budget.convergence_tol)
     inner_iterations: list[int] = []
     inner_callback_count = 0
     accepted_x = np.array(x0, dtype=float, copy=True)
@@ -2280,7 +2282,7 @@ def optimize_kinematic_states(
         )
         if hard or cell_constrained:
             method = "SLSQP"
-            options["ftol"] = float(resolved_budget.convergence_tol)
+            options["ftol"] = slsqp_ftol
             if bool(np.any(equality_mask)):
                 scipy_constraints.append(
                     {
@@ -2448,6 +2450,46 @@ def optimize_kinematic_states(
         iterations += used
         inner_success = bool(outcome.success)
         inner_message = str(getattr(outcome, "message", "") or "")
+        if inner_success and hard and constraint_precision_refinements == 0:
+            # SLSQP's ftol also governs objective progress and combines raw
+            # constraint components of different units. Its success flag alone
+            # does not imply each component met its declared tolerance.
+            current_states = states_from(x_current)
+            current_reports = tuple(
+                report
+                for index in free
+                for report in constraint_residuals(model, current_states[index], hard)
+            )
+            if any(report.violated() for report in current_reports):
+                smallest_tolerance = min(
+                    tolerance
+                    for report in current_reports
+                    for tolerance in report.tolerances
+                )
+                # This scalar is only a numerical solve target; the actual
+                # acceptance test remains component-wise in each original unit.
+                stricter_ftol = max(
+                    np.finfo(float).eps,
+                    min(0.5 * slsqp_ftol, 0.5 * smallest_tolerance),
+                )
+                if stricter_ftol < slsqp_ftol and iterations < int(
+                    resolved_budget.max_iterations
+                ):
+                    if used == 0:
+                        inner_iterations[-1] = 1
+                        iterations += 1
+                    if iterations < int(resolved_budget.max_iterations):
+                        constraint_precision_refinements += 1
+                        slsqp_ftol = stricter_ftol
+                        accepted_x = np.array(x_current, copy=True)
+                        accepted_value = final_value
+                        inner_success = False
+                        continue
+                if iterations >= int(resolved_budget.max_iterations):
+                    termination["iteration_budget"] = (
+                        "the accumulated iteration budget max_iterations="
+                        f"{resolved_budget.max_iterations} is exhausted"
+                    )
         if not inner_success and iterations >= int(resolved_budget.max_iterations):
             termination["iteration_budget"] = (
                 "the accumulated iteration budget max_iterations="
@@ -2555,6 +2597,8 @@ def optimize_kinematic_states(
         "coverage_exhaustion_events": coverage_events,
         "coverage_backtracks": coverage_backtracks,
         "coverage_restart_fraction": KINEMATICS_CONTACT_RESTART_FRACTION,
+        "constraint_precision_refinements": constraint_precision_refinements,
+        "constraint_solver_ftol": slsqp_ftol,
         "search_offset_scale_min": float(np.min(search_scale)),
         "search_offset_scale_max": float(np.max(search_scale)),
         "termination_reasons": dict(termination),

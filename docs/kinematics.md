@@ -539,6 +539,11 @@ each difference probe is checked for coverage before scoring; analytic
 trajectory gradients remain future work. A budget-limited or uncovered result is
 not reported as converged. Fixed-cell screens are independently rebuilt for
 final checks; variable-cell optimization with contact remains unsupported.
+If SLSQP reports success while a movable frame still violates a hard constraint,
+the solver may retry once with a tighter numerical stopping tolerance, within
+the same iteration and wall-clock budgets. The tightened scalar is only a
+solver target: each residual is still verified in its own unit against its own
+declared tolerance, including zero tolerance, before reporting convergence.
 The whole-trajectory objective gradient is still numerically differentiated;
 analytic gradients are a follow-up rather than an asserted capability.
 
