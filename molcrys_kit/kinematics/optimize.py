@@ -223,6 +223,7 @@ import numpy as np
 
 from ..constants.config import (
     KINEMATICS_CONTACT_MIN_SEPARATION_A,
+    KINEMATICS_CONTACT_RESTART_FRACTION,
     KINEMATICS_POSITION_TOL_A,
     KINEMATICS_REFERENCE_METRIC_FLOOR_A,
 )
@@ -257,6 +258,9 @@ _BOUND_VERIFY_TOL = 1e-12
 #: Relative tolerance within which a mesh counts as uniform (``linspace`` meshes
 #: differ by one ulp across intervals).
 _MESH_UNIFORM_RTOL = 1e-12
+# SciPy's default L-BFGS-B projected-gradient tolerance, expressed in the
+# original offset coordinates before conditioning of the solver variables.
+_PROJECTED_GRADIENT_TOL = 1e-5
 
 
 class SolverStatus(str, Enum):
@@ -1959,6 +1963,41 @@ def optimize_kinematic_states(
     offset_bounds = _offset_bounds(model, state_tuple, free)
     x0, start_clipped, start_excess = _clip_offsets_to_bounds(x0, offset_bounds)
 
+    # One unit of the inner solver's Euclidean step should correspond to a
+    # modest atom displacement, even when root translations are fractional in a
+    # large cell. This is a fixed change of variables only: W0 and the actual
+    # objective do not change, and the exact coverage check remains decisive.
+    if resolved_objective.w_contact > 0.0:
+        unweighted_scale = _metric_scale(
+            model, state_tuple[0], np.ones(model.view.n_atoms, dtype=float)
+        )
+        if not np.isfinite(unweighted_scale).all():
+            raise KinematicError("the unweighted search metric must be finite")
+        active = unweighted_scale > np.finfo(float).eps
+        per_slot = np.ones(size, dtype=float)
+        if np.any(active):
+            radius = (
+                KINEMATICS_CONTACT_RESTART_FRACTION
+                * 0.5
+                * float(resolved_objective.contact_skin_A)
+                / np.sqrt(np.count_nonzero(active))
+            )
+            # A positive floor prevents variable conversion from underflowing;
+            # the exact coverage test remains authoritative at extreme scales.
+            per_slot[active] = np.clip(
+                radius / unweighted_scale[active], np.sqrt(np.finfo(float).eps), 1.0
+            )
+        search_scale = np.tile(per_slot, len(free))
+    else:
+        search_scale = np.ones_like(x0)
+    search_bounds = [
+        (
+            None if lower is None else lower / scale,
+            None if upper is None else upper / scale,
+        )
+        for (lower, upper), scale in zip(offset_bounds, search_scale, strict=True)
+    ]
+
     def states_from(x: np.ndarray) -> tuple[KinematicState, ...]:
         rebuilt: list[KinematicState] = []
         for index, state in enumerate(state_tuple):
@@ -2037,6 +2076,9 @@ def optimize_kinematic_states(
             return np.zeros(0, dtype=float)
         return np.concatenate(values)
 
+    def physical_offsets(search_offsets: np.ndarray) -> np.ndarray:
+        return np.asarray(search_offsets, dtype=float) * search_scale
+
     def cell_feasibility(x: np.ndarray) -> np.ndarray:
         """SLSQP inequality for the complete strain ball of each free frame."""
         states_now = states_from(x)
@@ -2059,6 +2101,7 @@ def optimize_kinematic_states(
     screen: _ContactScreen | None = None
     termination: dict[str, str] = {}
     coverage_events = 0
+    coverage_backtracks = 0
     inner_iterations: list[int] = []
     inner_callback_count = 0
     accepted_x = np.array(x0, dtype=float, copy=True)
@@ -2106,6 +2149,79 @@ def optimize_kinematic_states(
             # The same evaluation raises inside the line search and ends the
             # inner solve with an explicit model-inadequacy report.
             return
+
+    def hard_violation_vector(x: np.ndarray) -> np.ndarray:
+        """Positive hard residual excesses, kept in each component's own unit."""
+        if not hard:
+            return np.zeros(0, dtype=float)
+        states_now = states_from(x)
+        return np.concatenate(
+            [
+                np.maximum(report.violations(), 0.0)
+                for index in free
+                for report in constraint_residuals(model, states_now[index], hard)
+            ]
+        )
+
+    def covered_restart(exhausted: _CoverageExhausted) -> tuple[np.ndarray, int]:
+        """Backtrack to a covered point that improves the objective or feasibility."""
+        if screen is None:  # pragma: no cover - coverage requires a screen
+            raise _ModelInadequate("coverage restart requires a frozen screen")
+        base = np.array(accepted_x, dtype=float, copy=True)
+        covered, _ = _screen_coverage(
+            model, resolved_objective, screen, _path_frames(model, states_from(base))
+        )
+        if not covered:
+            # The previous accepted point can belong to an older screen after
+            # a restart; the current screen was built at x_current.
+            base = np.array(x_current, dtype=float, copy=True)
+            covered, _ = _screen_coverage(
+                model,
+                resolved_objective,
+                screen,
+                _path_frames(model, states_from(base)),
+            )
+        if not covered:
+            raise _ModelInadequate(
+                "no covered anchor is available for a contact restart"
+            )
+        base_value = evaluate(base)
+        base_violations = hard_violation_vector(base)
+        direction = np.asarray(exhausted.offsets, dtype=float) - base
+        scale = max(exhausted.max_moved, screen.coverage_bound_A)
+        fraction = min(
+            1.0, KINEMATICS_CONTACT_RESTART_FRACTION * screen.coverage_bound_A / scale
+        )
+        reductions = 0
+        while fraction > np.finfo(float).eps:
+            candidate, _clipped, _excess = _clip_offsets_to_bounds(
+                base + fraction * direction, offset_bounds
+            )
+            if np.array_equal(candidate, base):
+                break
+            covered, _ = _screen_coverage(
+                model,
+                resolved_objective,
+                screen,
+                _path_frames(model, states_from(candidate)),
+            )
+            if covered:
+                if evaluate(candidate) < base_value:
+                    return candidate, reductions
+                if np.any(base_violations > 0.0):
+                    violations = hard_violation_vector(candidate)
+                    if np.all(violations <= base_violations) and np.any(
+                        violations < base_violations
+                    ):
+                        return candidate, reductions
+            fraction *= 0.5
+            reductions += 1
+        if not np.array_equal(base, x_current):
+            # An accepted point on the old envelope can be safely recentered.
+            return base, reductions
+        raise _ModelInadequate(
+            "cannot find an improving trial within frozen contact coverage"
+        )
 
     if resolved_objective.w_contact > 0.0:
         start_states = states_from(x0)
@@ -2186,21 +2302,35 @@ def optimize_kinematic_states(
         else:
             method = "L-BFGS-B"
             options["ftol"] = float(resolved_budget.convergence_tol)
+            options["gtol"] = _PROJECTED_GRADIENT_TOL * float(np.min(search_scale))
         outcome_iterations = 0
         try:
             outcome = minimize(
-                evaluate,
-                x_current,
+                lambda x: evaluate(physical_offsets(x)),
+                x_current / search_scale,
                 method=method,
-                jac=None,
-                bounds=offset_bounds,
-                constraints=scipy_constraints,
-                callback=record,
+                # A one-sided numerical derivative has O(h) bias amplified by
+                # the mesh curvature, especially for fractional translations
+                # in large cells. Central differences avoid the false gradient
+                # on a quadratic straight path. Every probe still enters
+                # evaluate(), which checks the frozen screen before scoring.
+                jac="3-point",
+                bounds=search_bounds,
+                constraints=[
+                    {
+                        **constraint,
+                        "fun": lambda x, fun=constraint["fun"]: fun(
+                            physical_offsets(x)
+                        ),
+                    }
+                    for constraint in scipy_constraints
+                ],
+                callback=lambda x: record(physical_offsets(x)),
                 options=options,
             )
             outcome_iterations = max(0, int(getattr(outcome, "nit", 0) or 0))
             candidate, clipped_variables, clip_excess = _clip_offsets_to_bounds(
-                np.asarray(outcome.x, dtype=float), offset_bounds
+                physical_offsets(outcome.x), offset_bounds
             )
             if clipped_variables:
                 bounds_events.append((clipped_variables, clip_excess))
@@ -2222,8 +2352,9 @@ def optimize_kinematic_states(
                 )
         except _CoverageExhausted as exhausted:
             # A trial never reaches the energy calculation outside its frozen
-            # envelope. Restart on a fresh list at that trial; every aborted
-            # inner solve consumes at least one iteration of the global budget.
+            # envelope. Backtrack to a covered point before building a fresh
+            # list; every aborted inner solve consumes at least one iteration
+            # of the global budget.
             used = min(remaining, max(1, inner_callback_count, outcome_iterations))
             inner_iterations.append(used)
             iterations += used
@@ -2246,11 +2377,19 @@ def optimize_kinematic_states(
                 x_current = np.array(accepted_x, copy=True)
                 final_value = float(accepted_value)
                 break
-            x_current, clipped_variables, clip_excess = _clip_offsets_to_bounds(
-                exhausted.offsets, offset_bounds
-            )
-            if clipped_variables:
-                bounds_events.append((clipped_variables, clip_excess))
+            try:
+                x_current, reductions = covered_restart(exhausted)
+            except _BudgetExhausted as wall:
+                termination["wall_clock"] = str(wall)
+                x_current = np.array(accepted_x, copy=True)
+                final_value = float(accepted_value)
+                break
+            except _ModelInadequate as inadequate:
+                termination["model"] = str(inadequate)
+                x_current = np.array(accepted_x, copy=True)
+                final_value = float(accepted_value)
+                break
+            coverage_backtracks += reductions
             trial_frames = _path_frames(model, states_from(x_current))
             screen = _build_screen(model, resolved_objective, trial_frames)
             rebuilds += 1
@@ -2309,6 +2448,11 @@ def optimize_kinematic_states(
         iterations += used
         inner_success = bool(outcome.success)
         inner_message = str(getattr(outcome, "message", "") or "")
+        if not inner_success and iterations >= int(resolved_budget.max_iterations):
+            termination["iteration_budget"] = (
+                "the accumulated iteration budget max_iterations="
+                f"{resolved_budget.max_iterations} is exhausted"
+            )
         break
 
     final_states = states_from(x_current)
@@ -2409,6 +2553,10 @@ def optimize_kinematic_states(
         "constraints_satisfied": bool(satisfied),
         "contact_active": bool(resolved_objective.w_contact > 0.0),
         "coverage_exhaustion_events": coverage_events,
+        "coverage_backtracks": coverage_backtracks,
+        "coverage_restart_fraction": KINEMATICS_CONTACT_RESTART_FRACTION,
+        "search_offset_scale_min": float(np.min(search_scale)),
+        "search_offset_scale_max": float(np.max(search_scale)),
         "termination_reasons": dict(termination),
         "bounds_enforced": True,
         "bounds_declared_slots": tuple(sorted(_declared_bounds(model))),

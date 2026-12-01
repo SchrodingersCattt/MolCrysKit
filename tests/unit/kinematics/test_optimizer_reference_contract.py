@@ -226,7 +226,7 @@ def test_trial_outside_skin_is_never_scored_and_forces_budgeted_restart(monkeypa
         calls.append(np.array(x0, copy=True))
         if len(calls) == 1:
             trial = np.array(x0, copy=True)
-            trial[index] -= 0.5
+            trial[index] -= 10.0
             fun(trial)  # Must abort before _contact_sum uses the old list.
             raise AssertionError("uncovered trial was evaluated")
         value = float(fun(x0))
@@ -263,7 +263,7 @@ def test_coverage_rebuild_limit_aborts_without_scoring_trial(monkeypatch):
 
     def fake_minimize(fun, x0, **kwargs):
         trial = np.array(x0, copy=True)
-        trial[index] -= 0.5
+        trial[index] -= 10.0
         fun(trial)
         raise AssertionError("uncovered trial was evaluated")
 
@@ -428,3 +428,258 @@ def test_coverage_uses_pair_thresholds_instead_of_only_default():
     assert optimization._screen_coverage(
         model, allowed, replace(screen, pairs=()), frames
     )[0]
+
+
+def test_large_contact_gradient_is_backtracked_within_skin_and_keeps_hard_constraints(
+    monkeypatch,
+):
+    """A real SLSQP step must not restart 60 A from its screened anchor."""
+    from molcrys_kit.kinematics.constraints import ConstraintKind
+
+    crystal = MolecularCrystal(
+        np.eye(3) * 30,
+        [
+            Atoms("C", positions=[[0.0, 0.0, 0.0]]),
+            Atoms("C", positions=[[-4.0, 0.0, 0.0]]),
+        ],
+        pbc=(False, False, False),
+    )
+    model = KinematicModel.from_structure(crystal)
+    reference = model.reference_state()
+    step = np.zeros(tangent_size(model))
+    root = model.layout.roots[1].body_id
+    step[tangent_slices(model)[f"root:{root}"].start + 3] = 3.0
+    middle = apply_tangent(model, reference, step)
+    objective = TrajectoryObjective(
+        w_length=1e-4, w_smoothness=0, w_deformation=0, w_contact=100
+    )
+    budget = SolverBudget(max_iterations=200, max_pair_list_rebuilds=8)
+
+    class FirstAtomX:
+        name = "first_atom_x"
+        kind = ConstraintKind.EQUALITY
+        units = ("A",)
+        tolerances = (1e-6,)
+
+        def residual(self, model, state):
+            return np.array([model.forward(state)[0, 0]])
+
+        def labels(self):
+            return ("x",)
+
+    original_build = optimization._build_screen
+    original_contact = optimization._contact_sum
+    anchors = []
+    evaluations = []
+
+    def audited_build(model_, objective_, frames):
+        anchors.append(np.array(frames[1][2], copy=True))
+        return original_build(model_, objective_, frames)
+
+    def audited_contact(model_, objective_, frames, screen, **kwargs):
+        if screen is not None:
+            assert optimization._screen_coverage(model_, objective_, screen, frames)[0]
+            evaluations.append(1)
+        return original_contact(model_, objective_, frames, screen, **kwargs)
+
+    monkeypatch.setattr(optimization, "_build_screen", audited_build)
+    monkeypatch.setattr(optimization, "_contact_sum", audited_contact)
+    result = optimize_kinematic_states(
+        model,
+        (reference, middle, reference),
+        constraints=(FirstAtomX(),),
+        objective=objective,
+        budget=budget,
+    )
+    assert result.converged, result.message
+    assert 1 <= result.pair_list_rebuilds <= budget.max_pair_list_rebuilds
+    assert result.iterations <= budget.max_iterations
+    assert evaluations
+    assert all(
+        np.linalg.norm(after - before, axis=1).max()
+        <= objective.contact_skin_A / 2 + 1e-10
+        for before, after in zip(anchors, anchors[1:])
+    )
+    assert abs(model.forward(result.states[1])[0, 0]) <= 1e-6
+    assert not any(report.violated() for report in result.constraint_reports)
+    assert result.contact_report["independent_violations"] == 0
+    assert result.contact_report["independent_severe_overlap_violations"] == 0
+
+
+@pytest.mark.parametrize("perturbation", [0.0, 0.001])
+def test_skew_cell_straight_and_bent_paths_converge_with_covered_probes(
+    monkeypatch, perturbation
+):
+    """Central probes distinguish a stationary path from a real bend."""
+    water = np.array([[0, 0, 0], [0.96, 0, 0], [-0.24, 0.9295, 0]])
+    crystal = MolecularCrystal(
+        [[14, 0, 0], [2, 13, 0], [1, 1.5, 12]],
+        [
+            Atoms("OH2", positions=water + [2, 2, 2]),
+            Atoms("OH2", positions=water + [8, 8, 6]),
+        ],
+        pbc=(True, True, True),
+    )
+    model = KinematicModel.from_structure(
+        crystal, decomposition=DecompositionPolicy(rotatable_policy="none")
+    )
+    states = list(_translation_path(model, np.linspace(0, 1, 4), lambda t: 0.02 * t))
+    direction = np.zeros(tangent_size(model))
+    root = model.layout.roots[0].body_id
+    direction[tangent_slices(model)[f"root:{root}"].start + 3] = perturbation
+    states[1] = apply_tangent(model, states[1], direction)
+    objective = TrajectoryObjective(contact_min_separation_A=1.5)
+    initial = objective_breakdown(model, states, objective)["total"]
+    original_contact = optimization._contact_sum
+    probes = []
+
+    def audited_contact(model_, objective_, frames, screen, **kwargs):
+        if screen is not None:
+            assert optimization._screen_coverage(model_, objective_, screen, frames)[0]
+            probes.append(1)
+        return original_contact(model_, objective_, frames, screen, **kwargs)
+
+    monkeypatch.setattr(optimization, "_contact_sum", audited_contact)
+    result = optimize_kinematic_states(
+        model, states, objective=objective, budget=SolverBudget(max_iterations=30)
+    )
+    assert result.converged, result.message
+    assert result.pair_list_rebuilds == 0
+    assert result.contact_report["independent_violations"] == 0
+    assert result.contact_report["independent_severe_overlap_violations"] == 0
+    assert len(probes) > 1
+    if perturbation:
+        assert result.final_value < initial - 1e-3
+    else:
+        assert result.final_value == pytest.approx(initial, abs=1e-10)
+
+
+def test_coverage_boundary_recenters_on_last_accepted_iterate(monkeypatch):
+    model, states, index = _two_fragment_path()
+    calls = []
+    positions = []
+    original_contact = optimization._contact_sum
+    scale = []
+
+    def capture(model_, objective_, frames, screen, **kwargs):
+        if screen is not None:
+            positions.append(float(frames[1][2][1, 0]))
+        return original_contact(model_, objective_, frames, screen, **kwargs)
+
+    monkeypatch.setattr(optimization, "_contact_sum", capture)
+
+    def fake_minimize(fun, x0, **kwargs):
+        calls.append(np.array(x0, copy=True))
+        if len(calls) == 1:
+            fun(x0)
+            baseline = positions[-1]
+            probe = np.array(x0, copy=True)
+            probe[index] -= 0.01
+            fun(probe)
+            scale.append((baseline - positions[-1]) / 0.01)
+            boundary = np.array(x0, copy=True)
+            boundary[index] -= (0.25 - 1e-10) / scale[0]
+            fun(boundary)
+            kwargs["callback"](boundary)
+            outside = boundary.copy()
+            outside[index] -= 10.0
+            fun(outside)
+            raise AssertionError("uncovered trial was evaluated")
+        return SimpleNamespace(
+            x=np.array(x0), fun=fun(x0), success=True, message="done", nit=1
+        )
+
+    monkeypatch.setattr("scipy.optimize.minimize", fake_minimize)
+    result = optimize_kinematic_states(
+        model,
+        states,
+        objective=TrajectoryObjective(w_contact=1),
+        budget=SolverBudget(max_iterations=4, max_pair_list_rebuilds=2),
+    )
+    assert result.converged, result.message
+    assert result.pair_list_rebuilds == 1
+    assert calls[1][index] * scale[0] == pytest.approx(-0.25, abs=1e-9)
+
+
+def test_zero_weights_and_null_rotation_do_not_amplify_search_offsets(monkeypatch):
+    model, states, index = _two_fragment_path()
+    original_contact = optimization._contact_sum
+    positions = []
+
+    def capture(model_, objective_, frames, screen, **kwargs):
+        if screen is not None:
+            positions.append(float(frames[1][2][1, 0]))
+        return original_contact(model_, objective_, frames, screen, **kwargs)
+
+    def fake_minimize(fun, x0, **kwargs):
+        value = float(fun(x0))
+        trial = np.array(x0, copy=True)
+        trial[index] += 1.0
+        fun(trial)
+        return SimpleNamespace(
+            x=np.array(x0), fun=value, success=True, message="done", nit=1
+        )
+
+    monkeypatch.setattr(optimization, "_contact_sum", capture)
+    monkeypatch.setattr("scipy.optimize.minimize", fake_minimize)
+    result = optimize_kinematic_states(
+        model,
+        states,
+        objective=TrajectoryObjective(reference_weighting=np.zeros(2), w_contact=1),
+    )
+    assert result.converged, result.message
+    assert 0.0 < positions[2] - positions[1] <= 1.0
+    assert result.contact_report["search_offset_scale_min"] >= np.sqrt(
+        np.finfo(float).eps
+    )
+    assert result.contact_report["search_offset_scale_max"] == 1.0
+
+
+def test_restart_can_improve_infeasible_hard_constraint_uphill(monkeypatch):
+    """A feasible endpoint branch can require increasing the path energy."""
+    from molcrys_kit.kinematics.constraints import ConstraintKind
+
+    model, (start, middle, _), index = _two_fragment_path()
+    displacement = np.zeros(tangent_size(model))
+    displacement[index] = 2.0
+    end = apply_tangent(model, start, displacement)
+
+    class EndpointBranches:
+        name = "endpoint_branches"
+        kind = ConstraintKind.EQUALITY
+        units = ("A^2",)
+        tolerances = (1e-8,)
+
+        def residual(self, model, state):
+            x = float(model.forward(state)[1, 0]) - 6.0
+            return np.array([x * (x - 2.0)])
+
+        def labels(self):
+            return ("branch",)
+
+    calls = []
+
+    def fake_minimize(fun, x0, **kwargs):
+        calls.append(np.array(x0, copy=True))
+        if len(calls) == 1:
+            trial = np.array(x0, copy=True)
+            trial[index] += 100.0
+            fun(trial)
+            raise AssertionError("uncovered trial was evaluated")
+        return SimpleNamespace(
+            x=np.array(x0), fun=fun(x0), success=True, message="done", nit=1
+        )
+
+    monkeypatch.setattr("scipy.optimize.minimize", fake_minimize)
+    result = optimize_kinematic_states(
+        model,
+        (start, middle, end),
+        constraints=(EndpointBranches(),),
+        objective=TrajectoryObjective(w_contact=1),
+        budget=SolverBudget(max_iterations=4, max_pair_list_rebuilds=2),
+    )
+    assert len(calls) == 2
+    assert result.pair_list_rebuilds == 1
+    assert result.final_value > result.initial_value
+    assert model.forward(result.states[1])[1, 0] > 7.0
+    assert result.status is SolverStatus.INFEASIBLE_CONSTRAINTS

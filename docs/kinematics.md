@@ -526,10 +526,18 @@ breakdown, and there is no hidden mean-width factor tied to image count.
 
 Each actual contact objective evaluation first checks the frozen pair/image
 list's skin and active-pair coverage. A trial outside that envelope is not
-scored with the stale list: the current inner solve is stopped, a fresh list is
-built at the trial, and the solve restarts within the remaining global
-iteration, rebuild and wall-clock budgets. A budget-limited or uncovered result
-is not reported as converged. Fixed-cell screens are independently rebuilt for
+scored with the stale list: the current inner solve is stopped, the proposed
+step is shortened to a covered point that improves the objective or the hard
+constraint residuals, or the last accepted point is recentered, and a fresh list
+is built there before the solve restarts within the remaining global iteration,
+rebuild and wall-clock budgets. The inner
+solver conditions its variables using the unweighted reference JVP scales, so a
+unit search step has comparable Cartesian effects even for fractional roots in
+a large cell. The change of variables leaves the objective and the coverage
+guard unchanged. The inner solver uses three-point numerical differences, and
+each difference probe is checked for coverage before scoring; analytic
+trajectory gradients remain future work. A budget-limited or uncovered result is
+not reported as converged. Fixed-cell screens are independently rebuilt for
 final checks; variable-cell optimization with contact remains unsupported.
 The whole-trajectory objective gradient is still numerically differentiated;
 analytic gradients are a follow-up rather than an asserted capability.

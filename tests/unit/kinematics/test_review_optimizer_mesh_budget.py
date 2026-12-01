@@ -205,12 +205,15 @@ def test_every_inner_solve_receives_the_remaining_budget(monkeypatch):
     states = rebuild_states(model)
     budget = SolverBudget(max_iterations=5, max_pair_list_rebuilds=8)
     captured: list[int] = []
+    root = [body for body in model.bodies if body.is_root][1]
+    index = tangent_slices(model)[f"root:{root.body_id}"].start + 3
 
     def fake_minimize(fun, x0, **kwargs):
         captured.append(int(kwargs["options"]["maxiter"]))
-        # A different point on every call, so the frozen skin bound is always
-        # exhausted and the outer loop really rebuilds the pair list.
-        x = np.full(np.asarray(x0).shape, float(len(captured)))
+        # Step toward the frozen endpoints by much more than the skin in the
+        # inner solver's conditioned variables. Every call must restart.
+        x = np.array(x0, dtype=float, copy=True)
+        x[index] -= 100.0
         used = min(int(kwargs["options"]["maxiter"]), 2)
         return SimpleNamespace(
             x=x, fun=float(fun(x)), success=False, message="budget-limited", nit=used
