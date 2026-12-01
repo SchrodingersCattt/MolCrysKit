@@ -48,7 +48,13 @@ class ObservableConstraint:
             raise ConstraintError(
                 "observable constraint tolerance must be finite and non-negative"
             )
-        if self.kind not in (ConstraintKind.EQUALITY, ConstraintKind.INEQUALITY):
+        try:
+            kind = ConstraintKind(self.kind)
+        except (TypeError, ValueError) as exc:
+            raise ConstraintError(
+                "observable constraint must be equality or inequality"
+            ) from exc
+        if kind not in (ConstraintKind.EQUALITY, ConstraintKind.INEQUALITY):
             raise ConstraintError(
                 "observable constraint must be equality or inequality"
             )
@@ -64,6 +70,7 @@ class ObservableConstraint:
         signs.setflags(write=False)
         object.__setattr__(self, "target", target)
         object.__setattr__(self, "signs", signs)
+        object.__setattr__(self, "kind", kind)
 
     @property
     def tolerances(self) -> tuple[float, ...]:
