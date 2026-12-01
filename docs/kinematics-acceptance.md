@@ -84,14 +84,24 @@ the sampled images, not every point of a continuous interval.
     `examples/kinematic_path_example.py` demonstrate hinged, ring and explicitly
     mapped non-reactive crystal paths, respectively.
 
+## Delivered #269 follow-up
+
+[#269](https://github.com/SchrodingersCattt/MolCrysKit/issues/269) is delivered
+in the evidence above and in
+[section 13 of the kinematics conventions](kinematics.md#13-implementation-status).
+M1 covers nonlinear body-chart dispatch through `value`, `jvp` and `vjp`.
+M4 and criterion 8 cover adaptive continuation with a sampled certificate,
+the analytic trajectory gradient, variable-cell contact optimization inside
+its coverage bound, and bounded multi-start search. The same follow-up adds
+classified fused, spiro and bridged ring systems and the legacy-workflow
+adapter. These are geometric extensions of the #256 contracts. An energy
+surface, a nudged elastic band, and a transition-state prediction stay
+outside this map.
+
 ## Scope that remains open
 
-[#269](https://github.com/SchrodingersCattt/MolCrysKit/issues/269) is the
-follow-up for nonlinear body charts, adaptive continuation, classified
-fused/spiro/bridged rings, the analytic trajectory gradient, variable-cell
-contact optimization, bounded multi-start search, and legacy-workflow
-adapters. Those pieces are geometric extensions of the #256 contracts. They
-do not add an energy surface, a nudged elastic band, or a transition-state
-claim. The independent benchmark and its H1–H5 hypotheses remain in
-[#248](https://github.com/SchrodingersCattt/MolCrysKit/issues/248);
-passing these smoke tests is not evidence that any hypothesis has passed.
+The independent benchmark and its H1–H5 hypotheses remain in
+[#248](https://github.com/SchrodingersCattt/MolCrysKit/issues/248).
+Passing the smoke tests in this map is not evidence that any hypothesis has
+passed. A general root-choice invariance study remains part of #248 H5, and
+criterion 10 does not execute the #248 harness.
