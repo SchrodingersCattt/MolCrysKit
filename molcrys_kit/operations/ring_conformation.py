@@ -253,6 +253,21 @@ def _scheduled_task(
     return observable, target, tolerances
 
 
+def _require_cp_plane(ring: RingModel) -> None:
+    """Report an undefined Cremer–Pople plane when the caller asked for CP."""
+    from ..utils.puckering import DegeneratePuckeringGeometryError, reference_plane
+
+    state = ring.model.reference_state()
+    positions = np.asarray(ring.model.forward(state), dtype=float)
+    indices = [ring.model.global_index(atom_id) for atom_id in ring.atom_ids]
+    try:
+        reference_plane(positions[indices])
+    except DegeneratePuckeringGeometryError as exc:
+        raise KinematicError(
+            f"Cremer-Pople was requested but the reference plane is undefined: {exc}"
+        ) from exc
+
+
 def _problem(
     ring: RingModel,
     target: np.ndarray,
@@ -264,6 +279,7 @@ def _problem(
     tolerance: float,
     max_iterations: int,
     max_wall_seconds: float | None,
+    contact_screen: Any = None,
 ) -> IKProblem:
     return IKProblem(
         ring.model,
@@ -282,7 +298,91 @@ def _problem(
         active_dofs=ring.active_dofs() if active_dofs is None else tuple(active_dofs),
         max_iterations=max_iterations,
         max_wall_seconds=max_wall_seconds,
+        contact_policy=_contact_policy(contact_screen),
     )
+
+
+def _solve_observable_targets(
+    ring: RingModel,
+    targets: Sequence[Any],
+    *,
+    constraints: Sequence[Any],
+    active_dofs: Sequence[int] | None,
+    tolerance: float,
+    max_iterations: int,
+    max_wall_seconds: float | None,
+    contact_screen: Any,
+    return_result: bool,
+) -> Any:
+    """Solve generic hard and soft targets without requiring a CP coordinate."""
+    from ..analysis.path_diagnostics import validate_kinematic_path
+
+    hard = tuple(target for target in targets if target.mode == "hard")
+    soft = tuple(target for target in targets if target.mode == "soft")
+    if len(hard) + len(soft) != len(targets) or not targets:
+        raise KinematicError(
+            "ring targets must be hard or soft ObservableTarget values"
+        )
+    problem = IKProblem(
+        ring.model,
+        ring.model.reference_state(),
+        tasks=hard,
+        objectives=soft,
+        constraints=tuple(constraints),
+        active_dofs=ring.active_dofs() if active_dofs is None else tuple(active_dofs),
+        max_iterations=max_iterations,
+        max_wall_seconds=max_wall_seconds,
+        contact_policy=_contact_policy(contact_screen),
+    )
+    solved = solve_kinematic_ik(problem)
+    verification = validation = structure = None
+    try:
+        verification = _verify(
+            ring,
+            solved.state,
+            np.zeros(max(len(ring.atom_ids) - 3, 0)),
+            constraints=constraints,
+            cp_tolerance=tolerance,
+            cp_requested=False,
+        )
+    except (KinematicError, np.linalg.LinAlgError):
+        if solved.accepted:
+            raise
+    if solved.accepted:
+        check_path = path_from_states(
+            ring.model,
+            (solved.state, solved.state),
+            constraints=tuple(constraints),
+            source="ring_target_verification",
+            provenance={
+                "endpoint_scope": "observable_targets",
+                "ring_cp_requested": False,
+                "certificate": "sampled",
+                "continuous_certificate": False,
+            },
+            contact_policy=_contact_policy(contact_screen),
+        )
+        validation = validate_kinematic_path(check_path, contact_screen=contact_screen)
+        if verification is not None and verification.passed and validation.accepted:
+            structure = _frames(check_path, (verification, verification))[0]
+    if not solved.accepted:
+        message = solved.message
+    elif verification is None or not verification.passed:
+        message = "independent ring, stereochemistry or bound verification failed"
+    elif validation is None or not validation.accepted:
+        message = "independent geometry/path validation failed"
+    else:
+        message = solved.message
+    result = RingConformationResult(
+        ring, solved, verification, validation, structure, message
+    )
+    if return_result:
+        return result
+    if not result.accepted:
+        raise RingConformationSolveError(
+            f"ring conformation not accepted: {result.message}", result
+        )
+    return result.structure
 
 
 def _verify(
@@ -295,6 +395,7 @@ def _verify(
     target_bonds: np.ndarray | None = None,
     target_positions: np.ndarray | None = None,
     endpoint_tolerance: float = KINEMATICS_FIT_POSITION_TOL_A,
+    cp_requested: bool = True,
 ) -> RingVerification:
     model = ring.model
     positions = np.asarray(model.forward(state), dtype=float)
@@ -330,11 +431,16 @@ def _verify(
     bond_rms = float(np.sqrt(np.mean(np.square(bond_deviations))))
     closure_residual = float(bond_deviations[-1])
     snapshot = GeometrySnapshot.from_state(model, state)
-    cp_error = float(
-        np.max(
-            np.abs(ring.observable.residual(ring.observable.value(snapshot), target_cp))
+    if cp_requested:
+        cp_error = float(
+            np.max(
+                np.abs(
+                    ring.observable.residual(ring.observable.value(snapshot), target_cp)
+                )
+            )
         )
-    )
+    else:
+        cp_error = 0.0
     reports = constraint_residuals(
         model, state, merge_model_constraints(model, constraints)
     )
@@ -598,12 +704,16 @@ def set_ring_conformation(
     max_iterations: int = 200,
     max_wall_seconds: float | None = None,
     contact_screen: Any = None,
+    targets: Sequence[Any] | None = None,
     return_result: bool = False,
 ) -> Any:
-    """Return a new structure matching a CP target and declared bond policy.
+    """Return a new structure matching a ring target and declared bond policy.
 
-    Pass either ``target_cp`` (Cartesian CP vector) or legacy amplitudes and
-    phases. Scheduled bonds require one explicit target per ring bond; bounded
+    Pass either ``target_cp`` (Cartesian CP vector), legacy amplitudes and
+    phases, or generic ``targets`` (hard or soft ``ObservableTarget`` values
+    such as atom positions, dihedrals, and transannular distances). Cremer–Pople
+    is optional. A CP-plane degeneracy is reported only when CP is requested.
+    Scheduled bonds require one explicit target per ring bond; bounded
     bonds retain the declared intervals and use weighted soft stretch targets.
     For bounded bonds, ``bond_targets_A`` and ``bond_weight`` override the
     corresponding policy defaults when supplied.
@@ -621,6 +731,23 @@ def set_ring_conformation(
             ring_atoms, policy, bond_targets_A=bond_targets_A, bond_weight=bond_weight
         ),
     )
+    cp_requested = any(
+        value is not None for value in (target_cp, target_amplitudes, target_phases)
+    )
+    if targets and not cp_requested:
+        return _solve_observable_targets(
+            ring,
+            tuple(targets),
+            constraints=constraints,
+            active_dofs=active_dofs,
+            tolerance=tolerance,
+            max_iterations=max_iterations,
+            max_wall_seconds=max_wall_seconds,
+            contact_screen=contact_screen,
+            return_result=return_result,
+        )
+    if cp_requested:
+        _require_cp_plane(ring)
     target = _cp_target(len(ring.atom_ids), target_amplitudes, target_phases, target_cp)
     bonds = _bond_targets(
         ring, bond_targets_A, required=ring.policy.bond_policy == "scheduled"
@@ -642,6 +769,7 @@ def set_ring_conformation(
         tolerance=tolerance,
         max_iterations=max_iterations,
         max_wall_seconds=max_wall_seconds,
+        contact_screen=contact_screen,
     )
     solved = solve_kinematic_ik(problem)
     verification = validation = structure = None
@@ -878,6 +1006,7 @@ def interpolate_ring_conformation(
         tolerance=tolerance,
         max_iterations=max_iterations,
         max_wall_seconds=max_wall_seconds,
+        contact_screen=contact_screen,
     )
     continuation = plan_kinematic_continuation(
         problem,
