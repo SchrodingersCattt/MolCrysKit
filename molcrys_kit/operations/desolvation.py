@@ -10,8 +10,10 @@ local to the current structure and molecule traversal order, not stable
 cross-structure chemical identifiers.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import List, Sequence
+
+import networkx as nx
 
 from ..structures.crystal import MolecularCrystal
 from ..analysis.stoichiometry import StoichiometryAnalyzer
@@ -24,13 +26,15 @@ class DesolvationPlan:
     """Resolved desolvation selectors for one crystal.
 
     A plan is valid only for the structure and selectors it was resolved
-    from. ``structure_fingerprint`` is a content fingerprint of that
-    structure: molecule count plus a topology-stable per-molecule key
-    (``graph_invariant`` of each molecule's labeled graph) in molecule
-    order. Local species-ID strings are not used, because those labels
-    are numbered by first encounter within a formula group. Object
-    identity is not used either. ``targets`` stores the selectors passed
-    to :func:`resolve_desolvation_targets`.
+    from. Binding keeps a content snapshot of each molecule's
+    element-labeled graph, in molecule order. Validation uses the same
+    two-stage check as :class:`StoichiometryAnalyzer`: the
+    ``graph_invariant`` prefilter, then element-labeled VF2 isomorphism
+    at each molecule index. The invariant alone is necessary but not
+    sufficient and does not distinguish every same-formula isomer pair
+    (for example hydrogen-complete ethanol and dimethyl ether). Local
+    species-ID strings and object identity are not used. ``targets``
+    stores the selectors passed to :func:`resolve_desolvation_targets`.
 
     ``available_species`` and ``species_to_remove`` use species IDs that are
     local to the current structure and molecule traversal order.
@@ -43,25 +47,51 @@ class DesolvationPlan:
     available_species: tuple[str, ...]
     targets: tuple[str, ...]
     structure_fingerprint: tuple[int, tuple[tuple, ...]]
+    reference_graphs: tuple[nx.Graph, ...] = field(compare=False, hash=False)
 
 
 def _structure_fingerprint(
     crystal: MolecularCrystal,
 ) -> tuple[int, tuple[tuple, ...]]:
-    """Return a content fingerprint for desolvation-plan binding.
+    """Return the graph-invariant prefilter used in plan binding.
 
-    The fingerprint is ``(molecule_count, topology_keys_in_molecule_order)``.
-    Each per-molecule key is :func:`~molcrys_kit.utils.graph.graph_invariant`
-    of that molecule's element-labeled graph, the same invariant
-    :class:`StoichiometryAnalyzer` already uses to distinguish isomers.
-    Local species-ID strings are not used: those labels are assigned by
-    first encounter within a formula group, so ``[ethanol, ether]`` and
-    ``[ether, ethanol]`` would otherwise share ``('C2O_1', 'C2O_2')``.
-    Object identity is not used, so a copy of the same structure is
-    accepted and an in-place mutation of the molecule list is rejected.
+    This is ``(molecule_count, invariants_in_molecule_order)``. It is a
+    necessary but not sufficient check: :class:`StoichiometryAnalyzer`
+    still applies element-labeled VF2 when invariants match. Plan
+    validation therefore also compares each molecule to the plan's
+    reference graphs with that VF2 step.
     """
     keys = tuple(graph_invariant(molecule.graph) for molecule in crystal.molecules)
     return (len(crystal.molecules), keys)
+
+
+def _reference_graphs(crystal: MolecularCrystal) -> tuple[nx.Graph, ...]:
+    """Copy each molecule's element-labeled graph, in molecule order."""
+    return tuple(molecule.graph.copy() for molecule in crystal.molecules)
+
+
+def _element_labeled_isomorphic(graph_a: nx.Graph, graph_b: nx.Graph) -> bool:
+    """Return whether two molecule graphs match by the analyzer's VF2 check."""
+
+    def node_match(n1, n2):
+        return n1["symbol"] == n2["symbol"]
+
+    if graph_invariant(graph_a) != graph_invariant(graph_b):
+        return False
+    return nx.is_isomorphic(graph_a, graph_b, node_match=node_match)
+
+
+def _crystal_matches_plan(plan: DesolvationPlan, crystal: MolecularCrystal) -> bool:
+    """Return whether each molecule is isomorphic to the plan's graph at that index."""
+    molecules = crystal.molecules
+    if len(molecules) != len(plan.reference_graphs):
+        return False
+    if plan.structure_fingerprint != _structure_fingerprint(crystal):
+        return False
+    return all(
+        _element_labeled_isomorphic(molecule.graph, reference)
+        for molecule, reference in zip(molecules, plan.reference_graphs)
+    )
 
 
 def _validate_plan_for_crystal(
@@ -70,8 +100,7 @@ def _validate_plan_for_crystal(
     targets: Sequence[str],
 ) -> None:
     """Reject a plan that does not belong to this crystal and selectors."""
-    fingerprint = _structure_fingerprint(crystal)
-    if plan.structure_fingerprint != fingerprint:
+    if not _crystal_matches_plan(plan, crystal):
         raise ValueError(
             "DesolvationPlan does not belong to this crystal. "
             "A plan is valid only for the structure it was resolved from; "
@@ -161,6 +190,7 @@ def resolve_desolvation_targets(
         available_species=tuple(analyzer.species_map.keys()),
         targets=tuple(targets),
         structure_fingerprint=_structure_fingerprint(crystal),
+        reference_graphs=_reference_graphs(crystal),
     )
 
 
