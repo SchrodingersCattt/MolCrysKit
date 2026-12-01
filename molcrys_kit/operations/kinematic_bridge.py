@@ -243,13 +243,13 @@ def _refresh_entity_embedding(
 def _refresh_atom_entity(
     atoms: Any, lattice: np.ndarray | None, fallback_ids: Sequence[str] | None = None
 ) -> None:
-    entity = getattr(atoms, "chemical_entity", None)
-    if entity is None:
-        return
     identifiers = atoms.arrays.get(KEY_ATOM_ID)
     if identifiers is None and fallback_ids is not None:
         identifiers = np.asarray(tuple(fallback_ids), dtype=str)
         atoms.set_array(KEY_ATOM_ID, identifiers)
+    entity = getattr(atoms, "chemical_entity", None)
+    if entity is None:
+        return
     if identifiers is None or len(set(map(str, identifiers))) != len(atoms):
         raise KinematicError(
             "typed chemistry requires unique atom ids for frame export"
@@ -360,6 +360,8 @@ def path_to_ase_images(
     The template defaults to the model's reference structure (via
     ``MolecularCrystal.to_ase`` or the molecule itself) and is reordered onto
     the model atom order by stable ``atom_id`` when it carries ids. Every
+    frame carries the model's stable atom IDs even when the input was an ASE
+    structure without a typed chemical entity.
     sample is rebuilt through the shared frame materialisation helper, so
     coordinate-dependent arrays (``frac_*``, ``image_shift``), cached
     calculator results and coordinate-derived bond records are dropped instead
