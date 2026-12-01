@@ -4,8 +4,10 @@
 mck io molecules input.cif --json
 ```
 
-Report zero-based molecule index, topology-aware species ID, formula, count,
-and centroid. State whether the inventory represents unresolved disorder or an
+Report zero-based molecule index, species ID, formula, count, and centroid.
+Species IDs come from the shared StoichiometryAnalyzer classifier and are
+local to the current structure and molecule traversal order, not stable
+cross-structure chemical IDs. State whether the inventory represents unresolved disorder or an
 ordered realization. Change bond scale only after inspecting a concrete
 missing or implausible bond.
 

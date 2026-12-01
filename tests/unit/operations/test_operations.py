@@ -22,7 +22,7 @@ from molcrys_kit.operations.perturbation import (
     apply_directional_displacement,
     apply_random_rotation,
 )
-from molcrys_kit.operations.desolvation import Desolvator, remove_solvents
+from molcrys_kit.operations.desolvation import Desolvator, remove_solvents, resolve_desolvation_targets
 from molcrys_kit.operations.builders import (
     assemble_replica_supercell,
     create_supercell,
@@ -377,15 +377,70 @@ class TestDesolvation:
         result = remove_solvents(crystal_with_water, ["H2O"])
         assert len(result.molecules) < len(crystal_with_water.molecules)
 
-    def test_remove_by_species_id_preserves_other_species_with_same_formula(self, cubic_lattice_10):
+    def _cco_coc_crystal(self, cubic_lattice_10, *, reverse=False):
         ethanol = CrystalMolecule(Atoms("CCO", positions=[[0, 0, 0], [1.5, 0, 0], [2.9, 0, 0]]))
         ether = CrystalMolecule(Atoms("COC", positions=[[4, 5, 5], [5.4, 5, 5], [6.8, 5, 5]]))
-        crystal = MolecularCrystal(cubic_lattice_10, [ethanol, ether])
+        molecules = [ether, ethanol] if reverse else [ethanol, ether]
+        return MolecularCrystal(cubic_lattice_10, molecules), ethanol, ether
+
+    def test_remove_by_species_id_preserves_other_species_with_same_formula(self, cubic_lattice_10):
+        crystal, ethanol, ether = self._cco_coc_crystal(cubic_lattice_10)
 
         result = remove_solvents(crystal, ["C2O_2"])
 
         assert len(result.molecules) == 1
         np.testing.assert_allclose(result.molecules[0].get_positions(), ethanol.get_positions())
+
+    def test_inventory_and_desolvator_share_species_ids(self, cubic_lattice_10):
+        from molcrys_kit.analysis.stoichiometry import StoichiometryAnalyzer
+        from molcrys_kit.cli.io_cmd import _species_ids
+
+        crystal, ethanol, ether = self._cco_coc_crystal(cubic_lattice_10)
+        inventory_ids = _species_ids(crystal)
+        analyzer_ids = StoichiometryAnalyzer(crystal).molecule_species_ids()
+
+        assert inventory_ids == analyzer_ids
+        assert inventory_ids == ["C2O_1", "C2O_2"]
+        assert inventory_ids[0] != inventory_ids[1]
+
+        result = remove_solvents(crystal, [inventory_ids[0]])
+        assert len(result.molecules) == 1
+        # The remaining isomer is the one inventory did not call C2O_1.
+        # IDs on the result are recomputed and may be relabeled.
+        np.testing.assert_allclose(result.molecules[0].get_positions(), ether.get_positions())
+
+    def test_species_ids_are_local_to_traversal_order(self, cubic_lattice_10):
+        from molcrys_kit.cli.io_cmd import _species_ids
+
+        forward, ethanol, ether = self._cco_coc_crystal(cubic_lattice_10)
+        reversed_crystal, _, _ = self._cco_coc_crystal(cubic_lattice_10, reverse=True)
+
+        assert _species_ids(forward) == ["C2O_1", "C2O_2"]
+        assert _species_ids(reversed_crystal) == ["C2O_1", "C2O_2"]
+
+        result = remove_solvents(reversed_crystal, ["C2O_1"])
+        assert len(result.molecules) == 1
+        np.testing.assert_allclose(result.molecules[0].get_positions(), ethanol.get_positions())
+
+    def test_unmatched_target_rejected_before_deletion(self, crystal_with_water):
+        with pytest.raises(ValueError, match="Unmatched target selector"):
+            remove_solvents(crystal_with_water, ["H2O_1", "C2H6O_999"])
+        assert len(crystal_with_water.molecules) == 2
+        formulas = [mol.get_chemical_formula() for mol in crystal_with_water.molecules]
+        assert "H2O" in formulas
+
+    def test_allow_unmatched_removes_only_matched_selectors(self, crystal_with_water):
+        plan = resolve_desolvation_targets(crystal_with_water, ["H2O_1", "C2H6O_999"])
+        assert plan.matched_targets == ("H2O_1",)
+        assert plan.unmatched_targets == ("C2H6O_999",)
+
+        result = remove_solvents(
+            crystal_with_water,
+            ["H2O_1", "C2H6O_999"],
+            allow_unmatched=True,
+            plan=plan,
+        )
+        assert [mol.get_chemical_formula() for mol in result.molecules] == ["CO"]
 
     def test_empty_result_raises(self, cubic_lattice_10):
         water = CrystalMolecule(
@@ -396,7 +451,11 @@ class TestDesolvation:
             remove_solvents(crystal, ["Water"])
 
     def test_no_match_unchanged(self, crystal_with_water):
-        result = remove_solvents(crystal_with_water, ["Benzene"])
+        with pytest.raises(ValueError, match="Unmatched target selector"):
+            remove_solvents(crystal_with_water, ["Benzene"])
+        result = remove_solvents(
+            crystal_with_water, ["Benzene"], allow_unmatched=True
+        )
         assert len(result.molecules) == len(crystal_with_water.molecules)
 
 
