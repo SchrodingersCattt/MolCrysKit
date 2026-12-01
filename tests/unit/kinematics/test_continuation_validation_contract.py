@@ -152,3 +152,18 @@ def test_standard_planner_and_plain_path_keep_their_applicable_checks():
     plain_report = validate_kinematic_path(plain)
     assert plain_report.accepted
     assert plain_report.check("scheduled_targets").kind == "diagnostic"
+
+
+def test_plain_duck_path_may_carry_a_sampling_schedule_without_continuation():
+    path = moving_path()
+    plain = SimpleNamespace(
+        model=path.model,
+        states=(path.states[0], path.states[0]),
+        lambdas=np.array([0.0, 1.0]),
+        schedule=np.array([0.0, 1.0]),
+        source="direct",
+    )
+    report = validate_kinematic_path(plain)
+    assert report.accepted and report.status == "valid"
+    assert report.check("scheduled_targets").kind == "diagnostic"
+    assert report.provenance["endpoint_scope"] == "unspecified"

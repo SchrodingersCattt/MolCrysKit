@@ -1013,7 +1013,13 @@ def _continuation_metadata(
             isinstance(provenance, Mapping)
             and provenance.get("method") == "predictor_corrector"
         )
-        or any(value is not None for value in (schedule, problem, selected))
+        or selected is not None
+        or (problem is not None and hasattr(problem, "tasks"))
+        or (
+            schedule is not None
+            and callable(getattr(schedule, "value", None))
+            and hasattr(schedule, "observable")
+        )
     )
     if not required:
         return _ContinuationMetadata(False)
@@ -2055,7 +2061,7 @@ def validate_kinematic_path(
             and getattr(model, "pair_lattices", None)
             and getattr(model, "pair_pbc", None)
             else "observable_targets"
-            if scheduled is not None
+            if metadata.required and not metadata.errors
             else "unspecified"
         ),
         "tolerance_classes": asdict(resolved_tolerances),
