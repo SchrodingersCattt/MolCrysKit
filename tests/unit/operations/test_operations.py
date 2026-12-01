@@ -442,6 +442,61 @@ class TestDesolvation:
         )
         assert [mol.get_chemical_formula() for mol in result.molecules] == ["CO"]
 
+    def _water_and_c4_crystal(self, cubic_lattice_10, *, reverse=False):
+        water = CrystalMolecule(
+            Atoms("OHH", positions=[[0, 0, 0], [0.96, 0, 0], [0, 0.96, 0]])
+        )
+        host = CrystalMolecule(
+            Atoms("CCCC", positions=[[5, 0, 0], [6.5, 0, 0], [8.0, 0, 0], [9.5, 0, 0]])
+        )
+        molecules = [host, water] if reverse else [water, host]
+        return MolecularCrystal(cubic_lattice_10, molecules), water, host
+
+    def test_reused_plan_rejected_for_swapped_molecule_order(self, cubic_lattice_10):
+        from molcrys_kit.analysis.stoichiometry import StoichiometryAnalyzer
+
+        crystal_a, _, _ = self._water_and_c4_crystal(cubic_lattice_10)
+        crystal_b, _, _ = self._water_and_c4_crystal(cubic_lattice_10, reverse=True)
+
+        plan = resolve_desolvation_targets(crystal_a, ["H2O_1"])
+        assert plan.targets == ("H2O_1",)
+        assert plan.molecule_indices == (0,)
+        assert plan.structure_fingerprint == (2, ("H2O_1", "C4_1"))
+        assert plan.structure_fingerprint != (
+            len(crystal_b.molecules),
+            tuple(StoichiometryAnalyzer(crystal_b).molecule_species_ids()),
+        )
+
+        original_formulas = [mol.get_chemical_formula() for mol in crystal_b.molecules]
+        assert original_formulas == ["C4", "H2O"]
+        with pytest.raises(ValueError, match="does not belong to this crystal"):
+            remove_solvents(crystal_b, ["H2O_1"], plan=plan)
+        assert [mol.get_chemical_formula() for mol in crystal_b.molecules] == original_formulas
+
+        result = remove_solvents(crystal_b, ["H2O_1"])
+        assert [mol.get_chemical_formula() for mol in result.molecules] == ["C4"]
+
+    def test_same_crystal_precomputed_plan_desolvates(self, cubic_lattice_10):
+        crystal, _, _ = self._water_and_c4_crystal(cubic_lattice_10)
+        plan = resolve_desolvation_targets(crystal, ["H2O_1"])
+
+        result = remove_solvents(crystal, ["H2O_1"], plan=plan)
+        assert [mol.get_chemical_formula() for mol in result.molecules] == ["C4"]
+        assert [mol.get_chemical_formula() for mol in crystal.molecules] == ["H2O", "C4"]
+
+        copied = MolecularCrystal(crystal.lattice, list(crystal.molecules), pbc=crystal.pbc)
+        copied_result = remove_solvents(copied, ["H2O_1"], plan=plan)
+        assert [mol.get_chemical_formula() for mol in copied_result.molecules] == ["C4"]
+
+    def test_reused_plan_rejected_for_mismatched_targets(self, cubic_lattice_10):
+        crystal, _, _ = self._water_and_c4_crystal(cubic_lattice_10)
+        plan = resolve_desolvation_targets(crystal, ["H2O_1"])
+        original_formulas = [mol.get_chemical_formula() for mol in crystal.molecules]
+        with pytest.raises(ValueError, match="targets do not match"):
+            remove_solvents(crystal, ["Water"], plan=plan)
+        assert [mol.get_chemical_formula() for mol in crystal.molecules] == original_formulas
+        assert original_formulas == ["H2O", "C4"]
+
     def test_empty_result_raises(self, cubic_lattice_10):
         water = CrystalMolecule(
             Atoms("OHH", positions=[[0, 0, 0], [0.96, 0, 0], [0, 0.96, 0]])

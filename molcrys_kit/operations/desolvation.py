@@ -22,6 +22,12 @@ from ..constants.config import COMMON_SOLVENTS
 class DesolvationPlan:
     """Resolved desolvation selectors for one crystal.
 
+    A plan is valid only for the structure and selectors it was resolved
+    from. ``structure_fingerprint`` is a content fingerprint of that
+    structure (molecule count and species IDs in molecule order), not an
+    object identity. ``targets`` stores the selectors passed to
+    :func:`resolve_desolvation_targets`.
+
     ``available_species`` and ``species_to_remove`` use species IDs that are
     local to the current structure and molecule traversal order.
     """
@@ -31,6 +37,49 @@ class DesolvationPlan:
     species_to_remove: tuple[str, ...]
     molecule_indices: tuple[int, ...]
     available_species: tuple[str, ...]
+    targets: tuple[str, ...]
+    structure_fingerprint: tuple[int, tuple[str, ...]]
+
+
+def _structure_fingerprint(
+    crystal: MolecularCrystal,
+    analyzer: StoichiometryAnalyzer | None = None,
+) -> tuple[int, tuple[str, ...]]:
+    """Return a content fingerprint for desolvation-plan binding.
+
+    The fingerprint is ``(molecule_count, species_ids_in_molecule_order)``.
+    Species IDs come from :class:`StoichiometryAnalyzer` and therefore
+    distinguish structures whose molecules are the same species in a
+    different order. Object identity is not used, so a copy of the same
+    structure is accepted and an in-place mutation of the molecule list is
+    rejected.
+    """
+    if analyzer is None:
+        analyzer = StoichiometryAnalyzer(crystal)
+    return (len(crystal.molecules), tuple(analyzer.molecule_species_ids()))
+
+
+def _validate_plan_for_crystal(
+    plan: DesolvationPlan,
+    crystal: MolecularCrystal,
+    targets: Sequence[str],
+) -> None:
+    """Reject a plan that does not belong to this crystal and selectors."""
+    fingerprint = _structure_fingerprint(crystal)
+    if plan.structure_fingerprint != fingerprint:
+        raise ValueError(
+            "DesolvationPlan does not belong to this crystal. "
+            "A plan is valid only for the structure it was resolved from; "
+            "re-resolve the plan against the crystal being desolvated."
+        )
+    provided = tuple(targets)
+    if plan.targets != provided:
+        raise ValueError(
+            "DesolvationPlan targets do not match the provided targets. "
+            f"The plan was resolved from {plan.targets!r}, "
+            f"but remove_solvents received {provided!r}. "
+            "A plan is valid only for the selectors it was resolved from."
+        )
 
 
 def _formula_from_species_id(species_id: str) -> str:
@@ -71,6 +120,11 @@ def resolve_desolvation_targets(
 ) -> DesolvationPlan:
     """Validate each target selector against the shared species classifier.
 
+    Returns a :class:`DesolvationPlan` bound to this crystal and these
+    selectors. The plan is valid only for that structure and selector
+    list; it is not portable to a different crystal or to a mutated
+    molecule list.
+
     Returns matched and unmatched selectors without deleting molecules.
     """
     if analyzer is None:
@@ -100,6 +154,8 @@ def resolve_desolvation_targets(
         species_to_remove=tuple(species_to_remove),
         molecule_indices=tuple(sorted(molecule_indices)),
         available_species=tuple(analyzer.species_map.keys()),
+        targets=tuple(targets),
+        structure_fingerprint=_structure_fingerprint(crystal, analyzer),
     )
 
 
@@ -150,6 +206,11 @@ class Desolvator:
             and continue.
         plan : DesolvationPlan, optional
             Precomputed resolution from :func:`resolve_desolvation_targets`.
+            The plan must have been resolved from this structure (by
+            content, not object identity) and from the same ``targets``.
+            A plan from a different crystal, a mutated molecule list, or
+            a different selector list is rejected before any molecule is
+            deleted.
 
         Returns
         -------
@@ -159,11 +220,15 @@ class Desolvator:
         Raises
         ------
         ValueError
-            If any selector is unmatched and ``allow_unmatched`` is False,
-            or if the resulting crystal would be empty after desolvation.
+            If ``plan`` does not belong to this crystal or was resolved
+            from different targets, if any selector is unmatched and
+            ``allow_unmatched`` is False, or if the resulting crystal
+            would be empty after desolvation.
         """
         if plan is None:
             plan = resolve_desolvation_targets(crystal, targets)
+        else:
+            _validate_plan_for_crystal(plan, crystal, targets)
         if plan.unmatched_targets and not allow_unmatched:
             raise ValueError(format_unmatched_target_error(plan))
 
@@ -208,6 +273,9 @@ def remove_solvents(
         Pass True to keep the previous loose behavior.
     plan : DesolvationPlan, optional
         Precomputed resolution from :func:`resolve_desolvation_targets`.
+        The plan is valid only for the structure and selectors it was
+        resolved from. A mismatched crystal or target list is rejected
+        before deletion.
 
     Returns
     -------
