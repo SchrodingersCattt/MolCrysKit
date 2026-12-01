@@ -78,24 +78,36 @@ coordinate values.
 | `JointSlot(kind="prismatic")` | length in Angstrom, optional bounds | |
 | `LocalModeSlot(bounded=True)` | `eta` in `[lo, hi]` per component | pair-derived shape mode, standard endpoint workflow |
 | `LocalModeSlot` for a free mode | free local displacement, caller-declared | unbounded by default; `free_bounds` declares limits for each component |
-| `CellSlot` | 6 strain components in the reference lattice basis | `L(s) = expm(sum_a s_a E_a) @ L_ref` |
+| `CellSlot` | 6 Cartesian logarithmic strain components | `L(s) = L_ref @ expm(sum_a s_a E_a)` |
 
 Cell generators are the six symmetric matrices
 `E_aa = e_a e_a^T`, `E_ab = (e_a e_b^T + e_b e_a^T) / 2`. The chart therefore
-spans positive-determinant deformations with no rotation component: the global
+spans positive-definite Cartesian deformations with no rotation component: the global
 cell-rotation gauge is removed by construction, and basis correspondence is the
-declared reference lattice. The six-component strain vector must satisfy
-`||s||_2 <= max_strain`; fitting, optimization and path validation check the
-same bound. Forward evaluation and tangent retraction do not clip states.
+declared reference lattice. The dimensionless tensor `S = sum_a s_a E_a`
+must satisfy `||S||_F <= max_strain`; fitting, optimization and path validation
+check the same bound. In engineering-shear coordinates the squared norm is
+`s_xx² + s_yy² + s_zz² + (s_xy² + s_xz² + s_yz²) / 2`.
+Forward evaluation and tangent retraction do not clip states; explicit
+`clip_state` projects a cell strain onto the declared Frobenius ball.
 This chart is used only when the caller asks for a variable cell; a fixed cell
 is the default and no cell slot is created.
 
-The symmetric strain is defined in this reference basis. Under a general
-unimodular change of lattice basis `L' = U L`, the deformation becomes
-`U exp(S) U^-1`, which need not have a symmetric logarithm. Consequently the
-same physical cell change can be representable in one basis and refused in an
-equivalent basis. A Cartesian-strain or metric-based chart is deferred; this
-implementation does not establish the basis-independence H5 benchmark in #248.
+The strain tensor is Cartesian: a right-handed unimodular lattice re-basing
+`L_ref' = U L_ref` gives `L'(s) = U L(s)` with the same `s`. For partial PBC,
+the basis change must preserve the periodic translation subgroup. A common
+Cartesian rotation transforms `S` by orthogonal conjugation and leaves its
+Frobenius bound unchanged. The chart requires a positive-determinant reference
+cell; orientation-reversing basis changes fall outside that existing contract.
+The inverse rejects a target carrying a global cell rotation beyond the
+`1e-10` dimensionless rotation-gauge tolerance rather than rotating the cell
+or atomic positions to force a fit.
+
+This changes the previous strain contract: coordinates used to describe a
+symmetric left-acting, lattice-basis deformation and `max_strain` bounded the
+six-vector's Euclidean norm. They now describe a right-acting Cartesian tensor
+and `max_strain` bounds its Frobenius norm. Stored nonzero strain vectors and
+shear-bound decisions must therefore be reinterpreted when upgrading.
 
 Torsions are stored lifted. `wrap_angle` and `lift_angle` exist for output
 conventions and for reading external trajectories; they are never applied
@@ -148,7 +160,7 @@ for its active degrees of freedom; it is not a sparse large-system solver.
 d X_i / d theta_j = axis_world x (X_i - pivot_world)      # rotational joints
 d X_i / d t_root  = I                                     # Cartesian root
 d X_i / d u_root  = L                                     # row-lattice, fixed cell
-d L  / d s_a      = frechet_derivative(expm, A, E_a) @ L_ref
+d L  / d s_a      = L_ref @ frechet_derivative(expm, A, E_a)
 ```
 
 Derivatives are validated against central finite differences away from
@@ -215,7 +227,11 @@ For a complete structure target, `fit_state` requires a bijection covering all
 atoms in both structures, matching elements, compatible supplied molecular
 graphs, identical PBC, and a matching lattice. A fixed-cell model refuses a
 different lattice; a variable-cell model fits the target lattice inside its
-strain bound. Endpoint position residuals use the maximum per-atom Euclidean
+strain bound. Cell residuals use the dimensionless Cartesian mismatch
+`||solve(L_ref, L_achieved - L_target)||_F`, invariant under a common basis
+change or Cartesian rotation. This replaces the previous ratio of lattice
+matrix norms, so its numerical values and fixed-cell threshold decisions can
+change. Endpoint position residuals use the maximum per-atom Euclidean
 displacement with minimum images on periodic axes of the **current** lattice.
 Periodic root translations are lifted with the exact Cartesian minimum image,
 including for skewed cells; non-periodic fractional components are not wrapped.
