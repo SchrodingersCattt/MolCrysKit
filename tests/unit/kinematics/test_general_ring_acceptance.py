@@ -111,7 +111,27 @@ def test_fixed_cyclopropane_has_no_internal_motion():
     assert float(np.sqrt(np.mean(np.sum(motion * motion, axis=1)))) == 0.0
     assert float(np.max(np.abs(motion))) == 0.0
     _bonds_hold(ring.model, driven.solver.state, ring.bond_lengths_A)
-    soft_only = solve_kinematic_ik(
+    unmet_soft = solve_kinematic_ik(
+        IKProblem(
+            ring.model,
+            reference,
+            objectives=(
+                ObservableTarget(
+                    AtomDistance(ring.atom_ids[0], ring.atom_ids[1]),
+                    [ring.bond_lengths_A[0] + 0.4],
+                    mode="soft",
+                    weight=1.0,
+                ),
+            ),
+            active_dofs=ring.active_dofs(),
+            max_iterations=5,
+        )
+    )
+    assert unmet_soft.status is IKStatus.SOLVER_FAILED
+    assert unmet_soft.message == (
+        "no active degrees of freedom for soft-objective minimization"
+    )
+    satisfied = solve_kinematic_ik(
         IKProblem(
             ring.model,
             reference,
@@ -119,9 +139,11 @@ def test_fixed_cyclopropane_has_no_internal_motion():
             max_iterations=5,
         )
     )
-    assert soft_only.message == (
-        "no active degrees of freedom for soft-objective minimization"
+    assert satisfied.message != (
+        "hard target cannot be reached because there are no active degrees of freedom"
     )
+    satisfied_positions = np.asarray(ring.model.forward(satisfied.state), dtype=float)
+    assert np.array_equal(satisfied_positions, start)
 
 
 def test_cyclobutane_butterfly_changes_the_dihedral_and_keeps_bonds():
