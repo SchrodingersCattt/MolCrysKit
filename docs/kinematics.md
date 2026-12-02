@@ -431,6 +431,8 @@ has rotatable joints. Both terms participate even with only hard targets.
 sum of squared changes from the initial lifted torsions, excluding fixed
 joints. Set it to zero for a contact-only solve. The contact hinge uses the
 current-state lattice and the thresholds of the supplied policy.
+Continuation stores the effective contact policy from the IK problem, including
+an explicit continuation override, for resampling and independent validation.
 `IKResult.objective_values` reports soft targets by name and enabled
 regularizers as `regularizer:contact` and `regularizer:reference_torsion`.
 Their sum is the objective at the returned state. With regularizers present,

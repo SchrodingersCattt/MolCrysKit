@@ -434,7 +434,6 @@ def _solved_continuation(
     reports: Sequence["IKResult"],
     lambdas: np.ndarray | Sequence[float],
     roles: Sequence[str],
-    contact_policy: Any,
     *,
     adaptive: bool,
     subdivisions_used: int,
@@ -465,7 +464,7 @@ def _solved_continuation(
         reports=tuple(reports),
         constraints=_constraints(problem),
         provenance=provenance,
-        contact_policy=contact_policy,
+        contact_policy=problem.contact_policy,
         node_roles=tuple(roles),
     )
     return ContinuationResult(
@@ -550,7 +549,6 @@ def plan_kinematic_continuation(
             reports,
             values,
             roles,
-            contact_policy,
             adaptive=False,
             subdivisions_used=0,
             budget=budget,
@@ -605,7 +603,6 @@ def plan_kinematic_continuation(
         solved_reports,
         accepted_progress,
         accepted_roles,
-        contact_policy,
         adaptive=True,
         subdivisions_used=subdivisions_used,
         budget=budget,
