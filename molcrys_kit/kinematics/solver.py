@@ -278,8 +278,9 @@ class _Evaluator:
             i for i, task in enumerate(tasks) if task.mode == "soft"
         )
         self.regularizers = _Regularizers(problem)
-        self.has_soft_target = any(tasks[i].weight > 0 for i in self.soft_indices)
-        self.has_objective = self.regularizers.enabled or self.has_soft_target
+        self.has_objective = self.regularizers.enabled or any(
+            tasks[i].weight > 0 for i in self.soft_indices
+        )
         self.regularizer_state: KinematicState | None = None
         self.constraints = constraints
         self.active = active
@@ -513,6 +514,21 @@ class _Evaluator:
     def objective(self, x: np.ndarray) -> float:
         return sum(self.objective_values(x).values())
 
+    def frozen_objectives_satisfied(self, x: np.ndarray) -> bool:
+        """Check a frozen sample in physical tolerances, independently of cost scaling."""
+        state, snapshot, _, task_reports = self.evaluate(x)
+        if any(
+            self.tasks[i].weight > 0 and not task_reports[i].passed
+            for i in self.soft_indices
+        ):
+            return False
+        # The reference torsions equal their initial values on a frozen sample.
+        # The unweighted contact cost is the squared norm of the overlaps in Å.
+        regularizers, _ = self.regularizer_terms(state, snapshot)
+        return (
+            regularizers.get("regularizer:contact", 0.0) <= KINEMATICS_POSITION_TOL_A**2
+        )
+
     def objective_jacobian(self, x: np.ndarray) -> np.ndarray:
         state, snapshot, _reports, task_reports = self.evaluate(x)
         gradient = np.zeros(len(x))
@@ -682,18 +698,19 @@ def solve_kinematic_ik(problem: IKProblem) -> IKResult:
                 if not soft_success:
                     termination = str(result.message)
                     numerical_failure = iterations < problem.max_iterations
-        elif not len(active) and not all(
-            report.passed for report in initial[3] if report.mode == "hard"
-        ):
-            termination = (
-                "hard target cannot be reached because there are no active "
-                "degrees of freedom"
-            )
+        elif not len(active) and not hard_ok:
+            if any(
+                report.mode == "hard" and not report.passed for report in initial[3]
+            ):
+                termination = "hard target cannot be reached because there are no active degrees of freedom"
+            else:
+                termination = "hard constraints cannot be satisfied because there are no active degrees of freedom"
             soft_success = False
             numerical_failure = True
-        elif not len(active) and (
-            evaluator.has_soft_target
-            or (evaluator.regularizers.enabled and evaluator.objective(x) > 0)
+        elif (
+            not len(active)
+            and evaluator.has_objective
+            and not evaluator.frozen_objectives_satisfied(x)
         ):
             termination = "no active degrees of freedom for soft-objective minimization"
             soft_success = False

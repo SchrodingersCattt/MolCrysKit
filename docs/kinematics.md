@@ -438,9 +438,10 @@ regularizers as `regularizer:contact` and `regularizer:reference_torsion`.
 Their sum is the objective at the returned state. With regularizers present,
 an observable name starting with `regularizer:` or `observable:` gains the
 prefix `observable:`, so every contribution stays identifiable.
-An explicit positive-weight soft target requires at least one active degree of
-freedom. A frozen hard-target sample can carry a contact policy when its
-regularizer cost is zero.
+For a frozen sample the solver checks hard conditions first. It accepts the
+sample when each positive-weight soft target satisfies its component tolerances
+and the norm of the contact overlaps is within the kinematics position
+tolerance. The per-term costs retain their computed values.
 It is a local numerical method: failure to converge does not prove infeasibility.
 
 ## 8. Continuous paths

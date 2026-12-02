@@ -322,22 +322,75 @@ def test_zero_iteration_budget_does_not_report_a_soft_optimum():
     assert result.status is IKStatus.BUDGET_EXHAUSTED
 
 
-def test_frozen_soft_observable_is_reported_even_at_exactly_zero_cost():
+@pytest.mark.parametrize(
+    ("offset", "expected"),
+    [
+        (0.0, IKStatus.CONVERGED),
+        (1e-9, IKStatus.CONVERGED),
+        (1e-3, IKStatus.SOLVER_FAILED),
+    ],
+)
+def test_frozen_soft_observable_uses_its_declared_tolerance(offset, expected):
     model = two_component_model()
     state = model.reference_state()
     target = ObservableTarget(
         AtomPosition(model.atom_ids[1]),
-        model.forward(state)[1],
+        model.forward(state)[1] + [offset, 0, 0],
         mode="soft",
+        tolerance=1e-7,
     )
     result = solve_kinematic_ik(
         IKProblem(model, state, tasks=(target,), active_dofs=())
     )
-    assert result.task_reports[0].objective == 0.0
-    assert result.status is IKStatus.SOLVER_FAILED
-    assert (
-        result.message == "no active degrees of freedom for soft-objective minimization"
+    assert result.task_reports[0].objective == pytest.approx(0.5 * offset**2)
+    assert result.status is expected
+
+
+def test_frozen_hard_constraint_violation_precedes_an_unmet_soft_target():
+    model = two_component_model()
+    first, second = model.atom_ids
+    bond = DistanceConstraint(
+        atom_id_a=first, atom_id_b=second, bounds=(3, 4), tolerance=1e-7
     )
+    soft = ObservableTarget(AtomPosition(second), [4, 0, 0], mode="soft")
+    result = solve_kinematic_ik(
+        IKProblem(
+            model,
+            model.reference_state(),
+            constraints=(bond,),
+            tasks=(soft,),
+            active_dofs=(),
+        )
+    )
+    assert result.status is IKStatus.CONSTRAINT_VIOLATION
+    assert (
+        result.message
+        == "hard constraints cannot be satisfied because there are no active degrees of freedom"
+    )
+
+
+@pytest.mark.parametrize(
+    ("overlap", "expected"),
+    [
+        (1e-10, IKStatus.CONVERGED),
+        (1e-3, IKStatus.SOLVER_FAILED),
+    ],
+)
+def test_frozen_contact_accounts_for_numerical_position_tolerance(overlap, expected):
+    model = two_component_model()
+    policy = ContactPolicy(default_min_separation_A=2 + overlap)
+    result = solve_kinematic_ik(
+        IKProblem(
+            model,
+            model.reference_state(),
+            contact_policy=policy,
+            active_dofs=(),
+        )
+    )
+    assert result.objective_values["regularizer:contact"] == pytest.approx(
+        overlap**2, rel=1e-5, abs=0.0
+    )
+    assert result.status is expected
 
 
 def test_finite_difference_fallback_is_reported_and_solves_the_task():
