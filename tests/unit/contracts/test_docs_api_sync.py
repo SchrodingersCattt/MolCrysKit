@@ -34,6 +34,8 @@ PACKAGES: dict[str, str] = {
     "molcrys_kit.nets": "mck.nets",
     "molcrys_kit.utils": "mck.utils",
     "molcrys_kit.kinematics": "mck.kinematics",
+    "molcrys_kit.model_building": "mck.model_building",
+    "molcrys_kit.refinement.shelx": "mck.refinement.shelx",
 }
 
 # Symbols expected to be in __all__ (or top-level module exports) but
@@ -156,9 +158,7 @@ def api_text() -> str:
 
 # ---- parameterised tests ----
 @pytest.mark.parametrize("package_path, label", PACKAGES.items())
-def test_module_index_covers_all(
-    package_path: str, label: str, api_text: str
-) -> None:
+def test_module_index_covers_all(package_path: str, label: str, api_text: str) -> None:
     """Every symbol in __all__ must appear in the Module Index table.
 
     (Symbols listed in EXPECTED_MISSING are intentionally exempt.)
@@ -203,9 +203,7 @@ def test_capability_map_has_major_entries(api_text: str) -> None:
         "find_hydrogen_bonds",
     ]
     missing = [s for s in required if s not in api_text]
-    assert not missing, (
-        f"Critical symbols missing from Capability Map: {missing}"
-    )
+    assert not missing, f"Critical symbols missing from Capability Map: {missing}"
 
 
 # ---------------------------------------------------------------------------
