@@ -2,13 +2,15 @@
 
 Coordinates use fractional row vectors and a fixed row-vector lattice. A
 source ID names one reported site within its snapshot, even if two sites
-coincide. An image reference adds an operation ordinal and an integer lattice
-translation. Image operations preserve the source setting and operation order.
+coincide. An image reference adds an operation ordinal, an integer lattice
+translation, and the immutable snapshot identity of the source asymmetric unit.
+Image operations preserve the source setting and operation order.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from hashlib import sha256
 from math import isfinite
 from types import MappingProxyType
 from typing import Mapping
@@ -26,6 +28,50 @@ def _position(values) -> Vector3:
     if array.shape != (3,) or not np.all(np.isfinite(array)):
         raise ValueError("fractional position must contain three finite coordinates")
     return tuple(map(float, array))
+
+
+def _snapshot_identity(asu: "AsymmetricUnit") -> str:
+    """Hash the immutable source, cell, operation order, setting, and sites."""
+    digest = sha256()
+    digest.update(np.asarray(asu.lattice, dtype=float).tobytes())
+    symmetry = asu.symmetry
+    for value in (
+        symmetry.space_group_number,
+        symmetry.space_group_symbol,
+        symmetry.hall_symbol,
+        symmetry.source,
+        asu.setting,
+        asu.origin_choice,
+        asu.basis,
+    ):
+        digest.update(b"\0")
+        if value is not None:
+            digest.update(str(value).encode())
+    if asu.source is not None:
+        digest.update(asu.source.format.encode())
+        digest.update(b"\0")
+        digest.update(asu.source.source_id.encode())
+        digest.update(b"\0")
+        digest.update((asu.source.sha256 or "").encode())
+        digest.update(b"\0")
+        digest.update((asu.source.block or "").encode())
+    for operation in symmetry.operations:
+        digest.update(np.rint(operation.rotation).astype(np.int64).tobytes())
+        digest.update(
+            np.round(np.asarray(operation.translation, dtype=float), 12).tobytes()
+        )
+        digest.update((operation.xyz or "").encode())
+        digest.update(b"\0")
+    for site in asu.sites:
+        digest.update(site.site_id.encode())
+        digest.update(b"\0")
+        if site.fractional_position is not None:
+            digest.update(
+                np.round(
+                    np.asarray(site.fractional_position, dtype=float), 12
+                ).tobytes()
+            )
+    return digest.hexdigest()
 
 
 @dataclass(frozen=True)
@@ -99,6 +145,8 @@ class SiteObservation:
     fractional_su: tuple[float | None, float | None, float | None] | None = None
     fractional_raw: tuple[str | None, str | None, str | None] | None = None
     element_raw: str | None = None
+    effective_model_occupancy: float | None = None
+    occupancy_provenance: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.site_id, str) or not self.site_id.strip():
@@ -132,6 +180,26 @@ class SiteObservation:
             if len(raw) != 3:
                 raise ValueError("fractional_raw requires three components")
             object.__setattr__(self, "fractional_raw", raw)
+        if self.effective_model_occupancy is not None:
+            value = float(self.effective_model_occupancy)
+            if not isfinite(value):
+                raise ValueError("effective_model_occupancy must be finite or None")
+            object.__setattr__(self, "effective_model_occupancy", value)
+        elif self.occupancy.value is not None:
+            object.__setattr__(
+                self, "effective_model_occupancy", float(self.occupancy.value)
+            )
+        allowed_provenance = {"default", "explicit", "linked", "unevaluated"}
+        provenance = self.occupancy_provenance
+        if provenance is None:
+            provenance = (
+                "unevaluated" if self.effective_model_occupancy is None else "explicit"
+            )
+        if provenance not in allowed_provenance:
+            raise ValueError(
+                "occupancy_provenance must be default, explicit, linked, or unevaluated"
+            )
+        object.__setattr__(self, "occupancy_provenance", provenance)
 
     @property
     def occupancy_issue(self) -> str | None:
@@ -146,11 +214,12 @@ class SiteObservation:
 
 @dataclass(frozen=True)
 class ImageReference:
-    """One image operator ``R x + t + n`` scoped to an asymmetric unit."""
+    """One image operator ``R x + t + n`` bound to an asymmetric-unit snapshot."""
 
     site_id: str
     operation_index: int
     lattice_shift: ImageShift = (0, 0, 0)
+    snapshot_id: str | None = None
 
     def __post_init__(self) -> None:
         operation_index = exact_int(self.operation_index)
@@ -191,6 +260,7 @@ class AsymmetricUnit:
     setting: str | None = None
     origin_choice: str | None = None
     basis: str | None = None
+    snapshot_id: str = field(init=False, repr=True)
     _by_id: Mapping[str, SiteObservation] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
@@ -212,10 +282,33 @@ class AsymmetricUnit:
         object.__setattr__(self, "lattice", lattice)
         object.__setattr__(self, "sites", sites)
         object.__setattr__(self, "_by_id", MappingProxyType(by_id))
+        object.__setattr__(self, "snapshot_id", _snapshot_identity(self))
 
     def site(self, site_id: str) -> SiteObservation:
         """Look up one observation by its source ID."""
         return self._by_id[site_id]
+
+    def image_reference(
+        self,
+        site_id: str,
+        operation_index: int,
+        lattice_shift: ImageShift = (0, 0, 0),
+    ) -> ImageReference:
+        """Mint a reference bound to this snapshot and a known source site."""
+        self.site(site_id)
+        return ImageReference(site_id, operation_index, lattice_shift, self.snapshot_id)
+
+    def _require_image(self, image: ImageReference) -> ImageReference:
+        if not isinstance(image, ImageReference):
+            raise TypeError("image must be an ImageReference")
+        self.site(image.site_id)
+        if image.snapshot_id != self.snapshot_id:
+            raise ValueError(
+                "image reference does not match this asymmetric-unit snapshot"
+            )
+        if image.operation_index >= len(self.symmetry.operations):
+            raise ValueError("image reference operation_index is out of range")
+        return image
 
     def _source_position(self, site_id: str) -> Vector3:
         position = self.site(site_id).fractional_position
@@ -229,7 +322,7 @@ class AsymmetricUnit:
         shift = -np.rint(delta)
         fixed = np.all(np.abs(delta + shift) <= CIF_SYMMETRY_TOLERANCE, axis=1)
         stabilizers = tuple(
-            ImageReference(site_id, int(index), tuple(map(int, shift[index])))
+            self.image_reference(site_id, int(index), tuple(map(int, shift[index])))
             for index in np.flatnonzero(fixed)
         )
         visited = np.zeros(len(transformed), dtype=bool)
@@ -247,7 +340,9 @@ class AsymmetricUnit:
                 raise ValueError(f"ambiguous symmetry orbit for site {site_id!r}")
             visited |= matches
             images.append(
-                ImageReference(site_id, index, tuple(map(int, -np.floor(position))))
+                self.image_reference(
+                    site_id, index, tuple(map(int, -np.floor(position)))
+                )
             )
         return SiteOrbit(tuple(images), stabilizers)
 
@@ -256,13 +351,15 @@ class AsymmetricUnit:
         return self._orbit_at(site_id, self._source_position(site_id))
 
     def observed_cell_population(self, site_id: str) -> float | None:
-        """Return multiplicity times a usable occupancy for one source site."""
+        """Return multiplicity times a usable model occupancy for one source site."""
         site = self.site(site_id)
-        if site.occupancy_issue is not None or site.fractional_position is None:
+        value = site.effective_model_occupancy
+        if value is None or not 0.0 <= value <= 1.0 or site.fractional_position is None:
             return None
-        return self.orbit(site_id).multiplicity * float(site.occupancy.value)
+        return self.orbit(site_id).multiplicity * float(value)
 
     def _image_at(self, image: ImageReference, position: Vector3) -> Vector3:
+        image = self._require_image(image)
         operation = self.symmetry.operations[image.operation_index]
         return _position(operation.apply(position) + image.lattice_shift)
 
@@ -276,7 +373,7 @@ class AsymmetricUnit:
 
     def source_fractional(self, image: ImageReference, position: Vector3) -> Vector3:
         """Invert the exact operation and lattice shift on an unwrapped image."""
-        self.site(image.site_id)
+        image = self._require_image(image)
         operation = self.symmetry.operations[image.operation_index]
         return _position(
             operation.inverse().apply(

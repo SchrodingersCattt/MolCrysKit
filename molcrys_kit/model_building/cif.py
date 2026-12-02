@@ -156,7 +156,9 @@ def read_cif_observations(
 
     Multi-block input requires an explicit block. A nontrivial space group
     requires its written operation loop, in the coordinate setting of the rows.
-    A missing occupancy is kept missing. No chemistry or packing is inferred.
+    Declared space-group labels must match those explicit operations, or a
+    recognised origin shift of the declared group. A missing occupancy is kept
+    missing. No chemistry or packing is inferred.
     """
     path = Path(path)
     source = path.read_bytes()
@@ -212,12 +214,148 @@ def read_cif_observations(
             for op in symmetry.operations
         ),
     )
+    setting = _clean_cif_text_value(data.get("_space_group_it_coordinate_system_code"))
+    _confirm_declared_space_group(symmetry, setting=setting)
     return AsymmetricUnit(
         lattice=Lattice.from_parameters(*parameters).matrix,
         symmetry=symmetry,
         sites=_read_sites(data),
         source=SourceProvenance("cif", path.name, sha256(source).hexdigest(), key),
-        setting=_clean_cif_text_value(
-            data.get("_space_group_it_coordinate_system_code")
-        ),
+        setting=setting,
     )
+
+
+def _confirm_declared_space_group(symmetry, *, setting: str | None) -> None:
+    """Require declared labels to match the explicit operations or their origin.
+
+    The check reuses ``_validate_declared_space_group``. A closed group that
+    differs from the declaration only by a crystallographic origin shift is
+    accepted. Explicit operations are never replaced by a standard setting.
+    """
+    from itertools import product
+
+    import numpy as np
+
+    from ..operations.forward import (
+        InvalidSymmetryError,
+        LatticeBasisChange,
+        _fractional_operation_from_symmop,
+        _hall_symmetry_entry,
+        _operations_from_xyz,
+        _pymatgen_space_group,
+        _same_operation_set,
+        _validate_declared_space_group,
+    )
+
+    try:
+        _validate_declared_space_group(
+            symmetry.operations,
+            space_group_number=symmetry.space_group_number,
+            space_group_symbol=symmetry.space_group_symbol,
+            hall_symbol=symmetry.hall_symbol,
+            setting=setting,
+            origin_choice=None,
+            basis=None,
+        )
+        return
+    except InvalidSymmetryError as error:
+        reference = _standard_reference_operations(
+            space_group_number=symmetry.space_group_number,
+            space_group_symbol=symmetry.space_group_symbol,
+            hall_symbol=symmetry.hall_symbol,
+            pymatgen_space_group=_pymatgen_space_group,
+            hall_symmetry_entry=_hall_symmetry_entry,
+            operations_from_xyz=_operations_from_xyz,
+            fractional_operation_from_symmop=_fractional_operation_from_symmop,
+            same_operation_set=_same_operation_set,
+        )
+        if reference is not None and _equivalent_by_origin_shift(
+            symmetry.operations,
+            reference,
+            same_operation_set=_same_operation_set,
+            basis_change=LatticeBasisChange,
+            identity=np.eye(3),
+            shifts=product(_origin_shift_coordinates(), repeat=3),
+        ):
+            return
+        raise ValueError(str(error)) from error
+
+
+def _origin_shift_coordinates() -> tuple[float, ...]:
+    values: list[float] = []
+    for denominator in (1, 2, 3, 4, 6, 8, 12):
+        for numerator in range(denominator):
+            value = numerator / denominator
+            if value not in values:
+                values.append(value)
+    return tuple(values)
+
+
+def _standard_reference_operations(
+    *,
+    space_group_number,
+    space_group_symbol,
+    hall_symbol,
+    pymatgen_space_group,
+    hall_symmetry_entry,
+    operations_from_xyz,
+    fractional_operation_from_symmop,
+    same_operation_set,
+):
+    reference = None
+    number = None if space_group_number is None else int(space_group_number)
+    if space_group_symbol:
+        symbol_group = pymatgen_space_group(str(space_group_symbol))
+        if symbol_group is None:
+            return None
+        if number is not None and int(symbol_group.int_number) != number:
+            return None
+        number = int(symbol_group.int_number)
+        reference = [
+            fractional_operation_from_symmop(operation)
+            for operation in symbol_group.symmetry_ops
+        ]
+    elif number is not None:
+        from pymatgen.symmetry.groups import SpaceGroup
+
+        try:
+            symbol_group = SpaceGroup.from_int_number(number)
+        except Exception:
+            return None
+        reference = [
+            fractional_operation_from_symmop(operation)
+            for operation in symbol_group.symmetry_ops
+        ]
+    if hall_symbol:
+        entry = hall_symmetry_entry(str(hall_symbol))
+        if entry is None:
+            return None
+        if number is not None and int(entry["number"]) != number:
+            return None
+        hall_ops = list(operations_from_xyz(entry["symops"]))
+        if reference is not None and not same_operation_set(reference, hall_ops):
+            return None
+        reference = hall_ops
+    return reference
+
+
+def _equivalent_by_origin_shift(
+    operations,
+    reference,
+    *,
+    same_operation_set,
+    basis_change,
+    identity,
+    shifts,
+) -> bool:
+    """Return whether a crystallographic origin shift maps reference onto operations."""
+    operations = tuple(operations)
+    reference = tuple(reference)
+    if len(operations) != len(reference):
+        return False
+    for shift in shifts:
+        change = basis_change(identity, shift)
+        transformed = [change.transform_operation(operation) for operation in reference]
+        if same_operation_set(operations, transformed):
+            return True
+    return False

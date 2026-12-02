@@ -5,6 +5,8 @@ from hashlib import sha256
 import numpy as np
 import pytest
 
+from molcrys_kit.model_building.hypotheses import infer_site_hypotheses
+from molcrys_kit.model_building.observations import ObservedScalar
 from molcrys_kit.refinement.shelx import ShelxImportError, parse_shelx, read_shelx
 
 _CELL = b"CELL 0.71 9 10 11 90 90 90\n"
@@ -100,9 +102,7 @@ def test_sof_normalization_distinguishes_fixed_and_linked_special_positions():
 
 
 def test_sof_11_on_evaluated_twofold_special_site_is_not_clamped():
-    document = parse_shelx(
-        _CELL + b"LATT 1\nSFAC C\nC1 1 0 0 0 11.0 .04\nHKLF 4\n"
-    )
+    document = parse_shelx(_CELL + b"LATT 1\nSFAC C\nC1 1 0 0 0 11.0 .04\nHKLF 4\n")
     (atom,) = document.atoms
     site = document.asu.site(atom.site_id)
     orbit = document.asu.orbit(atom.site_id)
@@ -295,3 +295,76 @@ def test_shelxt_source_preserves_initial_solution_heights():
 def test_invalid_model_refused(tail, error):
     with pytest.raises(ShelxImportError, match=error):
         parse_shelx(_HEADER + tail)
+
+
+def test_omitted_sof_applies_documented_defaults_on_evaluable_sites():
+    general = parse_shelx(_HEADER + b"C1 1 .2 .3 .4\nHKLF 4\n")
+    (atom,) = general.atoms
+    site = general.asu.site(atom.site_id)
+    assert atom.occupancy.atom_token is None
+    assert atom.occupancy.effective_token is None
+    assert atom.occupancy.origin == "default"
+    assert atom.occupancy.mode == "fixed"
+    assert atom.occupancy.population == pytest.approx(1.0)
+    assert atom.occupancy.normalized == pytest.approx(1.0)
+    assert site.occupancy == ObservedScalar()
+    assert site.effective_model_occupancy == pytest.approx(1.0)
+    assert site.occupancy_provenance == "default"
+    assert general.asu.observed_cell_population(atom.site_id) == pytest.approx(1.0)
+    assert "unevaluated_occupancy" not in {item.code for item in general.diagnostics}
+    report = infer_site_hypotheses(general.asu, (atom.site_id,))
+    assert report.status == "no_change"
+
+    explicit = parse_shelx(_HEADER + b"C1 1 .2 .3 .4 11.0 .04\nHKLF 4\n")
+    (explicit_atom,) = explicit.atoms
+    explicit_site = explicit.asu.site(explicit_atom.site_id)
+    assert explicit_atom.occupancy.atom_token == "11.0"
+    assert explicit_site.occupancy.value == pytest.approx(1.0)
+    assert explicit_site.occupancy.raw == "11.0"
+    assert explicit_site.occupancy_provenance == "explicit"
+    assert (
+        infer_site_hypotheses(explicit.asu, (explicit_atom.site_id,)).status
+        == "no_change"
+    )
+
+    special = parse_shelx(_CELL + b"LATT 1\nSFAC C\nC1 1 0 0 0\nHKLF 4\n")
+    (special_atom,) = special.atoms
+    special_site = special.asu.site(special_atom.site_id)
+    assert special.asu.orbit(special_atom.site_id).stabilizer_order == 2
+    assert special_atom.occupancy.atom_token is None
+    assert special_atom.occupancy.effective_token is None
+    assert special_atom.occupancy.origin == "default"
+    assert special_atom.occupancy.population == pytest.approx(0.5)
+    assert special_atom.occupancy.normalized == pytest.approx(1.0)
+    assert special_site.occupancy == ObservedScalar()
+    assert special_site.effective_model_occupancy == pytest.approx(1.0)
+    assert special_site.occupancy_provenance == "default"
+    assert special.asu.observed_cell_population(special_atom.site_id) == pytest.approx(
+        1.0
+    )
+    assert "unevaluated_occupancy" not in {item.code for item in special.diagnostics}
+    assert (
+        infer_site_hypotheses(special.asu, (special_atom.site_id,)).status
+        == "no_change"
+    )
+
+
+def test_omitted_sof_on_unevaluable_afix_placeholder_stays_unevaluated():
+    document = parse_shelx(
+        _HEADER + b"AFIX 43\nH1 2 0 0 0\nAFIX 0\nC1 1 .2 .3 .4 11 .04\nHKLF 4\n"
+    )
+    placeholder, parent = document.atoms
+    site = document.asu.site(placeholder.site_id)
+    assert site.fractional_position is None
+    assert placeholder.occupancy.origin == "default"
+    assert placeholder.occupancy.atom_token is None
+    assert placeholder.occupancy.population is None
+    assert placeholder.occupancy.normalized is None
+    assert site.occupancy == ObservedScalar()
+    assert site.effective_model_occupancy is None
+    assert site.occupancy_provenance == "unevaluated"
+    assert {item.code for item in document.diagnostics} >= {
+        "afix_geometry",
+        "unevaluated_occupancy",
+        "unevaluated_position",
+    }

@@ -7,13 +7,13 @@ import numpy as np
 import pytest
 
 from molcrys_kit.model_building.cif import read_cif_observations
+from molcrys_kit.model_building.hypotheses import infer_site_hypotheses
 from molcrys_kit.model_building.coordinates import (
     CoordinateEdit,
     propose_coordinate_edits,
 )
 from molcrys_kit.model_building.observations import (
     AsymmetricUnit,
-    ImageReference,
     ObservedScalar,
     SiteObservation,
 )
@@ -35,7 +35,7 @@ def test_special_position_keeps_exact_operation_and_cell_population():
 
     assert asu.orbit("S").multiplicity == 1
     assert asu.orbit("S").stabilizer_order == 2
-    assert asu.orbit("S").stabilizers[0] == ImageReference("S", 0, (1, 0, 0))
+    assert asu.orbit("S").stabilizers[0] == asu.image_reference("S", 0, (1, 0, 0))
     assert asu.observed_cell_population("S") == 1.0
     assert asu.observed_cell_population("A") == 0.1
     assert asu.orbit("N").multiplicity == 2
@@ -48,8 +48,8 @@ def test_images_invert_and_preserve_explicit_unwrapped_crossing():
     site = SiteObservation("X", (0.99, 0.3, 0.4))
     asu = _asu(np.diag([10, 12, 14]), ("-x,-y,-z", "x,y,z"), site)
     moved = (1.01, 0.3, 0.4)
-    inverted = ImageReference("X", 0, (3, 2, -1))
-    direct = ImageReference("X", 1)
+    inverted = asu.image_reference("X", 0, (3, 2, -1))
+    direct = asu.image_reference("X", 1)
     assert asu.source_fractional(inverted, asu.fractional(inverted)) == pytest.approx(
         site.fractional_position
     )
@@ -72,7 +72,7 @@ def test_single_off_site_edit_refused_or_projected_in_cartesian_metric():
     site = SiteObservation("axis", (0.2, 0.0, 0.3))
     lattice = [[10, 0, 0], [5, 8, 0], [0, 0, 12]]
     asu = _asu(lattice, ("x,y,z", "x+y,-y,z"), site)
-    edit = CoordinateEdit(ImageReference("axis", 0), (0.2, 0.01, 0.3))
+    edit = CoordinateEdit(asu.image_reference("axis", 0), (0.2, 0.01, 0.3))
     with pytest.raises(ValueError, match="stabilizer"):
         propose_coordinate_edits(asu, (edit,))
     with pytest.raises(ValueError, match="exceeds"):
@@ -89,8 +89,8 @@ def test_single_off_site_edit_refused_or_projected_in_cartesian_metric():
 
 def test_conflicting_image_edits_and_orbit_gain_are_refused():
     asu = _asu(np.eye(3), ("x,y,z", "-x,-y,-z"), SiteObservation("X", (0.2, 0, 0)))
-    direct = ImageReference("X", 0)
-    inverted = ImageReference("X", 1)
+    direct = asu.image_reference("X", 0)
+    inverted = asu.image_reference("X", 1)
     with pytest.raises(ValueError, match="conflicting"):
         propose_coordinate_edits(
             asu,
@@ -197,3 +197,97 @@ def test_pinned_disorder_fixture_keeps_marginals_and_special_site_population():
     assert {site.disorder_group for site in partial} == {"1", "2"}
     assert all(asu.orbit(site.site_id).multiplicity == 4 for site in partial)
     assert sum(asu.observed_cell_population(site.site_id) for site in asu.sites) == 96
+
+
+def test_near_integer_twofold_group_validates_like_exact_integer():
+    identity = FractionalAffineOperation(np.eye(3), np.zeros(3), xyz="x,y,z")
+    site = SiteObservation("C", (0.2, 0.3, 0.4), occupancy=ObservedScalar(1))
+    near = FractionalAffineOperation(np.diag((-1 + 1e-10, -1.0, 1.0)), np.zeros(3))
+    exact = FractionalAffineOperation(np.diag((-1.0, -1.0, 1.0)), np.zeros(3))
+    assert near.equivalent_to(near.inverse())
+    for lattice, rotation in (
+        (np.eye(3), near),
+        (np.eye(3), exact),
+        (
+            np.eye(3) * 10.0,
+            FractionalAffineOperation(np.diag((-1 + 1e-12, -1.0, 1.0)), np.zeros(3)),
+        ),
+    ):
+        asu = AsymmetricUnit(lattice, CrystalSymmetry((identity, rotation)), (site,))
+        assert asu.orbit("C").multiplicity == 2
+        assert asu.orbit("C").stabilizer_order == 1
+
+
+def _p1_cif(operations, occupancy="1.0"):
+    ops = "\n".join(f"'{item}'" for item in operations)
+    return f"""data_mismatch
+_cell_length_a 10
+_cell_length_b 10
+_cell_length_c 10
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_space_group_IT_number 2
+_space_group_name_H-M_alt 'P-1'
+loop_
+_space_group_symop_operation_xyz
+{ops}
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+C1 C 0 0.2 0 {occupancy}
+""".encode()
+
+
+def test_cif_declared_pminus1_does_not_accept_twofold_operations(tmp_path):
+    conflicting = tmp_path / "twofold.cif"
+    conflicting.write_bytes(_p1_cif(("x,y,z", "-x,y,-z")))
+    with pytest.raises(ValueError, match="do not match P-1"):
+        read_cif_observations(conflicting)
+
+    inversion = tmp_path / "inversion.cif"
+    inversion.write_bytes(_p1_cif(("x,y,z", "-x,-y,-z")))
+    asu = read_cif_observations(inversion)
+    assert asu.symmetry.space_group_number == 2
+    assert asu.orbit("label:C1").multiplicity == 2
+    assert asu.orbit("label:C1").stabilizer_order == 1
+    assert asu.observed_cell_population("label:C1") == pytest.approx(2.0)
+
+
+def test_image_reference_is_rejected_on_a_foreign_operation_order():
+    site = SiteObservation("C1", (0.1, 0.2, 0.3), occupancy=ObservedScalar(1))
+    first = _asu(np.eye(3) * 10.0, ("x,y,z", "-x,-y,-z"), site)
+    second = _asu(np.eye(3) * 10.0, ("-x,-y,-z", "x,y,z"), site)
+    identity = first.image_reference("C1", 0)
+    assert first.fractional(identity) == pytest.approx((0.1, 0.2, 0.3))
+    with pytest.raises(ValueError, match="snapshot"):
+        second.fractional(identity)
+    with pytest.raises(ValueError, match="snapshot"):
+        propose_coordinate_edits(
+            second, (CoordinateEdit(identity, (0.11, 0.21, 0.31)),)
+        )
+    proposal = propose_coordinate_edits(
+        first, (CoordinateEdit(identity, (0.11, 0.21, 0.31)),)
+    )
+    assert proposal.fractional(identity) == pytest.approx((0.11, 0.21, 0.31))
+    assert proposal.changes[0].proposed_position == pytest.approx((0.11, 0.21, 0.31))
+
+
+def test_cif_unknown_occupancy_does_not_inherit_shelx_defaults(tmp_path):
+    path = tmp_path / "unknown.cif"
+    path.write_bytes(_p1_cif(("x,y,z", "-x,-y,-z"), occupancy="?"))
+    asu = read_cif_observations(path)
+    site = asu.site("label:C1")
+    assert site.occupancy == ObservedScalar(raw="?")
+    assert site.effective_model_occupancy is None
+    assert site.occupancy_provenance == "unevaluated"
+    assert site.occupancy_issue == "missing_or_unevaluated"
+    assert asu.observed_cell_population(site.site_id) is None
+    report = infer_site_hypotheses(asu, (site.site_id,))
+    assert report.status == "ambiguous"
+    assert report.marginals[0].observed == ObservedScalar(raw="?")
+    assert report.marginals[0].attainable_range == (0.0, 1.0)

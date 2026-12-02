@@ -302,6 +302,17 @@ def _fit_weights(incidence, intervals, composition, targets, tolerance):
     )
 
 
+def _fit_occupancy(site, *, evidence_only: bool) -> ObservedScalar:
+    if evidence_only or site.effective_model_occupancy is None:
+        return site.occupancy
+    if (
+        site.occupancy.value == site.effective_model_occupancy
+        and site.occupancy.standard_uncertainty is not None
+    ):
+        return site.occupancy
+    return ObservedScalar(site.effective_model_occupancy, raw=site.occupancy.raw)
+
+
 def infer_site_hypotheses(
     asu: AsymmetricUnit,
     site_ids: Iterable[str],
@@ -311,6 +322,7 @@ def infer_site_hypotheses(
     expected_composition: Mapping[str, float] | None = None,
     uncertainty_scale: float = 1.0,
     max_configurations: int = DEFAULT_MAX_SITE_CONFIGURATIONS,
+    evidence_only: bool = False,
 ) -> OccupancyHypothesisReport:
     """Fit occupancy marginals over the specified, chemically reviewable choices.
 
@@ -319,7 +331,9 @@ def infer_site_hypotheses(
     rules out configurations containing every named site. Candidate elements
     are taken from each source observation.
 
-    Missing occupancies impose no constraint. Values with a standard
+    Missing occupancies impose no constraint. The fit uses each site's
+    effective model occupancy unless ``evidence_only`` is true, in which case
+    only the reported observation is used. Values with a standard
     uncertainty constrain the marginal to value ± scale × uncertainty.
     Other supplied values are equality constraints for this fit. The joint
     model uses simultaneous marginal intervals with dependence unspecified.
@@ -376,7 +390,11 @@ def infer_site_hypotheses(
         for site in sites
     }
     observed = tuple(
-        SiteMarginal(site.site_id, site.occupancy, multiplicities[site.site_id])
+        SiteMarginal(
+            site.site_id,
+            _fit_occupancy(site, evidence_only=evidence_only),
+            multiplicities[site.site_id],
+        )
         for site in sites
     )
     bounds = tuple(

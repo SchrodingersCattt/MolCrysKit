@@ -102,7 +102,9 @@ class ShelxOccupancy:
 
     Population is in the native SHELX convention. The normalized chemical site
     fraction may be unavailable even when population is known. A missing SOF
-    has origin "default" and supplies no observation.
+    has origin "default" and does not invent a raw token. When the site
+    geometry is evaluable, the documented SHELXL default is applied to the
+    population and to the site's effective model occupancy.
     """
 
     atom_token: str | None
@@ -435,6 +437,16 @@ def _site(
     )
 
 
+def _occupancy_provenance(state: ShelxOccupancy) -> str:
+    if state.normalized is None:
+        return "unevaluated"
+    if state.origin == "default":
+        return "default"
+    if state.mode in {"variable", "complement"}:
+        return "linked"
+    return "explicit"
+
+
 def _normalize_sites(
     asu: AsymmetricUnit,
     atoms: tuple[ShelxAtom, ...],
@@ -446,6 +458,18 @@ def _normalize_sites(
         state = atom.occupancy
         line = atom.record.line
         normalized = None
+        if (
+            state.population is None
+            and state.origin == "default"
+            and atom.part >= 0
+            and site.fractional_position is not None
+        ):
+            # SHELXL fixes an omitted SOF at 1 on a general site and at the
+            # appropriate lower value on a special position. Do not invent a
+            # raw token for that documented default.
+            stabilizer = asu.orbit(site.site_id).stabilizer_order
+            population = 1.0 / stabilizer
+            state = replace(state, mode="fixed", multiplier=None, population=population)
         if atom.part < 0:
             diagnostics.append(
                 ShelxDiagnostic(
@@ -482,14 +506,20 @@ def _normalize_sites(
                     "The normalized site fraction lies outside [0, 1].",
                 )
             )
+        state = replace(state, normalized=normalized)
+        if state.effective_token is None:
+            reported = ObservedScalar()
+        else:
+            reported = ObservedScalar(normalized, raw=state.effective_token)
         sites.append(
             replace(
-                site, occupancy=ObservedScalar(normalized, raw=state.effective_token)
+                site,
+                occupancy=reported,
+                effective_model_occupancy=normalized,
+                occupancy_provenance=_occupancy_provenance(state),
             )
         )
-        interpreted_atoms.append(
-            replace(atom, occupancy=replace(state, normalized=normalized))
-        )
+        interpreted_atoms.append(replace(atom, occupancy=state))
     return replace(asu, sites=tuple(sites)), tuple(interpreted_atoms)
 
 

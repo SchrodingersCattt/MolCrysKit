@@ -260,6 +260,11 @@ def identity_operation() -> FractionalAffineOperation:
     return FractionalAffineOperation(np.eye(3), np.zeros(3), xyz="x,y,z")
 
 
+def _rotation_key(rotation) -> tuple[int, ...]:
+    """Index a near-integer rotation by its rounded integer matrix."""
+    return tuple(int(value) for value in np.rint(rotation).astype(int).ravel())
+
+
 def _validate_affine_group(operations, lattice, tolerance):
     """Validate a finite affine group modulo lattice translations in source order."""
     group = tuple(operations)
@@ -268,15 +273,16 @@ def _validate_affine_group(operations, lattice, tolerance):
     translations_by_rotation = {}
     for operation in group:
         operation.validate_metric(lattice)
-        key = tuple(operation.rotation.flat)
-        translations_by_rotation.setdefault(key, []).append(operation.translation)
+        translations_by_rotation.setdefault(
+            _rotation_key(operation.rotation), []
+        ).append(operation.translation)
     translations_by_rotation = {
         key: np.stack(translations)
         for key, translations in translations_by_rotation.items()
     }
 
     def matching_translations(rotation, translation):
-        translations = translations_by_rotation.get(tuple(rotation.flat))
+        translations = translations_by_rotation.get(_rotation_key(rotation))
         if translations is None:
             return 0
         delta = translations - translation

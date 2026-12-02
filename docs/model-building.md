@@ -10,7 +10,10 @@ Use `read_cif_observations(path)` for a structural CIF and `read_shelx(path)`
 for SHELX `.ins` or `.res`. Both expose an `AsymmetricUnit` with a source SHA-256,
 fractional site coordinates, available occupancy and displacement observations,
 and a `CrystalSymmetry` in source operation order. CIF input with several data
-blocks requires the `block` argument. The CIF reader retains missing tokens and
+blocks requires the `block` argument. Declared space-group labels are checked
+against the explicit operation loop; a different closed group is rejected, and
+an unlabelled origin shift of the declared group is accepted without replacing
+the written operations. The CIF reader retains missing tokens and
 standard uncertainties and keeps co-located source rows separate. It retains the
 reported U or B convention. Six CIF tensor components use the order 11, 22, 33,
 12, 13, 23. A coordinate proposal links back to the original observations.
@@ -34,11 +37,18 @@ print(proposal.fractional(image), proposal.asu.source)
 
 In an image reference, the operation ordinal selects an entry in the source
 operation list. The mapping is `R x + t + n` for the declared operation and
-integer shift. `source_fractional` inverts that mapping without wrapping. A
-finite fractional tolerance of `1e-7` is used to identify coincident symmetry
-images. Fully occupied special positions have normalized chemical occupancy 1.
-The observed cell population is the site multiplicity times a usable occupancy.
-Review missing or out-of-range values through `SiteObservation.occupancy_issue`.
+integer shift. Each reference is bound to the immutable snapshot identity of
+the asymmetric unit that minted it, including the source identity, cell,
+operation order, setting or basis, and site identity. A reference from another
+snapshot is rejected before mapping or proposing a coordinate edit.
+`source_fractional` inverts that mapping without wrapping. A finite fractional
+tolerance of `1e-7` is used to identify coincident symmetry images. Fully
+occupied special positions have normalized chemical occupancy 1. The observed
+cell population is the site multiplicity times a usable effective model
+occupancy. Reported occupancy evidence stays separate from
+`SiteObservation.effective_model_occupancy`, which records provenance
+`default`, `explicit`, `linked`, or `unevaluated`. Review missing or
+out-of-range reported values through `SiteObservation.occupancy_issue`.
 [IUCr occupancy definition](https://www.iucr.org/__data/iucr/cifdic_html/3/CORE_DIC/Iatom_site.occupancy.html)
 
 Coordinate edits use the unwrapped fractional coordinates of each supplied
@@ -80,15 +90,24 @@ and PART scopes distinguish site IDs. Q peaks remain separate from atom sites.
 The adapter reports the effective SOF token and its free-variable dependence
 where available, then converts its population to chemical occupancy by
 multiplying by the site stabilizer order. A population of 0.5 on a twofold
-special position therefore corresponds to chemical occupancy 1. Reported and
-effective occupancies remain distinguishable. Model-changing external includes
+special position therefore corresponds to chemical occupancy 1. If SOF is
+omitted and the site geometry is evaluable, the documented SHELXL default is
+applied: 1 for a general position and the appropriate value less than 1 for a
+special position. That default is recorded as effective model occupancy with
+provenance `default`. It does not invent a raw observation such as `11.0`.
+AFIX placeholders that are not yet evaluable, and CIF occupancy `?`, stay
+unevaluated and do not inherit SHELX defaults. Reported and effective
+occupancies remain distinguishable. Model-changing external includes
 or unsupported operations can make the ASU unavailable. Inspect the source
 diagnostics before using a project as inference input.
 [SHELXL instruction reference](https://shelx.uni-goettingen.de/shelxl_html.php)
 
 ## Fit allowed site choices
 
-`infer_site_hypotheses` takes explicitly selected source IDs. An ordered control
+`infer_site_hypotheses` is a conditional occupancy feasibility solver over
+explicitly selected source IDs and caller-supplied alternative families. It
+does not discover disorder candidates or generate missing alternatives
+automatically; that work is left to a later milestone. An ordered control
 with fully occupied, labelled sites can be reviewed as follows.
 
 ```python
@@ -123,8 +142,10 @@ for row in report.configurations:
 
 An empty choice represents a vacancy. A site included in every choice is shared.
 Optional forbidden choices and target cell composition restrict the feasible
-mixtures. Missing occupancies leave a marginal unconstrained. Supplied values
-without a standard uncertainty are treated as exact for the fit. For a reported
+mixtures. The fit uses each site's effective model occupancy unless the caller
+requests evidence-only fitting. Missing occupancies leave a marginal
+unconstrained. Supplied values without a standard uncertainty are treated as
+exact for the fit. For a reported
 standard uncertainty, the fit uses the simultaneous intervals set by
 `uncertainty_scale`. The report gives feasible weight ranges and one witness.
 For an ambiguous fit, the witness is one member of the set of compatible
@@ -150,7 +171,9 @@ verifiable evidence for this work.
 
 Those project files were reported to pass byte-identical import and export
 locally. The associated reflection files stay local because their
-redistribution terms are unverified. This milestone does not by itself close
-the [#261](https://github.com/SchrodingersCattt/MolCrysKit/issues/261) Phase 1
-exit gate. Running a new refinement, recovering missing fragments, and
-ranking refined real-data predictions are separate milestones.
+redistribution terms are unverified. This work does not implement automatic disorder-candidate generation and does
+not by itself close the
+[#261](https://github.com/SchrodingersCattt/MolCrysKit/issues/261) Phase 1
+exit gate or complete SC-XRD automodeling. Running a new refinement,
+recovering missing fragments, generating disorder candidates, and ranking
+refined real-data predictions are separate milestones.
