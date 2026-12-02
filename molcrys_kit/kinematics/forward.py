@@ -329,7 +329,7 @@ def _nonlinear_geometry(body):
     declare ``affine``) stay on the linear ``mode.basis`` path.
     """
     geometry = getattr(body, "geometry", None)
-    if geometry is None or getattr(geometry, "affine", True):
+    if geometry is None or geometry.affine:
         return None
     return geometry
 

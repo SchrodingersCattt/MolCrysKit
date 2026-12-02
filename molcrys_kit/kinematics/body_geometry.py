@@ -24,7 +24,21 @@ from .errors import KinematicModelError
 
 @runtime_checkable
 class BodyGeometry(Protocol):
-    """Local body map and derivatives in its own coordinate chart."""
+    """A body-local map from `size` coordinates to the reference atom order.
+
+    Affine charts also expose a `basis` with shape (size, n_atoms, 3)
+    matching their local-mode slots. A nonlinear chart owns one mode slot and
+    implements the coordinate map and its derivatives directly.
+    """
+
+    @property
+    def affine(self) -> bool: ...
+
+    @property
+    def size(self) -> int: ...
+
+    @property
+    def reference_positions(self) -> np.ndarray: ...
 
     def value(self, coordinates: np.ndarray) -> np.ndarray: ...
 
@@ -170,7 +184,7 @@ class CartesianGeometry(LinearModeGeometry):
 
 
 class NonlinearGeometry:
-    """Reference template plus a smooth chart along supplied directions.
+    """Example nonlinear chart for checking body mapping, derivatives and fitting.
 
     Coordinates ``eta`` move the template by
     ``value(eta) = reference + sum_k f(eta_k) direction_k`` with the
@@ -178,7 +192,9 @@ class NonlinearGeometry:
     ``f'(eta) = 1 + eta``, and ``value(0)`` reproduces the reference.
     ``jvp`` and ``vjp`` are the exact derivatives of that map.
 
-    The chart is not affine (``affine`` is false). Deformation energy for this
+    The derivative vanishes at eta = -1. The two sides of this fold can
+    yield the same displacement. Use a single regular branch when fitting
+    coordinates that must be locally identifiable. Deformation energy for this
     chart is ``||value(eta) - reference||^2`` and is not a quadratic form in
     ``eta``.
     """

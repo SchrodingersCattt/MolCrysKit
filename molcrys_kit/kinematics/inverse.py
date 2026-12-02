@@ -499,7 +499,7 @@ def _kabsch_toward_reference(
 def _nonlinear_geometry(body: "BodySpec"):
     """Return a body's nonlinear chart, or none for the affine backend."""
     geometry = body.geometry
-    if geometry is None or getattr(geometry, "affine", True):
+    if geometry is None or geometry.affine:
         return None
     return geometry
 

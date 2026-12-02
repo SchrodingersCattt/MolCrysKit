@@ -242,7 +242,6 @@ search earlier while still reporting :attr:`SolverStatus.BUDGET_EXHAUSTED`.
 from __future__ import annotations
 
 import time
-from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
@@ -253,11 +252,20 @@ from ..constants.config import (
     KINEMATICS_CELL_CONTACT_STRAIN_SKIN,
     KINEMATICS_CONTACT_MIN_SEPARATION_A,
     KINEMATICS_CONTACT_RESTART_FRACTION,
-    KINEMATICS_POSITION_TOL_A,
     KINEMATICS_REFERENCE_METRIC_FLOOR_A,
 )
 from ..utils.geometry import quaternion_to_rotation_matrix, rotation_log_vector
 from ..utils.lattice_mic import translations_within_cartesian
+from ._contact_objective import (
+    _COINCIDENCE_TOLERANCE_A,
+    _IndexPair,
+    _Pair,
+    _graph_adjacent,
+    _lattice_offset,
+    _pair_distance,
+    _pair_energy,
+    _screen_pairs,
+)
 from .constraints import ConstraintKind, constraint_residuals
 from .contact_policy import ContactPolicy, _shift
 from .coordinates import KinematicState
@@ -278,8 +286,6 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 #: Rotation angle (radian) above which a spatial log branch is reported.
 _NEAR_PI_LOG_RAD = np.pi - 1e-6
-#: Distance (Angstrom) below which a screened pair counts as coincident.
-_COINCIDENCE_TOLERANCE_A = float(KINEMATICS_POSITION_TOL_A)
 #: Relative tolerance of the final objective re-evaluation.
 _OBJECTIVE_CONSISTENCY_RTOL = 1e-8
 #: Absolute tolerance of the declared-bound verification of a returned state.
@@ -739,104 +745,8 @@ def deformation_energy(
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class _Pair:
-    """One screened atom pair with a frozen integer image offset."""
-
-    first: int
-    second: int
-    offset: tuple[int, int, int]
-
-    @property
-    def key(self) -> tuple[int, int, tuple[int, int, int]]:
-        return (self.first, self.second, self.offset)
-
-
-_IndexPair = tuple[int, int]
 #: One screened frame: path index, state and its evaluated positions.
 _Frame = tuple[int, KinematicState, np.ndarray]
-
-
-def _explicit_pairs(
-    model: "KinematicModel",
-    objective: TrajectoryObjective,
-) -> frozenset[_IndexPair]:
-    """Resolve ``excluded_atom_pairs`` into an unordered index-pair set."""
-    excluded: set[_IndexPair] = set()
-    for first_id, second_id in objective.excluded_atom_pairs:
-        for atom_id in (first_id, second_id):
-            if atom_id not in model.view.index_of:
-                raise KinematicError(
-                    f"excluded atom pair references unknown atom id {atom_id!r}"
-                )
-        low = model.global_index(first_id)
-        high = model.global_index(second_id)
-        if low == high:
-            raise KinematicError(
-                f"excluded atom pair ({first_id!r}, {second_id!r}) names one atom twice"
-            )
-        excluded.add((low, high) if low < high else (high, low))
-    return frozenset(excluded)
-
-
-def _graph_adjacent(
-    model: "KinematicModel",
-    first: int,
-    second: int,
-    limit: int | None,
-    cache: dict[_IndexPair, bool],
-) -> bool:
-    """True when two atoms are within ``limit`` bonds in the chemical graph.
-
-    A bounded breadth-first search on
-    :meth:`~molcrys_kit.kinematics.decomposition.StructureView.component_graph`
-    (nodes are component-local indices). Atoms in different components have no
-    graph path and are therefore never adjacency-excluded. The graph is used
-    through its node mapping only, so no graph library API is required.
-    """
-    if limit is None:
-        return False
-    if first > second:
-        first, second = second, first
-    known = cache.get((first, second))
-    if known is not None:
-        return known
-    atom_ids = model.atom_ids
-    owner = model.view.component_of_atom(atom_ids[first])
-    other = model.view.component_of_atom(atom_ids[second])
-    if owner.index != other.index:
-        cache[(first, second)] = False
-        return False
-    graph = model.view.component_graph(owner.index)
-    source = owner.local_index(atom_ids[first])
-    target = owner.local_index(atom_ids[second])
-    frontier: deque[tuple[int, int]] = deque([(source, 0)])
-    visited = {source}
-    found = False
-    while frontier:
-        node, depth = frontier.popleft()
-        if node == target and depth > 0:
-            found = True
-            break
-        if depth >= limit:
-            continue
-        for neighbour in graph[node]:
-            if neighbour not in visited:
-                visited.add(neighbour)
-                frontier.append((neighbour, depth + 1))
-    cache[(first, second)] = found
-    return found
-
-
-def _lattice_offset(lattice: np.ndarray | None, offset: np.ndarray) -> np.ndarray:
-    """Cartesian shift of an integer image offset on one lattice.
-
-    ``offset`` is in the lattice row convention, so the shift of the pair
-    distance ``d = ||delta + m L||`` is ``m @ L``.
-    """
-    if lattice is None:  # pragma: no cover - offsets are zero without a lattice
-        return np.zeros(3, dtype=float)
-    return np.asarray(offset, dtype=float) @ np.asarray(lattice, dtype=float)
 
 
 def _declared_offsets(
@@ -865,123 +775,6 @@ def _declared_offsets(
     if not resolved:
         raise KinematicError("image_offsets must not be empty when declared")
     return tuple(sorted(resolved))
-
-
-def _pair_offsets(
-    delta: np.ndarray,
-    lattice: np.ndarray | None,
-    pbc: np.ndarray,
-    radius: float,
-    declared: Sequence[tuple[int, int, int]],
-) -> list[tuple[int, int, int]]:
-    """Offsets of one pair whose image is closer than ``radius``.
-
-    Single convention (see the module docstring): ``delta = x_first - x_second``
-    is the raw displacement and an offset ``m`` has distance
-    ``||delta + m @ L||``. The automatic list is the exact Gram-Schmidt shell
-    enumeration :func:`~molcrys_kit.utils.lattice_mic.translations_within_cartesian`,
-    which returns every shift ``S`` with ``||delta + S @ L|| < radius`` on the
-    supplied lattice; its bound is exact for that radius, so skewed cells whose
-    lattice vectors cancel are handled without a per-axis range. A declared
-    ``image_offsets`` set is scored on the same convention and filtered to the
-    same open ball, so enumeration, storage and evaluation always describe the
-    same image. The result is deterministic: the kernel returns its shifts in
-    lexicographic order and a declared set is stored in validated sorted order.
-    """
-    if lattice is None:
-        return [(0, 0, 0)] if float(np.linalg.norm(delta)) < radius else []
-    if declared:
-        return [
-            tuple(int(value) for value in offset)
-            for offset in declared
-            if float(
-                np.linalg.norm(
-                    delta + _lattice_offset(lattice, np.asarray(offset, dtype=float))
-                )
-            )
-            < radius
-        ]
-    cell = np.asarray(lattice, dtype=float)
-    return [
-        (int(shift[0]), int(shift[1]), int(shift[2]))
-        for shift in translations_within_cartesian(delta, cell, pbc, radius)
-    ]
-
-
-def _screen_pairs(
-    model: "KinematicModel",
-    objective: TrajectoryObjective,
-    lattice: np.ndarray | None,
-    positions: np.ndarray,
-    *,
-    radius: float,
-    explicit: frozenset[_IndexPair],
-    declared: Sequence[tuple[int, int, int]],
-    cache: dict[_IndexPair, bool],
-) -> tuple[_Pair, ...]:
-    """Conservative pair/image superset below ``radius`` at one configuration.
-
-    ``lattice`` is the lattice of that configuration, taken from
-    :func:`~molcrys_kit.kinematics.forward.current_lattice`, so the enumeration
-    never falls back to the reference lattice of the model.
-    """
-    pairs: list[_Pair] = []
-    policy = _contact_policy(objective).bind(model)
-    pbc = np.asarray(model.pbc, dtype=bool)
-    for first in range(positions.shape[0]):
-        for second in range(first, positions.shape[0]):
-            delta = positions[first] - positions[second]
-            if first == second:
-                offsets = [
-                    offset
-                    for offset in _pair_offsets(delta, lattice, pbc, radius, declared)
-                    if any(offset)
-                ]
-                canonical = {
-                    max(offset, tuple(-value for value in offset)) for offset in offsets
-                }
-                pair_iter = sorted(canonical)
-            else:
-                if (first, second) in explicit:
-                    continue
-                bonded = _graph_adjacent(
-                    model,
-                    first,
-                    second,
-                    objective.graph_distance_exclusion,
-                    cache,
-                )
-                pair_iter = _pair_offsets(delta, lattice, pbc, radius, declared)
-                if bonded:
-                    pair_iter = [offset for offset in pair_iter if any(offset)]
-            for offset in pair_iter:
-                if not policy.excludes(first, second, offset):
-                    pairs.append(_Pair(first, second, offset))
-    return tuple(pairs)
-
-
-def _pair_distance(
-    pair: _Pair, positions: np.ndarray, lattice: np.ndarray | None
-) -> float:
-    """Distance of one frozen pair/image at a configuration.
-
-    Uses the raw displacement and the stored offset in the documented
-    convention ``d = ||x_first - x_second + m L||``, so the distance always
-    describes the image the offset was enumerated for.
-    """
-    delta = positions[pair.first] - positions[pair.second]
-    shift = _lattice_offset(lattice, np.array(pair.offset, dtype=float))
-    return float(np.linalg.norm(delta + shift))
-
-
-def _pair_energy(distance: float, separation: float) -> float:
-    """Squared hinge: repulsive below the minimum separation and zero above."""
-    return max(0.0, separation - distance) ** 2
-
-
-def _coincidence_floor(distance: float) -> float:
-    """Floor a distance so an exact coincidence is bounded, never a spike."""
-    return max(float(distance), _COINCIDENCE_TOLERANCE_A)
 
 
 def _screen_radius(objective: TrajectoryObjective) -> float:
@@ -1140,8 +933,8 @@ def _offsets_cover_screen(
     declared = _declared_offsets(model, lattice, objective)
     if not declared:
         return True, ""
+    policy = _contact_policy(objective).bind(model)
     radius = _screen_radius(objective)
-    explicit = _explicit_pairs(model, objective)
     cache: dict[_IndexPair, bool] = {}
     for _index, state, positions in frames:
         frame_lattice = current_lattice(model, state)
@@ -1149,11 +942,10 @@ def _offsets_cover_screen(
             pair.key
             for pair in _screen_pairs(
                 model,
-                objective,
+                policy,
                 frame_lattice,
                 positions,
                 radius=radius,
-                explicit=explicit,
                 declared=(),
                 cache=cache,
             )
@@ -1162,11 +954,10 @@ def _offsets_cover_screen(
             pair.key
             for pair in _screen_pairs(
                 model,
-                objective,
+                policy,
                 frame_lattice,
                 positions,
                 radius=radius,
-                explicit=explicit,
                 declared=declared,
                 cache=cache,
             )
@@ -1194,8 +985,8 @@ def _build_screen(
     coverage anchor. Later distances still use each frame's current lattice, so
     an integer offset is never silently replaced by a new minimum image.
     """
+    policy = _contact_policy(objective).bind(model)
     radius = _screen_radius(objective)
-    explicit = _explicit_pairs(model, objective)
     lattice, lattice_source = _screen_anchor_lattice(model, frames)
     variable_cell = model.layout.cell is not None
     anchor_strain = _anchor_strain(model, frames)
@@ -1225,11 +1016,10 @@ def _build_screen(
             enumerate_lattice = lattice if lattice is not None else frame_lattice
         for pair in _screen_pairs(
             model,
-            objective,
+            policy,
             enumerate_lattice,
             positions,
             radius=radius,
-            explicit=explicit,
             declared=declared,
             cache=cache,
         ):
@@ -1276,7 +1066,6 @@ def _contact_sum(
     separation = float(objective.contact_min_separation_A)
     policy = _contact_policy(objective).bind(model)
     atom_ids = model.atom_ids
-    explicit = _explicit_pairs(model, objective)
     radius = _screen_radius(objective)
     cache: dict[_IndexPair, bool] = {}
     total = 0.0
@@ -1301,11 +1090,10 @@ def _contact_sum(
         if screen is None:
             frame_pairs = _screen_pairs(
                 model,
-                objective,
+                policy,
                 frame_lattice,
                 positions,
                 radius=radius,
-                explicit=explicit,
                 declared=(),
                 cache=cache,
             )
@@ -1344,18 +1132,17 @@ def _contact_sum(
                     pair.offset,
                 )
             total += frame_weight * _pair_energy(
-                _coincidence_floor(distance), policy.threshold(pair.first, pair.second)
+                distance, policy.threshold(pair.first, pair.second)
             )
             evaluated += 1
         if screen is not None and not missing_pair:
             frozen_keys = {pair.key for pair in screen.pairs}
             for pair in _screen_pairs(
                 model,
-                objective,
+                policy,
                 frame_lattice,
                 positions,
                 radius=policy.policy.max_threshold_A,
-                explicit=explicit,
                 declared=(),
                 cache=cache,
             ):
@@ -1454,7 +1241,6 @@ def _authoritative_screen(
     policy = _contact_policy(objective).bind(model)
     radius = _screen_radius(objective)
     pbc = np.asarray(model.pbc, dtype=bool)
-    explicit = _explicit_pairs(model, objective)
     cache: dict[_IndexPair, bool] = {}
     atom_ids = model.atom_ids
     violations: list[tuple[str, str]] = []
@@ -1469,7 +1255,7 @@ def _authoritative_screen(
         n_atoms = positions.shape[0]
         for first in range(n_atoms):
             for second in range(first, n_atoms):
-                if (first, second) in explicit:
+                if (first, second) in policy.excluded_pairs:
                     continue
                 bonded = first != second and _graph_adjacent(
                     model,
@@ -2979,13 +2765,13 @@ def _nonperiodic_contact_topology_empty(
     """Prove that no eligible nonperiodic pair can ever enter the screen."""
     if screen.pairs or any(model.pbc):
         return False
+    policy = _contact_policy(objective).bind(model)
     return not _screen_pairs(
         model,
-        objective,
+        policy,
         None,
         np.zeros((model.view.n_atoms, 3)),
-        radius=_contact_policy(objective).max_threshold_A,
-        explicit=_explicit_pairs(model, objective),
+        radius=policy.policy.max_threshold_A,
         declared=(),
         cache={},
     )
@@ -3012,7 +2798,6 @@ def _screen_coverage(
     """
     frozen_keys = {pair.key for pair in screen.pairs}
     policy = _contact_policy(objective).bind(model)
-    explicit = _explicit_pairs(model, objective)
     cache: dict[_IndexPair, bool] = {}
     # Coinciding synthetic positions place every possible nonperiodic pair
     # inside the cutoff; this test does not evaluate the actual objective.
@@ -3049,11 +2834,10 @@ def _screen_coverage(
                 lattice = current_lattice(model, state)
         for pair in _screen_pairs(
             model,
-            objective,
+            policy,
             lattice,
             positions,
             radius=policy.policy.max_threshold_A,
-            explicit=explicit,
             declared=(),
             cache=cache,
         ):

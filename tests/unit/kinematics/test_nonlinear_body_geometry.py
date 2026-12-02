@@ -1,11 +1,14 @@
 """Nonlinear body charts evaluated through value, jvp and vjp."""
 
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from ase import Atoms
 
 from molcrys_kit.kinematics.attachments import ThreeAtomAttachmentFrame
 from molcrys_kit.kinematics.body_geometry import (
+    BodyGeometry,
     CartesianGeometry,
     LinearModeGeometry,
     NonlinearGeometry,
@@ -170,6 +173,27 @@ def test_nonlinear_chart_at_zero_reproduces_the_template():
     rotation, translation = body_transforms(model, state)[0]
     expected = geometry.value(np.zeros(geometry.size)) @ rotation.T + translation
     assert np.allclose(model.forward(state), expected, atol=1e-12, rtol=0.0)
+
+
+def test_custom_geometry_requires_an_explicit_chart_kind():
+    local, directions = _triangle(), _chart_directions()
+    example = NonlinearGeometry(local, directions)
+    geometry = SimpleNamespace(
+        reference_positions=local,
+        size=example.size,
+        value=example.value,
+        jvp=example.jvp,
+        vjp=example.vjp,
+        validate_positions=example.validate_positions,
+    )
+    modes = (LocalModeSpec("shape", "root", np.zeros_like(directions), kind="free"),)
+    assert not isinstance(geometry, BodyGeometry)
+    with pytest.raises(KinematicModelError, match="affine"):
+        _single_model(local, directions, geometry=geometry, modes=modes)
+    geometry.affine = False
+    assert isinstance(geometry, BodyGeometry)
+    _, model, _ = _single_model(local, directions, geometry=geometry, modes=modes)
+    assert np.allclose(model.forward(model.reference_state()), model.view.positions)
 
 
 def test_nonlinear_chart_positions_jvp_and_vjp_follow_the_root_pose():

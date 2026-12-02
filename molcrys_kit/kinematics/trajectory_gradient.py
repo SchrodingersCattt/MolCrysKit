@@ -47,6 +47,7 @@ from ..utils.geometry import (
     _left_jacobian_so3_inverse,
     rotation_log_vector,
 )
+from ._contact_objective import contact_energy_gradient
 from .coordinates import KinematicState
 from .errors import KinematicError
 from .forward import (
@@ -55,14 +56,11 @@ from .forward import (
     evaluate_positions,
     tangent_size,
     tangent_slices,
-    vjp,
 )
 from .optimize import (
     TrajectoryObjective,
-    _COINCIDENCE_TOLERANCE_A,
     _additive_keys,
     _contact_policy,
-    _lattice_offset,
     _mesh_node_weights,
     _mesh_widths,
     _path_terms,
@@ -257,7 +255,7 @@ def _accumulate_deformation_gradient(
             body = model.body(mode.body_id)
             atoms = np.asarray(body.global_indices, dtype=int)
             geometry = body.geometry
-            if geometry is not None and not getattr(geometry, "affine", True):
+            if geometry is not None and not geometry.affine:
                 reference = np.asarray(geometry.reference_positions, dtype=float)
                 phi = np.asarray(geometry.value(eta), dtype=float) - reference
                 cotangent = weighting[atoms, None] * phi
@@ -270,97 +268,6 @@ def _accumulate_deformation_gradient(
             gradient[slot_of[frame], block] += scale * (
                 2.0 * np.einsum("kij,ij->k", mode.basis, weighted_phi)
             )
-
-
-def _screen_distance_lattice(model: Any, screen: Any, state: KinematicState):
-    """Lattice used by ``_contact_sum`` for this frozen screen and frame."""
-    if getattr(screen, "variable_cell", False):
-        return current_lattice(model, state)
-    return screen.lattice
-
-
-def _hinge_slope(distance: float, threshold: float, factor: float) -> float | None:
-    """Derivative factor of the squared hinge, or ``None`` for a zero subgradient."""
-    if distance <= _COINCIDENCE_TOLERANCE_A or distance >= threshold:
-        return None
-    return factor * (-2.0) * (threshold - distance)
-
-
-def _contact_position_gradient(
-    objective: TrajectoryObjective,
-    screen: Any,
-    positions: np.ndarray,
-    frame_weight: float,
-    policy: Any,
-    lattice: np.ndarray | None,
-) -> np.ndarray:
-    """∂(w_c * frame_weight * Σ hinge) / ∂positions for one frozen frame.
-
-    Below the coincidence floor the scored distance is the constant floor, so
-    its position derivative is zero and the separation is never inverted. At
-    the floor and at the hinge threshold the accepted subgradient is zero.
-    ``lattice`` is the lattice ``_contact_sum`` uses for this frame.
-    """
-    cartesian = np.zeros_like(positions, dtype=float)
-    factor = float(objective.w_contact) * float(frame_weight)
-    if factor == 0.0 or not screen.pairs:
-        return cartesian
-    for pair in screen.pairs:
-        shift = _lattice_offset(lattice, np.asarray(pair.offset, dtype=float))
-        separation = positions[pair.first] - positions[pair.second] + shift
-        distance = float(np.linalg.norm(separation))
-        threshold = float(policy.threshold(pair.first, pair.second))
-        slope = _hinge_slope(distance, threshold, factor)
-        if slope is None:
-            continue
-        unit = separation / distance
-        cartesian[pair.first] += slope * unit
-        cartesian[pair.second] -= slope * unit
-    return cartesian
-
-
-def _contact_strain_gradient(
-    model: Any,
-    state: KinematicState,
-    objective: TrajectoryObjective,
-    screen: Any,
-    positions: np.ndarray,
-    frame_weight: float,
-    policy: Any,
-    lattice: np.ndarray | None,
-) -> np.ndarray:
-    """∂contact / ∂strain from ``m @ L`` at fixed Cartesian positions.
-
-    Empty when the screen holds the lattice fixed. Variable-cell screens add
-    this term on top of the forward VJP, which already carries position motion.
-    """
-    if (
-        not getattr(screen, "variable_cell", False)
-        or model.layout.cell is None
-        or lattice is None
-    ):
-        return np.zeros(0, dtype=float)
-    chart = model.layout.cell.chart
-    strain = np.asarray(state.values[model.layout.slice_for("cell")], dtype=float)
-    factor = float(objective.w_contact) * float(frame_weight)
-    gradient = np.zeros(6, dtype=float)
-    if factor == 0.0 or not screen.pairs:
-        return gradient
-    for pair in screen.pairs:
-        offset = np.asarray(pair.offset, dtype=float)
-        shift = _lattice_offset(lattice, offset)
-        separation = positions[pair.first] - positions[pair.second] + shift
-        distance = float(np.linalg.norm(separation))
-        threshold = float(policy.threshold(pair.first, pair.second))
-        slope = _hinge_slope(distance, threshold, factor)
-        if slope is None:
-            continue
-        unit = separation / distance
-        for index in range(6):
-            step = np.zeros(6, dtype=float)
-            step[index] = 1.0
-            gradient[index] += slope * float(unit @ (offset @ chart.jvp(strain, step)))
-    return gradient
 
 
 def _accumulate_contact_gradient(
@@ -378,31 +285,27 @@ def _accumulate_contact_gradient(
         return
     node_weights = _mesh_node_weights(_mesh_widths(lambdas, len(states)))
     policy = _contact_policy(objective).bind(model)
+    variable_cell = getattr(screen, "variable_cell", False)
     slot_of = {frame: slot for slot, frame in enumerate(free)}
     for frame in free:
         if node_weights[frame] == 0.0:
             continue
         positions = evaluate_positions(model, states[frame])
-        lattice = _screen_distance_lattice(model, screen, states[frame])
-        weight = float(node_weights[frame])
-        cartesian = _contact_position_gradient(
-            objective, screen, positions, weight, policy, lattice
+        lattice = (
+            current_lattice(model, states[frame]) if variable_cell else screen.lattice
         )
-        if np.any(cartesian):
-            # Positions depend on the tangent, including cell strain.
-            gradient[slot_of[frame]] += vjp(model, states[frame], cartesian)
-        strain_gradient = _contact_strain_gradient(
+        _, tangent = contact_energy_gradient(
             model,
             states[frame],
-            objective,
-            screen,
             positions,
-            weight,
-            policy,
             lattice,
+            policy,
+            screen.pairs,
+            variable_cell=variable_cell,
         )
-        if strain_gradient.size:
-            gradient[slot_of[frame], tangent_slices(model)["cell"]] += strain_gradient
+        gradient[slot_of[frame]] += (
+            float(objective.w_contact * node_weights[frame]) * tangent
+        )
 
 
 def trajectory_objective_gradient(

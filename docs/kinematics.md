@@ -132,16 +132,22 @@ K_j(l)     = Trans(axis_j * l)           o (I, c_child^ref - c_parent^ref)
 
 `phi_i` is zero for a strict rigid body. Flexible bodies declare an explicit
 reconstruction map `phi_i(eta_b)`; a Cartesian residual is never added
-implicitly. `BodyGeometry` supplies rigid, linear-mode and Cartesian charts.
+implicitly. A custom `BodyGeometry` declares the Boolean `affine` flag, integer
+coordinate count `size`, and body-local `reference_positions` in atom order.
+It implements `value`, `jvp`, `vjp` and `validate_positions`. An affine
+geometry also supplies the corresponding local-mode `basis`.
 The Cartesian chart removes the six local rigid translation and rotation
 directions at a non-degenerate reference geometry. It is a local gauge, not a
 guarantee that every large deformation has a unique parameterisation.
 Those affine charts stay the default and still use the linear mode basis.
 A body may instead carry a nonlinear chart with `affine = False`. Forward
 kinematics then dispatches that chart through `value`, `jvp` and `vjp`.
-`NonlinearGeometry` is the supplied smooth chart
-`f(eta) = eta + 0.5 eta^2` on a fixed direction basis, so it matches its
-linearisation at the origin. A nonlinear body has exactly one local mode.
+`NonlinearGeometry` is an example quadratic chart for testing derivatives
+and fitting on a fixed direction basis. Its scalar map
+`f(eta) = eta + 0.5 eta^2` folds at `eta = -1`, where its derivative is zero.
+A fit that needs identifiable coordinates requires independent directions and
+a regular branch, such as `eta > -1` for each component. A nonlinear body
+uses one local-mode slot.
 Its deformation is `||value(eta) - reference||^2`, which is not quadratic in
 `eta`. The chart remains a local geometric parameterisation.
 
@@ -303,13 +309,15 @@ raise a typed error rather than silently reverting to legacy interpolation.
 is one supported fused pair (exactly one shared bond), one spiro pair (exactly
 one shared atom with four distinct ring neighbours), or a bridged system (two
 rings sharing two non-adjacent atoms, optionally the third cycle formed by the
-bridge paths). Each ring is five to seven members. `kind="polycycle"` records
+bridge paths). Each ring contains at least three atoms. `kind="polycycle"` records
 the classification and does not relabel a fused system as bridged. A ring
-outside that size range, an extra chord, a branch with two or more links into
+with fewer than three atoms, an extra chord, a branch with two or more links into
 the union, or a requested kind that does not match the graph is refused.
 `build_ring_model` is unchanged and still refuses those graphs. The system is
 one Cartesian body on the union of the ring atoms, and each unique cycle bond
-is constrained once. Provenance `ring_bond_edges` is that ordered edge list.
+is constrained once. The builder checks the induced bond graph and identifies
+external attachment branches before constructing this chart. Issue #269 tracks
+coordinate decompositions for more general polycycles. Provenance `ring_bond_edges` is that ordered edge list.
 Scheduled-task checks, endpoint fitting, and continuation use it. They do not
 recover bonds by walking the atom union as one cycle. A missing, empty, or
 inconsistent edge list on a multi-ring model is refused. A monocyclic model
@@ -418,7 +426,16 @@ coordinates. `ObservableTarget` selects hard, soft or diagnostic semantics;
 residuals. The same solver handles non-ring observables and CP targets. A
 `ContactPolicy` on the problem adds the same soft contact hinge used by
 trajectory optimization, plus a weak reference-torsion anchor when the model
-has rotatable joints. That regularizer is not a hard clearance constraint.
+has rotatable joints. Both terms participate even with only hard targets.
+`reference_torsion_weight` can also be set independently. It scales half the
+sum of squared changes from the initial lifted torsions, excluding fixed
+joints. Set it to zero for a contact-only solve. The contact hinge uses the
+current-state lattice and the thresholds of the supplied policy.
+`IKResult.objective_values` reports soft targets by name and enabled
+regularizers as `regularizer:contact` and `regularizer:reference_torsion`.
+Their sum is the objective at the returned state. With regularizers present,
+an observable name starting with `regularizer:` or `observable:` gains the
+prefix `observable:`, so every contribution stays identifiable.
 It is a local numerical method: failure to converge does not prove infeasibility.
 
 ## 8. Continuous paths

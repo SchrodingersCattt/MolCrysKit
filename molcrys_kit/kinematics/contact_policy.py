@@ -183,7 +183,7 @@ class ContactPolicy:
         unknown = sorted(used - set(indices))
         if unknown:
             raise KinematicError(
-                f"contact policy references unknown atom IDs: {unknown}"
+                f"contact policy references unknown atom ids: {unknown}"
             )
         mask = tuple(bool(x) for x in model.pbc)
         for _, _, shift in self.excluded_atom_image_pairs:

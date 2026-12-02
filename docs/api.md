@@ -84,8 +84,8 @@
 | Constrain a periodic distance | `DistanceConstraint` | model + atom IDs + optional declared image offset | distance residual and state-lattice derivative | [Kinematics](kinematics.md) |
 | Constrain kinematic symmetry | `SymmetryCouplingConstraint` | model + affine operation + mapped atom pairs | position and state-lattice metric residuals | [Kinematics](kinematics.md) |
 | Build a flexible ring model | `RingPolicy`, `build_ring_model` | ordered cycle of at least three atoms + explicit bond policy | rigid chart for a fixed triangle, otherwise a Cartesian chart; full-cycle bonds and transported branches | [Kinematics](kinematics.md) |
-| Build a classified ring system | `RingSystemPolicy`, `build_ring_system_model` | two or three declared 5–7 rings of one fused, spiro, or bridged graph | one Cartesian body, unique bond constraints, and reference stereo guards; other topologies are refused | [Kinematics](kinematics.md) |
-| Solve geometric tasks | `IKProblem`, `ObservableTarget`, `solve_kinematic_ik` | model + hard and soft observables + active DOFs | independently verified `IKResult` | [Kinematics](kinematics.md) |
+| Build a classified ring system | `RingSystemPolicy`, `build_ring_system_model` | two or three declared cycles of at least three atoms in one fused, spiro, or bridged graph | one Cartesian body, unique bond constraints, and reference stereo guards; other topologies are refused | [Kinematics](kinematics.md) |
+| Solve geometric tasks | `IKProblem`, `ObservableTarget`, `solve_kinematic_ik` | model, active DOFs, optional observables, contact and torsion regularizers | independently verified `IKResult` with per-term objective values | [Kinematics](kinematics.md) |
 | Follow an observable schedule | `ObservableSchedule`, `plan_kinematic_continuation` | IK problem + target schedule, optional waypoints and adaptive subdivision | corrected samples, internal solve nodes, and typed failure reports; the certificate stays sampled | [Kinematics](kinematics.md) |
 | Set or interpolate ring puckering | `set_ring_conformation`, `interpolate_ring_conformation` | ring atoms + CP target or complete endpoint | independently checked structure or sampled path | [Kinematics](kinematics.md) |
 | Generate kinematic path | `interpolate_kinematic` | model + two states | `KinematicPath` | [Kinematics](kinematics.md) |
@@ -252,9 +252,9 @@ Weak-interaction detection plus continuous scoring. Raw detectors return records
 ### `mck.kinematics`
 Geometry-only kinematic intermediate representation: how a structure is allowed to move. Conventions, tolerance classes, endpoint policies, constraint semantics and the supported scope are recorded in [kinematics contracts](kinematics.md).
 
-- Body geometry and attachments: `BodyGeometry`, `RigidGeometry`, `LinearModeGeometry`, `CartesianGeometry`, `NonlinearGeometry`, `AttachmentFrame`, `FixedAttachmentFrame`, `TwoAtomAttachmentFrame`, `ThreeAtomAttachmentFrame`, `FixedJointConstraint`
+- Body geometry and attachments: `BodyGeometry` (explicit chart kind, size, reference positions and derivatives), `RigidGeometry`, `LinearModeGeometry`, `CartesianGeometry`, `NonlinearGeometry`, `AttachmentFrame`, `FixedAttachmentFrame`, `TwoAtomAttachmentFrame`, `ThreeAtomAttachmentFrame`, `FixedJointConstraint`
 - Geometry observables: `GeometryObservable`, `GeometrySnapshot`, `GeometryTangent`, `ObservableError`, `DegenerateObservableError`, `AtomPosition`, `AtomDistance`, `BondAngle`, `DihedralAngle`, `SignedVolume`, `CremerPopleObservable`, `CompositeObservable`, `CosineObservable`, `ObservableConstraint`
-- Task-space IK and continuation: `ObservableTarget`, `TaskReport`, `IKProblem`, `IKResult`, `IKStatus`, `solve_kinematic_ik`, `ObservableSchedule`, `CompositeSchedule`, `ContinuationError`, `ContinuationPath`, `ContinuationResult`, `plan_kinematic_continuation`, `resample_continuation`
+- Task-space IK and continuation: `ObservableTarget`, `TaskReport`, `IKProblem`, `IKResult` (final observable and regularizer costs), `IKStatus`, `solve_kinematic_ik`, `ObservableSchedule`, `CompositeSchedule`, `ContinuationError`, `ContinuationPath`, `ContinuationResult`, `plan_kinematic_continuation`, `resample_continuation`
 - Monocyclic models: `RingPolicy`, `RingModel`, `build_ring_model`
 - Classified ring systems: `RingSystemPolicy`, `build_ring_system_model`
 - Model: `KinematicModel`, `BodySpec`, `JointSpec`, `JointKind`, `LocalModeSpec`, `EndpointPolicy`, `KinematicTolerances`, `DEFAULT_TOLERANCES`

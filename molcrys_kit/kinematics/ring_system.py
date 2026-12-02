@@ -238,6 +238,105 @@ def _classify_rings(
     return None
 
 
+def _checked_ring_topology(
+    graph: Any,
+    ring_local: Sequence[Sequence[int]],
+    requested: str,
+) -> tuple[str, tuple[int, ...], set[int]]:
+    """Classify the declared cycles and check them against the induced bond graph."""
+    for local in ring_local:
+        edges = tuple(
+            (local[index], local[(index + 1) % len(local)])
+            for index in range(len(local))
+        )
+        if not all(graph.has_edge(*edge) for edge in edges):
+            raise KinematicError(
+                f"ring system topology {requested!r} requires ring atoms in bonded cyclic order"
+            )
+        if graph.subgraph(set(local)).number_of_edges() != len(local):
+            raise UnsupportedStructureError(
+                f"ring system topology {requested!r} has extra chords inside a declared ring"
+            )
+    classified_result = _classify_rings(ring_local)
+    if classified_result is None:
+        raise UnsupportedStructureError(
+            f"ring system topology {requested!r} is outside the supported "
+            "fused, spiro, and bridged scope"
+        )
+    classified, shared_local = classified_result
+    if requested != "polycycle" and requested != classified:
+        raise UnsupportedStructureError(
+            f"ring system topology {requested!r} does not match classified topology {classified!r}"
+        )
+    union_local = {atom for ring in ring_local for atom in ring}
+    declared_edges = {
+        frozenset((ring[index], ring[(index + 1) % len(ring)]))
+        for ring in ring_local
+        for index in range(len(ring))
+    }
+    induced = {
+        frozenset((int(left), int(right)))
+        for left, right in graph.subgraph(union_local).edges()
+    }
+    if induced != declared_edges:
+        raise UnsupportedStructureError(
+            f"ring system topology {classified!r} has an undeclared bond in the ring-system union"
+        )
+    if classified == "spiro":
+        pivot = shared_local[0]
+        ring_neighbours = {
+            neighbour
+            for ring in ring_local
+            for neighbour in _cycle_neighbors(ring, pivot)
+        }
+        graph_neighbours = {
+            int(node) for node in graph.neighbors(pivot) if node in union_local
+        }
+        if graph_neighbours != ring_neighbours or len(ring_neighbours) != 4:
+            raise UnsupportedStructureError(
+                f"ring system topology {classified!r} requires four distinct ring neighbours at the shared atom"
+            )
+    if classified == "bridged":
+        for head in shared_local:
+            degree = sum(1 for node in graph.neighbors(head) if node in union_local)
+            if degree < 3:
+                raise UnsupportedStructureError(
+                    f"ring system topology {classified!r} requires bridgehead atoms of degree at least 3"
+                )
+    if classified == "fused":
+        if not graph.has_edge(shared_local[0], shared_local[1]):
+            raise UnsupportedStructureError(
+                f"ring system topology {classified!r} requires the shared atoms to be bonded"
+            )
+    return classified, shared_local, union_local
+
+
+def _attachment_branches(
+    graph: Any,
+    union_local: set[int],
+    classified: str,
+) -> list[tuple[set[int], tuple[int, int] | None]]:
+    """Find external components and their single attachment to the ring body."""
+    import networkx as nx
+
+    external = graph.subgraph(set(graph.nodes) - union_local)
+    branches = []
+    for nodes in nx.connected_components(external):
+        links = [
+            (ring, other)
+            for ring in union_local
+            for other in nodes
+            if graph.has_edge(ring, other)
+        ]
+        if len(links) > 1:
+            raise UnsupportedStructureError(
+                f"ring system topology {classified!r} does not support a branch with multiple links into the union"
+            )
+        branches.append((set(nodes), links[0] if links else None))
+    branches.sort(key=lambda item: min(item[0]))
+    return branches
+
+
 def _unique_edges(
     rings: Sequence[Sequence[str]],
 ) -> tuple[tuple[str, str], ...]:
@@ -534,8 +633,6 @@ def build_ring_system_model(
     ``angles_rad`` on the returned :class:`RingModel` describe the first ring.
     ``active_dofs`` is the union body's Cartesian mode.
     """
-    import networkx as nx
-
     from ._bond_stereo_reference import _reference_bond_cip_checks
     from ._ring_unsaturation import _require_contiguous_periodic_reference
     from ._stereo_reference import _reference_atom_cip_checks
@@ -587,86 +684,10 @@ def build_ring_system_model(
     ring_local = tuple(
         tuple(component.local_index(atom_id) for atom_id in ids) for ids in ring_ids
     )
-    for local in ring_local:
-        edges = tuple(
-            (local[index], local[(index + 1) % len(local)])
-            for index in range(len(local))
-        )
-        if not all(graph.has_edge(*edge) for edge in edges):
-            raise KinematicError(
-                f"ring system topology {requested!r} requires ring atoms in bonded cyclic order"
-            )
-        if graph.subgraph(set(local)).number_of_edges() != len(local):
-            raise UnsupportedStructureError(
-                f"ring system topology {requested!r} has extra chords inside a declared ring"
-            )
-    classified_result = _classify_rings(ring_local)
-    if classified_result is None:
-        raise UnsupportedStructureError(
-            f"ring system topology {requested!r} is outside the supported "
-            "fused, spiro, and bridged scope"
-        )
-    classified, shared_local = classified_result
-    if requested != "polycycle" and requested != classified:
-        raise UnsupportedStructureError(
-            f"ring system topology {requested!r} does not match classified topology {classified!r}"
-        )
-    union_local = {atom for ring in ring_local for atom in ring}
-    declared_edges = {
-        frozenset((ring[index], ring[(index + 1) % len(ring)]))
-        for ring in ring_local
-        for index in range(len(ring))
-    }
-    induced = {
-        frozenset((int(left), int(right)))
-        for left, right in graph.subgraph(union_local).edges()
-    }
-    if induced != declared_edges:
-        raise UnsupportedStructureError(
-            f"ring system topology {classified!r} has an undeclared bond in the ring-system union"
-        )
-    if classified == "spiro":
-        pivot = shared_local[0]
-        ring_neighbours = {
-            neighbour
-            for ring in ring_local
-            for neighbour in _cycle_neighbors(ring, pivot)
-        }
-        graph_neighbours = {
-            int(node) for node in graph.neighbors(pivot) if node in union_local
-        }
-        if graph_neighbours != ring_neighbours or len(ring_neighbours) != 4:
-            raise UnsupportedStructureError(
-                f"ring system topology {classified!r} requires four distinct ring neighbours at the shared atom"
-            )
-    if classified == "bridged":
-        for head in shared_local:
-            degree = sum(1 for node in graph.neighbors(head) if node in union_local)
-            if degree < 3:
-                raise UnsupportedStructureError(
-                    f"ring system topology {classified!r} requires bridgehead atoms of degree at least 3"
-                )
-    if classified == "fused":
-        if not graph.has_edge(shared_local[0], shared_local[1]):
-            raise UnsupportedStructureError(
-                f"ring system topology {classified!r} requires the shared atoms to be bonded"
-            )
-
-    external = graph.subgraph(set(graph.nodes) - union_local)
-    branches = []
-    for nodes in nx.connected_components(external):
-        links = [
-            (ring, other)
-            for ring in union_local
-            for other in nodes
-            if graph.has_edge(ring, other)
-        ]
-        if len(links) > 1:
-            raise UnsupportedStructureError(
-                f"ring system topology {classified!r} does not support a branch with multiple links into the union"
-            )
-        branches.append((set(nodes), links[0] if links else None))
-    branches.sort(key=lambda item: min(item[0]))
+    classified, shared_local, union_local = _checked_ring_topology(
+        graph, ring_local, requested
+    )
+    branches = _attachment_branches(graph, union_local, classified)
 
     union_ids: list[str] = []
     seen_ids: set[str] = set()
