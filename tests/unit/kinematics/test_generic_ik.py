@@ -322,6 +322,24 @@ def test_zero_iteration_budget_does_not_report_a_soft_optimum():
     assert result.status is IKStatus.BUDGET_EXHAUSTED
 
 
+def test_frozen_soft_observable_is_reported_even_at_exactly_zero_cost():
+    model = two_component_model()
+    state = model.reference_state()
+    target = ObservableTarget(
+        AtomPosition(model.atom_ids[1]),
+        model.forward(state)[1],
+        mode="soft",
+    )
+    result = solve_kinematic_ik(
+        IKProblem(model, state, tasks=(target,), active_dofs=())
+    )
+    assert result.task_reports[0].objective == 0.0
+    assert result.status is IKStatus.SOLVER_FAILED
+    assert (
+        result.message == "no active degrees of freedom for soft-objective minimization"
+    )
+
+
 def test_finite_difference_fallback_is_reported_and_solves_the_task():
     class ValueOnly(AtomPosition):
         jvp = None

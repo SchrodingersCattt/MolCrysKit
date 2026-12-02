@@ -278,9 +278,8 @@ class _Evaluator:
             i for i, task in enumerate(tasks) if task.mode == "soft"
         )
         self.regularizers = _Regularizers(problem)
-        self.has_objective = self.regularizers.enabled or any(
-            tasks[i].weight > 0 for i in self.soft_indices
-        )
+        self.has_soft_target = any(tasks[i].weight > 0 for i in self.soft_indices)
+        self.has_objective = self.regularizers.enabled or self.has_soft_target
         self.regularizer_state: KinematicState | None = None
         self.constraints = constraints
         self.active = active
@@ -692,7 +691,10 @@ def solve_kinematic_ik(problem: IKProblem) -> IKResult:
             )
             soft_success = False
             numerical_failure = True
-        elif evaluator.has_objective and not len(active) and evaluator.objective(x) > 0:
+        elif not len(active) and (
+            evaluator.has_soft_target
+            or (evaluator.regularizers.enabled and evaluator.objective(x) > 0)
+        ):
             termination = "no active degrees of freedom for soft-objective minimization"
             soft_success = False
             numerical_failure = True
