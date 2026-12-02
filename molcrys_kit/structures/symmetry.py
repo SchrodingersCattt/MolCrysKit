@@ -72,6 +72,28 @@ class FractionalAffineOperation:
             coordinates, self.rotation, self.translation, wrap=wrap
         )
 
+    @classmethod
+    def from_xyz(
+        cls,
+        xyz: str,
+        *,
+        index: int | None = None,
+        source: str | None = None,
+        space_group_number: int | None = None,
+    ) -> FractionalAffineOperation:
+        """Parse an affine expression retaining its written lattice translation."""
+        from ..compat.symmetry import SymmOp
+
+        operation = SymmOp.from_xyz_str(xyz, wrap_translation=False)
+        return cls(
+            operation.rotation_matrix,
+            operation.translation_vector,
+            xyz=xyz,
+            index=index,
+            source=source,
+            space_group_number=space_group_number,
+        )
+
     def inverse(self) -> "FractionalAffineOperation":
         inverse_rotation = np.linalg.inv(self.rotation)
         inverse_translation = -inverse_rotation @ self.translation
@@ -236,6 +258,58 @@ class CrystalSymmetry:
 
 def identity_operation() -> FractionalAffineOperation:
     return FractionalAffineOperation(np.eye(3), np.zeros(3), xyz="x,y,z")
+
+
+def _rotation_key(rotation) -> tuple[int, ...]:
+    """Index a near-integer rotation by its rounded integer matrix."""
+    return tuple(int(value) for value in np.rint(rotation).astype(int).ravel())
+
+
+def _validate_affine_group(operations, lattice, tolerance):
+    """Validate a finite affine group modulo lattice translations in source order."""
+    group = tuple(operations)
+    if not group:
+        raise ValueError("at least one symmetry operation is required")
+    translations_by_rotation = {}
+    for operation in group:
+        operation.validate_metric(lattice)
+        translations_by_rotation.setdefault(
+            _rotation_key(operation.rotation), []
+        ).append(operation.translation)
+    translations_by_rotation = {
+        key: np.stack(translations)
+        for key, translations in translations_by_rotation.items()
+    }
+
+    def matching_translations(rotation, translation):
+        translations = translations_by_rotation.get(_rotation_key(rotation))
+        if translations is None:
+            return 0
+        delta = translations - translation
+        return np.count_nonzero(
+            np.all(np.abs(delta - np.rint(delta)) <= tolerance, axis=1)
+        )
+
+    identity = identity_operation()
+    if not matching_translations(identity.rotation, identity.translation):
+        raise ValueError("symmetry operation set does not contain identity")
+    for operation in group:
+        if matching_translations(operation.rotation, operation.translation) != 1:
+            raise ValueError("symmetry operation set contains duplicate operations")
+        inverse = operation.inverse()
+        if not matching_translations(inverse.rotation, inverse.translation):
+            raise ValueError("symmetry operation set is missing an inverse")
+    rotations = np.stack([operation.rotation for operation in group])
+    translations = np.stack([operation.translation for operation in group])
+    for operation in group:
+        products = operation.rotation @ rotations
+        offsets = translations @ operation.rotation.T + operation.translation
+        if any(
+            not matching_translations(rotation, offset)
+            for rotation, offset in zip(products, offsets)
+        ):
+            raise ValueError("symmetry operation set is not closed under composition")
+    return group
 
 
 def _find_equivalent(

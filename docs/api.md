@@ -21,6 +21,9 @@
 | Convert pymatgen Structure | `to_pymatgen_structure`, `from_pymatgen_structure`, `MolecularCrystal.to_pymatgen`, `MolecularCrystal.from_pymatgen` | `MolecularCrystal` / `Structure` | `Structure` / `MolecularCrystal` | preserves occupancy; source docstring |
 | Read Mercury stored sites | `read_mryx_atoms`, `read_mryx` | MRYX path, optional index | ASE Atoms or MolecularCrystal (or list) | [Mercury import](mryx.md) |
 | Read CIF symmetry | `read_cif_symmetry` | CIF path/text | `CrystalSymmetry` | source docstring |
+| Read crystallographic observations | `molcrys_kit.model_building.read_cif_observations`, `molcrys_kit.refinement.shelx.read_shelx` | structural CIF or SHELX `.ins`/`.res` | source ASU, raw occupancy/ADP evidence, and SHELX diagnostics | [Model building](model-building.md) |
+| Review ASU coordinate and occupancy hypotheses | `molcrys_kit.model_building.propose_coordinate_edits`, `molcrys_kit.model_building.infer_site_hypotheses` | observed sites with explicit image targets or allowed site choices | fixed-symmetry coordinate proposals or feasible occupancy ranges | [Model building](model-building.md) |
+| Compare fixed diffraction predictions | `benchmarks.model_building.reflections.compare_predictions` | ordinary HKLF 4 observations and supplied calculated intensities | baseline-relative scores and tied ranks | [Reflection benchmark](../benchmarks/model_building/README.md) |
 | Parse CIF (class) | `MolecularCrystal.from_cif` | CIF path, `use_asu_first=` | `MolecularCrystal` | source docstring |
 | Identify molecules | `identify_molecule_indices`, `identify_molecules` | ASE/CIF-derived structure | molecule indices or molecules | `disorder_policy` defaults to `as_refined` (no atoms dropped). `major` and `exclusive` are explicit |
 | Export renderer-ready structure | `MolecularCrystal.get_site_records`, `MolecularCrystal.get_bond_records` | `MolecularCrystal` | immutable site/bond records | source docstring |
@@ -142,6 +145,16 @@ Read/write interfaces.
   - `write_forward_cif(..., representation="asu")` on a statistical model writes one source-group ASU of the marginal sites. `representation="p1"` remains the materialized average and is not expanded a second time.
   - `describe_structure_export` states which of XYZ, POSCAR, ASE, ExtXYZ, CIF, and the JSON companion keep symmetry, occupancy, and whole-molecule alternatives. XYZ and POSCAR warn; they do not convert an average into a microstate.
 - Disorder: `scan_cif_disorder`, `DisorderInfo`, `DisorderInfo.from_crystal`
+
+### `mck.model_building`
+
+- Source observations: `AsymmetricUnit`, `DisplacementObservation`, `ImageReference`, `ObservedScalar`, `SiteObservation`, `SiteOrbit`, `SourceProvenance`, `read_cif_observations`
+- Fixed-cell coordinate proposals: `CoordinateEdit`, `CoordinateProposal`, `SiteCoordinateChange`, `propose_coordinate_edits`
+- ASU occupancy inference: `SiteAlternatives`, `SiteConfiguration`, `SiteMarginal`, `ConfigurationWeight`, `OccupancyHypothesisReport`, `infer_site_hypotheses`
+
+### `mck.refinement.shelx`
+
+- Read-only source inspection: `parse_shelx`, `read_shelx`, `ShelxDocument`, `ShelxRecord`, `ShelxToken`, `ShelxAtom`, `ShelxOccupancy`, `ShelxResidue`, `ShelxPeak`, `ShelxDiagnostic`, `ShelxImportError`
 
 ### `mck.operations`
 Structure-changing workflows. Prefer functional helpers for simple tasks and classes for repeated/custom workflows.
