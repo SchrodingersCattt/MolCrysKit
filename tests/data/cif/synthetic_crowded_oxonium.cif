@@ -1,0 +1,27 @@
+data_synthetic_crowded_oxonium
+_audit_creation_method 'Synthetic CH3OH2+ template for the close-hydrogen validation regression'
+_cell_length_a 10
+_cell_length_b 10
+_cell_length_c 10
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_space_group_name_H-M_alt 'P 1'
+_space_group_IT_number 1
+loop_
+_space_group_symop_operation_xyz
+'x,y,z'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_charge
+C1 C  0.4000  0.4000  0.4000  0
+O1 O  0.5550  0.4000  0.4000  1
+HC1 H 0.4359  0.5029  0.4000  0
+HO1 H 0.6170  0.4700  0.4000  0
+HC2 H 0.3450  0.3450  0.4765  0
+HC3 H 0.3450  0.3450  0.3235  0
+HO2 H 0.6300  0.3420  0.4000  0
