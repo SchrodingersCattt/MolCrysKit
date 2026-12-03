@@ -41,7 +41,12 @@ from .surface import (
 
 from .hydrogen_completion import HydrogenCompleter, add_hydrogens
 
-from .desolvation import Desolvator, DesolvationPlan, remove_solvents, resolve_desolvation_targets
+from .desolvation import (
+    Desolvator,
+    DesolvationPlan,
+    remove_solvents,
+    resolve_desolvation_targets,
+)
 
 from .defects import VoidCarver, VacancyGenerator, carve_void, generate_vacancy
 
@@ -117,7 +122,11 @@ from .path_constraints import (
     SignedPlaneDistanceCoordinate,
     SignedVolumeCoordinate,
 )
-from .kinematic_compat import PathCoordinateObservable, path_restraint_target
+from .kinematic_compat import (
+    PathCoordinateObservable,
+    legacy_workflow_targets,
+    path_restraint_target,
+)
 from .idpp import IDPPRefinementResult, refine_idpp_path
 
 from .periodic_path import (
@@ -308,6 +317,7 @@ __all__ = [
     "PathCoordinate",
     "PathRestraint",
     "PathCoordinateObservable",
+    "legacy_workflow_targets",
     "path_restraint_target",
     "SignedPlaneDistanceCoordinate",
     "SignedVolumeCoordinate",

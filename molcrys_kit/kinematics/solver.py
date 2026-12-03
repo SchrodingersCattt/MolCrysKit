@@ -1,8 +1,8 @@
 """General task-space inverse kinematics on the existing kinematic state.
 
 Hard observable targets and model/problem constraints are checked independently
-on the returned state. Soft observable targets are optimized only after a
-feasibility stage; a feasible initial state does not bypass that optimization.
+on the returned state. After the feasibility stage, positive-weight soft
+observables, contact and reference torsion terms share one objective.
 Numerical non-convergence is never presented as a proof of infeasibility.
 
 SciPy is imported only when solving. Positions and lattice are always obtained
@@ -14,12 +14,17 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from enum import Enum
+from numbers import Real
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 import numpy as np
 
-from ..constants.config import KINEMATICS_POSITION_TOL_A
+from ..constants.config import (
+    KINEMATICS_POSITION_TOL_A,
+    KINEMATICS_REFERENCE_TORSION_WEIGHT,
+)
 from ..utils.geometry import _left_jacobian_so3
+from ._contact_objective import _screen_pairs, contact_energy_gradient
 from ._feasibility import (
     declared_bounds,
     merge_model_constraints,
@@ -27,6 +32,7 @@ from ._feasibility import (
 )
 from ._observable_derivatives import residual_jvp
 from .constraints import ConstraintKind, constraint_jacobian, constraint_residuals
+from .contact_policy import ContactPolicy
 from .coordinates import KinematicState
 from .errors import KinematicError
 from .forward import (
@@ -62,8 +68,9 @@ class IKProblem:
     ``active_dofs`` selects flat tangent indices, not quaternion-storage
     indices. ``None`` activates all tangent coordinates; an empty sequence
     freezes them all. Model invariants are always combined with ``constraints``.
-    Targets in ``objectives`` must explicitly use ``mode='soft'``. The result
-    reports failure rather than treating a local numerical search as a proof.
+    Targets in ``objectives`` must explicitly use ``mode='soft'``. An optional
+    contact policy or positive reference-torsion weight adds its own term
+    to the constrained optimization, including problems with only hard targets.
     """
 
     model: KinematicModel
@@ -74,6 +81,8 @@ class IKProblem:
     active_dofs: Sequence[int] | None = None
     max_iterations: int = 200
     max_wall_seconds: float | None = None
+    contact_policy: ContactPolicy | None = None
+    reference_torsion_weight: float | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "tasks", tuple(self.tasks))
@@ -85,7 +94,7 @@ class IKProblem:
 
 @dataclass(frozen=True, eq=False)
 class IKResult:
-    """Independently verified result of a task-space solve."""
+    """Independently verified result, with final costs in ``objective_values``."""
 
     model: KinematicModel
     state: KinematicState
@@ -182,6 +191,79 @@ def _chart_directions(
     return matrix[:, active]
 
 
+class _Regularizers:
+    """Bind model-specific objective terms once for a single IK solve."""
+
+    def __init__(self, problem: IKProblem):
+        model = problem.model
+        policy = problem.contact_policy
+        if policy is not None and not isinstance(policy, ContactPolicy):
+            raise KinematicError("contact_policy must be a ContactPolicy")
+        self.contact = policy.bind(model) if policy is not None else None
+        weight = problem.reference_torsion_weight
+        if weight is None:
+            weight = KINEMATICS_REFERENCE_TORSION_WEIGHT if policy is not None else 0.0
+        if (
+            isinstance(weight, (bool, np.bool_))
+            or not isinstance(weight, Real)
+            or not np.isfinite(weight)
+            or weight < 0
+        ):
+            raise KinematicError(
+                "reference_torsion_weight must be finite and non-negative"
+            )
+        self.torsion_weight = float(weight)
+        fixed = set(model.provenance.get("fixed_joint_ids", ()))
+        keys = [
+            f"joint:{joint.joint_id}"
+            for joint in model.joints
+            if weight and joint.kind == "torsion" and joint.joint_id not in fixed
+        ]
+        self.coordinates = [model.layout.slice_for(key).start for key in keys]
+        slices = tangent_slices(model)
+        self.tangents = [slices[key].start for key in keys]
+        self.problem = problem
+        self.graph_distances: dict[tuple[int, int], bool] = {}
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self.coordinates) or (
+            self.contact is not None and self.contact.policy.max_threshold_A > 0
+        )
+
+    def evaluate(self, state: KinematicState, snapshot: GeometrySnapshot):
+        model = self.problem.model
+        values = {}
+        tangent = np.zeros(tangent_size(model))
+        if self.contact is not None:
+            pairs = _screen_pairs(
+                model,
+                self.contact,
+                snapshot.lattice,
+                snapshot.positions,
+                radius=self.contact.policy.max_threshold_A,
+                declared=(),
+                cache=self.graph_distances,
+            )
+            values["regularizer:contact"], tangent = contact_energy_gradient(
+                model,
+                state,
+                snapshot.positions,
+                snapshot.lattice,
+                self.contact,
+                pairs,
+                variable_cell=model.cell_chart is not None,
+            )
+        if self.coordinates:
+            reference = self.problem.initial_state.values[self.coordinates]
+            delta = state.values[self.coordinates] - reference
+            values["regularizer:reference_torsion"] = (
+                0.5 * self.torsion_weight * float(delta @ delta)
+            )
+            tangent[self.tangents] += self.torsion_weight * delta
+        return values, tangent
+
+
 class _Evaluator:
     def __init__(
         self,
@@ -192,6 +274,14 @@ class _Evaluator:
     ):
         self.problem = problem
         self.tasks = tasks
+        self.soft_indices = tuple(
+            i for i, task in enumerate(tasks) if task.mode == "soft"
+        )
+        self.regularizers = _Regularizers(problem)
+        self.has_objective = self.regularizers.enabled or any(
+            tasks[i].weight > 0 for i in self.soft_indices
+        )
+        self.regularizer_state: KinematicState | None = None
         self.constraints = constraints
         self.active = active
         self.deadline = (
@@ -403,20 +493,56 @@ class _Evaluator:
 
         return matrix(eq_jac), matrix(ineq_jac)
 
+    def regularizer_terms(self, state: KinematicState, snapshot: GeometrySnapshot):
+        if self.regularizer_state is not state:
+            self.regularizer_result = self.regularizers.evaluate(state, snapshot)
+            self.regularizer_state = state
+        return self.regularizer_result
+
+    def objective_values(self, x: np.ndarray) -> dict[str, float]:
+        state, snapshot, _reports, task_reports = self.evaluate(x)
+        regularizers, _ = self.regularizer_terms(state, snapshot)
+        values = dict(regularizers)
+        for index in self.soft_indices:
+            report = task_reports[index]
+            name = report.name
+            if regularizers and name.startswith(("regularizer:", "observable:")):
+                name = "observable:" + name
+            values[name] = values.get(name, 0.0) + report.objective
+        return values
+
     def objective(self, x: np.ndarray) -> float:
-        reports = self.evaluate(x)[3]
-        return sum(report.objective for report in reports if report.mode == "soft")
+        return sum(self.objective_values(x).values())
+
+    def frozen_objectives_satisfied(self, x: np.ndarray) -> bool:
+        """Check a frozen sample in physical tolerances, independently of cost scaling."""
+        state, snapshot, _, task_reports = self.evaluate(x)
+        if any(
+            self.tasks[i].weight > 0 and not task_reports[i].passed
+            for i in self.soft_indices
+        ):
+            return False
+        # The reference torsions equal their initial values on a frozen sample.
+        # The unweighted contact cost is the squared norm of the overlaps in Å.
+        regularizers, _ = self.regularizer_terms(state, snapshot)
+        return (
+            regularizers.get("regularizer:contact", 0.0) <= KINEMATICS_POSITION_TOL_A**2
+        )
 
     def objective_jacobian(self, x: np.ndarray) -> np.ndarray:
-        reports = self.evaluate(x)[3]
+        state, snapshot, _reports, task_reports = self.evaluate(x)
         gradient = np.zeros(len(x))
-        for index, (task, report) in enumerate(zip(self.tasks, reports)):
-            if task.mode != "soft" or task.weight == 0:
+        for index in self.soft_indices:
+            task, report = self.tasks[index], task_reports[index]
+            if task.weight == 0:
                 continue
             scale = _broadcast(task.scale, report.residuals.size, "target scale")
             gradient += float(task.weight) * (
                 self.task_jacobian(x, index).T @ (report.residuals / scale**2)
             )
+        _, tangent = self.regularizer_terms(state, snapshot)
+        if np.any(tangent):
+            gradient += tangent @ self.chart(x)
         return gradient
 
 
@@ -472,12 +598,12 @@ def solve_kinematic_ik(problem: IKProblem) -> IKResult:
         fixed = np.isfinite(lower) & np.isfinite(upper) & (lower == upper)
         if np.any(fixed):
             active, lower, upper = active[~fixed], lower[~fixed], upper[~fixed]
+        evaluator = _Evaluator(problem, tasks, constraints, active)
     except (KinematicError, ValueError, TypeError) as exc:
         return IKResult(
             model, problem.initial_state, IKStatus.UNSUPPORTED, message=str(exc)
         )
 
-    evaluator = _Evaluator(problem, tasks, constraints, active)
     x = np.zeros(len(active), dtype=float)
     iterations = 0
     termination = ""
@@ -518,8 +644,7 @@ def solve_kinematic_ik(problem: IKProblem) -> IKResult:
             iterations += int(outcome.nfev)
             if not outcome.success and iterations >= problem.max_iterations:
                 termination = "iteration budget exhausted in feasibility stage"
-        soft = any(task.mode == "soft" and task.weight > 0 for task in tasks)
-        if soft and len(active) and not termination:
+        if evaluator.has_objective and len(active) and not termination:
             remaining = int(problem.max_iterations) - iterations
             if remaining <= 0:
                 termination = "iteration budget exhausted before soft-objective stage"
@@ -573,13 +698,23 @@ def solve_kinematic_ik(problem: IKProblem) -> IKResult:
                 if not soft_success:
                     termination = str(result.message)
                     numerical_failure = iterations < problem.max_iterations
-        elif soft and not len(active):
+        elif not len(active) and not hard_ok:
+            if any(
+                report.mode == "hard" and not report.passed for report in initial[3]
+            ):
+                termination = "hard target cannot be reached because there are no active degrees of freedom"
+            else:
+                termination = "hard constraints cannot be satisfied because there are no active degrees of freedom"
+            soft_success = False
+            numerical_failure = True
+        elif (
+            not len(active)
+            and evaluator.has_objective
+            and not evaluator.frozen_objectives_satisfied(x)
+        ):
             termination = "no active degrees of freedom for soft-objective minimization"
             soft_success = False
             numerical_failure = True
-        elif soft and not problem.max_iterations:
-            termination = "iteration budget exhausted before soft-objective stage"
-            soft_success = False
     except _BudgetExceeded as exc:
         x = evaluator.last_x.copy()
         termination = str(exc)
@@ -608,6 +743,7 @@ def solve_kinematic_ik(problem: IKProblem) -> IKResult:
     try:
         state, _snapshot, reports, task_reports = evaluator.evaluate(x)
         bound_violations = state_bound_violations(model, state)
+        objectives = evaluator.objective_values(x)
     except (ValueError, np.linalg.LinAlgError, KinematicError) as exc:
         return IKResult(
             model,
@@ -633,12 +769,6 @@ def solve_kinematic_ik(problem: IKProblem) -> IKResult:
         status = IKStatus.SOLVER_FAILED
     else:
         status = IKStatus.CONVERGED
-    objectives: dict[str, float] = {}
-    for report in task_reports:
-        if report.mode == "soft":
-            objectives[report.name] = (
-                objectives.get(report.name, 0.0) + report.objective
-            )
     return IKResult(
         model,
         state,

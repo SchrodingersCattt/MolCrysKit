@@ -496,10 +496,27 @@ def _kabsch_toward_reference(
     return vt.T @ correction @ u.T
 
 
+def _nonlinear_geometry(body: "BodySpec"):
+    """Return a body's nonlinear chart, or none for the affine backend."""
+    geometry = body.geometry
+    if geometry is None or geometry.affine:
+        return None
+    return geometry
+
+
 def _body_template(
     model: "KinematicModel", state: KinematicState, body: "BodySpec"
 ) -> np.ndarray:
     """Current body-local template, including any fitted local modes."""
+    geometry = _nonlinear_geometry(body)
+    if geometry is not None:
+        modes = [mode for mode in model.modes if mode.body_id == body.body_id]
+        if len(modes) != 1:
+            raise KinematicError(
+                f"body {body.body_id!r} nonlinear geometry requires exactly one local mode"
+            )
+        eta = state.values[model.layout.slice_for(f"mode:{modes[0].mode_id}")]
+        return np.array(geometry.value(eta), dtype=float, copy=True)
     template = np.array(body.local_positions, dtype=float, copy=True)
     for mode in model.modes:
         if mode.body_id != body.body_id:
@@ -764,6 +781,7 @@ def _fit_modes(
         columns: list[np.ndarray] = []
         keys: list[tuple[str, int, slice]] = []
         bounds: list[tuple[float, float]] = []
+        geometry = _nonlinear_geometry(body)
         for mode in modes:
             slot = slots[mode.mode_id]
             block = slices[f"mode:{mode.mode_id}"]
@@ -771,8 +789,20 @@ def _fit_modes(
                 state.values[model.layout.slice_for(f"mode:{mode.mode_id}")],
                 dtype=float,
             )
-            for component in range(mode.basis.shape[0]):
-                direction = mode.basis[component] @ rotation.T
+            if geometry is not None:
+                count = int(geometry.size)
+                eye = np.eye(count)
+            else:
+                count = int(mode.basis.shape[0])
+                eye = None
+            for component in range(count):
+                if geometry is not None:
+                    local = np.asarray(
+                        geometry.jvp(current_values, eye[component]), dtype=float
+                    )
+                else:
+                    local = mode.basis[component]
+                direction = local @ rotation.T
                 columns.append(direction.reshape(-1))
                 keys.append((mode.mode_id, component, block))
                 # ``apply_tangent`` adds the step, so the declared absolute
@@ -859,23 +889,26 @@ class _PositionFitObservable:
 def _lift_ring_target(
     model: "KinematicModel", state: KinematicState, target: np.ndarray, tolerance: float
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Lift the target component graph and return ordered ring edge vectors."""
+    """Lift the target and return vectors of the declared ring-bond edges."""
     from ._target_lifting import lift_target_geometry
+    from ._task_contracts import ring_bond_edge_pairs
     from .forward import current_lattice
 
-    ring = tuple(model.provenance.get("ring_atoms", ()))
-    if len(ring) < 3 or len(set(ring)) != len(ring):
+    edges = ring_bond_edge_pairs(model)
+    if not edges:
         raise KinematicError("scheduled ring has invalid atom metadata")
-    try:
-        indices = [model.view.index(atom) for atom in ring]
-    except KeyError as error:
-        raise KinematicError("scheduled ring references an unknown atom") from error
     lifted = lift_target_geometry(
         model, target, current_lattice(model, state), model.pbc, tolerance
     )
-    positions = lifted[indices]
-    vectors = np.roll(positions, -1, axis=0) - positions
-    return lifted, vectors
+    vectors = []
+    for source, target_atom in edges:
+        try:
+            start = model.view.index(source)
+            stop = model.view.index(target_atom)
+        except KeyError as error:
+            raise KinematicError("scheduled ring references an unknown atom") from error
+        vectors.append(lifted[stop] - lifted[start])
+    return lifted, np.asarray(vectors, dtype=float)
 
 
 def _scheduled_bond_contract(
@@ -884,11 +917,12 @@ def _scheduled_bond_contract(
     """Build and independently verify each scheduled ring bond of a full target."""
     if model.provenance.get("ring_bond_policy") != "scheduled":
         return (), ()
+    from ._task_contracts import ring_bond_edge_pairs
     from .constraints import DistanceConstraint
     from .observables import AtomDistance
     from .tasks import ObservableTarget
 
-    ring = tuple(model.provenance.get("ring_atoms", ()))
+    edges = ring_bond_edge_pairs(model)
     _, vectors = _lift_ring_target(model, state, target, tolerance)
     lengths = np.linalg.norm(vectors, axis=1)
     if not np.isfinite(lengths).all() or np.any(lengths <= 0):
@@ -900,8 +934,7 @@ def _scheduled_bond_contract(
     }
     tasks = []
     checks = []
-    for index, source in enumerate(ring):
-        target_atom = ring[(index + 1) % len(ring)]
+    for index, (source, target_atom) in enumerate(edges):
         invariant = bond_invariants.get(frozenset((source, target_atom)))
         bond_tolerance = (
             float(invariant.tolerance)

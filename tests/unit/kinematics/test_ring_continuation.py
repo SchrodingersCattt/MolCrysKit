@@ -9,6 +9,8 @@ from molcrys_kit.kinematics.composite_observable import CompositeObservable
 from molcrys_kit.kinematics.continuation import plan_kinematic_continuation
 from molcrys_kit.kinematics.observables import AtomDistance, GeometrySnapshot
 from molcrys_kit.kinematics.ring import RingPolicy, build_ring_model
+from molcrys_kit.kinematics.ring_system import RingSystemPolicy, build_ring_system_model
+from .test_ring_systems import fused_naphthalene
 from molcrys_kit.kinematics.schedules import CompositeSchedule, ObservableSchedule
 from molcrys_kit.kinematics.solver import IKProblem
 from molcrys_kit.kinematics.tasks import ObservableTarget
@@ -144,3 +146,75 @@ def test_scheduled_bond_lengths_are_hard_targets_at_each_sample():
     for state, progress in zip(result.path.states, result.path.lambdas):
         measured = observable.value(GeometrySnapshot.from_state(ring.model, state))
         assert np.max(np.abs(measured - schedule.value(progress))) <= 1e-6
+
+
+def test_scheduled_fused_system_meets_every_unique_bond_target():
+    """A fused 6+6 bond schedule changes length and checks all eleven edges."""
+    structure, rings = fused_naphthalene()
+    probe = build_ring_system_model(
+        structure,
+        RingSystemPolicy((RingPolicy(rings[0]), RingPolicy(rings[1])), "fused"),
+    )
+    edges = tuple(tuple(pair) for pair in probe.model.provenance["ring_bond_edges"])
+    assert len(edges) == 11
+    positions = np.asarray(structure.positions, dtype=float)
+    index = {
+        atom_id: probe.model.view.index_of[atom_id] for atom_id in probe.model.atom_ids
+    }
+    start_lengths = np.array(
+        [
+            np.linalg.norm(positions[index[source]] - positions[index[target]])
+            for source, target in edges
+        ]
+    )
+    end_lengths = start_lengths * np.linspace(1.01, 1.03, len(edges))
+    bounds = tuple(
+        (float(min(start, end) - 0.02), float(max(start, end) + 0.02))
+        for start, end in zip(start_lengths, end_lengths)
+    )
+    system = build_ring_system_model(
+        structure,
+        RingSystemPolicy(
+            (
+                RingPolicy(rings[0], bond_policy="scheduled", bond_bounds_A=bounds),
+                RingPolicy(
+                    rings[1],
+                    bond_policy="scheduled",
+                    bond_bounds_A=tuple((1.1, 1.9) for _ in range(6)),
+                ),
+            ),
+            "fused",
+        ),
+    )
+    distances = tuple(AtomDistance(source, target) for source, target in edges)
+    observable = CompositeObservable(distances)
+    schedule = CompositeSchedule(
+        observable,
+        tuple(
+            ObservableSchedule(distance, [start], [end])
+            for distance, start, end in zip(distances, start_lengths, end_lengths)
+        ),
+    )
+    task = ObservableTarget(
+        observable, schedule.value(0.0), mode="hard", tolerance=1e-5
+    )
+    problem = IKProblem(
+        system.model,
+        system.model.reference_state(),
+        tasks=(task,),
+        active_dofs=system.active_dofs(),
+        max_iterations=80,
+    )
+    result = plan_kinematic_continuation(problem, schedule, n_images=3)
+    assert result.accepted, result.message
+    path = result.path
+    assert path is not None
+    assert validate_kinematic_path(path).accepted
+    changed = False
+    for state, progress in zip(path.states, path.lambdas):
+        measured = observable.value(GeometrySnapshot.from_state(system.model, state))
+        target = schedule.value(float(progress))
+        assert np.max(np.abs(measured - target)) <= 1e-5
+        if not np.allclose(measured, start_lengths, atol=1e-4):
+            changed = True
+    assert changed

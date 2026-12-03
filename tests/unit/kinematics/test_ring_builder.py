@@ -92,7 +92,7 @@ def test_explicit_stereocenter_is_a_model_invariant_with_derivative():
 
 def test_ring_builder_refuses_unsupported_or_ambiguous_cycles():
     structure = cyclic_structure(6)
-    with pytest.raises(UnsupportedStructureError, match="5--7"):
+    with pytest.raises(KinematicError, match="bonded cyclic order"):
         build_ring_model(structure, RingPolicy(range(4)))
     with pytest.raises(KinematicError, match="unique"):
         build_ring_model(structure, RingPolicy([0, 1, 2, 3, 3, 5]))

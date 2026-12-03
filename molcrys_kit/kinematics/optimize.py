@@ -118,9 +118,14 @@ indices and integer image offsets with these documented rules:
   frozen signature of the list itself still needs the coverage machinery
   below for motion during the solve. If every atom stays within
   ``contact_skin_A / 2`` of the state the list was frozen at, every pair that
-  later reaches the cut-off was already in the list. Each objective/finite-
-  difference trial is checked before scoring; exhausted coverage interrupts the
-  inner solve and restarts it on a newly built list within the global budgets;
+  later reaches the cut-off was already in the list. On a variable cell that
+  half-skin budget is shared with the frozen-image drift
+  ``max_m ||m (L - L_anchor)||`` and the strain must stay inside
+  ``KINEMATICS_CELL_CONTACT_STRAIN_SKIN`` of the anchor; the integer offsets
+  stay the ones frozen at the anchor. Each objective evaluation and each
+  analytic-gradient evaluation is checked before scoring; exhausted coverage
+  interrupts the inner solve and restarts it on a newly built list within the
+  global budgets;
 * **declared offsets**: when ``image_offsets`` is supplied the screen may only
   score those offsets. The solver first verifies that the declared offsets reach
   every pair/image the automatic screen would find on the input path; a declared
@@ -177,11 +182,16 @@ Status mapping
   disagrees with the scoring screen or finds a coincidence, or the final
   objective is not reproduced by the rebuilt screen although coverage holds.
 * ``UNSUPPORTED``: the request cannot be honoured - fewer than three frames, no
-  movable interior frame, a variable-cell strain slot combined with an active
-  contact screen (the coverage bound of a frozen image list on a changing
-  lattice is not statable), weights that leave only the second-difference term,
-  an input path that already violates a declared chart bound, or a declared
-  ``image_offsets`` set that does not cover the periodic screen.
+  movable interior frame, weights that leave only the second-difference term,
+  an input path that already violates a declared chart bound, a declared
+  ``image_offsets`` set that does not cover the periodic screen, or an input
+  frame that does not fit its own frozen contact-screen anchor. A
+  variable-cell strain slot with an active contact screen is admitted inside
+  a per-frame strain ball and image-drift bound on :class:`_ContactScreen`.
+  The anchor of each frame is that frame's frozen strain and lattice, so a
+  physical cell change between endpoints is not itself a coverage failure.
+  A trial that leaves its own anchor rebuilds the list instead of being
+  refused up front.
 
 Declared bounds are enforced
 ----------------------------
@@ -200,8 +210,26 @@ violation that survives retraction prevents ``CONVERGED``. The input path itself
 must already lie inside the declared bounds; a request whose start point is off
 its declared chart is refused instead of silently moved onto it.
 :func:`~molcrys_kit.kinematics.forward.apply_tangent` stays a **pure
-retraction** and never clips: finite-difference probes must be able to leave a
+retraction** and never clips: a validation probe must be able to leave a
 declared box, and clipping is a solver policy, not a chart property.
+
+Analytic objective gradient
+---------------------------
+The inner solver minimises the geometric total above with an analytic
+gradient. That total is still length, smoothness, deformation and frozen-list
+contact; the gradient is not a physical energy, a nudged elastic band or a
+transition-state derivative. Variable-cell contact differentiates the current
+lattice, both through the positions and through ``m @ dL``. It is taken with
+respect to the tangent offsets
+applied to each free frame's input state, using the fixed reference metric
+from the input start state. Root-rotation increments use the spatial logarithm
+and the SO(3) left Jacobian. A logarithm within ``1e-6`` of pi is not
+differentiated and raises
+:class:`~molcrys_kit.kinematics.errors.KinematicError` instead of being
+wrapped. Finite differences remain available only to validate that gradient;
+the production solve does not fall back to them. A gradient evaluation that
+leaves the frozen contact list raises the same coverage interruption as an
+objective evaluation, so a restart still rebuilds the list.
 
 Determinism: no randomness is used, the start point is the supplied path, pairs
 and frames are processed in a sorted deterministic order, and identical inputs
@@ -214,7 +242,6 @@ search earlier while still reporting :attr:`SolverStatus.BUDGET_EXHAUSTED`.
 from __future__ import annotations
 
 import time
-from collections import deque
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
@@ -222,13 +249,23 @@ from typing import TYPE_CHECKING, Any, Mapping, Sequence
 import numpy as np
 
 from ..constants.config import (
+    KINEMATICS_CELL_CONTACT_STRAIN_SKIN,
     KINEMATICS_CONTACT_MIN_SEPARATION_A,
     KINEMATICS_CONTACT_RESTART_FRACTION,
-    KINEMATICS_POSITION_TOL_A,
     KINEMATICS_REFERENCE_METRIC_FLOOR_A,
 )
 from ..utils.geometry import quaternion_to_rotation_matrix, rotation_log_vector
 from ..utils.lattice_mic import translations_within_cartesian
+from ._contact_objective import (
+    _COINCIDENCE_TOLERANCE_A,
+    _IndexPair,
+    _Pair,
+    _graph_adjacent,
+    _lattice_offset,
+    _pair_distance,
+    _pair_energy,
+    _screen_pairs,
+)
 from .constraints import ConstraintKind, constraint_residuals
 from .contact_policy import ContactPolicy, _shift
 from .coordinates import KinematicState
@@ -249,8 +286,6 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 
 #: Rotation angle (radian) above which a spatial log branch is reported.
 _NEAR_PI_LOG_RAD = np.pi - 1e-6
-#: Distance (Angstrom) below which a screened pair counts as coincident.
-_COINCIDENCE_TOLERANCE_A = float(KINEMATICS_POSITION_TOL_A)
 #: Relative tolerance of the final objective re-evaluation.
 _OBJECTIVE_CONSISTENCY_RTOL = 1e-8
 #: Absolute tolerance of the declared-bound verification of a returned state.
@@ -683,15 +718,20 @@ def deformation_energy(
     state: KinematicState,
     objective: TrajectoryObjective | None = None,
 ) -> float:
-    """Angstrom-squared local deformation energy of one state.
+    """Angstrom-squared local deformation of one state.
 
-    Per mode, the world-frame local displacement field returned by
-    :func:`~molcrys_kit.kinematics.forward.local_mode_displacements` is summed
-    with ``reference_weighting`` restricted to the atoms of the mode-owning
-    body. The energy is zero for any rigid motion of the whole model, quadratic
-    in each mode coordinate, and in Angstrom^2. Several modes on one body are
-    summed per mode (``sum_m ||phi_m||^2``), never silently folded into
-    ``||sum_m phi_m||^2``.
+    Per mode, the world-frame displacement returned by
+    :func:`~molcrys_kit.kinematics.forward.local_mode_displacements` is
+    weighted by ``reference_weighting`` on the atoms of the mode-owning body.
+    Modes on one body stay separate terms, ``sum_m ||phi_m||^2``. Rigid motion
+    of the whole model contributes nothing. The result is in Angstrom^2.
+
+    An affine chart has ``phi`` linear in the mode coordinate, so the sum is
+    quadratic in that coordinate. A nonlinear chart uses
+    ``phi = value(eta) - reference``. The sum is the squared norm of that
+    displacement. :class:`~molcrys_kit.kinematics.body_geometry.NonlinearGeometry`
+    builds it from ``f(eta) = eta + 0.5 eta^2`` on a fixed direction basis, so
+    the squared norm scales with ``f(eta)^2``.
     """
     resolved = objective if objective is not None else TrajectoryObjective()
     _validate_states(model, (state,))
@@ -705,104 +745,8 @@ def deformation_energy(
 # ---------------------------------------------------------------------------
 
 
-@dataclass(frozen=True)
-class _Pair:
-    """One screened atom pair with a frozen integer image offset."""
-
-    first: int
-    second: int
-    offset: tuple[int, int, int]
-
-    @property
-    def key(self) -> tuple[int, int, tuple[int, int, int]]:
-        return (self.first, self.second, self.offset)
-
-
-_IndexPair = tuple[int, int]
 #: One screened frame: path index, state and its evaluated positions.
 _Frame = tuple[int, KinematicState, np.ndarray]
-
-
-def _explicit_pairs(
-    model: "KinematicModel",
-    objective: TrajectoryObjective,
-) -> frozenset[_IndexPair]:
-    """Resolve ``excluded_atom_pairs`` into an unordered index-pair set."""
-    excluded: set[_IndexPair] = set()
-    for first_id, second_id in objective.excluded_atom_pairs:
-        for atom_id in (first_id, second_id):
-            if atom_id not in model.view.index_of:
-                raise KinematicError(
-                    f"excluded atom pair references unknown atom id {atom_id!r}"
-                )
-        low = model.global_index(first_id)
-        high = model.global_index(second_id)
-        if low == high:
-            raise KinematicError(
-                f"excluded atom pair ({first_id!r}, {second_id!r}) names one atom twice"
-            )
-        excluded.add((low, high) if low < high else (high, low))
-    return frozenset(excluded)
-
-
-def _graph_adjacent(
-    model: "KinematicModel",
-    first: int,
-    second: int,
-    limit: int | None,
-    cache: dict[_IndexPair, bool],
-) -> bool:
-    """True when two atoms are within ``limit`` bonds in the chemical graph.
-
-    A bounded breadth-first search on
-    :meth:`~molcrys_kit.kinematics.decomposition.StructureView.component_graph`
-    (nodes are component-local indices). Atoms in different components have no
-    graph path and are therefore never adjacency-excluded. The graph is used
-    through its node mapping only, so no graph library API is required.
-    """
-    if limit is None:
-        return False
-    if first > second:
-        first, second = second, first
-    known = cache.get((first, second))
-    if known is not None:
-        return known
-    atom_ids = model.atom_ids
-    owner = model.view.component_of_atom(atom_ids[first])
-    other = model.view.component_of_atom(atom_ids[second])
-    if owner.index != other.index:
-        cache[(first, second)] = False
-        return False
-    graph = model.view.component_graph(owner.index)
-    source = owner.local_index(atom_ids[first])
-    target = owner.local_index(atom_ids[second])
-    frontier: deque[tuple[int, int]] = deque([(source, 0)])
-    visited = {source}
-    found = False
-    while frontier:
-        node, depth = frontier.popleft()
-        if node == target and depth > 0:
-            found = True
-            break
-        if depth >= limit:
-            continue
-        for neighbour in graph[node]:
-            if neighbour not in visited:
-                visited.add(neighbour)
-                frontier.append((neighbour, depth + 1))
-    cache[(first, second)] = found
-    return found
-
-
-def _lattice_offset(lattice: np.ndarray | None, offset: np.ndarray) -> np.ndarray:
-    """Cartesian shift of an integer image offset on one lattice.
-
-    ``offset`` is in the lattice row convention, so the shift of the pair
-    distance ``d = ||delta + m L||`` is ``m @ L``.
-    """
-    if lattice is None:  # pragma: no cover - offsets are zero without a lattice
-        return np.zeros(3, dtype=float)
-    return np.asarray(offset, dtype=float) @ np.asarray(lattice, dtype=float)
 
 
 def _declared_offsets(
@@ -833,123 +777,6 @@ def _declared_offsets(
     return tuple(sorted(resolved))
 
 
-def _pair_offsets(
-    delta: np.ndarray,
-    lattice: np.ndarray | None,
-    pbc: np.ndarray,
-    radius: float,
-    declared: Sequence[tuple[int, int, int]],
-) -> list[tuple[int, int, int]]:
-    """Offsets of one pair whose image is closer than ``radius``.
-
-    Single convention (see the module docstring): ``delta = x_first - x_second``
-    is the raw displacement and an offset ``m`` has distance
-    ``||delta + m @ L||``. The automatic list is the exact Gram-Schmidt shell
-    enumeration :func:`~molcrys_kit.utils.lattice_mic.translations_within_cartesian`,
-    which returns every shift ``S`` with ``||delta + S @ L|| < radius`` on the
-    supplied lattice; its bound is exact for that radius, so skewed cells whose
-    lattice vectors cancel are handled without a per-axis range. A declared
-    ``image_offsets`` set is scored on the same convention and filtered to the
-    same open ball, so enumeration, storage and evaluation always describe the
-    same image. The result is deterministic: the kernel returns its shifts in
-    lexicographic order and a declared set is stored in validated sorted order.
-    """
-    if lattice is None:
-        return [(0, 0, 0)] if float(np.linalg.norm(delta)) < radius else []
-    if declared:
-        return [
-            tuple(int(value) for value in offset)
-            for offset in declared
-            if float(
-                np.linalg.norm(
-                    delta + _lattice_offset(lattice, np.asarray(offset, dtype=float))
-                )
-            )
-            < radius
-        ]
-    cell = np.asarray(lattice, dtype=float)
-    return [
-        (int(shift[0]), int(shift[1]), int(shift[2]))
-        for shift in translations_within_cartesian(delta, cell, pbc, radius)
-    ]
-
-
-def _screen_pairs(
-    model: "KinematicModel",
-    objective: TrajectoryObjective,
-    lattice: np.ndarray | None,
-    positions: np.ndarray,
-    *,
-    radius: float,
-    explicit: frozenset[_IndexPair],
-    declared: Sequence[tuple[int, int, int]],
-    cache: dict[_IndexPair, bool],
-) -> tuple[_Pair, ...]:
-    """Conservative pair/image superset below ``radius`` at one configuration.
-
-    ``lattice`` is the lattice of that configuration, taken from
-    :func:`~molcrys_kit.kinematics.forward.current_lattice`, so the enumeration
-    never falls back to the reference lattice of the model.
-    """
-    pairs: list[_Pair] = []
-    policy = _contact_policy(objective).bind(model)
-    pbc = np.asarray(model.pbc, dtype=bool)
-    for first in range(positions.shape[0]):
-        for second in range(first, positions.shape[0]):
-            delta = positions[first] - positions[second]
-            if first == second:
-                offsets = [
-                    offset
-                    for offset in _pair_offsets(delta, lattice, pbc, radius, declared)
-                    if any(offset)
-                ]
-                canonical = {
-                    max(offset, tuple(-value for value in offset)) for offset in offsets
-                }
-                pair_iter = sorted(canonical)
-            else:
-                if (first, second) in explicit:
-                    continue
-                bonded = _graph_adjacent(
-                    model,
-                    first,
-                    second,
-                    objective.graph_distance_exclusion,
-                    cache,
-                )
-                pair_iter = _pair_offsets(delta, lattice, pbc, radius, declared)
-                if bonded:
-                    pair_iter = [offset for offset in pair_iter if any(offset)]
-            for offset in pair_iter:
-                if not policy.excludes(first, second, offset):
-                    pairs.append(_Pair(first, second, offset))
-    return tuple(pairs)
-
-
-def _pair_distance(
-    pair: _Pair, positions: np.ndarray, lattice: np.ndarray | None
-) -> float:
-    """Distance of one frozen pair/image at a configuration.
-
-    Uses the raw displacement and the stored offset in the documented
-    convention ``d = ||x_first - x_second + m L||``, so the distance always
-    describes the image the offset was enumerated for.
-    """
-    delta = positions[pair.first] - positions[pair.second]
-    shift = _lattice_offset(lattice, np.array(pair.offset, dtype=float))
-    return float(np.linalg.norm(delta + shift))
-
-
-def _pair_energy(distance: float, separation: float) -> float:
-    """Squared hinge: repulsive below the minimum separation and zero above."""
-    return max(0.0, separation - distance) ** 2
-
-
-def _coincidence_floor(distance: float) -> float:
-    """Floor a distance so an exact coincidence is bounded, never a spike."""
-    return max(float(distance), _COINCIDENCE_TOLERANCE_A)
-
-
 def _screen_radius(objective: TrajectoryObjective) -> float:
     return float(objective.contact_cutoff_A + objective.contact_skin_A)
 
@@ -959,12 +786,22 @@ class _ContactScreen:
     """Frozen pair/image list plus the state it was frozen at.
 
     ``lattice`` is the anchor lattice of the list: the offsets are integer
-    vectors of that lattice, and every distance of the frozen list is evaluated
-    against it. It is the state lattice of the first screened frame
-    (:func:`~molcrys_kit.kinematics.forward.current_lattice`), which equals the
-    reference lattice whenever the model has no cell slot; a variable cell is
-    reported (``lattice_source``) and is refused by the solver for an active
-    contact screen.
+    vectors of that lattice. A fixed-cell screen evaluates every distance on
+    this anchor. A variable-cell screen keeps those offsets and evaluates
+    distances on each frame's current lattice
+    (:func:`~molcrys_kit.kinematics.forward.current_lattice`).
+
+    Coverage on a variable cell is sufficient, not a claim that every
+    intermediate cell on a segment is covered. It requires
+    Each frame is covered against its own frozen anchor, not against the first
+    frame. ``||S(strain) - S(anchor_strain_of_this_frame)||_F <= cell_strain_skin``
+    (``S`` is the symmetric logarithmic strain, the same Frobenius norm as
+    :meth:`~molcrys_kit.kinematics.coordinates.CellChart.strain_norm`), image
+    drift ``max_m ||m (L_current - L_anchor_of_this_frame)||_2 <= skin / 2``,
+    and atom motion at most ``skin / 2 - drift`` so atoms and images share the
+    skin. A pair inside the policy threshold on the current lattice whose key
+    is not frozen is not covered. Endpoint cell breathing larger than the skin
+    stays covered when each endpoint still sits on its own anchor.
     """
 
     pairs: tuple[_Pair, ...]
@@ -975,6 +812,11 @@ class _ContactScreen:
     frames: tuple[int, ...] = ()
     lattice: np.ndarray | None = None
     lattice_source: str = "cell_slot_absent"
+    variable_cell: bool = False
+    anchor_strain: np.ndarray | None = None
+    anchor_strains: tuple[np.ndarray, ...] = ()
+    anchor_lattices: tuple[np.ndarray, ...] = ()
+    cell_strain_skin: float = KINEMATICS_CELL_CONTACT_STRAIN_SKIN
 
     @property
     def coverage_bound_A(self) -> float:
@@ -994,6 +836,93 @@ def _screen_anchor_lattice(
     return lattice, "first_screened_frame_of_a_cell_slot"
 
 
+def _anchor_strain(
+    model: "KinematicModel", frames: Sequence[_Frame]
+) -> np.ndarray | None:
+    """Strain of the first screened frame, or none when the model has no cell."""
+    if model.layout.cell is None or not frames:
+        return None
+    block = model.layout.slice_for("cell")
+    strain = np.array(frames[0][1].values[block], dtype=float, copy=True)
+    strain.setflags(write=False)
+    return strain
+
+
+def _frame_anchor_strain(screen: _ContactScreen, slot: int) -> np.ndarray | None:
+    """Strain frozen for one screened frame."""
+    if screen.anchor_strains:
+        return screen.anchor_strains[slot]
+    return screen.anchor_strain
+
+
+def _frame_anchor_lattice(screen: _ContactScreen, slot: int) -> np.ndarray | None:
+    """Lattice frozen for one screened frame."""
+    if screen.anchor_lattices:
+        return screen.anchor_lattices[slot]
+    return screen.lattice
+
+
+def _strain_outside_frozen_ball(
+    model: "KinematicModel",
+    screen: _ContactScreen,
+    state: KinematicState,
+    slot: int,
+) -> bool:
+    """True when the frame's strain leaves its own frozen Frobenius ball."""
+    chart = None if model.layout.cell is None else model.layout.cell.chart
+    anchor = _frame_anchor_strain(screen, slot)
+    if anchor is None or chart is None:
+        return True
+    block = model.layout.slice_for("cell")
+    strain = np.asarray(state.values[block], dtype=float)
+    excursion = chart.strain_norm(strain - np.asarray(anchor, dtype=float))
+    return bool(excursion > float(screen.cell_strain_skin))
+
+
+def _frozen_offset_drift(
+    screen: _ContactScreen,
+    lattice: np.ndarray | None,
+    anchor_lattice: np.ndarray | None = None,
+) -> float:
+    """Largest Cartesian shift of a frozen offset under a lattice change.
+
+    ``drift = max_m ||m @ (L_current - L_anchor)||_2``. ``L_anchor`` is the
+    lattice frozen for this frame. An empty offset set drifts by zero. A
+    missing lattice cannot certify that bound.
+    """
+    offsets = {pair.offset for pair in screen.pairs}
+    if not offsets:
+        return 0.0
+    anchor = screen.lattice if anchor_lattice is None else anchor_lattice
+    if anchor is None or lattice is None:
+        return float("inf")
+    delta_l = np.asarray(lattice, dtype=float) - np.asarray(anchor, dtype=float)
+    drift = 0.0
+    for offset in offsets:
+        shift = np.asarray(offset, dtype=float) @ delta_l
+        drift = max(drift, float(np.linalg.norm(shift)))
+    return drift
+
+
+def _shared_skin_exhausted(
+    screen: _ContactScreen,
+    lattice: np.ndarray | None,
+    moved: float,
+    anchor_lattice: np.ndarray | None = None,
+) -> bool:
+    """True when image drift and atom motion no longer share half the skin.
+
+    Coverage needs ``drift <= skin / 2`` and ``moved <= skin / 2 - drift``.
+    Drift is measured from this frame's frozen lattice. Drift alone above
+    half the skin is uncovered even if no atom moved.
+    """
+    drift = _frozen_offset_drift(screen, lattice, anchor_lattice)
+    half = 0.5 * float(screen.skin_A)
+    if drift > half:
+        return True
+    return moved > half - drift
+
+
 def _offsets_cover_screen(
     model: "KinematicModel",
     objective: TrajectoryObjective,
@@ -1004,8 +933,8 @@ def _offsets_cover_screen(
     declared = _declared_offsets(model, lattice, objective)
     if not declared:
         return True, ""
+    policy = _contact_policy(objective).bind(model)
     radius = _screen_radius(objective)
-    explicit = _explicit_pairs(model, objective)
     cache: dict[_IndexPair, bool] = {}
     for _index, state, positions in frames:
         frame_lattice = current_lattice(model, state)
@@ -1013,11 +942,10 @@ def _offsets_cover_screen(
             pair.key
             for pair in _screen_pairs(
                 model,
-                objective,
+                policy,
                 frame_lattice,
                 positions,
                 radius=radius,
-                explicit=explicit,
                 declared=(),
                 cache=cache,
             )
@@ -1026,11 +954,10 @@ def _offsets_cover_screen(
             pair.key
             for pair in _screen_pairs(
                 model,
-                objective,
+                policy,
                 frame_lattice,
                 positions,
                 radius=radius,
-                explicit=explicit,
                 declared=declared,
                 cache=cache,
             )
@@ -1052,31 +979,47 @@ def _build_screen(
 ) -> _ContactScreen:
     """Freeze the conservative pair/image list from the screened frames.
 
-    The list is anchored at the state lattice of the first screened frame: an
-    offset ``m`` is an integer vector of that lattice, and both the enumeration
-    (``||delta + m L|| < cutoff + skin``) and every later distance of the frozen
-    list use it, so an offset can never describe an image the evaluated distance
-    does not measure.
+    A fixed-cell list is enumerated on the first frame's lattice, which is
+    also every later distance. A variable-cell list unions the pairs found on
+    each frame's own lattice and stores that frame's strain and lattice as its
+    coverage anchor. Later distances still use each frame's current lattice, so
+    an integer offset is never silently replaced by a new minimum image.
     """
+    policy = _contact_policy(objective).bind(model)
     radius = _screen_radius(objective)
-    explicit = _explicit_pairs(model, objective)
     lattice, lattice_source = _screen_anchor_lattice(model, frames)
+    variable_cell = model.layout.cell is not None
+    anchor_strain = _anchor_strain(model, frames)
     declared = _declared_offsets(model, lattice, objective)
     cache: dict[_IndexPair, bool] = {}
     merged: dict[tuple[int, int, tuple[int, int, int]], None] = {}
+    anchor_strains: list[np.ndarray] = []
+    anchor_lattices: list[np.ndarray] = []
     for _index, state, positions in frames:
-        # The frozen list is anchored at the first frame's lattice; without any
-        # lattice the per-frame accessor is still the one consulted.
-        frame_lattice = (
-            lattice if lattice is not None else current_lattice(model, state)
-        )
+        frame_lattice = current_lattice(model, state)
+        if variable_cell:
+            block = model.layout.slice_for("cell")
+            strain = np.array(state.values[block], dtype=float, copy=True)
+            strain.setflags(write=False)
+            anchor_strains.append(strain)
+            if frame_lattice is None:
+                raise KinematicError(
+                    "a variable-cell contact screen requires a lattice on every frame"
+                )
+            frozen_lattice = np.array(frame_lattice, dtype=float, copy=True)
+            frozen_lattice.setflags(write=False)
+            anchor_lattices.append(frozen_lattice)
+            enumerate_lattice = frame_lattice
+        else:
+            # The frozen list is anchored at the first frame's lattice; without
+            # any lattice the per-frame accessor is still the one consulted.
+            enumerate_lattice = lattice if lattice is not None else frame_lattice
         for pair in _screen_pairs(
             model,
-            objective,
-            frame_lattice,
+            policy,
+            enumerate_lattice,
             positions,
             radius=radius,
-            explicit=explicit,
             declared=declared,
             cache=cache,
         ):
@@ -1096,6 +1039,10 @@ def _build_screen(
         frames=tuple(index for index, _state, _positions in frames),
         lattice=lattice,
         lattice_source=lattice_source,
+        variable_cell=variable_cell,
+        anchor_strain=anchor_strain,
+        anchor_strains=tuple(anchor_strains),
+        anchor_lattices=tuple(anchor_lattices),
     )
 
 
@@ -1110,15 +1057,15 @@ def _contact_sum(
 ) -> tuple[float, dict[str, Any]]:
     """Contact energy over the supplied frames, frozen or rebuilt per frame.
 
-    A frozen screen is evaluated on its anchor lattice (the lattice its integer
-    offsets belong to); without a screen every frame is screened on its own
-    state lattice, so a variable cell never silently uses the reference lattice.
+    A fixed-cell frozen screen is evaluated on its anchor lattice. A
+    variable-cell frozen screen keeps those integer offsets and evaluates them
+    on each frame's current lattice, the same images the coverage test uses.
+    Without a screen every frame is screened on its own state lattice.
     """
     cutoff = float(objective.contact_cutoff_A)
     separation = float(objective.contact_min_separation_A)
     policy = _contact_policy(objective).bind(model)
     atom_ids = model.atom_ids
-    explicit = _explicit_pairs(model, objective)
     radius = _screen_radius(objective)
     cache: dict[_IndexPair, bool] = {}
     total = 0.0
@@ -1136,17 +1083,17 @@ def _contact_sum(
             raise KinematicError(
                 "contact quadrature weights must be finite and non-negative"
             )
-        frame_lattice = (
-            screen.lattice if screen is not None else current_lattice(model, state)
-        )
+        if screen is None or screen.variable_cell:
+            frame_lattice = current_lattice(model, state)
+        else:
+            frame_lattice = screen.lattice
         if screen is None:
             frame_pairs = _screen_pairs(
                 model,
-                objective,
+                policy,
                 frame_lattice,
                 positions,
                 radius=radius,
-                explicit=explicit,
                 declared=(),
                 cache=cache,
             )
@@ -1157,7 +1104,15 @@ def _contact_sum(
                 difference = positions - screen.reference_positions[slot]
                 moved = float(np.sqrt(np.max(np.sum(difference * difference, axis=1))))
                 max_moved = max(max_moved, moved)
-                if moved > screen.coverage_bound_A:
+                if screen.variable_cell:
+                    anchor_lattice = _frame_anchor_lattice(screen, slot)
+                    if _strain_outside_frozen_ball(
+                        model, screen, state, slot
+                    ) or _shared_skin_exhausted(
+                        screen, frame_lattice, moved, anchor_lattice
+                    ):
+                        displacement_exhausted = True
+                elif moved > screen.coverage_bound_A:
                     displacement_exhausted = True
         for pair in frame_pairs:
             distance = _pair_distance(pair, positions, frame_lattice)
@@ -1177,18 +1132,17 @@ def _contact_sum(
                     pair.offset,
                 )
             total += frame_weight * _pair_energy(
-                _coincidence_floor(distance), policy.threshold(pair.first, pair.second)
+                distance, policy.threshold(pair.first, pair.second)
             )
             evaluated += 1
         if screen is not None and not missing_pair:
             frozen_keys = {pair.key for pair in screen.pairs}
             for pair in _screen_pairs(
                 model,
-                objective,
+                policy,
                 frame_lattice,
                 positions,
                 radius=policy.policy.max_threshold_A,
-                explicit=explicit,
                 declared=(),
                 cache=cache,
             ):
@@ -1287,7 +1241,6 @@ def _authoritative_screen(
     policy = _contact_policy(objective).bind(model)
     radius = _screen_radius(objective)
     pbc = np.asarray(model.pbc, dtype=bool)
-    explicit = _explicit_pairs(model, objective)
     cache: dict[_IndexPair, bool] = {}
     atom_ids = model.atom_ids
     violations: list[tuple[str, str]] = []
@@ -1302,7 +1255,7 @@ def _authoritative_screen(
         n_atoms = positions.shape[0]
         for first in range(n_atoms):
             for second in range(first, n_atoms):
-                if (first, second) in explicit:
+                if (first, second) in policy.excluded_pairs:
                     continue
                 bonded = first != second and _graph_adjacent(
                     model,
@@ -1859,6 +1812,10 @@ def optimize_kinematic_states(
     Scheduled ring-bond models return ``SolverStatus.UNSUPPORTED``: this entry
     point accepts only constraints shared by all frames and cannot enforce the
     distinct hard bond targets carried by a continuation schedule.
+
+    The inner iteration uses the analytic gradient of this geometric objective.
+    The objective is not an energy surface, a nudged elastic band or a
+    transition-state search.
     """
     call_started = time.monotonic()
     resolved_objective = objective if objective is not None else TrajectoryObjective()
@@ -1881,6 +1838,10 @@ def optimize_kinematic_states(
     from scipy.optimize import minimize
 
     from ._feasibility import merge_model_constraints
+    from .trajectory_gradient import (
+        _retraction_offset_gradient,
+        trajectory_objective_gradient,
+    )
 
     resolved_constraints = merge_model_constraints(model, constraints)
     if len(state_tuple) < 3:
@@ -1913,16 +1874,6 @@ def optimize_kinematic_states(
             lam,
             "the declared weights leave no first-difference or deformation term; a "
             "second-difference penalty alone never bounds motion",
-            budget=resolved_budget,
-        )
-    if model.layout.cell is not None and resolved_objective.w_contact > 0.0:
-        return _unsupported(
-            model,
-            state_tuple,
-            resolved_objective,
-            lam,
-            "a variable-cell strain slot with an active contact screen has no "
-            "statable coverage bound for a frozen image list",
             budget=resolved_budget,
         )
     if resolved_objective.w_contact > 0.0 and resolved_objective.image_offsets:
@@ -2232,6 +2183,18 @@ def optimize_kinematic_states(
         )
     try:
         initial_value = evaluate(x0)
+    except _CoverageExhausted as exhausted:
+        return _unsupported(
+            model,
+            state_tuple,
+            resolved_objective,
+            lam,
+            "the input path does not fit its frozen per-frame contact-screen "
+            f"anchors ({exhausted})",
+            budget=resolved_budget,
+            metric_scale=_interval_scales(model, state_tuple, weighting),
+            reason="input_outside_contact_coverage",
+        )
     except _BudgetExhausted as exhausted:
         return _early_result(
             model,
@@ -2264,6 +2227,53 @@ def optimize_kinematic_states(
     inner_success = False
     inner_message = ""
     final_value = float(initial_value)
+
+    def jac(search_offsets: np.ndarray) -> np.ndarray:
+        """Analytic gradient in the scaled coordinates passed to the solver.
+
+        The coverage check matches :func:`evaluate`. A trial outside the frozen
+        list raises :class:`_CoverageExhausted` with the physical offsets, so
+        the restart path is unchanged. The returned value is the derivative
+        with respect to the search variables: the tangent gradient is pulled
+        back through the rotation retraction and then multiplied by
+        ``search_scale``.
+        """
+        if deadline is not None and time.monotonic() > deadline:
+            raise _BudgetExhausted("max_wall_seconds exceeded")
+        physical = physical_offsets(search_offsets)
+        states_now = states_from(physical)
+        if screen is not None:
+            covered, moved = _screen_coverage(
+                model,
+                resolved_objective,
+                screen,
+                _path_frames(model, states_now),
+            )
+            if not covered:
+                raise _CoverageExhausted(physical, moved)
+        tangent_gradient = trajectory_objective_gradient(
+            model,
+            states_now,
+            resolved_objective,
+            lambdas=lam,
+            weighting=weighting,
+            reference_scale=reference_scale,
+            screen=screen,
+            free_indices=free,
+        )
+        if (
+            tangent_gradient.shape != physical.shape
+            or not np.isfinite(tangent_gradient).all()
+        ):
+            raise _ModelInadequate(
+                "the analytic objective gradient is not finite or does not match "
+                "the offset variables"
+            )
+        physical_gradient = _retraction_offset_gradient(
+            model, physical, tangent_gradient, free
+        )
+        return np.ascontiguousarray(physical_gradient * search_scale, dtype=float)
+
     while True:
         # The declared iteration ceiling is a budget of the whole call, not of
         # one inner solve: every inner solve receives what is left of it.
@@ -2311,12 +2321,10 @@ def optimize_kinematic_states(
                 lambda x: evaluate(physical_offsets(x)),
                 x_current / search_scale,
                 method=method,
-                # A one-sided numerical derivative has O(h) bias amplified by
-                # the mesh curvature, especially for fractional translations
-                # in large cells. Central differences avoid the false gradient
-                # on a quadratic straight path. Every probe still enters
-                # evaluate(), which checks the frozen screen before scoring.
-                jac="3-point",
+                # Analytic derivative of the geometric objective. ``jac`` checks
+                # frozen-list coverage itself and raises ``_CoverageExhausted``;
+                # it does not fall back to numerical differences.
+                jac=jac,
                 bounds=search_bounds,
                 constraints=[
                     {
@@ -2383,6 +2391,7 @@ def optimize_kinematic_states(
                 x_current, reductions = covered_restart(exhausted)
             except _BudgetExhausted as wall:
                 termination["wall_clock"] = str(wall)
+                inner_message = str(wall)
                 x_current = np.array(accepted_x, copy=True)
                 final_value = float(accepted_value)
                 break
@@ -2410,6 +2419,7 @@ def optimize_kinematic_states(
                 trial_value = evaluate(x_current)
             except _BudgetExhausted as exhausted_time:
                 termination["wall_clock"] = str(exhausted_time)
+                inner_message = str(exhausted_time)
                 x_current = np.array(accepted_x, copy=True)
                 final_value = float(accepted_value)
                 break
@@ -2641,6 +2651,13 @@ def optimize_kinematic_states(
             "check is not a proof of continuous clearance"
         ),
     }
+    if (
+        model.layout.cell is not None
+        and resolved_objective.w_contact > 0.0
+        and screen is not None
+    ):
+        contact_report["lattice_source"] = "current_state_lattice"
+        contact_report["cell_strain_skin"] = float(screen.cell_strain_skin)
     reasons: list[str] = []
     if "coverage_unsupported" in termination:
         status = SolverStatus.UNSUPPORTED
@@ -2748,13 +2765,13 @@ def _nonperiodic_contact_topology_empty(
     """Prove that no eligible nonperiodic pair can ever enter the screen."""
     if screen.pairs or any(model.pbc):
         return False
+    policy = _contact_policy(objective).bind(model)
     return not _screen_pairs(
         model,
-        objective,
+        policy,
         None,
         np.zeros((model.view.n_atoms, 3)),
-        radius=_contact_policy(objective).max_threshold_A,
-        explicit=_explicit_pairs(model, objective),
+        radius=policy.policy.max_threshold_A,
         declared=(),
         cache={},
     )
@@ -2772,41 +2789,55 @@ def _screen_coverage(
     further than half the skin from that frozen state, and no pair/image now
     inside the contact penalty range is missing from the list. The search
     cutoff and outer skin are buffers; missing pairs outside the penalty range
-    do not affect the current objective.
-    The re-screen of each frame enumerates offsets on the *anchor lattice of the
-    frozen list* with the same convention and the same exact shell kernel as the
-    list itself, so "missing" is measured in the list's own frames.
+    do not affect the current objective. On a variable cell the half-skin budget
+    is shared with image drift and the strain must stay inside the frozen
+    Frobenius ball; that certificate does not cover intermediate cells.
+    A fixed-cell re-screen enumerates offsets on the anchor lattice. A
+    variable-cell re-screen uses each frame's current lattice with the same
+    shell kernel, and still scores the frozen integer offsets.
     """
     frozen_keys = {pair.key for pair in screen.pairs}
     policy = _contact_policy(objective).bind(model)
-    explicit = _explicit_pairs(model, objective)
     cache: dict[_IndexPair, bool] = {}
     # Coinciding synthetic positions place every possible nonperiodic pair
     # inside the cutoff; this test does not evaluate the actual objective.
     no_possible_pairs = _nonperiodic_contact_topology_empty(model, objective, screen)
     max_moved = 0.0
-    for index, _state, positions in frames:
+    for index, state, positions in frames:
         if index not in screen.frames:
             return False, max_moved
         slot = screen.frames.index(index)
         difference = positions - screen.reference_positions[slot]
         moved = float(np.sqrt(np.max(np.sum(difference * difference, axis=1))))
         max_moved = max(max_moved, moved)
-        if moved > screen.coverage_bound_A and not no_possible_pairs:
+        if screen.variable_cell:
+            lattice_now = current_lattice(model, state)
+            anchor_lattice = _frame_anchor_lattice(screen, slot)
+            if _strain_outside_frozen_ball(model, screen, state, slot):
+                return False, max_moved
+            drift = _frozen_offset_drift(screen, lattice_now, anchor_lattice)
+            half = 0.5 * float(screen.skin_A)
+            if drift > half:
+                return False, max_moved
+            if moved > half - drift and not no_possible_pairs:
+                return False, max_moved
+        elif moved > screen.coverage_bound_A and not no_possible_pairs:
             return False, max_moved
     if no_possible_pairs:
         return True, max_moved
     for _index, state, positions in frames:
-        lattice = screen.lattice
-        if lattice is None:
+        if screen.variable_cell:
             lattice = current_lattice(model, state)
+        else:
+            lattice = screen.lattice
+            if lattice is None:
+                lattice = current_lattice(model, state)
         for pair in _screen_pairs(
             model,
-            objective,
+            policy,
             lattice,
             positions,
             radius=policy.policy.max_threshold_A,
-            explicit=explicit,
             declared=(),
             cache=cache,
         ):

@@ -137,6 +137,7 @@ from .body_geometry import (
     BodyGeometry,
     CartesianGeometry,
     LinearModeGeometry,
+    NonlinearGeometry,
     RigidGeometry,
 )
 from .composite_observable import CompositeObservable
@@ -162,6 +163,15 @@ from .observables import (
     SignedVolume,
 )
 from .ring import RingModel, RingPolicy, build_ring_model
+from .ring_system import RingSystemPolicy, build_ring_system_model
+from .cell_contact import image_distance_strain_jvp
+from .search import (
+    SearchBudget,
+    SearchResult,
+    bounded_branch_search,
+    deterministic_interior_seeds,
+)
+from .trajectory_gradient import trajectory_objective_gradient
 from .schedules import CompositeSchedule, ObservableSchedule
 from .solver import IKProblem, IKResult, IKStatus, solve_kinematic_ik
 from .tasks import ObservableTarget, TaskReport
@@ -194,6 +204,7 @@ __all__ = [
     "IKResult",
     "IKStatus",
     "LinearModeGeometry",
+    "NonlinearGeometry",
     "ObservableConstraint",
     "ObservableError",
     "ObservableSchedule",
@@ -201,11 +212,16 @@ __all__ = [
     "RigidGeometry",
     "RingModel",
     "RingPolicy",
+    "RingSystemPolicy",
     "SignedVolume",
     "TaskReport",
     "ThreeAtomAttachmentFrame",
     "TwoAtomAttachmentFrame",
     "build_ring_model",
+    "build_ring_system_model",
+    "bounded_branch_search",
+    "deterministic_interior_seeds",
+    "image_distance_strain_jvp",
     "plan_kinematic_continuation",
     "resample_continuation",
     "solve_kinematic_ik",
@@ -249,6 +265,8 @@ __all__ = [
     "PathValidationError",
     "RingClosureConstraint",
     "RootSlot",
+    "SearchBudget",
+    "SearchResult",
     "SolverBudget",
     "SolverStatus",
     "StructureView",
@@ -293,6 +311,7 @@ __all__ = [
     "structure_view",
     "tangent_slices",
     "tangent_size",
+    "trajectory_objective_gradient",
     "validate_state",
     "vjp",
     "wrap_angle",

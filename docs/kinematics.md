@@ -132,13 +132,24 @@ K_j(l)     = Trans(axis_j * l)           o (I, c_child^ref - c_parent^ref)
 
 `phi_i` is zero for a strict rigid body. Flexible bodies declare an explicit
 reconstruction map `phi_i(eta_b)`; a Cartesian residual is never added
-implicitly. `BodyGeometry` supplies rigid, linear-mode and Cartesian charts.
+implicitly. A custom `BodyGeometry` declares the Boolean `affine` flag, integer
+coordinate count `size`, and body-local `reference_positions` in atom order.
+It implements `value`, `jvp`, `vjp` and `validate_positions`. An affine
+geometry also supplies the corresponding local-mode `basis`.
 The Cartesian chart removes the six local rigid translation and rotation
 directions at a non-degenerate reference geometry. It is a local gauge, not a
 guarantee that every large deformation has a unique parameterisation.
-The current forward backend requires a reference template and a linear mode
-basis: the `BodyGeometry` protocol does not yet make arbitrary nonlinear
-charts pluggable. A general backend dispatch is deferred.
+Those affine charts stay the default and still use the linear mode basis.
+A body may instead carry a nonlinear chart with `affine = False`. Forward
+kinematics then dispatches that chart through `value`, `jvp` and `vjp`.
+`NonlinearGeometry` is an example quadratic chart for testing derivatives
+and fitting on a fixed direction basis. Its scalar map
+`f(eta) = eta + 0.5 eta^2` folds at `eta = -1`, where its derivative is zero.
+A fit that needs identifiable coordinates requires independent directions and
+a regular branch, such as `eta > -1` for each component. A nonlinear body
+uses one local-mode slot.
+Its deformation is `||value(eta) - reference||^2`, which is not quadratic in
+`eta`. The chart remains a local geometric parameterisation.
 
 Attachment frames are evaluated from the current body geometry. A three-atom
 frame transports a child branch with its changing parent; an additional joint
@@ -263,7 +274,9 @@ diagnostics         reported, never enforced
 * `RingClosureConstraint` remains available for a cut-bond representation.
   The flexible-ring builder instead uses a gauge-fixed Cartesian body and
   explicitly constrains all ring bonds; it uses the same task solver as other
-  geometry problems. Fused, spiro and bridged rings are refused by this builder.
+  geometry problems. `build_ring_model` still refuses fused, spiro and bridged
+  rings. `build_ring_system_model` accepts only the classified systems in
+  section 7.1.
 * Crystallographic coupling accepts a verifiable fractional affine operation
   and checks both the selected atom-pair maps and the state-lattice metric:
   `W.T @ (L @ L.T) @ W = L @ L.T`. Independent metric residuals carry units
@@ -283,7 +296,7 @@ diagnostics         reported, never enforced
 
 The existing `interpolate_molecule_with_internal_dofs` entry point retains its
 `ring_method="legacy"` default. Opt in to `ring_method="constrained"` for an
-isolated, supported five- to seven-membered simple ring: the kinematic ring
+isolated cycle of at least three atoms: the kinematic ring
 solver constructs and independently checks each sampled internal conformation,
 and the selected rigid interpolation transports it to the target pose. The
 adapter requires two or more images and complete, compatible endpoints; it
@@ -292,8 +305,38 @@ Ring-attached branches are carried by their attachment frames. A `RingPolicy`
 can specify the supported ring contract. Unsupported or infeasible targets
 raise a typed error rather than silently reverting to legacy interpolation.
 
-`RingPolicy` builds a model for one ordered five-, six- or seven-membered
-cycle. Every ring atom has one owner. Three-atom attachment frames transport
+`build_ring_system_model` accepts two or three declared cycles when the graph
+is one supported fused pair (exactly one shared bond), one spiro pair (exactly
+one shared atom with four distinct ring neighbours), or a bridged system (two
+rings sharing two non-adjacent atoms, optionally the third cycle formed by the
+bridge paths). Each ring contains at least three atoms. `kind="polycycle"` records
+the classification and does not relabel a fused system as bridged. A ring
+with fewer than three atoms, an extra chord, a branch with two or more links into
+the union, or a requested kind that does not match the graph is refused.
+`build_ring_model` is unchanged and still refuses those graphs. The system is
+one Cartesian body on the union of the ring atoms, and each unique cycle bond
+is constrained once. The builder checks the induced bond graph and identifies
+external attachment branches before constructing this chart. Issue #269 tracks
+coordinate decompositions for more general polycycles. Provenance `ring_bond_edges` is that ordered edge list.
+Scheduled-task checks, endpoint fitting, and continuation use it. They do not
+recover bonds by walking the atom union as one cycle. A missing, empty, or
+inconsistent edge list on a multi-ring model is refused. A monocyclic model
+stores the same field as its cycle, including the closing bond. A legacy
+monocycle that has no edge field still walks that one cycle. Reference unsaturation and stereochemistry guards are the
+same geometric checks as the monocyclic builder. Provenance stores
+`ring_system_kind`, `chemical_scope`, and `stereochemistry_verified=False`.
+Cremer–Pople coordinates on the result describe the first ring. This is not
+an energy surface, a conformation-energy ranking, or a stereochemical
+assignment of later frames.
+
+`RingPolicy` builds a model for one ordered cycle of at least three atoms.
+The shape dimension is `3N-6`. When every bond length is a fixed equality,
+the feasible dimension is `3N-6-N` if those constraints are independent. A
+three-membered ring with fixed bond lengths has no internal degree of freedom
+and uses a rigid chart. A triangle whose bond lengths are not all fixed, and
+every larger cycle, keep the flexible Cartesian chart. Reference angles are
+read from the endpoint geometry. They are not a hardcoded tetrahedral angle.
+Every ring atom has one owner. Three-atom attachment frames transport
 connected branches, with fixed joints for known non-single bonds and, by
 default, bonds whose order is unknown. Callers may explicitly permit an
 untyped attachment joint. Declared atom and supported bond stereochemistry are
@@ -380,8 +423,26 @@ positions, distances, angles, dihedrals, signed volumes and Cremer–Pople (CP)
 coordinates. `ObservableTarget` selects hard, soft or diagnostic semantics;
 `IKProblem` combines these with model invariants and optional constraints.
 `solve_kinematic_ik` reports both solver status and independently checked
-residuals. The same solver handles non-ring observables and CP targets. It is a
-local numerical method: failure to converge does not prove infeasibility.
+residuals. The same solver handles non-ring observables and CP targets. A
+`ContactPolicy` on the problem adds the same soft contact hinge used by
+trajectory optimization, plus a weak reference-torsion anchor when the model
+has rotatable joints. Both terms participate even with only hard targets.
+`reference_torsion_weight` can also be set independently. It scales half the
+sum of squared changes from the initial lifted torsions, excluding fixed
+joints. Set it to zero for a contact-only solve. The contact hinge uses the
+current-state lattice and the thresholds of the supplied policy.
+Continuation stores the effective contact policy from the IK problem, including
+an explicit continuation override, for resampling and independent validation.
+`IKResult.objective_values` reports soft targets by name and enabled
+regularizers as `regularizer:contact` and `regularizer:reference_torsion`.
+Their sum is the objective at the returned state. With regularizers present,
+an observable name starting with `regularizer:` or `observable:` gains the
+prefix `observable:`, so every contribution stays identifiable.
+For a frozen sample the solver checks hard conditions first. It accepts the
+sample when each positive-weight soft target satisfies its component tolerances
+and the norm of the contact overlaps is within the kinematics position
+tolerance. The per-term costs retain their computed values.
+It is a local numerical method: failure to converge does not prove infeasibility.
 
 ## 8. Continuous paths
 
@@ -420,11 +481,24 @@ constraint satisfaction at every unsampled point. The existing M4 trajectory
 optimizer does not enforce changing per-sample targets and therefore refuses
 continuation paths rather than discarding their schedules.
 
-Continuation currently corrects a fixed set of requested progress values; it
-does not adaptively subdivide failed steps or automatically add schedule
-waypoints as internal solve nodes. Callers who need a waypoint explicitly
-sampled can include its progress value in the requested progress sequence.
-Adaptive internal nodes and their budget and branch semantics are deferred.
+By default, continuation corrects the requested progress values and does not
+insert extra nodes. `waypoints` adds those progress values to the output grid;
+each must lie strictly between 0 and 1. `adaptive=True` inserts internal
+midpoints when a correction fails, up to
+`KINEMATICS_CONTINUATION_MAX_SUBDIVISIONS` (or an explicit `max_subdivisions`).
+Internal nodes are stored and independently checked, and they are not output
+samples. `path_to_ase_images` and `crystal_frames_from_path` default to
+`nodes="output"`, which keeps the requested grid, waypoints, and resampled
+knots. Waypoints are additional output nodes and are not absorbed into
+`n_images`. `nodes="stored"` exports internal nodes as well. Resampling promotes a
+requested progress value that lands on a former internal knot to an output
+sample. An internal knot that the new request did not ask for stays internal
+when preserved. An output export
+keeps the sampled certificate and does not upgrade it to continuous clearance. A spent budget returns no accepted path. The message names the budget
+and says that the failure is not a proof of infeasibility. Provenance keeps
+`certificate="sampled"` and `continuous_certificate=False` for every
+continuation, adaptive or not. Stored samples, including internal nodes, are
+not a continuous clearance certificate.
 
 `validate_kinematic_path` reports, per check, the worst value, units,
 tolerance and the sample where it occurred. Certificates are honest: sampling
@@ -450,6 +524,37 @@ optimizer's frozen list.
 The validator separately screens severe atomic overlaps, including atom pairs
 excluded from the ordinary non-bonded contact check by graph distance.
 
+### Sampled interval contacts
+
+```python
+from molcrys_kit.analysis import IntervalSampling, validate_kinematic_path
+
+report = validate_kinematic_path(
+    path,
+    interval_sampling=IntervalSampling(max_step=0.025, max_evaluations=120),
+)
+sampling = report.to_dict()["interval_sampling"]
+```
+
+The optional sampler calls the native `path.evaluate(t)` at interior points of
+each stored interval. It checks the intervals' midpoints first, then bisects
+the widest gaps until they satisfy `max_step` or the budget is exhausted.
+Progress is normalized, and the budget counts extra calls, including failed
+calls and calls that invoke a continuation corrector. It makes zero extra
+evaluations when the option is omitted. Sampling leaves the path and output
+image count intact. The stored nodes still run the usual validation, including
+the independent severe-overlap check. The added samples check the effective
+contact policy on each state's cell.
+
+The report records the successful sample positions, incomplete intervals,
+evaluation errors, and the worst sampled progress, atom IDs, image, distance,
+and threshold. A confirmed violation rejects the path even if the budget ran
+out elsewhere. Incomplete coverage also precludes acceptance. All results
+refer to the sampled mesh. A downstream consumer that constructs a different
+curve from the exported frames can validate its own sampling separately.
+
+### Contact policy and trajectory optimization
+
 `ContactPolicy` defines one set of rules for both `TrajectoryObjective` and
 `validate_kinematic_path(contact_screen=...)`: a default minimum distance,
 unordered atom-pair threshold overrides, a zero-image graph-distance exclusion,
@@ -464,9 +569,9 @@ are rejected. A trajectory objective's cutoff must cover every policy threshold.
 `image_offsets` limits a frozen search list and is not an exclusion rule: the
 validator independently searches each frame's current lattice.
 An optimized `KinematicPath` carries its objective's contact policy; a
-`ContinuationPath` can also carry one via `plan_kinematic_continuation`. The
-continuation solver does not enforce contacts itself: its policy is used for
-independent validation. Resampling retains the policy and validation uses it by
+`ContinuationPath` can also carry one via `plan_kinematic_continuation`.
+Continuation uses the policy as a soft IK objective and the independent
+validator checks the requested separation. Resampling retains the policy and validation uses it by
 default. A caller-supplied `contact_screen`
 fully overrides the carried policy and the report records the origin. Likewise,
 an explicitly supplied optimization objective overrides a path's carried policy;
@@ -534,18 +639,29 @@ rebuild and wall-clock budgets. The inner
 solver conditions its variables using the unweighted reference JVP scales, so a
 unit search step has comparable Cartesian effects even for fractional roots in
 a large cell. The change of variables leaves the objective and the coverage
-guard unchanged. The inner solver uses three-point numerical differences, and
-each difference probe is checked for coverage before scoring; analytic
-trajectory gradients remain future work. A budget-limited or uncovered result is
-not reported as converged. Fixed-cell screens are independently rebuilt for
-final checks; variable-cell optimization with contact remains unsupported.
+guard unchanged. The inner solver uses the analytic gradient of this geometric total. Finite
+differences remain a validation probe and are not a fallback. Each analytic
+evaluation is checked for coverage before it is returned. A budget-limited or
+uncovered result is not reported as converged. Fixed-cell screens are
+independently rebuilt for final checks. Variable-cell contact optimization is
+supported inside an explicit coverage bound. Each frame has its own frozen
+strain and lattice anchor. Integer offsets stay the ones enumerated on that
+frame, distances use the frame's current lattice, and the strain must remain
+inside `KINEMATICS_CELL_CONTACT_STRAIN_SKIN` of that frame's anchor. Image
+drift from the same anchor shares the contact skin with atom motion. A cell
+change between endpoints is covered when each endpoint still sits on its own
+anchor. The contact gradient includes both the position VJP and `m @ dL`.
+Leaving a frame's anchor rebuilds the list; it does not certify every
+intermediate cell.
 If SLSQP reports success while a movable frame still violates a hard constraint,
 the solver may retry once with a tighter numerical stopping tolerance, within
 the same iteration and wall-clock budgets. The tightened scalar is only a
 solver target: each residual is still verified in its own unit against its own
 declared tolerance, including zero tolerance, before reporting convergence.
-The whole-trajectory objective gradient is still numerically differentiated;
-analytic gradients are a follow-up rather than an asserted capability.
+The whole-trajectory objective gradient is the analytic derivative of the
+length, smoothness, deformation and frozen-list contact terms, including the
+fixed reference metric. It is checked against independent central differences.
+It is not a physical force.
 
 The optional optimizer's contact energy is the squared hinge
 `max(0, contact_min_separation_A - d)^2` per atom/image pair. It is monotone
@@ -613,8 +729,10 @@ guards these rules.
 * universal deformation tolerances for flexible bodies;
 * improper-operation symmetries expressed as proper rotations;
 * arbitrary non-positive-determinant cell updates.
-* fused, spiro and bridged ring models, and cycles outside the five- to
-  seven-membered scope of `RingPolicy`.
+* fused, spiro and bridged graphs passed to `build_ring_model`, and any
+  polycycle that `build_ring_system_model` does not classify as one supported
+  fused, spiro or bridged system whose cycles are shorter than three atoms,
+  or any polycycle that is not one of those classified topologies.
 
 ## 12. Milestone map
 
@@ -632,9 +750,17 @@ criteria to tests and records the scope transferred to follow-up work.
 
 ## 13. Implementation status
 
-M0 through M5 are implemented on `feat/kinematic-model`. Core readiness
-(decomposition, forward kinematics, tangent derivatives, endpoint fitting,
-constraints, direct paths, validation, adapters) is covered by
-`tests/unit/kinematics`; M4 stays an optional, separately callable solver and is
-not a prerequisite for the core. Unfinished scope and deferrals are tracked in
-issue #247 rather than in this document.
+M0 through M5 are implemented. The follow-up in issue #269 adds nonlinear
+body-chart dispatch, adaptive continuation nodes, classified fused/spiro/bridged
+ring systems, an analytic trajectory gradient, variable-cell contact
+optimization inside a coverage bound, bounded multi-start search, and a
+legacy-workflow adapter for supported fixed-cell targets. Independent interval
+sampling checks contacts along the native path within a caller's budget.
+Cycles of three or
+more atoms use the same Cartesian chart; a fixed triangle is rigid. Cremer–Pople
+is an optional driver. Single-state IK and continuation can apply a
+`ContactPolicy` as a soft regularizer. None of these is an
+energy surface, a nudged elastic band, a transition-state method, or a
+continuous clearance certificate. The benchmark hypotheses remain in issue
+#248 (KinePath). Passing these tests is not evidence that a KinePath
+hypothesis has passed.

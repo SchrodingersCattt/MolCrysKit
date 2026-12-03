@@ -1,0 +1,256 @@
+"""Pair/image screening and the squared contact hinge at a single configuration.
+
+IK screens afresh at each state. Trajectory optimization can freeze a superset
+of these pairs and supply the lattice covered by its own restart policy.
+"""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Sequence
+
+import numpy as np
+
+from ..constants.config import KINEMATICS_POSITION_TOL_A
+from ..utils.lattice_mic import translations_within_cartesian
+from .contact_policy import _BoundContactPolicy
+from .forward import tangent_size, tangent_slices, vjp
+
+if TYPE_CHECKING:
+    from .coordinates import KinematicState
+    from .model import KinematicModel
+
+
+_COINCIDENCE_TOLERANCE_A = float(KINEMATICS_POSITION_TOL_A)
+
+
+@dataclass(frozen=True)
+class _Pair:
+    """One screened atom pair with a frozen integer image offset."""
+
+    first: int
+    second: int
+    offset: tuple[int, int, int]
+
+    @property
+    def key(self) -> tuple[int, int, tuple[int, int, int]]:
+        return (self.first, self.second, self.offset)
+
+
+_IndexPair = tuple[int, int]
+
+
+def _graph_adjacent(
+    model: "KinematicModel",
+    first: int,
+    second: int,
+    limit: int | None,
+    cache: dict[_IndexPair, bool],
+) -> bool:
+    """True when two atoms are within ``limit`` bonds in the chemical graph.
+
+    A bounded breadth-first search on
+    :meth:`~molcrys_kit.kinematics.decomposition.StructureView.component_graph`
+    (nodes are component-local indices). Atoms in different components have no
+    graph path and are therefore never adjacency-excluded. The graph is used
+    through its node mapping only, so no graph library API is required.
+    """
+    if limit is None:
+        return False
+    if first > second:
+        first, second = second, first
+    known = cache.get((first, second))
+    if known is not None:
+        return known
+    atom_ids = model.atom_ids
+    owner = model.view.component_of_atom(atom_ids[first])
+    other = model.view.component_of_atom(atom_ids[second])
+    if owner.index != other.index:
+        cache[(first, second)] = False
+        return False
+    graph = model.view.component_graph(owner.index)
+    source = owner.local_index(atom_ids[first])
+    target = owner.local_index(atom_ids[second])
+    frontier: deque[tuple[int, int]] = deque([(source, 0)])
+    visited = {source}
+    found = False
+    while frontier:
+        node, depth = frontier.popleft()
+        if node == target and depth > 0:
+            found = True
+            break
+        if depth >= limit:
+            continue
+        for neighbour in graph[node]:
+            if neighbour not in visited:
+                visited.add(neighbour)
+                frontier.append((neighbour, depth + 1))
+    cache[(first, second)] = found
+    return found
+
+
+def _lattice_offset(
+    lattice: np.ndarray | None, offset: Sequence[float] | np.ndarray
+) -> np.ndarray:
+    """Cartesian shift of an integer image offset on one lattice.
+
+    ``offset`` is in the lattice row convention, so the shift of the pair
+    distance ``d = ||delta + m L||`` is ``m @ L``.
+    """
+    if lattice is None:  # pragma: no cover - offsets are zero without a lattice
+        return np.zeros(3, dtype=float)
+    return np.asarray(offset, dtype=float) @ np.asarray(lattice, dtype=float)
+
+
+def _pair_offsets(
+    delta: np.ndarray,
+    lattice: np.ndarray | None,
+    pbc: np.ndarray,
+    radius: float,
+    declared: Sequence[tuple[int, int, int]],
+) -> list[tuple[int, int, int]]:
+    """Offsets of one pair whose image is closer than ``radius``.
+
+    Single convention (see the module docstring): ``delta = x_first - x_second``
+    is the raw displacement and an offset ``m`` has distance
+    ``||delta + m @ L||``. The automatic list is the exact Gram-Schmidt shell
+    enumeration :func:`~molcrys_kit.utils.lattice_mic.translations_within_cartesian`,
+    which returns every shift ``S`` with ``||delta + S @ L|| < radius`` on the
+    supplied lattice; its bound is exact for that radius, so skewed cells whose
+    lattice vectors cancel are handled without a per-axis range. A declared
+    ``image_offsets`` set is scored on the same convention and filtered to the
+    same open ball, so enumeration, storage and evaluation always describe the
+    same image. The result is deterministic: the kernel returns its shifts in
+    lexicographic order and a declared set is stored in validated sorted order.
+    """
+    if lattice is None:
+        return [(0, 0, 0)] if float(np.linalg.norm(delta)) < radius else []
+    if declared:
+        return [
+            tuple(int(value) for value in offset)
+            for offset in declared
+            if float(
+                np.linalg.norm(
+                    delta + _lattice_offset(lattice, np.asarray(offset, dtype=float))
+                )
+            )
+            < radius
+        ]
+    cell = np.asarray(lattice, dtype=float)
+    return [
+        (int(shift[0]), int(shift[1]), int(shift[2]))
+        for shift in translations_within_cartesian(delta, cell, pbc, radius)
+    ]
+
+
+def _screen_pairs(
+    model: "KinematicModel",
+    policy: _BoundContactPolicy,
+    lattice: np.ndarray | None,
+    positions: np.ndarray,
+    *,
+    radius: float,
+    declared: Sequence[tuple[int, int, int]],
+    cache: dict[_IndexPair, bool],
+) -> tuple[_Pair, ...]:
+    """Conservative pair/image superset below ``radius`` at one configuration.
+
+    ``lattice`` is the lattice of that configuration, taken from
+    :func:`~molcrys_kit.kinematics.forward.current_lattice`, so the enumeration
+    never falls back to the reference lattice of the model.
+    """
+    pairs: list[_Pair] = []
+    pbc = np.asarray(model.pbc, dtype=bool)
+    for first in range(positions.shape[0]):
+        for second in range(first, positions.shape[0]):
+            delta = positions[first] - positions[second]
+            if first == second:
+                offsets = [
+                    offset
+                    for offset in _pair_offsets(delta, lattice, pbc, radius, declared)
+                    if any(offset)
+                ]
+                canonical = {
+                    max(offset, tuple(-value for value in offset)) for offset in offsets
+                }
+                pair_iter = sorted(canonical)
+            else:
+                if (first, second) in policy.excluded_pairs:
+                    continue
+                bonded = _graph_adjacent(
+                    model,
+                    first,
+                    second,
+                    policy.policy.graph_distance_exclusion,
+                    cache,
+                )
+                pair_iter = _pair_offsets(delta, lattice, pbc, radius, declared)
+                if bonded:
+                    pair_iter = [offset for offset in pair_iter if any(offset)]
+            for offset in pair_iter:
+                if not policy.excludes(first, second, offset):
+                    pairs.append(_Pair(first, second, offset))
+    return tuple(pairs)
+
+
+def _pair_displacement(pair: _Pair, positions: np.ndarray, lattice: np.ndarray | None):
+    return (
+        positions[pair.first]
+        - positions[pair.second]
+        + _lattice_offset(lattice, pair.offset)
+    )
+
+
+def _pair_distance(
+    pair: _Pair, positions: np.ndarray, lattice: np.ndarray | None
+) -> float:
+    return float(np.linalg.norm(_pair_displacement(pair, positions, lattice)))
+
+
+def _pair_energy(distance: float, threshold: float) -> float:
+    """Squared hinge with a constant floor for coincident sites."""
+    return max(0.0, threshold - max(distance, _COINCIDENCE_TOLERANCE_A)) ** 2
+
+
+def contact_energy_gradient(
+    model: KinematicModel,
+    state: KinematicState,
+    positions: np.ndarray,
+    lattice: np.ndarray | None,
+    policy: _BoundContactPolicy,
+    pairs: Sequence[_Pair],
+    *,
+    variable_cell: bool,
+) -> tuple[float, np.ndarray]:
+    """Evaluate the hinge and its state gradient for a supplied set of images."""
+    total = 0.0
+    cartesian = np.zeros_like(positions, dtype=float)
+    lattice_gradient = np.zeros((3, 3))
+    for pair in pairs:
+        displacement = _pair_displacement(pair, positions, lattice)
+        distance = float(np.linalg.norm(displacement))
+        threshold = policy.threshold(pair.first, pair.second)
+        total += _pair_energy(distance, threshold)
+        if _COINCIDENCE_TOLERANCE_A < distance < threshold:
+            derivative = (2.0 * (distance - threshold) / distance) * displacement
+            cartesian[pair.first] += derivative
+            cartesian[pair.second] -= derivative
+            if variable_cell:
+                lattice_gradient += np.outer(pair.offset, derivative)
+
+    tangent = (
+        vjp(model, state, cartesian)
+        if np.any(cartesian)
+        else np.zeros(tangent_size(model))
+    )
+    if variable_cell and np.any(lattice_gradient):
+        # The position VJP includes atom motion. The periodic shift m @ L also
+        # changes at fixed atom positions.
+        chart = model.cell_chart
+        strain = state.values[model.layout.slice_for("cell")]
+        tangent[tangent_slices(model)["cell"]] += [
+            np.sum(lattice_gradient * chart.jvp(strain, step))
+            for step in np.eye(chart.size)
+        ]
+    return total, tangent

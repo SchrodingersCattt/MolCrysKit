@@ -8,7 +8,7 @@ from ase import Atoms
 from ase.io import read, write
 from scipy.linalg import expm
 
-from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
+from molcrys_kit.analysis import IntervalSampling, validate_kinematic_path
 from molcrys_kit.constants.config import KEY_ATOM_ID
 from molcrys_kit.io.cif import read_mol_crystal
 from molcrys_kit.kinematics import (
@@ -145,9 +145,12 @@ def test_skew_crystal_fit_validate_and_export_with_rigid_molecules(
     np.testing.assert_allclose(current_lattice(model, last), expected_cell, atol=1e-12)
     seed = interpolate_kinematic(model, first, last, n_images=2)
     endpoints = crystal_frames_from_path(seed)
+    model = KinematicModel.from_structure_pair(
+        *endpoints, mapping={atom: atom for atom in model.atom_ids}, **kwargs
+    )
     fits = [fit_state(model, endpoint) for endpoint in endpoints]
     assert all(fit.accepted for fit in fits)
-    path = interpolate_kinematic(model, fits[0].state, fits[1].state, n_images=4)
+    path = interpolate_kinematic(model, fits[0].state, fits[1].state, n_images=21)
     report = validate_kinematic_path(path)
     assert report.accepted, report.summary()
     if not variable_cell:
@@ -162,6 +165,12 @@ def test_skew_crystal_fit_validate_and_export_with_rigid_molecules(
         optimized_report = validate_kinematic_path(optimized.path)
         assert optimized_report.accepted, optimized_report.summary()
         path = optimized.path
+    sampled = validate_kinematic_path(
+        path, interval_sampling=IntervalSampling(0.03, 20)
+    )
+    assert sampled.accepted and sampled.certificate == "sampled", sampled.summary()
+    intervals = sampled.provenance["interval_sampling"]
+    assert intervals["coverage_complete"] and intervals["evaluations"] == 20
     images = path_to_ase_images(path)
     np.testing.assert_allclose(images[-1].cell, expected_cell, atol=1e-10)
     np.testing.assert_allclose(
@@ -179,6 +188,6 @@ def test_skew_crystal_fit_validate_and_export_with_rigid_molecules(
     outfile = tmp_path / "crystal.extxyz"
     write(outfile, images, format="extxyz")
     exported = read(outfile, index=":", format="extxyz")
-    assert len(exported) == 4
-    assert tuple(exported[-1].arrays[KEY_ATOM_ID]) == model.atom_ids
+    assert len(exported) == 21
+    assert all(tuple(image.arrays[KEY_ATOM_ID]) == model.atom_ids for image in exported)
     np.testing.assert_allclose(exported[-1].cell, expected_cell, atol=1e-8)

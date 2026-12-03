@@ -2,8 +2,11 @@
 
 This module constructs ordinary bodies, local modes, attachment frames and
 constraints. It does not implement a separate ring-specific numerical solver.
-Only isolated 5--7 membered cycles are currently supported; additional fused,
-spiro and bridged connections are refused before a model is built.
+A cycle of three or more atoms is a Cartesian body with distance constraints.
+Three atoms and fixed bond lengths have no internal degree of freedom and use
+a rigid chart. Larger cycles, and a triangle whose bond lengths are not all
+fixed, keep the flexible Cartesian chart. Fused, spiro and bridged attachments
+are refused here; classified systems use :mod:`ring_system`.
 """
 
 from __future__ import annotations
@@ -142,7 +145,7 @@ class RingModel:
     policy: RingPolicy
     atom_ids: tuple[str, ...]
     body_id: str
-    mode_id: str
+    mode_id: str | None
     bond_lengths_A: np.ndarray
     angles_rad: np.ndarray
     observable: Any
@@ -152,7 +155,7 @@ class RingModel:
     ) -> tuple[int, ...]:
         """Select the ring shape, optionally its root pose and substituent joints."""
         slices = tangent_slices(self.model)
-        keys = [f"mode:{self.mode_id}"]
+        keys = [] if self.mode_id is None else [f"mode:{self.mode_id}"]
         if include_root:
             keys.append(f"root:{self.body_id}")
         if include_joints:
@@ -242,7 +245,7 @@ def build_ring_model(
     decomposition: DecompositionPolicy | None = None,
     reference_state: Any = None,
 ) -> RingModel:
-    """Build one 5--7 membered ring model with transported rigid branches."""
+    """Build one cycle of at least three atoms with transported rigid branches."""
     import networkx as nx
 
     from .attachments import ThreeAtomAttachmentFrame
@@ -277,10 +280,8 @@ def build_ring_model(
     view = structure_view(structure)
     _reject_non_finite(view, DecompositionPolicy())
     ring_ids = _ids(view, policy.atom_ids)
-    if len(ring_ids) not in (5, 6, 7):
-        raise UnsupportedStructureError(
-            "the current ring builder supports 5--7 membered cycles"
-        )
+    if len(ring_ids) < 3:
+        raise UnsupportedStructureError("a kinematic cycle needs at least three atoms")
     component = view.component_of_atom(ring_ids[0])
     if any(
         view.component_of_atom(atom_id).index != component.index for atom_id in ring_ids
@@ -318,16 +319,30 @@ def build_ring_model(
     indices = tuple(view.index_of[atom_id] for atom_id in ring_ids)
     positions = np.asarray(view.positions[list(indices)], dtype=float)
     centroid = positions.mean(axis=0)
-    geometry = CartesianGeometry(positions - centroid)
+    centered = positions - centroid
+    # A triangle with every bond length fixed has d_feasible = 3*3-6-3 = 0.
+    rigid_chart = len(ring_ids) == 3 and policy.bond_policy == "fixed"
+    if rigid_chart:
+        from .body_geometry import RigidGeometry
+
+        geometry = RigidGeometry(centered)
+        mode = None
+    else:
+        geometry = CartesianGeometry(centered)
+        mode = geometry.as_mode("ring000", "ring_shape")
     ring_body = BodySpec(
         body_id="ring000",
         atom_ids=ring_ids,
         global_indices=indices,
         parent_id=None,
         joint_id=None,
-        local_positions=positions - centroid,
+        local_positions=centered,
         is_root=True,
-        provenance="declared monocyclic Cartesian shape",
+        provenance=(
+            "declared monocyclic rigid chart"
+            if rigid_chart
+            else "declared monocyclic Cartesian shape"
+        ),
         geometry=geometry,
     )
     bodies = [ring_body]
@@ -630,7 +645,6 @@ def build_ring_model(
     reference_cip_checks = (
         _reference_atom_cip_checks(view) if policy.preserve_stereochemistry else {}
     )
-    mode = geometry.as_mode(ring_body.body_id, "ring_shape")
     angles = _angles(positions)
     default_objectives: list[Any] = []
     if policy.angle_policy == "compliant" and policy.angle_weight > 0.0:
@@ -682,10 +696,29 @@ def build_ring_model(
     result = DecompositionResult(
         bodies=tuple(bodies),
         joints=tuple(joints),
-        modes=(mode,),
+        modes=() if mode is None else (mode,),
         cell_chart=cell_chart,
         provenance={
+            "ring_size": len(ring_ids),
+            "shape_dimension": 3 * len(ring_ids) - 6,
+            "bond_constraint_count": len(ring_ids),
+            "feasible_dimension": (
+                3 * len(ring_ids) - 6 - len(ring_ids)
+                if policy.bond_policy == "fixed"
+                else None
+            ),
+            "feasible_dimension_assumption": (
+                "independent fixed bond-length constraints"
+                if policy.bond_policy == "fixed"
+                else "bond lengths are not all fixed equality constraints"
+            ),
+            "ring_chart": "rigid" if mode is None else "cartesian",
+            "reference_angles_rad": tuple(float(value) for value in angles),
             "ring_atoms": ring_ids,
+            "ring_bond_edges": tuple(
+                (ring_ids[index], ring_ids[(index + 1) % len(ring_ids)])
+                for index in range(len(ring_ids))
+            ),
             "ring_bond_policy": policy.bond_policy,
             "ring_unsaturated_torsion_policy": policy.unsaturated_torsion_policy,
             "ring_unsaturated_torsion_max_deviation_rad": float(
@@ -728,7 +761,7 @@ def build_ring_model(
         policy,
         ring_ids,
         ring_body.body_id,
-        mode.mode_id,
+        None if mode is None else mode.mode_id,
         lengths.copy(),
         angles,
         CremerPopleObservable(ring_ids),

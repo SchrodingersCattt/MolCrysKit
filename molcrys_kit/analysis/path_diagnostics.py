@@ -28,6 +28,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field
+from heapq import heapify, heappop, heappush
+from numbers import Integral, Real
 from typing import TYPE_CHECKING, Any, Iterable, Mapping, Sequence
 
 import numpy as np
@@ -101,6 +103,38 @@ _DEFAULT_CHECK_NAMES = _ALL_CHECK_NAMES
 
 
 @dataclass(frozen=True)
+class IntervalSampling:
+    """Progress spacing and extra path-evaluation budget for interval contacts.
+
+    ``max_step`` is a distance in normalized path progress. The sampler seeks
+    at least one interior point per stored interval and subdivides further
+    until successive samples are within this spacing. ``max_evaluations``
+    counts off-node requests, including those that fail to evaluate.
+    """
+
+    max_step: float
+    max_evaluations: int
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.max_step, (bool, np.bool_))
+            or not isinstance(self.max_step, Real)
+            or not 0 < self.max_step <= 1
+        ):
+            raise KinematicError("interval max_step must be in (0, 1]")
+        if (
+            isinstance(self.max_evaluations, (bool, np.bool_))
+            or not isinstance(self.max_evaluations, Integral)
+            or self.max_evaluations < 0
+        ):
+            raise KinematicError(
+                "interval max_evaluations must be a nonnegative integer"
+            )
+        object.__setattr__(self, "max_step", float(self.max_step))
+        object.__setattr__(self, "max_evaluations", int(self.max_evaluations))
+
+
+@dataclass(frozen=True)
 class PathCheck:
     """One reported check with its worst sample and tolerance."""
 
@@ -155,7 +189,7 @@ class PathValidationReport:
 
     def to_dict(self) -> dict[str, Any]:
         """Machine-readable summary for logs and CI artifacts."""
-        return {
+        summary = {
             "accepted": self.accepted,
             "status": self.status,
             "certificate": self.certificate,
@@ -180,6 +214,11 @@ class PathValidationReport:
                 for check in self.checks
             ],
         }
+        if "interval_sampling" in self.provenance:
+            summary["interval_sampling"] = deepcopy(
+                self.provenance["interval_sampling"]
+            )
+        return summary
 
     def summary(self) -> str:
         """Multi-line report, one line per check plus the verdict."""
@@ -189,6 +228,12 @@ class PathValidationReport:
             f"frames={self.n_frames})"
         ]
         lines.extend(f"  {check.summary()}" for check in self.checks)
+        if (sampling := self.provenance.get("interval_sampling")) is not None:
+            lines.append(
+                f"  interval sampling: {sampling['status']}, "
+                f"{sampling['evaluations']} extra evaluations, "
+                f"{len(sampling['unchecked_intervals'])} incomplete intervals"
+            )
         return "\n".join(lines)
 
 
@@ -1412,6 +1457,26 @@ def _check_severe_overlap(
     )
 
 
+@dataclass(frozen=True)
+class _ContactObservation:
+    sample_index: int
+    atom_ids: tuple[str, str]
+    image: tuple[int, int, int]
+    distance_A: float
+    threshold_A: float
+
+    @property
+    def margin_A(self) -> float:
+        return self.distance_A - self.threshold_A
+
+
+@dataclass(frozen=True)
+class _ContactScan:
+    check: PathCheck
+    worst: _ContactObservation | None = None
+    errors: Mapping[int, str] = field(default_factory=dict)
+
+
 def _check_periodic_contact(
     model: "KinematicModel",
     states: Sequence[KinematicState],
@@ -1420,7 +1485,7 @@ def _check_periodic_contact(
     exclusion: int,
     source: str,
     policy: Any,
-) -> PathCheck:
+) -> _ContactScan:
     """Authoritative equal-and-opposite contact screen on the flat atom list.
 
     Every sample is screened on its own **state** lattice: the minimum-image
@@ -1430,6 +1495,8 @@ def _check_periodic_contact(
     reference cell. A model without a cell slot reports its reference lattice,
     which is exactly the fixed-cell case.
     """
+    from ..kinematics._contact_geometry import nearest_allowed_image
+
     periodic = bool(np.any(periodic_mask(model.pbc)))
     excluded = _excluded_pairs(model, exclusion)
     pairs = [
@@ -1448,42 +1515,37 @@ def _check_periodic_contact(
         "clearance is certified at the sampled frames only, never continuously"
     )
     if not pairs:
-        return PathCheck(
-            name="periodic_contact",
-            kind=CHECK_KIND_HARD,
-            passed=True,
-            worst_value=float("inf"),
-            units="A",
-            tolerance=threshold,
-            sample_index=None,
-            detail=(
-                f"0 screened atom pairs (all {model.view.n_atoms} atoms are "
-                f"coupled within {exclusion} bonds); threshold "
-                f"{threshold:.4f} A from {source}; {lattice_note}; {sampled_only}"
-            ),
+        return _ContactScan(
+            PathCheck(
+                name="periodic_contact",
+                kind=CHECK_KIND_HARD,
+                passed=True,
+                worst_value=float("inf"),
+                units="A",
+                tolerance=threshold,
+                sample_index=None,
+                detail=(
+                    f"0 screened atom pairs (all {model.view.n_atoms} atoms are "
+                    f"coupled within {exclusion} bonds); threshold "
+                    f"{threshold:.4f} A from {source}; {lattice_note}; {sampled_only}"
+                ),
+            )
         )
-    worst = float("inf")
-    worst_margin = float("inf")
-    worst_threshold = threshold
-    worst_index: int | None = None
-    worst_pair: tuple[int, int] | None = None
-    worst_offset: tuple[int, int, int] | None = None
-    coincidence: tuple[int, float, tuple[int, int]] | None = None
-    messages: list[str] = []
+    worst: _ContactObservation | None = None
+    coincidence: _ContactObservation | None = None
+    messages: dict[int, str] = {}
     for index, array in enumerate(positions):
         if array is None or not np.isfinite(array).all():
-            messages.append(f"sample {index}: positions unavailable or non-finite")
+            messages[index] = "positions unavailable or non-finite"
             continue
-        lattice = current_lattice(model, states[index])
-        if lattice is None and periodic:
-            messages.append(
-                f"sample {index}: a periodic model reported no state lattice; "
-                "minimum-image separations were not evaluated"
-            )
-            continue
-        from ..kinematics._contact_geometry import nearest_allowed_image
-
         try:
+            lattice = current_lattice(model, states[index])
+            if lattice is None and periodic:
+                messages[index] = (
+                    "a periodic model reported no state lattice; "
+                    "minimum-image separations were not evaluated"
+                )
+                continue
             nearest = [
                 nearest_allowed_image(
                     array[left] - array[right],
@@ -1503,34 +1565,40 @@ def _check_periodic_contact(
                 )
                 for left, right in pairs
             ]
-        except (ValueError, np.linalg.LinAlgError, OverflowError) as exc:
-            messages.append(
-                f"sample {index}: periodic images could not be evaluated ({exc})"
-            )
+        except (
+            KinematicError,
+            ValueError,
+            np.linalg.LinAlgError,
+            OverflowError,
+        ) as exc:
+            messages[index] = f"periodic images could not be evaluated ({exc})"
             continue
         separations = np.asarray(
             [item[0] if item is not None else float("inf") for item in nearest]
         )
         if np.isnan(separations).any():
-            messages.append(f"sample {index}: non-finite pair separation")
+            messages[index] = "non-finite pair separation"
             continue
         thresholds = np.asarray(
             [policy.threshold(left, right) for left, right in pairs]
         )
         position = int(np.argmin(separations - thresholds))
         distance = float(separations[position])
+        nearest_image = nearest[position]
+        if nearest_image is None or not np.isfinite(distance):
+            continue
+        left, right = pairs[position]
+        observation = _ContactObservation(
+            index,
+            (model.atom_ids[left], model.atom_ids[right]),
+            nearest_image[1],
+            distance,
+            float(thresholds[position]),
+        )
         if distance <= COINCIDENCE_TOLERANCE_A and coincidence is None:
-            coincidence = (index, distance, pairs[position])
-        margin = distance - float(thresholds[position])
-        if margin < worst_margin:
-            worst_margin = margin
-            worst = distance
-            worst_threshold = float(thresholds[position])
-            worst_index = index
-            worst_pair = pairs[position]
-            worst_offset = (
-                nearest[position][1] if nearest[position] is not None else None
-            )
+            coincidence = observation
+        if worst is None or observation.margin_A < worst.margin_A:
+            worst = observation
     screened = f"{len(pairs)} atom pairs including allowed periodic images screened"
     exclusion_note = (
         f"zero-image pairs within {exclusion} bonds excluded; other images retained"
@@ -1538,52 +1606,182 @@ def _check_periodic_contact(
         else "no bond-graph exclusion requested"
     )
     if coincidence is not None:
-        index, distance, pair = coincidence
-        labels = tuple(model.view.atom_ids[atom] for atom in pair)
-        return PathCheck(
+        labels = coincidence.atom_ids
+        check = PathCheck(
             name="periodic_contact",
             kind=CHECK_KIND_HARD,
             passed=False,
-            worst_value=distance,
+            worst_value=coincidence.distance_A,
             units="A",
             tolerance=threshold,
-            sample_index=index,
+            sample_index=coincidence.sample_index,
             detail=(
                 f"coincidence: atoms {labels[0]} and {labels[1]} are "
-                f"{distance:.3e} A apart at sample {index} "
+                f"{coincidence.distance_A:.3e} A apart at sample {coincidence.sample_index} "
                 f"(coincidence tolerance {COINCIDENCE_TOLERANCE_A:g} A); "
                 f"{screened} ({exclusion_note}, threshold {threshold:.4f} A "
                 f"from {source}); {lattice_note}; {sampled_only}"
             ),
         )
-    passed = not messages and worst_margin >= 0.0
+        return _ContactScan(check, coincidence, messages)
+    passed = not messages and (worst is None or worst.margin_A >= 0.0)
     if messages:
+        first_messages = list(messages.items())[:3]
         detail = "; ".join(
             [
-                *messages[:3],
+                *(f"sample {index}: {message}" for index, message in first_messages),
                 f"{screened} ({exclusion_note}); {lattice_note}; {sampled_only}",
             ]
         )
-    elif worst_pair is not None:
-        labels = tuple(model.view.atom_ids[atom] for atom in worst_pair)
+    elif worst is not None:
+        labels = worst.atom_ids
         detail = (
             f"closest screened pair {labels[0]}-{labels[1]} at sample "
-            f"{worst_index}, image {worst_offset}, is {worst:.3e} A apart; {screened} "
-            f"({exclusion_note}, threshold {worst_threshold:.4f} A from {source}); "
+            f"{worst.sample_index}, image {worst.image}, is {worst.distance_A:.3e} A apart; "
+            f"{screened} ({exclusion_note}, threshold {worst.threshold_A:.4f} A from {source}); "
             f"{lattice_note}; {sampled_only}"
         )
     else:  # pragma: no cover - defensive
         detail = f"{screened} ({exclusion_note}); {sampled_only}"
-    return PathCheck(
+    check = PathCheck(
         name="periodic_contact",
         kind=CHECK_KIND_HARD,
         passed=passed,
-        worst_value=worst,
+        worst_value=worst.distance_A if worst is not None else float("inf"),
         units="A",
-        tolerance=worst_threshold,
-        sample_index=worst_index,
+        tolerance=worst.threshold_A if worst is not None else threshold,
+        sample_index=worst.sample_index if worst is not None else None,
         detail=detail,
     )
+    return _ContactScan(check, worst, messages)
+
+
+def _interval_mesh(
+    lambdas: np.ndarray, sampling: IntervalSampling
+) -> list[tuple[int, float]]:
+    """Check each stored interval before refining the widest remaining gaps."""
+    knots = lambdas.tolist()
+    pending = [
+        (0, left - right, index, left, right)
+        for index, (left, right) in enumerate(zip(knots[:-1], knots[1:]))
+    ]
+    heapify(pending)
+    mesh: list[tuple[int, float]] = []
+    while pending and len(mesh) < sampling.max_evaluations:
+        _, _, index, left, right = heappop(pending)
+        midpoint = left + (right - left) / 2
+        if not left < midpoint < right:
+            continue
+        mesh.append((index, midpoint))
+        for start, stop in ((left, midpoint), (midpoint, right)):
+            if stop - start > sampling.max_step:
+                heappush(pending, (1, start - stop, index, start, stop))
+    return mesh
+
+
+def _check_interval_contacts(
+    path: Any,
+    model: "KinematicModel",
+    lambdas: np.ndarray,
+    sampling: IntervalSampling,
+    threshold: float,
+    exclusion: int,
+    source: str,
+    policy: Any,
+) -> tuple[PathCheck | None, dict[str, Any]]:
+    evaluate = getattr(path, "evaluate", None)
+    if not callable(evaluate):
+        raise KinematicError(
+            "interval sampling requires a path with evaluate(progress)"
+        )
+
+    mesh = _interval_mesh(lambdas, sampling)
+    evaluated = []
+    states = []
+    positions = []
+    errors: dict[tuple[int, float], str] = {}
+    for interval, progress in mesh:
+        try:
+            state = evaluate(progress)
+            xyz = np.asarray(model.forward(state), dtype=float)
+            if xyz.shape != (len(model.atom_ids), 3) or not np.isfinite(xyz).all():
+                raise KinematicError("forward positions are unavailable or non-finite")
+        except Exception as exc:  # noqa: BLE001 - evaluation failures are reported
+            errors[interval, progress] = f"{type(exc).__name__}: {exc}"
+            continue
+        evaluated.append((interval, progress))
+        states.append(state)
+        positions.append(xyz)
+
+    scan = _check_periodic_contact(
+        model, states, positions, threshold, exclusion, source, policy
+    )
+    errors.update({evaluated[index]: reason for index, reason in scan.errors.items()})
+    checked = [[] for _ in range(len(lambdas) - 1)]
+    for interval, progress in sorted(evaluated):
+        if (interval, progress) not in errors:
+            checked[interval].append(progress)
+    failed_intervals = {interval for interval, _ in errors}
+    unchecked = []
+    for index, (left, right, points) in enumerate(
+        zip(lambdas[:-1], lambdas[1:], checked)
+    ):
+        max_gap = float(np.max(np.diff([left, *points, right])))
+        if not points or max_gap > sampling.max_step or index in failed_intervals:
+            unchecked.append(
+                {
+                    "interval_index": index,
+                    "start": float(left),
+                    "end": float(right),
+                    "max_sample_gap": max_gap,
+                }
+            )
+
+    worst = scan.worst
+    witness = None
+    violated = False
+    if worst is not None:
+        interval, progress = evaluated[worst.sample_index]
+        witness = {
+            "progress": progress,
+            "interval_index": interval,
+            "atom_ids": worst.atom_ids,
+            "image": worst.image,
+            "distance_A": worst.distance_A,
+            "threshold_A": worst.threshold_A,
+            "margin_A": worst.margin_A,
+        }
+        violated = worst.margin_A < 0 or worst.distance_A <= COINCIDENCE_TOLERANCE_A
+    check = None
+    if violated or not unchecked:
+        detail = (
+            f"worst sampled contact at progress {witness['progress']:.16g}, "
+            f"atoms {worst.atom_ids}, image {worst.image}"
+            if worst is not None
+            else "no eligible atom/image pair was found at the sampled points"
+        )
+        check = PathCheck(
+            name="interval_contact",
+            kind=CHECK_KIND_HARD,
+            passed=not violated,
+            worst_value=scan.check.worst_value,
+            units="A",
+            tolerance=worst.threshold_A if worst is not None else threshold,
+            detail=detail,
+        )
+    return check, {
+        **asdict(sampling),
+        "status": "violated" if violated else "incomplete" if unchecked else "sampled",
+        "coverage_complete": not unchecked,
+        "evaluations": len(mesh),
+        "sampled_progress": [progress for points in checked for progress in points],
+        "unchecked_intervals": unchecked,
+        "evaluation_failures": [
+            {"interval_index": interval, "progress": progress, "reason": reason}
+            for (interval, progress), reason in sorted(errors.items())
+        ],
+        "worst_contact": witness,
+    }
 
 
 def _check_state_bounds(
@@ -2085,6 +2283,7 @@ def validate_kinematic_path(
     constraints: Sequence[Any] = (),
     contact_screen: Any = None,
     checks: Sequence[str] | None = None,
+    interval_sampling: IntervalSampling | None = None,
 ) -> PathValidationReport:
     """Validate a path independently of how it was produced.
 
@@ -2101,10 +2300,20 @@ def validate_kinematic_path(
     path and any additional ``constraints``. Explicitly selecting a subset
     yields an incomplete report if an applicable hard check was omitted.
 
+    With ``interval_sampling``, call the path's native ``evaluate(progress)``
+    and screen additional points with the effective contact policy. This
+    adds a sampled contact report in ``provenance['interval_sampling']`` that
+    records the evaluation budget, coverage, and worst pair/image witness.
+    Coverage gaps preclude acceptance. The other checks use the stored nodes.
+
     Every certificate is sampled: a sampled mesh can certify clearance at its
     samples, never continuous clearance, and a rejected path is never a proof
     that no path exists. ``PathCheck.certified`` therefore stays ``False``.
     """
+    if interval_sampling is not None and not isinstance(
+        interval_sampling, IntervalSampling
+    ):
+        raise KinematicError("interval_sampling must be an IntervalSampling instance")
     model, states, lambdas = _path_parts(path)
     resolved_tolerances = tolerances if tolerances is not None else model.tolerances
     if not isinstance(resolved_tolerances, KinematicTolerances):
@@ -2185,14 +2394,16 @@ def validate_kinematic_path(
             path, model, states, lambdas, metadata
         ),
         "severe_overlap": lambda: _check_severe_overlap(model, states, positions),
-        "periodic_contact": lambda: _check_periodic_contact(
-            model,
-            states,
-            positions,
-            threshold,
-            exclusion,
-            screen_source,
-            bound_contact_policy,
+        "periodic_contact": lambda: (
+            _check_periodic_contact(
+                model,
+                states,
+                positions,
+                threshold,
+                exclusion,
+                screen_source,
+                bound_contact_policy,
+            ).check
         ),
         "endpoints": lambda: _check_endpoints(
             model, states, positions, resolved_tolerances
@@ -2212,6 +2423,20 @@ def validate_kinematic_path(
             reported.append(approximate_assessment.check)
             continue
         reported.append(builders[name]())
+    interval_report = None
+    if interval_sampling is not None:
+        interval_check, interval_report = _check_interval_contacts(
+            path,
+            model,
+            lambdas,
+            interval_sampling,
+            threshold,
+            exclusion,
+            screen_source,
+            bound_contact_policy,
+        )
+        if interval_check is not None:
+            reported.append(interval_check)
     check_tuple = tuple(reported)
     passed = all(check.passed for check in check_tuple if check.kind == CHECK_KIND_HARD)
     required = set(_HARD_CHECK_NAMES)
@@ -2246,6 +2471,8 @@ def validate_kinematic_path(
     ):
         required.discard("endpoint_cell")
     missing = sorted(required - requested_set)
+    if interval_report is not None and not interval_report["coverage_complete"]:
+        missing.append("interval_contact")
     if metadata.errors:
         missing.append("continuation_metadata")
     failed_problem_constraints: list[Any] = []
@@ -2332,6 +2559,8 @@ def validate_kinematic_path(
             "a rejected or missing path never proves that no path exists"
         ),
     }
+    if interval_report is not None:
+        provenance["interval_sampling"] = interval_report
     return PathValidationReport(
         accepted=accepted,
         checks=check_tuple,
@@ -2882,6 +3111,7 @@ def _fail(message: str) -> KinematicError:
 
 
 __all__ = [
+    "IntervalSampling",
     "CHECK_KIND_DIAGNOSTIC",
     "CHECK_KIND_HARD",
     "COINCIDENCE_TOLERANCE_A",

@@ -108,18 +108,23 @@ def test_explicit_objective_overrides_a_path_policy_and_result_records_it():
     assert not validate_kinematic_path(result.path).check("periodic_contact").passed
 
 
-def test_continuation_and_resampling_keep_the_contact_policy():
+@pytest.mark.parametrize("override", [False, True])
+def test_continuation_and_resampling_keep_the_contact_policy(override):
     model = pair_model(gap=1.3)
     state = model.reference_state()
     policy = ContactPolicy(pair_thresholds={tuple(model.atom_ids): 1.2})
     observable = AtomPosition(model.atom_ids[0])
     target = model.forward(state)[0]
     problem = IKProblem(
-        model, state, tasks=(ObservableTarget(observable, target),), active_dofs=()
+        model,
+        state,
+        tasks=(ObservableTarget(observable, target),),
+        active_dofs=(),
+        contact_policy=ContactPolicy() if override else policy,
     )
     schedule = ObservableSchedule(observable, target, target)
     result = plan_kinematic_continuation(
-        problem, schedule, n_images=2, contact_policy=policy
+        problem, schedule, n_images=2, contact_policy=policy if override else None
     )
     assert result.accepted and result.path.contact_policy is policy
     assert validate_kinematic_path(result.path).accepted

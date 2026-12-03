@@ -111,6 +111,7 @@ _EXPORTS = {
     "CHECK_KIND_DIAGNOSTIC": (".path_diagnostics", "CHECK_KIND_DIAGNOSTIC"),
     "CHECK_KIND_HARD": (".path_diagnostics", "CHECK_KIND_HARD"),
     "FrameDescription": (".path_diagnostics", "FrameDescription"),
+    "IntervalSampling": (".path_diagnostics", "IntervalSampling"),
     "PathCheck": (".path_diagnostics", "PathCheck"),
     "PathComparison": (".path_diagnostics", "PathComparison"),
     "PathValidationReport": (".path_diagnostics", "PathValidationReport"),

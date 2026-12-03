@@ -8,6 +8,7 @@ from ase import Atoms
 
 from molcrys_kit.kinematics import KinematicModel, tangent_slices, tangent_size
 from molcrys_kit.kinematics.constraints import DistanceConstraint, FixedAtomsConstraint
+from molcrys_kit.kinematics.contact_policy import ContactPolicy
 from molcrys_kit.kinematics.decomposition import CellPolicy, DecompositionPolicy
 from molcrys_kit.kinematics.forward import current_lattice
 from molcrys_kit.kinematics.solver import (
@@ -179,6 +180,124 @@ def test_soft_target_respects_hard_inequality_and_distance_observable():
     assert result.task_reports[0].mode == "diagnostic"
 
 
+def test_contact_regularizer_alone_moves_a_feasible_state():
+    model = two_component_model()
+    state = model.reference_state()
+    fixed, moving = model.atom_ids
+    anchor = ObservableTarget(AtomPosition(fixed), [0, 0, 0])
+    policy = ContactPolicy(pair_thresholds={(fixed, moving): 5.0})
+    result = solve_kinematic_ik(
+        IKProblem(
+            model,
+            state,
+            tasks=(anchor,),
+            contact_policy=policy,
+            active_dofs=root_translation_indices(model, 1),
+        )
+    )
+    assert result.accepted, result.message
+    first, second = model.forward(result.state)
+    assert np.linalg.norm(first) < 1e-7
+    assert np.linalg.norm(second - first) >= 5.0 - 1e-6
+    assert result.objective_values == {
+        "regularizer:contact": pytest.approx(0, abs=1e-12)
+    }
+
+
+def test_torsion_regularizer_alone_selects_a_feasible_pose():
+    # Raising the end of a hinged chain can use both translation and torsion.
+    model = KinematicModel.from_structure(
+        Atoms(
+            "C4",
+            positions=[
+                [0, 0, 0],
+                [1.23, 0.86, 0],
+                [2.46, 0, 0],
+                [3.69, 0.86, 0],
+            ],
+        )
+    )
+    state = model.reference_state()
+    joint = f"joint:{model.joints[0].joint_id}"
+    target = model.forward(state)[-1] + [0, 0, 1]
+    problem = IKProblem(
+        model,
+        state,
+        tasks=(ObservableTarget(AtomPosition(model.atom_ids[-1]), target),),
+        active_dofs=(
+            *root_translation_indices(model, 0),
+            tangent_slices(model)[joint].start,
+        ),
+        reference_torsion_weight=2.0,
+    )
+    result = solve_kinematic_ik(problem)
+    assert result.accepted, result.message
+    assert model.forward(result.state)[-1] == pytest.approx(target, abs=1e-6)
+    assert result.state.values[model.layout.slice_for(joint)].item() == pytest.approx(
+        0, abs=1e-6
+    )
+    assert result.objective_values == {
+        "regularizer:reference_torsion": pytest.approx(0, abs=1e-12)
+    }
+
+    # With translation frozen, a target on the torsion arc has a nonzero
+    # minimum cost of half the weight times the squared angle.
+    values = state.as_array()
+    angle = 0.4
+    values[model.layout.slice_for(joint)] = angle
+    forced_target = model.forward(model.state_from_array(values))[-1]
+    forced = solve_kinematic_ik(
+        replace(
+            problem,
+            tasks=(replace(problem.tasks[0], target=forced_target),),
+            active_dofs=(tangent_slices(model)[joint].start,),
+        )
+    )
+    assert forced.accepted, forced.message
+    assert forced.objective_values["regularizer:reference_torsion"] == pytest.approx(
+        angle**2
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "reported_name"),
+    [
+        ("position", "position"),
+        ("regularizer:contact", "observable:regularizer:contact"),
+    ],
+)
+def test_contact_and_soft_observable_share_an_auditable_objective(name, reported_name):
+    model = two_component_model()
+    state = model.reference_state()
+    moving = model.atom_ids[1]
+    target = ObservableTarget(AtomPosition(moving), [1, 0, 0], mode="soft", name=name)
+    result = solve_kinematic_ik(
+        IKProblem(
+            model,
+            state,
+            objectives=(target,),
+            contact_policy=ContactPolicy(default_min_separation_A=4),
+            active_dofs=root_translation_indices(model, 1),
+        )
+    )
+    # For 0 < x < 4, J = (4 - x)^2 + (x - 1)^2 / 2 is minimal at x = 3.
+    assert result.accepted, result.message
+    assert model.forward(result.state)[1] == pytest.approx([3, 0, 0], abs=1e-6)
+    assert result.objective_values == pytest.approx(
+        {reported_name: 2, "regularizer:contact": 1}
+    )
+
+
+@pytest.mark.parametrize("weight", [-1, np.nan, np.inf])
+def test_invalid_reference_torsion_weight_is_reported_even_without_observables(weight):
+    model = two_component_model()
+    result = solve_kinematic_ik(
+        IKProblem(model, model.reference_state(), reference_torsion_weight=weight)
+    )
+    assert result.status is IKStatus.UNSUPPORTED
+    assert "reference_torsion_weight" in result.message
+
+
 def test_unreachable_handle_is_not_claimed_representable():
     model = two_component_model()
     state = model.reference_state()
@@ -201,6 +320,77 @@ def test_zero_iteration_budget_does_not_report_a_soft_optimum():
     )
     assert not result.accepted
     assert result.status is IKStatus.BUDGET_EXHAUSTED
+
+
+@pytest.mark.parametrize(
+    ("offset", "expected"),
+    [
+        (0.0, IKStatus.CONVERGED),
+        (1e-9, IKStatus.CONVERGED),
+        (1e-3, IKStatus.SOLVER_FAILED),
+    ],
+)
+def test_frozen_soft_observable_uses_its_declared_tolerance(offset, expected):
+    model = two_component_model()
+    state = model.reference_state()
+    target = ObservableTarget(
+        AtomPosition(model.atom_ids[1]),
+        model.forward(state)[1] + [offset, 0, 0],
+        mode="soft",
+        tolerance=1e-7,
+    )
+    result = solve_kinematic_ik(
+        IKProblem(model, state, tasks=(target,), active_dofs=())
+    )
+    assert result.task_reports[0].objective == pytest.approx(0.5 * offset**2)
+    assert result.status is expected
+
+
+def test_frozen_hard_constraint_violation_precedes_an_unmet_soft_target():
+    model = two_component_model()
+    first, second = model.atom_ids
+    bond = DistanceConstraint(
+        atom_id_a=first, atom_id_b=second, bounds=(3, 4), tolerance=1e-7
+    )
+    soft = ObservableTarget(AtomPosition(second), [4, 0, 0], mode="soft")
+    result = solve_kinematic_ik(
+        IKProblem(
+            model,
+            model.reference_state(),
+            constraints=(bond,),
+            tasks=(soft,),
+            active_dofs=(),
+        )
+    )
+    assert result.status is IKStatus.CONSTRAINT_VIOLATION
+    assert (
+        result.message
+        == "hard constraints cannot be satisfied because there are no active degrees of freedom"
+    )
+
+
+@pytest.mark.parametrize(
+    ("overlap", "expected"),
+    [
+        (1e-10, IKStatus.CONVERGED),
+        (1e-3, IKStatus.SOLVER_FAILED),
+    ],
+)
+def test_frozen_contact_accounts_for_numerical_position_tolerance(overlap, expected):
+    model = two_component_model()
+    policy = ContactPolicy(default_min_separation_A=2 + overlap)
+    result = solve_kinematic_ik(
+        IKProblem(
+            model,
+            model.reference_state(),
+            contact_policy=policy,
+            active_dofs=(),
+        )
+    )
+    assert result.objective_values["regularizer:contact"] == pytest.approx(
+        overlap**2, rel=1e-5, abs=0.0
+    )
+    assert result.status is expected
 
 
 def test_finite_difference_fallback_is_reported_and_solves_the_task():

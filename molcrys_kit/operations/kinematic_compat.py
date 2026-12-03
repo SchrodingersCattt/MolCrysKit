@@ -1,12 +1,14 @@
 """Fixed-cell adapters between path coordinates and kinematic observables.
 
-Legacy path coordinates provide position derivatives at a fixed cell. This
-adapter keeps that domain explicit; it must never silently supply a zero cell
-derivative for a variable-cell problem.
+Legacy path coordinates provide position derivatives at a fixed cell. These
+adapters keep that domain explicit. They must never silently supply a zero
+cell derivative for a variable-cell problem, drop a requested contact screen,
+or present an unsupported ring mix as the legacy objective.
 """
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from numbers import Integral
 
@@ -141,4 +143,112 @@ def path_restraint_target(
     )
 
 
-__all__ = ["PathCoordinateObservable", "path_restraint_target"]
+def legacy_workflow_targets(
+    restraints: Sequence[PathRestraint],
+    reference: GeometrySnapshot,
+    *,
+    n_images: int,
+    image_index: int,
+    unit: str = "dimensionless",
+    mode: str = "soft",
+    variable_cell: bool = False,
+    contact: bool = False,
+    ring_method: str = "legacy",
+    periodic: bool = False,
+) -> tuple[ObservableTarget, ...]:
+    """Map one legacy image of each path restraint to an observable target.
+
+    ``mode="soft"`` and ``ring_method="legacy"`` are today's defaults. Soft
+    mode returns one :func:`path_restraint_target` per restraint, in input
+    order, including the factor-of-two weight of the legacy quadratic penalty.
+
+    ``mode="hard"`` is opt-in and is not the legacy objective. It keeps the
+    same coordinate, per-image target and restraint name, but the target mode
+    is ``"hard"`` and the weight is ``1.0``. The quadratic restraint weight is
+    not reused as a soft penalty, and nothing is written into the name to
+    disguise that choice.
+
+    ``variable_cell=True`` is refused: a fixed-cell target must not pretend
+    the cell is variable. ``contact=True`` is refused because these adapters
+    do not build a contact screen. ``ring_method="legacy"`` does not change
+    the targets. ``ring_method="constrained"`` is accepted only when
+    ``periodic``, ``variable_cell`` and ``contact`` are all false; this
+    function still returns the restraint targets and does not run the ring
+    solver. Combining ``"constrained"`` with any of those flags raises
+    :class:`UnsupportedStructureError` and names the mix. ``periodic=True``
+    with the legacy ring method leaves the restraint targets unchanged.
+    Any other ``mode`` or ``ring_method`` raises ``ValueError``. An empty
+    restraint sequence raises ``ValueError``. Image bounds and boolean image
+    counts are rejected by :func:`path_restraint_target`.
+    """
+    if not isinstance(mode, str) or mode not in {"soft", "hard"}:
+        raise ValueError("mode must be 'soft' or 'hard'")
+    if not isinstance(ring_method, str) or ring_method not in {
+        "legacy",
+        "constrained",
+    }:
+        raise ValueError("ring_method must be 'legacy' or 'constrained'")
+    for name, value in (
+        ("variable_cell", variable_cell),
+        ("contact", contact),
+        ("periodic", periodic),
+    ):
+        if not isinstance(value, bool):
+            raise TypeError(f"{name} must be a bool")
+    if isinstance(restraints, (str, bytes)) or not isinstance(restraints, Sequence):
+        raise TypeError("restraints must be a sequence of PathRestraint objects")
+    if len(restraints) == 0:
+        raise ValueError("restraints must contain at least one PathRestraint")
+    if ring_method == "constrained" and (periodic or variable_cell or contact):
+        conflicts = [
+            label
+            for label, enabled in (
+                ("periodic", periodic),
+                ("variable_cell", variable_cell),
+                ("contact", contact),
+            )
+            if enabled
+        ]
+        joined = ", ".join(f"{label}=True" for label in conflicts)
+        raise UnsupportedStructureError(
+            f"ring_method='constrained' cannot be combined with {joined}; "
+            "legacy workflow targets do not run the ring solver"
+        )
+    if variable_cell:
+        raise UnsupportedStructureError(
+            "variable_cell=True is unsupported; fixed-cell path restraints "
+            "do not represent a variable cell"
+        )
+    if contact:
+        raise UnsupportedStructureError(
+            "contact=True is unsupported; legacy PathRestraint adapters do "
+            "not build a contact screen"
+        )
+    # "legacy" and an allowed "constrained" request do not retarget restraints
+    # and do not call the ring interpolator.
+    targets = []
+    for restraint in restraints:
+        scheduled = path_restraint_target(
+            restraint,
+            reference,
+            image_index=image_index,
+            n_images=n_images,
+            unit=unit,
+        )
+        if mode == "hard":
+            scheduled = ObservableTarget(
+                scheduled.observable,
+                scheduled.target,
+                mode="hard",
+                weight=1.0,
+                name=restraint.name,
+            )
+        targets.append(scheduled)
+    return tuple(targets)
+
+
+__all__ = [
+    "PathCoordinateObservable",
+    "legacy_workflow_targets",
+    "path_restraint_target",
+]

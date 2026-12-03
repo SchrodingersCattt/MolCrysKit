@@ -1,0 +1,361 @@
+"""Adaptive continuation nodes stay sampled and are not a continuous certificate."""
+
+from dataclasses import replace
+
+import numpy as np
+import pytest
+from ase import Atoms
+
+from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
+from molcrys_kit.constants.config import KINEMATICS_CONTINUATION_MAX_SUBDIVISIONS
+from molcrys_kit.kinematics import KinematicModel, tangent_slices
+from molcrys_kit.kinematics.continuation import (
+    plan_kinematic_continuation,
+    resample_continuation,
+)
+from molcrys_kit.kinematics.errors import KinematicError
+from molcrys_kit.kinematics.observables import AtomPosition
+from molcrys_kit.kinematics.schedules import ObservableSchedule
+from molcrys_kit.kinematics.solver import IKProblem
+from molcrys_kit.kinematics.tasks import ObservableTarget
+
+
+def position_problem(*, frozen=False, max_iterations=200):
+    model = KinematicModel.from_structure(Atoms("C", positions=[[1.0, 0.0, 0.0]]))
+    observable = AtomPosition(model.atom_ids[0])
+    root = tangent_slices(model)[f"root:{model.layout.roots[0].body_id}"]
+    active = () if frozen else tuple(range(root.start + 3, root.start + 6))
+    task = ObservableTarget(observable, [1.0, 0.0, 0.0], tolerance=1e-8, mode="hard")
+    problem = IKProblem(
+        model,
+        model.reference_state(),
+        tasks=(task,),
+        active_dofs=active,
+        max_iterations=max_iterations,
+    )
+    schedule = ObservableSchedule(
+        observable, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], method="arc"
+    )
+    return problem, schedule
+
+
+def test_default_plan_keeps_image_count_and_sampled_certificate():
+    problem, schedule = position_problem()
+    n_images = 4
+    result = plan_kinematic_continuation(problem, schedule, n_images=n_images)
+    assert result.accepted and result.path is not None
+    path = result.path
+    assert path.n_frames == n_images
+    assert path.provenance["certificate"] == "sampled"
+    assert path.provenance["continuous_certificate"] is False
+    assert path.provenance["method"] == "predictor_corrector"
+    assert path.node_roles == ("output",) * n_images
+    assert path.provenance["internal_progress"] == ()
+    assert "adaptive" not in path.provenance
+
+
+def test_waypoint_is_an_output_node_with_a_sampled_certificate():
+    problem, schedule = position_problem()
+    result = plan_kinematic_continuation(
+        problem, schedule, progress=(0.0, 1.0), waypoints=(0.5,)
+    )
+    assert result.accepted and result.path is not None
+    path = result.path
+    assert path.node_roles == ("output", "waypoint", "output")
+    np.testing.assert_allclose(path.lambdas, [0.0, 0.5, 1.0])
+    waypoint = path.states[1]
+    assert np.allclose(path.model.forward(waypoint)[0], schedule.value(0.5), atol=1e-8)
+    assert path.provenance["certificate"] == "sampled"
+    assert path.provenance["continuous_certificate"] is False
+    assert path.provenance["method"] == "predictor_corrector"
+    assert 0.5 in path.provenance["output_progress"]
+    assert path.provenance["internal_progress"] == ()
+
+    overlapped = plan_kinematic_continuation(
+        problem, schedule, progress=(0.0, 0.5, 1.0), waypoints=(0.5, 0.5)
+    ).path
+    assert overlapped is not None
+    assert overlapped.n_frames == 3
+    assert overlapped.node_roles == ("output", "waypoint", "output")
+
+
+def test_adaptive_subdivision_inserts_an_internal_node():
+    problem, schedule = position_problem(max_iterations=2)
+    coarse = plan_kinematic_continuation(problem, schedule, n_images=2)
+    assert coarse.path is None and not coarse.accepted
+
+    result = plan_kinematic_continuation(
+        problem, schedule, n_images=2, adaptive=True, max_subdivisions=1
+    )
+    assert result.accepted and result.path is not None
+    path = result.path
+    assert path.node_roles == ("output", "internal", "output")
+    np.testing.assert_allclose(path.lambdas, [0.0, 0.5, 1.0])
+    assert path.provenance["method"] == "adaptive_predictor_corrector"
+    assert path.provenance["adaptive"] is True
+    assert path.provenance["subdivisions_used"] == 1
+    assert path.provenance["subdivision_budget"] == 1
+    assert path.provenance["certificate"] == "sampled"
+    assert path.provenance["continuous_certificate"] is False
+    assert path.provenance["internal_progress"] == (0.5,)
+    assert path.provenance["output_progress"] == (0.0, 1.0)
+    for state, progress, role in zip(path.states, path.lambdas, path.node_roles):
+        if role in {"output", "waypoint"}:
+            assert np.allclose(
+                path.model.forward(state)[0],
+                schedule.value(float(progress)),
+                atol=1e-8,
+            )
+    report = validate_kinematic_path(path)
+    assert report.accepted
+    assert report.certificate == "sampled"
+    assert path.provenance["continuous_certificate"] is False
+    kept = resample_continuation(path, n_images=2, preserve_knots=True)
+    assert kept.node_roles == ("output", "internal", "output")
+    assert kept.provenance["certificate"] == "sampled"
+    assert kept.provenance["continuous_certificate"] is False
+    assert kept.provenance["internal_progress"] == (0.5,)
+    from molcrys_kit.operations.kinematic_bridge import path_to_ase_images
+
+    exported = path_to_ase_images(path)
+    assert len(exported) == 2
+    assert [frame.info["kinematic_node_role"] for frame in exported] == [
+        "output",
+        "output",
+    ]
+    assert [frame.info["kinematic_lambda"] for frame in exported] == [0.0, 1.0]
+    assert exported[0].info["kinematic_clearance_certificate"] == "sampled"
+    assert exported[0].info["kinematic_continuous_certificate"] is False
+    stored = path_to_ase_images(path, nodes="stored")
+    assert len(stored) == 3
+    assert stored[1].info["kinematic_node_role"] == "internal"
+    exact = resample_continuation(path, n_images=2, preserve_knots=False)
+    assert exact.n_frames == 2
+    assert "internal" not in exact.node_roles
+
+
+def test_crystal_export_keeps_waypoints_and_drops_internal_nodes():
+    from molcrys_kit.operations.kinematic_bridge import crystal_frames_from_path
+    from molcrys_kit.structures.crystal import MolecularCrystal
+
+    crystal = MolecularCrystal(
+        np.eye(3) * 20.0,
+        [Atoms("C", positions=[[1.0, 0.0, 0.0]])],
+        pbc=(False, False, False),
+    )
+    model = KinematicModel.from_structure(crystal)
+    observable = AtomPosition(model.atom_ids[0])
+    root = tangent_slices(model)[f"root:{model.layout.roots[0].body_id}"]
+    task = ObservableTarget(observable, [1.0, 0.0, 0.0], tolerance=1e-8, mode="hard")
+    problem = IKProblem(
+        model,
+        model.reference_state(),
+        tasks=(task,),
+        active_dofs=tuple(range(root.start + 3, root.start + 6)),
+        max_iterations=2,
+    )
+    schedule = ObservableSchedule(
+        observable, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], method="arc"
+    )
+    adaptive = plan_kinematic_continuation(
+        problem, schedule, n_images=2, adaptive=True, max_subdivisions=1
+    )
+    assert adaptive.path is not None
+    assert "internal" in adaptive.path.node_roles
+    frames = crystal_frames_from_path(adaptive.path)
+    assert len(frames) == 2
+    assert [frame.metadata["kinematic_node_role"] for frame in frames] == [
+        "output",
+        "output",
+    ]
+    assert frames[0].metadata["kinematic_clearance_certificate"] == "sampled"
+    assert frames[0].metadata["kinematic_continuous_certificate"] is False
+    stored = crystal_frames_from_path(adaptive.path, nodes="stored")
+    assert len(stored) == len(adaptive.path.states)
+    report = validate_kinematic_path(adaptive.path)
+    assert report.accepted
+    assert report.n_frames == len(adaptive.path.states)
+
+    problem = replace(problem, max_iterations=200)
+    marked = plan_kinematic_continuation(
+        problem, schedule, progress=(0.0, 1.0), waypoints=(0.5,)
+    )
+    assert marked.path is not None
+    assert marked.path.provenance["requested_frame_count"] == 3
+    assert len(crystal_frames_from_path(marked.path)) == 3
+
+
+def test_requested_resample_keeps_a_former_internal_knot():
+    """An exact image count that lands on an internal knot is still exported."""
+    from molcrys_kit.operations.kinematic_bridge import (
+        crystal_frames_from_path,
+        path_to_ase_images,
+    )
+    from molcrys_kit.structures.crystal import MolecularCrystal
+
+    crystal = MolecularCrystal(
+        np.eye(3) * 20.0,
+        [Atoms("C", positions=[[1.0, 0.0, 0.0]])],
+        pbc=(False, False, False),
+    )
+    model = KinematicModel.from_structure(crystal)
+    observable = AtomPosition(model.atom_ids[0])
+    root = tangent_slices(model)[f"root:{model.layout.roots[0].body_id}"]
+    task = ObservableTarget(observable, [1.0, 0.0, 0.0], tolerance=1e-8, mode="hard")
+    problem = IKProblem(
+        model,
+        model.reference_state(),
+        tasks=(task,),
+        active_dofs=tuple(range(root.start + 3, root.start + 6)),
+        max_iterations=2,
+    )
+    schedule = ObservableSchedule(
+        observable, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], method="arc"
+    )
+    adaptive = plan_kinematic_continuation(
+        problem, schedule, n_images=2, adaptive=True, max_subdivisions=1
+    )
+    path = adaptive.path
+    assert path is not None
+    assert path.node_roles == ("output", "internal", "output")
+    np.testing.assert_allclose(path.lambdas, [0.0, 0.5, 1.0])
+
+    def exported_count(resampled) -> tuple[int, int]:
+        return (
+            len(path_to_ase_images(resampled)),
+            len(crystal_frames_from_path(resampled)),
+        )
+
+    for preserve in (False, True):
+        resampled = resample_continuation(path, n_images=3, preserve_knots=preserve)
+        assert resampled.n_frames == 3
+        assert resampled.node_roles == ("output", "resampled", "output")
+        assert 0.5 in resampled.provenance["promoted_internal_progress"]
+        assert "internal" not in resampled.node_roles
+        assert exported_count(resampled) == (3, 3)
+        assert len(path_to_ase_images(resampled, nodes="stored")) == 3
+        assert (
+            path_to_ase_images(resampled)[1].info["kinematic_clearance_certificate"]
+            == "sampled"
+        )
+        assert (
+            path_to_ase_images(resampled)[1].info["kinematic_continuous_certificate"]
+            is False
+        )
+
+    wider = resample_continuation(path, n_images=4, preserve_knots=False)
+    assert wider.node_roles == ("output", "resampled", "resampled", "output")
+    assert exported_count(wider) == (4, 4)
+
+    kept = resample_continuation(path, n_images=4, preserve_knots=True)
+    assert kept.node_roles == (
+        "output",
+        "resampled",
+        "internal",
+        "resampled",
+        "output",
+    )
+    assert exported_count(kept) == (4, 4)
+    assert len(path_to_ase_images(kept, nodes="stored")) == 5
+
+    near = resample_continuation(
+        path, progress=(0.0, 0.5 + 1e-12, 1.0), preserve_knots=False
+    )
+    assert near.node_roles[1] == "resampled"
+    assert exported_count(near) == (3, 3)
+
+    plain = plan_kinematic_continuation(
+        replace(problem, max_iterations=200), schedule, n_images=2
+    ).path
+    assert plain is not None and "internal" not in plain.node_roles
+    dense = resample_continuation(plain, n_images=3, preserve_knots=False)
+    assert dense.n_frames == 3
+    assert exported_count(dense) == (3, 3)
+
+
+def test_adaptive_default_budget_is_the_solve_node_constant():
+    assert KINEMATICS_CONTINUATION_MAX_SUBDIVISIONS == 8
+    problem, schedule = position_problem()
+    path = plan_kinematic_continuation(
+        problem, schedule, n_images=2, adaptive=True
+    ).path
+    assert path is not None
+    assert path.provenance["subdivision_budget"] == 8
+    assert path.provenance["subdivisions_used"] == 0
+    assert path.provenance["continuous_certificate"] is False
+    assert "internal" not in path.node_roles
+
+
+def test_exhausted_subdivision_budget_is_not_a_continuous_certificate():
+    problem, schedule = position_problem(max_iterations=2)
+    coarse = plan_kinematic_continuation(problem, schedule, n_images=2)
+    assert coarse.path is None
+
+    result = plan_kinematic_continuation(
+        problem, schedule, n_images=2, adaptive=True, max_subdivisions=0
+    )
+    assert result.path is None
+    assert result.accepted is False
+    assert "budget" in result.message
+    assert "budget 0" in result.message
+    assert "not a proof of infeasibility" in result.message
+    assert "no continuous clearance certificate" in result.message
+
+
+@pytest.mark.parametrize("waypoint", [0.0, 1.5, True])
+def test_invalid_waypoint_raises(waypoint):
+    problem, schedule = position_problem()
+    with pytest.raises(KinematicError):
+        plan_kinematic_continuation(
+            problem, schedule, progress=(0.0, 1.0), waypoints=(waypoint,)
+        )
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"adaptive": 1},
+        {"adaptive": 0},
+        {"max_subdivisions": True},
+        {"max_subdivisions": False},
+        {"max_subdivisions": -1},
+        {"max_subdivisions": 1.5},
+    ],
+)
+def test_adaptive_budget_rejects_bools_and_non_integers(kwargs):
+    problem, schedule = position_problem()
+    with pytest.raises(KinematicError):
+        plan_kinematic_continuation(problem, schedule, n_images=2, **kwargs)
+
+
+def test_node_roles_reject_a_length_mismatch_and_an_unknown_role():
+    problem, schedule = position_problem()
+    path = plan_kinematic_continuation(problem, schedule, n_images=3).path
+    assert path is not None
+    with pytest.raises(KinematicError, match="node_roles"):
+        replace(path, node_roles=("output",))
+    with pytest.raises(KinematicError, match="node_roles"):
+        replace(path, node_roles=("output", "sideways", "output"))
+    defaulted = replace(path, node_roles=None)
+    assert defaulted.node_roles == ("output",) * path.n_frames
+
+
+def test_resample_keeps_knot_roles_and_the_sampled_certificate():
+    problem, schedule = position_problem()
+    path = plan_kinematic_continuation(
+        problem, schedule, progress=(0.0, 1.0), waypoints=(0.5,)
+    ).path
+    assert path is not None
+    resampled = resample_continuation(
+        path, progress=(0.0, 0.25, 1.0), preserve_knots=True
+    )
+    assert resampled.node_roles == ("output", "resampled", "waypoint", "output")
+    np.testing.assert_allclose(resampled.lambdas, [0.0, 0.25, 0.5, 1.0])
+    assert resampled.provenance["certificate"] == "sampled"
+    assert resampled.provenance["continuous_certificate"] is False
+    for state, progress in zip(resampled.states, resampled.lambdas):
+        assert np.allclose(
+            resampled.model.forward(state)[0],
+            schedule.value(float(progress)),
+            atol=1e-8,
+        )

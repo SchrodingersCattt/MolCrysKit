@@ -5,6 +5,11 @@ remain the sole coordinates used by forward kinematics.  A nondegenerate
 reference body's six rigid motions are removed from its local displacement
 basis.  The resulting affine slice is local, so its rotational gauge is
 checked at every evaluated state; it is not a global shape parameterisation.
+
+``NonlinearGeometry`` is a separate smooth chart. Forward kinematics evaluates
+it through ``value``, ``jvp`` and ``vjp`` instead of adding ``mode.basis``
+weighted by the mode coordinates. Affine charts are never routed through that
+class.
 """
 
 from __future__ import annotations
@@ -19,7 +24,21 @@ from .errors import KinematicModelError
 
 @runtime_checkable
 class BodyGeometry(Protocol):
-    """Local body map and derivatives in its own coordinate chart."""
+    """A body-local map from `size` coordinates to the reference atom order.
+
+    Affine charts also expose a `basis` with shape (size, n_atoms, 3)
+    matching their local-mode slots. A nonlinear chart owns one mode slot and
+    implements the coordinate map and its derivatives directly.
+    """
+
+    @property
+    def affine(self) -> bool: ...
+
+    @property
+    def size(self) -> int: ...
+
+    @property
+    def reference_positions(self) -> np.ndarray: ...
 
     def value(self, coordinates: np.ndarray) -> np.ndarray: ...
 
@@ -48,6 +67,8 @@ def _rigid_generators(positions: np.ndarray) -> np.ndarray:
 
 class LinearModeGeometry:
     """A reference template plus an explicitly supplied linear mode basis."""
+
+    affine = True
 
     def __init__(self, reference_positions: np.ndarray, basis: np.ndarray):
         reference = _positions(reference_positions)
@@ -159,4 +180,87 @@ class CartesianGeometry(LinearModeGeometry):
         if singular[-1] <= KINEMATICS_CARTESIAN_GAUGE_TOL * singular[0]:
             raise KinematicModelError(
                 "Cartesian geometry gauge is degenerate at this state"
+            )
+
+
+class NonlinearGeometry:
+    """Example nonlinear chart for checking body mapping, derivatives and fitting.
+
+    Coordinates ``eta`` move the template by
+    ``value(eta) = reference + sum_k f(eta_k) direction_k`` with the
+    component law ``f(eta) = eta + 0.5 * eta**2``. Thus ``f(0) = 0``,
+    ``f'(eta) = 1 + eta``, and ``value(0)`` reproduces the reference.
+    ``jvp`` and ``vjp`` are the exact derivatives of that map.
+
+    The derivative vanishes at eta = -1. The two sides of this fold can
+    yield the same displacement. Use a single regular branch when fitting
+    coordinates that must be locally identifiable. Deformation energy for this
+    chart is ``||value(eta) - reference||^2`` and is not a quadratic form in
+    ``eta``.
+    """
+
+    affine = False
+
+    def __init__(self, reference_positions: np.ndarray, directions: np.ndarray):
+        reference = _positions(reference_positions)
+        directions = np.array(directions, dtype=float, copy=True)
+        if (
+            directions.ndim != 3
+            or directions.shape[1:] != reference.shape
+            or not np.isfinite(directions).all()
+        ):
+            raise KinematicModelError(
+                "nonlinear body geometry directions must be finite and shaped (k, n, 3)"
+            )
+        reference.setflags(write=False)
+        directions.setflags(write=False)
+        self.reference_positions = reference
+        self.directions = directions
+
+    @property
+    def size(self) -> int:
+        return int(self.directions.shape[0])
+
+    def _vector(self, value: np.ndarray, role: str) -> np.ndarray:
+        try:
+            array = np.asarray(value, dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise KinematicModelError(
+                f"nonlinear body geometry {role} must be finite with shape ({self.size},)"
+            ) from exc
+        if array.shape != (self.size,) or not np.isfinite(array).all():
+            raise KinematicModelError(
+                f"nonlinear body geometry {role} must be finite with shape ({self.size},)"
+            )
+        return array
+
+    def value(self, coordinates: np.ndarray) -> np.ndarray:
+        weights = self._vector(coordinates, "coordinates")
+        weights = weights + 0.5 * weights * weights
+        positions = self.reference_positions + np.einsum(
+            "k,kij->ij", weights, self.directions
+        )
+        self.validate_positions(positions)
+        return positions
+
+    def jvp(self, coordinates: np.ndarray, tangent: np.ndarray) -> np.ndarray:
+        eta = self._vector(coordinates, "coordinates")
+        direction = self._vector(tangent, "tangent")
+        # Chain rule through f'(eta) = 1 + eta.
+        slope = (1.0 + eta) * direction
+        return np.einsum("k,kij->ij", slope, self.directions)
+
+    def vjp(self, coordinates: np.ndarray, cotangent: np.ndarray) -> np.ndarray:
+        eta = self._vector(coordinates, "coordinates")
+        values = _positions(cotangent)
+        if values.shape != self.reference_positions.shape:
+            raise KinematicModelError(
+                "nonlinear body geometry cotangent has an invalid shape"
+            )
+        return (1.0 + eta) * np.einsum("kij,ij->k", self.directions, values)
+
+    def validate_positions(self, positions: np.ndarray) -> None:
+        if _positions(positions).shape != self.reference_positions.shape:
+            raise KinematicModelError(
+                "nonlinear body geometry positions have an invalid shape"
             )
