@@ -89,7 +89,7 @@
 | Follow an observable schedule | `ObservableSchedule`, `plan_kinematic_continuation` | IK problem + target schedule, optional waypoints and adaptive subdivision | corrected samples, internal solve nodes, and typed failure reports; the certificate stays sampled | [Kinematics](kinematics.md) |
 | Set or interpolate ring puckering | `set_ring_conformation`, `interpolate_ring_conformation` | ring atoms + CP target or complete endpoint | independently checked structure or sampled path | [Kinematics](kinematics.md) |
 | Generate kinematic path | `interpolate_kinematic` | model + two states | `KinematicPath` | [Kinematics](kinematics.md) |
-| Validate a kinematic path | `validate_kinematic_path` | path + tolerances | `PathValidationReport` with effective contact rules and origin | [Kinematics](kinematics.md) |
+| Validate a kinematic path | `validate_kinematic_path`, `IntervalSampling` | path, tolerances, optional interval resolution and budget | `PathValidationReport` with effective contact rules and sampled interval evidence | [Kinematics](kinematics.md) |
 | Share kinematic contact rules | `ContactPolicy` | atom-ID pair thresholds, graph and image exclusions | same rules for trajectory objectives and independent validation | [Kinematics](kinematics.md) |
 | Optimize a kinematic path (optional) | `optimize_kinematic_path`, `trajectory_objective_gradient`, `bounded_branch_search` | path + objective + budget, or explicit seeds | analytic geometric gradient, variable-cell contact inside a coverage bound, and a budgeted local multi-start or direct planner | [Kinematics](kinematics.md) |
 | Describe an existing trajectory | `describe_trajectory` | model + frames | joint/mode/cell coordinates and fit residuals | [Kinematics](kinematics.md) |
@@ -214,7 +214,7 @@ Analysis workflows and selected re-exports. Interaction-specific exports are lis
 - Periodic bundle validation: `validate_periodic_bundle`
 - Site symmetry: `SiteSymmetryAnalysis`, `analyze_molecular_pose`, `analyze_site_symmetry`
 - Structure summary: `summarize_structure`
-- Kinematic path diagnostics: `PathValidationReport`, `PathCheck`, `PathComparison`, `TrajectoryDescription`, `FrameDescription`, `CHECK_KIND_HARD`, `CHECK_KIND_DIAGNOSTIC`, `validate_kinematic_path`, `describe_trajectory`, `compare_kinematic_paths`, `nearest_image_report`; see [kinematics contracts](kinematics.md).
+- Kinematic path diagnostics: `PathValidationReport`, `PathCheck`, `PathComparison`, `TrajectoryDescription`, `FrameDescription`, `IntervalSampling`, `CHECK_KIND_HARD`, `CHECK_KIND_DIAGNOSTIC`, `validate_kinematic_path`, `describe_trajectory`, `compare_kinematic_paths`, `nearest_image_report`; see [kinematics contracts](kinematics.md).
   `PathValidationReport.to_dict()["contact_screen"]` records the effective
   contact policy and whether it came from the path, caller or default.
 

@@ -524,6 +524,37 @@ optimizer's frozen list.
 The validator separately screens severe atomic overlaps, including atom pairs
 excluded from the ordinary non-bonded contact check by graph distance.
 
+### Sampled interval contacts
+
+```python
+from molcrys_kit.analysis import IntervalSampling, validate_kinematic_path
+
+report = validate_kinematic_path(
+    path,
+    interval_sampling=IntervalSampling(max_step=0.025, max_evaluations=120),
+)
+sampling = report.to_dict()["interval_sampling"]
+```
+
+The optional sampler calls the native `path.evaluate(t)` at interior points of
+each stored interval. It checks the intervals' midpoints first, then bisects
+the widest gaps until they satisfy `max_step` or the budget is exhausted.
+Progress is normalized, and the budget counts extra calls, including failed
+calls and calls that invoke a continuation corrector. It makes zero extra
+evaluations when the option is omitted. Sampling leaves the path and output
+image count intact. The stored nodes still run the usual validation, including
+the independent severe-overlap check. The added samples check the effective
+contact policy on each state's cell.
+
+The report records the successful sample positions, incomplete intervals,
+evaluation errors, and the worst sampled progress, atom IDs, image, distance,
+and threshold. A confirmed violation rejects the path even if the budget ran
+out elsewhere. Incomplete coverage also precludes acceptance. All results
+refer to the sampled mesh. A downstream consumer that constructs a different
+curve from the exported frames can validate its own sampling separately.
+
+### Contact policy and trajectory optimization
+
 `ContactPolicy` defines one set of rules for both `TrajectoryObjective` and
 `validate_kinematic_path(contact_screen=...)`: a default minimum distance,
 unordered atom-pair threshold overrides, a zero-image graph-distance exclusion,
@@ -538,9 +569,9 @@ are rejected. A trajectory objective's cutoff must cover every policy threshold.
 `image_offsets` limits a frozen search list and is not an exclusion rule: the
 validator independently searches each frame's current lattice.
 An optimized `KinematicPath` carries its objective's contact policy; a
-`ContinuationPath` can also carry one via `plan_kinematic_continuation`. The
-continuation solver does not enforce contacts itself: its policy is used for
-independent validation. Resampling retains the policy and validation uses it by
+`ContinuationPath` can also carry one via `plan_kinematic_continuation`.
+Continuation uses the policy as a soft IK objective and the independent
+validator checks the requested separation. Resampling retains the policy and validation uses it by
 default. A caller-supplied `contact_screen`
 fully overrides the carried policy and the report records the origin. Likewise,
 an explicitly supplied optimization objective overrides a path's carried policy;
@@ -723,7 +754,9 @@ M0 through M5 are implemented. The follow-up in issue #269 adds nonlinear
 body-chart dispatch, adaptive continuation nodes, classified fused/spiro/bridged
 ring systems, an analytic trajectory gradient, variable-cell contact
 optimization inside a coverage bound, bounded multi-start search, and a
-legacy-workflow adapter that refuses unsupported mixes. Cycles of three or
+legacy-workflow adapter for supported fixed-cell targets. Independent interval
+sampling checks contacts along the native path within a caller's budget.
+Cycles of three or
 more atoms use the same Cartesian chart; a fixed triangle is rigid. Cremer–Pople
 is an optional driver. Single-state IK and continuation can apply a
 `ContactPolicy` as a soft regularizer. None of these is an

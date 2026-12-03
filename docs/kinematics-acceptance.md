@@ -84,21 +84,42 @@ the sampled images, not every point of a continuous interval.
     `examples/kinematic_path_example.py` demonstrate hinged, ring and explicitly
     mapped non-reactive crystal paths, respectively.
 
-## Delivered #269 follow-up
+## Advanced geometric initialization milestone
 
-[#269](https://github.com/SchrodingersCattt/MolCrysKit/issues/269) is delivered
-in the evidence above and in
+[#269](https://github.com/SchrodingersCattt/MolCrysKit/issues/269) and
+[#273](https://github.com/SchrodingersCattt/MolCrysKit/issues/273) track the
+scoped milestone in [PR #270](https://github.com/SchrodingersCattt/MolCrysKit/pull/270).
+The evidence is listed above and in
 [section 13 of the kinematics conventions](kinematics.md#13-implementation-status).
 M1 covers nonlinear body-chart dispatch through `value`, `jvp` and `vjp`.
 M4 and criterion 8 cover adaptive continuation with a sampled certificate,
 the analytic trajectory gradient, variable-cell contact optimization inside
 its coverage bound, and bounded multi-start search. The same follow-up adds
 classified fused, spiro and bridged ring systems and the legacy-workflow
-adapter. These are geometric extensions of the #256 contracts. An energy
-surface, a nudged elastic band, and a transition-state prediction stay
-outside this map.
+adapter for supported fixed-cell restraints. These are geometric extensions
+of the #256 contracts.
 
-## Scope that remains open
+`test_interval_contacts.py` exercises the independent, budgeted contact
+screen on a path with valid output nodes and a clash between them. It also
+checks variable-cell self-images, typed evaluation failures, and budget
+accounting. `test_benchmark_readiness.py` exercises exact mapped endpoint
+reconstruction, interval contacts, and 21-image ASE/ExtXYZ export with stable
+atom IDs for both fixed and changing cells. This is the geometry handoff for
+[#248](https://github.com/SchrodingersCattt/MolCrysKit/issues/248).
+
+## Future kinematics extensions
+
+- Global search and additional branch planners with independently comparable budgets.
+- Continuous clearance certificates and contact-driven repair between stored nodes.
+- Automatic decomposition of arbitrary polycycles and internal-coordinate cut trees.
+- High-level ring continuation with generic observables and progress controls,
+  numeric CP conditioning diagnostics, and further protected-geometry fixtures
+  such as conjugated amides.
+- Endpoint-driven flexibility for a singly attached branch, with attachment motion
+  and internal shape tested independently.
+- Additional legacy adapters once their cell, contact, and constraint contracts are defined.
+
+## Research validation
 
 The independent benchmark and its H1–H5 hypotheses remain in
 [#248](https://github.com/SchrodingersCattt/MolCrysKit/issues/248)
