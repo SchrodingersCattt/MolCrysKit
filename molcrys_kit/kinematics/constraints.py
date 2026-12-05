@@ -185,7 +185,11 @@ def evaluate_constraint(
     constraint: KinematicConstraint,
 ) -> ConstraintResidual:
     """Evaluate one constraint into a typed residual report."""
-    raw = np.asarray(constraint.residual(model, state), dtype=float).reshape(-1)
+    return _residual_report(constraint, constraint.residual(model, state))
+
+
+def _residual_report(constraint, residual):
+    raw = np.asarray(residual, dtype=float).reshape(-1)
     return ConstraintResidual(
         name=constraint.name,
         kind=constraint.kind,
@@ -202,7 +206,18 @@ def constraint_residuals(
     constraints: Sequence[KinematicConstraint],
 ) -> tuple[ConstraintResidual, ...]:
     """Evaluate every constraint at one state, in order."""
-    return tuple(evaluate_constraint(model, state, item) for item in constraints)
+    geometry = None
+    reports = []
+    for item in constraints:
+        if type(item) is DistanceConstraint:
+            if geometry is None:
+                from .observables import GeometrySnapshot
+
+                geometry = GeometrySnapshot.from_state(model, state)
+            reports.append(_residual_report(item, item._residual_from_snapshot(geometry)))
+        else:
+            reports.append(evaluate_constraint(model, state, item))
+    return tuple(reports)
 
 
 def constraints_satisfied(
@@ -474,7 +489,7 @@ class DistanceConstraint:
             return (f"distance({pair})",)
         return (f"min_distance({pair})", f"max_distance({pair})")
 
-    def _observation(self, model: "KinematicModel", state: KinematicState):
+    def _observation(self, geometry):
         """Evaluate the shared distance observable on the current state.
 
         The declared ``image_shift`` is authoritative and is applied to atom
@@ -485,11 +500,10 @@ class DistanceConstraint:
         reference lattice when the model has no cell slot. The shortest-image
         convention is never substituted for the declaration.
         """
-        from .observables import AtomDistance, GeometrySnapshot, ObservableError
+        from .observables import AtomDistance, ObservableError
 
         observable = AtomDistance(self.atom_id_a, self.atom_id_b, self.image_shift)
         try:
-            geometry = GeometrySnapshot.from_state(model, state)
             distance = float(observable.value(geometry)[0])
         except ObservableError as exc:
             raise ConstraintError(str(exc)) from exc
@@ -502,7 +516,12 @@ class DistanceConstraint:
 
     def residual(self, model: "KinematicModel", state: KinematicState) -> np.ndarray:
         """Distance residual(s) including the declared image offset."""
-        _observable, _geometry, distance = self._observation(model, state)
+        from .observables import GeometrySnapshot
+
+        return self._residual_from_snapshot(GeometrySnapshot.from_state(model, state))
+
+    def _residual_from_snapshot(self, geometry):
+        _observable, _geometry, distance = self._observation(geometry)
         if self.target is not None:
             return np.array([distance - float(self.target)], dtype=float)
         assert self.bounds is not None
@@ -514,9 +533,9 @@ class DistanceConstraint:
     ) -> np.ndarray | None:
         """Analytic derivatives including image motion under cell strain."""
         from .forward import tangent_slices
-        from .observables import ObservableError
+        from .observables import GeometrySnapshot, ObservableError
 
-        observable, geometry, _distance = self._observation(model, state)
+        observable, geometry, _distance = self._observation(GeometrySnapshot.from_state(model, state))
         try:
             cotangent = observable.vjp(geometry, np.ones(1))
         except ObservableError as exc:

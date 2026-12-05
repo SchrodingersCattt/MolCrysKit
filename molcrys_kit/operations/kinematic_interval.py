@@ -200,12 +200,19 @@ def _restoration_direction(path, free, scanner):
     columns = {index: position for position, index in enumerate(free)}
     rows = []
     gaps = []
+    geometry_at = {}
     for group in scanner.witnesses.values():
         for margin, index, u, pair, _ in group.values():
+            if time.monotonic() >= scanner.deadline:
+                return None
             first, second = path.states[index:index+2]
-            state, _ = _interpolate_slots(model, first, second, u, path.branch_policy)
+            key = index, u
+            if key not in geometry_at:
+                state, _ = _interpolate_slots(model, first, second, u, path.branch_policy)
+                geometry_at[key] = state, model.forward(state), current_lattice(model, state)
+            state, positions, lattice = geometry_at[key]
             _, derivative = contact_energy_gradient(
-                model, state, model.forward(state), current_lattice(model, state), scanner.policy, [pair],
+                model, state, positions, lattice, scanner.policy, [pair],
                 variable_cell=model.cell_chart is not None, clearance_A=scanner.options.clearance_A,
             )
             gap = scanner.options.clearance_A - margin
@@ -227,9 +234,19 @@ def _restoration_direction(path, free, scanner):
     return solution.x.reshape(len(free), size) if np.isfinite(solution.x).all() else None
 
 
-def _stable_geometry(model, states, constraints):
-    reports = tuple(report for state in states for report in constraint_residuals(model, state, constraints))
-    return not any(report.violated() for report in reports), reports
+def _stable_geometry(model, states, constraints, deadline, previous=None):
+    previous = {} if previous is None else previous
+    reports = []
+    current = {}
+    for state in states:
+        if time.monotonic() >= deadline:
+            return None, tuple(reports), current
+        key = state.values.tobytes()
+        if key not in current:
+            cached = previous.get(key)
+            current[key] = constraint_residuals(model, state, constraints) if cached is None else cached
+        reports.extend(current[key])
+    return not any(report.violated() for report in reports), tuple(reports), current
 
 
 def _restoration_loss(scanner):
@@ -246,7 +263,7 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
     initial = _restoration_loss(scanner)
     accepted = [initial]
     witnesses = sum(len(group) for group in scanner.witnesses.values())
-    stable, guards = _stable_geometry(model, current.states, constraints)
+    stable, guards, guard_cache = _stable_geometry(model, current.states, constraints, scanner.deadline)
     for _ in range(min(scanner.options.max_cycles, budget.max_iterations)):
         if accepted[-1] <= 1e-10 or not all(row[1] for row in results) or not free:
             break
@@ -262,8 +279,9 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
                 break
             states = list(current.states)
             for index, delta in zip(free, direction):
-                states[index] = clip_state(apply_tangent(model, states[index], scale * delta), model.layout)[0]
-            good, trial_guards = _stable_geometry(model, states, constraints)
+                if np.any(delta):
+                    states[index] = clip_state(apply_tangent(model, states[index], scale * delta), model.layout)[0]
+            good, trial_guards, trial_cache = _stable_geometry(model, states, constraints, scanner.deadline, guard_cache)
             if not good:
                 continue
             trial = replace(current, states=tuple(states))
@@ -271,6 +289,7 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
             loss = _restoration_loss(scanner)
             if all(row[1] for row in trial_results) and loss < accepted[-1]:
                 current, results, guards, stable = trial, trial_results, trial_guards, True
+                guard_cache = trial_cache
                 accepted.append(loss)
                 break
             scanner.cache, scanner.witnesses = old_cache.copy(), old_witnesses.copy()
@@ -281,7 +300,9 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
     complete = all(row[1] for row in results)
     contact_ok = complete and not any(row[0] is not None for row in results)
     label = "certified" if contact_ok and all(row[2] for row in results) else "sampled" if contact_ok else "incomplete" if not complete else "violated"
-    if not stable:
+    if stable is None:
+        state = SolverStatus.BUDGET_EXHAUSTED
+    elif not stable:
         state = SolverStatus.INFEASIBLE_CONSTRAINTS
     elif contact_ok:
         state = SolverStatus.CONVERGED
