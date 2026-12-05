@@ -66,7 +66,9 @@ def exact_ring_decomposition(view, target, mapping, policy, decomposition, cell)
         provenance={**base.provenance, "bounded_exact_seed": seed, "paired_branch_displacements_A": maximum_by_body},
         warnings=base.warnings, mapping=resolved,
     )
-    return result, base.invariants, base.default_objectives
+    # A mapped endpoint fixes the ring bond lengths and angles already. The
+    # single-reference ring builder's soft preferences are for free ring tasks.
+    return result, base.invariants
 
 
 def closure_invariants(view, target, policy):

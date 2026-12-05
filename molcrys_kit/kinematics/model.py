@@ -398,11 +398,10 @@ class KinematicModel:
             from .decomposition import FlexibilityPolicy
 
             flexibility = FlexibilityPolicy()
-        default_objectives = ()
         if getattr(flexibility, "ring_atoms", ()):
             from ._exact_closure import exact_ring_decomposition
 
-            result, ring_invariants, default_objectives = exact_ring_decomposition(
+            result, ring_invariants = exact_ring_decomposition(
                 view, target_view, mapping, flexibility, decomposition, cell
             )
         else:
@@ -460,7 +459,6 @@ class KinematicModel:
             pair_lattices={"initial": view.lattice, "final": target_view.lattice},
             pair_pbc={"initial": view.pbc, "final": target_view.pbc},
             invariants=invariants,
-            default_objectives=default_objectives,
         )
         if exact:
             start_fit = model.fit(initial)
