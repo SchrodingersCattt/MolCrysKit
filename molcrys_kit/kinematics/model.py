@@ -22,7 +22,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from enum import Enum
 from numbers import Integral
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
 
 import numpy as np
 
@@ -132,8 +132,11 @@ class LocalModeSpec:
     kind: str = "bounded_shape"
     bounds: tuple[float, float] | None = None
     provenance: str = ""
+    interpolation: Literal["linear", "smoothstep"] = "linear"
 
     def __post_init__(self) -> None:
+        if self.interpolation not in {"linear", "smoothstep"}:
+            raise KinematicModelError(f"unknown local mode interpolation {self.interpolation!r}")
         basis = np.array(self.basis, dtype=float, copy=True)
         if basis.ndim != 3 or basis.shape[2] != 3:
             raise KinematicModelError(

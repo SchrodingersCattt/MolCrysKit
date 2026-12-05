@@ -2070,6 +2070,7 @@ def _pair_shape_modes(
                 kind="bounded_shape",
                 bounds=tuple(flexibility.eta_bounds),
                 provenance="pair-derived-exact" if flexibility.mode == "bounded_exact" else "pair-derived",
+                interpolation="smoothstep" if flexibility.mode == "bounded_exact" else "linear",
             )
         )
     if pair_notes is not None and attachment_bodies:

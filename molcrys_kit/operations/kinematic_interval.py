@@ -7,7 +7,7 @@ from typing import Callable
 
 import numpy as np
 
-from ..kinematics._contact_objective import _pair_displacement, _screen_pairs, contact_energy_gradient
+from ..kinematics._contact_objective import _pair_displacement, _pair_energy, _screen_pairs, contact_energy_gradient
 from ..kinematics.coordinates import clip_state, root_rotation
 from ..kinematics.constraints import constraint_residuals
 from ..kinematics.errors import KinematicError
@@ -332,10 +332,22 @@ def _interval_optimize(path, objective, constraints, budget, free, options):
     model = path.model
     active = {}
     iterations = rebuilds = 0
-    history = []
+    cycles = []
     current = path
     solver = None
     latest_term = None
+    frozen = ()
+
+    def independent_interval_value(states):
+        energy = 0.0
+        for (index, u, pair), weight in frozen:
+            state, _ = _interpolate_slots(model, *states[index:index+2], u, path.branch_policy)
+            positions = model.forward(state)
+            lattice = current_lattice(model, state)
+            distance = float(np.linalg.norm(_pair_displacement(pair, positions, lattice)))
+            threshold = policy.threshold(*pair.key) + options.clearance_A
+            energy += weight * _pair_energy(distance, threshold)
+        return energy
 
     def term(states, free_indices):
         nonlocal latest_term
@@ -345,7 +357,7 @@ def _interval_optimize(path, objective, constraints, budget, free, options):
         gradient = np.zeros((len(free_indices), tangent_size(model)))
         indices = {frame: row for row, frame in enumerate(free_indices)}
         energy = 0.
-        for (index, u, pair), weight in active.items():
+        for (index, u, pair), weight in frozen:
             first, second = states[index:index+2]
             state, _ = _interpolate_slots(model, first, second, u, path.branch_policy)
             contribution, derivative = contact_energy_gradient(
@@ -375,6 +387,7 @@ def _interval_optimize(path, objective, constraints, budget, free, options):
         for _, index, u, pair, _ in violations:
             key = index, u, pair
             active[key] = active[key] * 5 if key in active else options.penalty_weight
+        frozen = tuple(active.items())
         latest_term = None
         max_iterations = available if not active else max(1, available // (options.max_cycles - cycle))
         inner_budget = replace(budget, max_iterations=min(available, max_iterations),
@@ -382,10 +395,16 @@ def _interval_optimize(path, objective, constraints, budget, free, options):
                                max_wall_seconds=None if np.isinf(deadline) else max(0., remaining_time))
         solver = optimize_kinematic_states(model, current.states, lambdas=current.lambdas, objective=objective,
                                            constraints=constraints, budget=inner_budget, free_indices=free,
-                                           _interval_term=term if active else None)
+                                           _interval_term=term if frozen else None,
+                                           _independent_interval_value=independent_interval_value if frozen else None)
         iterations += solver.iterations
         rebuilds += solver.pair_list_rebuilds
-        history.extend(solver.objective_history)
+        cycles.append({"cycle": cycle, "iterations": solver.iterations,
+                       "pair_list_rebuilds": solver.pair_list_rebuilds, "active_contacts": len(frozen),
+                       "penalty_weights": tuple(weight for _, weight in frozen),
+                       "initial_value": solver.initial_value if np.isfinite(solver.initial_value) else None,
+                       "final_value": solver.final_value if np.isfinite(solver.final_value) else None,
+                       "objective_history": solver.objective_history})
         current = replace(current, states=solver.states)
         reports = scanner.scan(current)
         if solver.status in {SolverStatus.INFEASIBLE_CONSTRAINTS, SolverStatus.UNSUPPORTED}:
@@ -395,7 +414,8 @@ def _interval_optimize(path, objective, constraints, budget, free, options):
     complete = all(report[1] for report in reports)
     status = "violated" if worst else "incomplete" if not complete else "certified" if all(row[2] for row in reports) else "sampled"
     detail = {"status": status, "evaluations": scanner.evaluations, "rescanned_intervals": scanner.rescanned,
-              "active_contacts": len(active), "coverage_complete": complete}
+              "active_contacts": len(active), "coverage_complete": complete,
+              "whole_call_wall_seconds": time.monotonic() - started, "objective_cycles": cycles}
     if worst:
         margin, index, u, pair, distance = worst
         detail["worst_contact"] = {"interval_index": index, "fraction": u, "atom_ids": [model.atom_ids[pair.first], model.atom_ids[pair.second]],
@@ -404,7 +424,7 @@ def _interval_optimize(path, objective, constraints, budget, free, options):
     if outcome is SolverStatus.CONVERGED and (worst or not complete):
         outcome = SolverStatus.BUDGET_EXHAUSTED
     return replace(solver, status=outcome, iterations=iterations, pair_list_rebuilds=rebuilds,
-                   objective_history=tuple(history), contact_report={**solver.contact_report, "interval_contacts": detail},
+                   contact_report={**solver.contact_report, "interval_contacts": detail},
                    message=f"{solver.message}; interval contact search: {status}")
 
 

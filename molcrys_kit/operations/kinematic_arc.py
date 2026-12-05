@@ -79,7 +79,7 @@ def _arc_schedule(path, sampling):
             raise KinematicError("arc metric must return a finite nonnegative scalar")
         return values
 
-    grid = np.asarray(path.lambdas)
+    grid = np.asarray(getattr(path, "control_progress", path.lambdas))
     previous = None
     for _ in range(sampling.max_refinements):
         refined = np.empty(2 * len(grid) - 1)

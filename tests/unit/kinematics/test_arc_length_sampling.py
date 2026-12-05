@@ -2,8 +2,10 @@ import numpy as np
 import pytest
 from ase import Atoms
 
-from molcrys_kit.kinematics import KinematicModel
-from molcrys_kit.operations import ArcLengthMetric, ArcLengthSampling, path_from_states
+from molcrys_kit.kinematics import (
+    CellPolicy, FlexibilityPolicy, KinematicModel, apply_tangent, tangent_size, tangent_slices,
+)
+from molcrys_kit.operations import ArcLengthMetric, ArcLengthSampling, interpolate_kinematic, path_from_states
 
 
 def test_arc_schedule_inverts_uneven_knots_and_exports_exact_count():
@@ -59,3 +61,39 @@ def test_chord_refinement_preserves_curve_and_reduces_chord_variation():
     assert chords.chord_cv < .01
     assert chords.s_grid[0] == 0. and chords.s_grid[-1] == 1.
     assert chords.total_length == arc.total_length
+
+
+def test_smooth_path_positions_derivatives_and_arc_are_invariant_under_sampling():
+    initial = Atoms("C3", positions=[[0., 0., 0.], [1.48, 0., 0.], [.74, 1.29, 0.]],
+                    cell=np.diag([10., 11., 12.]), pbc=True)
+    finish = initial.copy()
+    finish.positions[1, 1] += .06
+    finish.set_cell(np.diag([10.5, 11., 12.]), scale_atoms=False)
+    model = KinematicModel.from_structure_pair(initial, finish, cell=CellPolicy(),
+                                               flexibility=FlexibilityPolicy(mode="bounded_exact"))
+    start, stop = model.paired_endpoint_states
+    assert any(mode.interpolation == "smoothstep" for mode in model.modes)
+    sparse = interpolate_kinematic(model, start, stop, n_images=2)
+    sampled = interpolate_kinematic(model, start, stop, n_images=9)
+    inserted = sparse.resampled(3).resampled(7)
+    spec = ArcLengthSampling(8, metric=ArcLengthMetric(cell_weight=2.))
+    for path in (sampled, inserted):
+        assert path.control_progress == (0., 1.)
+        assert path.arc_length_schedule(spec) == sparse.arc_length_schedule(spec)
+        for progress in (.13, .25, .49, .75):
+            assert np.array_equal(path.positions_at(progress), sparse.positions_at(progress))
+            assert np.array_equal(path.positions_derivative_at(progress), sparse.positions_derivative_at(progress))
+        assert len(path.to_ase_images(sampling=spec, template=initial)) == 8
+
+
+def test_circular_arc_and_plateau_inversion():
+    model = KinematicModel.from_structure(Atoms("C2", positions=[[-.75, 0., 0.], [.75, 0., 0.]]))
+    start = model.reference_state()
+    root = tangent_slices(model)[f"root:{model.layout.roots[0].body_id}"]
+    step = np.zeros(tangent_size(model))
+    step[root.start + 2] = np.pi / 2
+    end = apply_tangent(model, start, step)
+    path = path_from_states(model, (start, start, end), lambdas=(0., .4, 1.))
+    report = path.arc_length_schedule(ArcLengthSampling(5))
+    assert report.total_length == pytest.approx(np.sqrt(2)*.75*np.pi/2, rel=1e-5)
+    assert report.s_grid == pytest.approx((0., .55, .7, .85, 1.), abs=1e-6)

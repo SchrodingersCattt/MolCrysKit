@@ -21,7 +21,7 @@ structure/IO helpers, and it materialises ASE or crystal frames only through
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Mapping, Sequence
 
 import numpy as np
@@ -42,6 +42,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from ase import Atoms
 
     from ..kinematics.constraints import KinematicConstraint
+    from ..kinematics.contact_policy import ContactPolicy
     from ..kinematics.model import KinematicModel
     from ..kinematics.optimize import (
         OptimizationResult,
@@ -49,6 +50,8 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
         TrajectoryObjective,
     )
     from ..structures.crystal import MolecularCrystal
+    from .kinematic_arc import ArcLengthSampling, ArcLengthSchedule
+    from .kinematic_interval import IntervalContactOptions
 
 #: Absolute progress tolerance of :meth:`KinematicPath.evaluate`. A progress
 #: value inside ``[lambdas[0] - LAMBDA_TOLERANCE, lambdas[-1] + LAMBDA_TOLERANCE]``
@@ -63,6 +66,12 @@ class _DefaultImageCount:
 
 
 _DEFAULT_IMAGE_COUNT = _DefaultImageCount()
+
+
+@dataclass(frozen=True)
+class _ControlMesh:
+    states: tuple[KinematicState, ...]
+    progress: tuple[float, ...]
 
 
 @dataclass(frozen=True)
@@ -87,7 +96,8 @@ class KinematicPath:
     actual_endpoints: Mapping[str, np.ndarray] = field(default_factory=dict)
     endpoint_residuals: Mapping[str, float] = field(default_factory=dict)
     provenance: Mapping[str, Any] = field(default_factory=dict)
-    contact_policy: Any = None
+    contact_policy: ContactPolicy | None = None
+    _curve: _ControlMesh | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
         if self.contact_policy is not None:
@@ -142,22 +152,35 @@ class KinematicPath:
         """Cartesian positions of one stored sample, shaped ``(N, 3)``."""
         return self.model.forward(self.states[index])
 
+    @property
+    def control_progress(self) -> tuple[float, ...]:
+        """Progress values defining the curve's interpolation segments."""
+        return self._control_mesh().progress
+
+    def _control_mesh(self) -> _ControlMesh:
+        return self._curve or _ControlMesh(self.states, tuple(map(float, self.lambdas)))
+
     def evaluate(self, lam: float) -> KinematicState:
         """Evaluate the continuous path at arbitrary progress ``lam``.
 
         Values are interpolated on their own charts between the two enclosing
-        samples, so ``evaluate(lambdas[i])`` returns ``states[i]`` exactly and
+        control states. Stored samples are evaluated on the same mesh, and
         no branch change is introduced by resampling. A progress value within
         :data:`LAMBDA_TOLERANCE` of a stored endpoint is clamped onto it;
         values further outside ``[lambdas[0], lambdas[-1]]`` raise
         :class:`~molcrys_kit.kinematics.errors.KinematicError`.
         """
+        progress = _scalar_progress(lam)
+        index = int(np.searchsorted(self.lambdas, progress))
+        if index < self.n_frames and progress == self.lambdas[index]:
+            return self.states[index]
+        mesh = self._control_mesh()
         return _evaluate_continuous(
             self.model,
-            self.states,
-            self.lambdas,
+            mesh.states,
+            mesh.progress,
             self.branch_policy,
-            lam,
+            progress,
         )
 
     def positions_at(self, lam: float) -> np.ndarray:
@@ -169,11 +192,13 @@ class KinematicPath:
         from ..kinematics.forward import jvp, tangent_slices, tangent_size
 
         state = self.evaluate(lam)
-        progress = np.clip(_scalar_progress(lam), self.lambdas[0], self.lambdas[-1])
-        index = min(np.searchsorted(self.lambdas, progress, side="right") - 1, self.n_frames - 2)
-        span = self.lambdas[index + 1] - self.lambdas[index]
-        u = float((progress - self.lambdas[index]) / span)
-        start, stop = self.states[index:index + 2]
+        mesh = self._control_mesh()
+        knots = mesh.progress
+        progress = np.clip(_scalar_progress(lam), knots[0], knots[-1])
+        index = min(np.searchsorted(knots, progress, side="right") - 1, len(knots) - 2)
+        span = knots[index + 1] - knots[index]
+        u = float((progress - knots[index]) / span)
+        start, stop = mesh.states[index:index + 2]
         change = stop.values - start.values
         model = self.model
         tangent = np.zeros(tangent_size(model))
@@ -213,20 +238,22 @@ class KinematicPath:
             preserve_knots=preserve_knots,
         )
 
-    def arc_length_schedule(self, sampling):
+    def arc_length_schedule(self, sampling: ArcLengthSampling) -> ArcLengthSchedule:
         """Integrate this curve and return its progress at equal arc intervals."""
         from .kinematic_arc import _arc_schedule
 
         return _arc_schedule(self, sampling)
 
-    def to_ase_images(self, *, template: "Atoms | None" = None, sampling=None) -> list["Atoms"]:
+    def to_ase_images(self, *, template: "Atoms | None" = None,
+                      sampling: ArcLengthSampling | ArcLengthSchedule | None = None) -> list["Atoms"]:
         """Optional ASE adapter; see :mod:`molcrys_kit.operations.kinematic_bridge`."""
         from .kinematic_bridge import path_to_ase_images
 
         return path_to_ase_images(self, template=template, sampling=sampling)
 
     def to_crystal_frames(
-        self, *, template: "MolecularCrystal | None" = None, sampling=None
+        self, *, template: "MolecularCrystal | None" = None,
+        sampling: ArcLengthSampling | ArcLengthSchedule | None = None,
     ) -> list["MolecularCrystal"]:
         """Optional crystal adapter; preserves ids, order, cell and pbc."""
         from .kinematic_bridge import crystal_frames_from_path
@@ -301,7 +328,7 @@ def _interpolate_slots(
 
 
 def _smooth_mode_keys(model):
-    return {f"mode:{mode.mode_id}" for mode in getattr(model, "modes", ()) if mode.provenance == "pair-derived-exact"}
+    return {f"mode:{mode.mode_id}" for mode in getattr(model, "modes", ()) if mode.interpolation == "smoothstep"}
 
 
 def _interpolate_slots_fallback(
@@ -489,9 +516,9 @@ def interpolate_kinematic(
     explicitly (strictly increasing, within ``[0, 1]``, first ``0`` and last
     ``1``). Endpoints are stored exactly as supplied: the planner never
     re-fits or snaps them. Interior samples interpolate each slot on its own
-    chart - ``SO(3)`` geodesic for root rotations, lifted torsions, unwrapped
-    fractional translations, modes and cell strain - so every sample lies on
-    the same branch as the endpoints.
+    chart with ``SO(3)`` interpolation for root rotations, lifted torsions and
+    unwrapped fractional translations. Local modes may declare smoothstep
+    interpolation. Endpoints are the only control knots at every sample count.
     """
     if getattr(model, "layout", None) is None:
         raise KinematicError("interpolate_kinematic requires a kinematic model")
@@ -524,7 +551,7 @@ def interpolate_kinematic(
             "coordinates": model.layout.size,
             "branch_policy": policy.value,
             "source": source,
-            "interpolation": "per-chart geodesic/lifted-linear",
+            "interpolation": "per-chart",
             "interpolation_helper": (
                 "coordinates.interpolate_states"
                 if not routes
@@ -544,6 +571,7 @@ def interpolate_kinematic(
         branch_policy=policy.value,
         provenance=recorded,
         contact_policy=contact_policy,
+        _curve=_ControlMesh((resolved_start, resolved_stop), (0.0, 1.0)),
     )
 
 
@@ -621,10 +649,12 @@ def resample_kinematic_path(
         # A sample that is not a stored knot is a sample of a piecewise-chart
         # path: the returned curve is only equal at the new samples.
         dropped = int(np.count_nonzero(~np.isin(values, requested, assume_unique=True)))
-    resampled = tuple(
-        _evaluate_continuous(model, stored, values, policy.value, float(progress))
-        for progress in schedule_values
-    )
+    if isinstance(path, KinematicPath):
+        mesh = path._control_mesh()
+    else:
+        mesh = _ControlMesh(stored, tuple(map(float, values)))
+    resampled = tuple(_evaluate_continuous(model, mesh.states, mesh.progress, policy.value, float(progress))
+                      for progress in schedule_values)
     recorded: dict[str, Any] = dict(getattr(path, "provenance", None) or {})
     recorded.update(
         {
@@ -655,6 +685,7 @@ def resample_kinematic_path(
         endpoint_residuals=dict(getattr(path, "endpoint_residuals", None) or {}),
         provenance=recorded,
         contact_policy=getattr(path, "contact_policy", None),
+        _curve=mesh if preserve_knots else None,
     )
 
 
@@ -707,7 +738,7 @@ def optimize_kinematic_path(
     constraints: Sequence["KinematicConstraint"] = (),
     budget: "SolverBudget | None" = None,
     free_frames: Sequence[int] | None = None,
-    interval_contacts=None,
+    interval_contacts: IntervalContactOptions | None = None,
 ) -> KinematicOptimizationResult:
     """Optional trajectory optimisation of a fixed-topology path (milestone M4).
 
@@ -715,6 +746,9 @@ def optimize_kinematic_path(
     reports convergence, budget exhaustion, model inadequacy and unsupported
     input distinctly. The returned path is re-validated by the caller through
     :func:`~molcrys_kit.analysis.path_diagnostics.validate_kinematic_path`.
+    Stored samples become control knots for the solve. If ``interval_contacts``
+    is supplied, the active set checks the resulting continuous curve at its
+    declared progress resolution and reports any uncovered intervals.
     """
     from ..kinematics.optimize import (
         TrajectoryObjective,
@@ -748,7 +782,7 @@ def optimize_kinematic_path(
     else:
         from .kinematic_interval import _interval_optimize
 
-        solver = _interval_optimize(path, objective, merged_constraints, budget, free_frames, interval_contacts)
+        solver = _interval_optimize(replace(path, _curve=None), objective, merged_constraints, budget, free_frames, interval_contacts)
     optimised = KinematicPath(
         model=path.model,
         states=tuple(solver.states),

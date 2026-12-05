@@ -57,7 +57,7 @@ def exact_ring_decomposition(view, target, mapping, policy, decomposition, cell)
         maximum_by_body[branch.body_id] = maximum
         if np.any(delta):
             modes.append(LocalModeSpec(f"{branch.body_id}_pair", branch.body_id, delta[None],
-                                       bounds=(0., 1.), provenance="pair-derived-exact"))
+                                       bounds=(0., 1.), provenance="pair-derived-exact", interpolation="smoothstep"))
 
     seed = {"root_poses": {backbone.body_id: [rotation.tolist(), center.tolist()]},
             "joint_angles": {}, "mode_coordinates": {ring.mode_id: coordinates.tolist()}}

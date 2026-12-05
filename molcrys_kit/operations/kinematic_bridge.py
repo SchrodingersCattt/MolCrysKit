@@ -43,6 +43,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..kinematics.inverse import FitResult
     from ..kinematics.model import KinematicModel
     from ..structures.crystal import MolecularCrystal
+    from .kinematic_arc import ArcLengthSampling, ArcLengthSchedule
     from .kinematic_path import KinematicPath
 
 #: Per-frame provenance recorded in ``Atoms.info`` and crystal ``metadata``.
@@ -271,7 +272,8 @@ def _refresh_atom_entity(
     atoms.info["kinematic_stereochemistry_verified"] = False
 
 
-def _export_records(path: "KinematicPath", nodes: str, sampling=None) -> list[tuple[int, Any, float]]:
+def _export_records(path: "KinematicPath", nodes: str,
+                    sampling: ArcLengthSampling | ArcLengthSchedule | None = None) -> list[tuple[int, Any, float]]:
     """Select stored samples for export.
 
     ``output`` keeps requested samples, waypoints, and resampled knots.
@@ -416,9 +418,9 @@ def path_to_ase_images(
     *,
     template: "Atoms | None" = None,
     nodes: str = "output",
-    sampling=None,
+    sampling: ArcLengthSampling | ArcLengthSchedule | None = None,
 ) -> list["Atoms"]:
-    """Materialise path samples as ASE frames.
+    """Materialise stored or arc-length-sampled path states as ASE frames.
 
     The template defaults to the model's reference structure (via
     ``MolecularCrystal.to_ase`` or the molecule itself) and is reordered onto
@@ -647,9 +649,9 @@ def crystal_frames_from_path(
     *,
     template: "MolecularCrystal | None" = None,
     nodes: str = "output",
-    sampling=None,
+    sampling: ArcLengthSampling | ArcLengthSchedule | None = None,
 ) -> list["MolecularCrystal"]:
-    """Materialise path samples as ``MolecularCrystal`` frames.
+    """Materialise stored or arc-length-sampled states as crystal frames.
 
     A ``MolecularCrystal`` template is required (default:
     ``path.model.structure``). Flat forward-kinematics positions are split per

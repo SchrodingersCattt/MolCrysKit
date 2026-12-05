@@ -33,8 +33,11 @@ frames and rejects any residual beyond `max_local_displacement_A`.
 The pair undergoes strict fitting at construction. Bond-distance guards use
 `max_bond_length_change_A` (default twice the displacement limit), and marked
 stereocenters retain the reference handedness. Paths blend exact closure
-amplitudes with a cubic smoothstep on each interval. `positions_derivative_at`
-differentiates both the blend and the moving frames.
+amplitudes with a cubic smoothstep on each control interval, using the typed
+mode interpolation setting. Sampling a direct two-state path or inserting
+output samples preserves its control mesh, positions and progress derivatives.
+Optimization takes the stored samples as movable control knots of a new curve.
+`positions_derivative_at` differentiates both the blend and the moving frames.
 
 A pair can declare one cyclic backbone with `ring_atoms` in cyclic order.
 Its Cartesian ring chart absorbs the scaffold deformation, and each singly
@@ -61,6 +64,17 @@ enumeration uses the state lattice. The outer search rescans the intervals
 incident on changed knots and subdivides near contact. A sampled result states
 the resolution used. Static intervals or intervals bounded by a caller-supplied
 conservative displacement bound can be certified continuously.
+The contact certificate covers only the distance checks indicated in the
+report. Node-level bond, stereochemistry and model-bound checks do not certify
+these invariants between nodes. If a deadline precludes independent validation,
+the result reports budget exhaustion without a clearance certificate.
+The optimizer reports the independently rebuilt node objective and frozen
+interval objective separately. An interval active-set run reports each
+cycle's weights and objective history; the top-level history belongs to the
+last solve, while iteration counts and wall time cover the whole call.
+The phase timings distinguish pair-list rebuild, objective, constraint
+Jacobian and final validation. The inclusive optimizer timing overlaps its
+objective and Jacobian callbacks.
 With `feasibility_only=True` the same scanner drives a sparse, regularized
 restoration step based on the active distance gradients. It checks the
 retracted knots against their model constraints and evaluates each accepted
