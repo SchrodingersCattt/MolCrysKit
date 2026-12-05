@@ -18,7 +18,9 @@ The result provides original progress values, estimated length, the change
 on the last refinement, and the coefficient of variation of exported chord
 lengths. `path.to_ase_images(sampling=...)` and
 `path.to_crystal_frames(sampling=...)` evaluate those progress values and yield
-exactly the requested count. For a curve with zero metric length the schedule
+exactly the requested count. Reuse the resolved `ArcLengthSchedule` when
+exporting or inspecting the same curve to avoid repeating the integration.
+For a curve with zero metric length the schedule
 is uniform in progress. `ArcLengthMetric(cell_weight=...)` adds a weighted
 relative lattice term to Cartesian motion. A caller may supply a metric taking
 two `(positions, lattice)` tuples, where a missing lattice is `None`.

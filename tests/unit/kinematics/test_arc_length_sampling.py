@@ -24,6 +24,8 @@ def test_arc_schedule_inverts_uneven_knots_and_exports_exact_count():
     assert report.s_grid == pytest.approx((0., 0.75, 5./6, 11./12, 1.))
     exported = path.to_ase_images(template=structure, sampling=sampling)
     assert [image.positions[0, 0] for image in exported] == pytest.approx(range(5))
+    saved = path.to_ase_images(template=structure, sampling=report)
+    assert [image.positions[0, 0] for image in saved] == pytest.approx(range(5))
     assert path.n_frames == 3
 
 

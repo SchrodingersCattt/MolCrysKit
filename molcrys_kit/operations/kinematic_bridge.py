@@ -285,9 +285,14 @@ def _export_records(path: "KinematicPath", nodes: str, sampling=None) -> list[tu
     if sampling is not None:
         if nodes != "output":
             raise KinematicError("arc sampling and stored-node export are mutually exclusive")
-        from .kinematic_arc import _arc_schedule
+        from .kinematic_arc import ArcLengthSchedule, _arc_schedule
 
-        return [(i, path.evaluate(s), s) for i, s in enumerate(_arc_schedule(path, sampling).s_grid)]
+        schedule = sampling if isinstance(sampling, ArcLengthSchedule) else _arc_schedule(path, sampling)
+        grid = np.asarray(schedule.s_grid, dtype=float)
+        if (grid.ndim != 1 or len(grid) < 2 or not np.isfinite(grid).all() or np.any(np.diff(grid) <= 0)
+                or grid[0] != path.lambdas[0] or grid[-1] != path.lambdas[-1]):
+            raise KinematicError("invalid export schedule for this path's progress interval")
+        return [(i, path.evaluate(s), float(s)) for i, s in enumerate(grid)]
     states = tuple(path.states)
     lambdas = np.asarray(getattr(path, "lambdas", None), dtype=float)
     if lambdas.shape != (len(states),):
