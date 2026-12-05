@@ -245,7 +245,8 @@ def constraint_jacobian(
     central-difference fallback (through
     :func:`~molcrys_kit.kinematics.forward.apply_tangent`) otherwise.
     """
-    analytic = constraint.jacobian(model, state)
+    derivative = getattr(constraint, "jacobian", None)
+    analytic = derivative(model, state) if callable(derivative) else None
     if analytic is not None:
         return np.asarray(analytic, dtype=float)
     from ..constants.config import KINEMATICS_DERIVATIVE_REL_TOL

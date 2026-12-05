@@ -472,9 +472,9 @@ def test_large_contact_gradient_is_backtracked_within_skin_and_keeps_hard_constr
     anchors = []
     evaluations = []
 
-    def audited_build(model_, objective_, frames):
+    def audited_build(model_, objective_, frames, **kwargs):
         anchors.append(np.array(frames[1][2], copy=True))
-        return original_build(model_, objective_, frames)
+        return original_build(model_, objective_, frames, **kwargs)
 
     def audited_contact(model_, objective_, frames, screen, **kwargs):
         if screen is not None:
