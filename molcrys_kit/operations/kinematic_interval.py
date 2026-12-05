@@ -1,0 +1,551 @@
+"""Incremental contact witnesses and analytic gradient transfer to path knots."""
+
+from dataclasses import dataclass, replace
+from numbers import Integral
+import time
+from typing import TYPE_CHECKING, Callable, NamedTuple
+
+import numpy as np
+
+from ..kinematics._contact_objective import (
+    _COINCIDENCE_TOLERANCE_A,
+    _Pair,
+    _pair_displacement,
+    _pair_energy,
+    _screen_pairs,
+    contact_energy_gradient,
+)
+from ..kinematics.coordinates import clip_state, root_rotation
+from ..kinematics.constraints import constraint_residuals
+from ..kinematics.errors import KinematicError
+from ..kinematics.forward import apply_tangent, current_lattice, tangent_size, tangent_slices
+from ..kinematics.optimize import (
+    OptimizationResult, SolverBudget, SolverStatus, TrajectoryObjective,
+    _BudgetExhausted, _contact_policy, _resolve_free_indices, optimize_kinematic_states,
+)
+from ..utils.geometry import _left_jacobian_so3, _left_jacobian_so3_inverse, rotation_exp_vector, rotation_log_vector
+from .kinematic_path import _interpolate_slots, _smooth_mode_keys
+
+if TYPE_CHECKING:
+    from .kinematic_path import KinematicPath
+
+
+@dataclass(frozen=True)
+class IntervalContactOptions:
+    """Budgets and sample spacing for the contact active set.
+
+    An optional displacement bound receives ``(path, interval, left, right)``.
+    It must bound the change of every pair/image distance from the midpoint
+    to anywhere in that subinterval, including the change of the lattice.
+    ``feasibility_only`` seeks clearance with minimum local corrections before
+    any shape or length optimisation. Its objective history is contact loss.
+    """
+
+    max_step: float
+    max_evaluations: int = 2000
+    max_cycles: int = 6
+    clearance_A: float = 0.005
+    penalty_weight: float = 25.0
+    displacement_bound: Callable[["KinematicPath", int, float, float], float | None] | None = None
+    feasibility_only: bool = False
+    probe_progress: tuple[float, ...] = ()
+
+    def __post_init__(self):
+        if not 0 < self.max_step <= 1 or not np.isfinite(self.clearance_A) or self.clearance_A <= 0:
+            raise KinematicError("interval contacts need positive spacing and clearance")
+        if not np.isfinite(self.penalty_weight) or self.penalty_weight <= 0:
+            raise KinematicError("interval penalty_weight must be finite and positive")
+        for limit in (self.max_evaluations, self.max_cycles):
+            if isinstance(limit, bool) or not isinstance(limit, Integral) or limit < 1:
+                raise KinematicError("interval budgets must be positive integers")
+        if self.displacement_bound is not None and not callable(self.displacement_bound):
+            raise KinematicError("displacement_bound must be callable")
+        probes = np.asarray(self.probe_progress, dtype=float)
+        if probes.ndim != 1 or not np.isfinite(probes).all() or np.any((probes < 0) | (probes > 1)):
+            raise KinematicError("probe_progress must contain finite progress values in [0, 1]")
+        object.__setattr__(self, "probe_progress", tuple(np.unique(probes)))
+
+
+def _pullback(model, first, second, u, upstream):
+    """Adjoint of interpolation in the spatial tangent convention."""
+    left = (1-u) * upstream
+    right = u * upstream
+    slices = tangent_slices(model)
+    t = u*u*(3 - 2*u)
+    for key in _smooth_mode_keys(model):
+        block = slices[key]
+        left[block] = (1-t) * upstream[block]
+        right[block] = t * upstream[block]
+    for slot in model.layout.roots:
+        body = slot.body_id
+        block = slices[f"root:{body}"]
+        rotation = slice(block.start, block.start + 3)
+        relative = root_rotation(second, model.layout, body) @ root_rotation(first, model.layout, body).T
+        phi = rotation_log_vector(relative)
+        theta = np.linalg.norm(phi) / 2
+        if theta >= (np.pi - 1e-6) / 2:
+            raise KinematicError("interval rotation is too close to the half-turn branch")
+        coefficient = u
+        derivative = u * np.eye(3)
+        if 1e-6 < theta and np.cos(theta) > 0.9995:
+            x = 1-u+u*np.cos(theta)
+            y = u*np.sin(theta)
+            angle = np.arctan2(y, x)
+            coefficient = angle/theta
+            angle_prime = u*(u+(1-u)*np.cos(theta))/(x*x+y*y)
+            coefficient_prime = (theta*angle_prime-angle)/(theta*theta)
+            derivative = coefficient*np.eye(3) + coefficient_prime*np.outer(phi, phi)/(4*theta)
+        partial = _left_jacobian_so3(coefficient*phi) @ derivative @ _left_jacobian_so3_inverse(phi)
+        left[rotation] = (rotation_exp_vector(coefficient*phi) - partial @ relative).T @ upstream[rotation]
+        right[rotation] = partial.T @ upstream[rotation]
+    return left, right
+
+
+class _IntervalScan:
+    def __init__(self, policy, options, deadline):
+        self.policy = policy
+        self.options = options
+        self.deadline = deadline
+        self.evaluations = 0
+        self.cache = {}
+        self.adjacency = {}
+        self.rescanned = []
+        self.witnesses = {}
+        self.free_frames = frozenset()
+        self.wall_seconds = 0.
+
+    def scan(self, path):
+        started = time.monotonic()
+        pending = []
+        for index in range(path.n_frames - 1):
+            first, second = path.states[index:index+2]
+            stamp = (first.values.tobytes(), second.values.tobytes(),
+                     tuple(path.lambdas[index:index+2]))
+            if index in self.cache and self.cache[index][0] == stamp:
+                continue
+            pending.append(index)
+            result = self._scan_one(path, index)
+            self.cache[index] = stamp, result
+        self.rescanned.append(tuple(pending))
+        self.wall_seconds += time.monotonic() - started
+        return [self.cache[index][1] for index in range(path.n_frames - 1)]
+
+    def limit_reason(self):
+        if time.monotonic() >= self.deadline:
+            return "wall_clock"
+        if self.evaluations >= self.options.max_evaluations:
+            return "sample_budget"
+        return None
+
+    def _scan_one(self, path, index):
+        model = path.model
+        left, right = path.lambdas[index:index+2]
+        stack = [(float(left), float(right))]
+        best = None
+        coincidence = None
+        certified = True
+        witnesses = {}
+        self.witnesses[index] = witnesses
+        observed = {}
+
+        def finish(reason=None):
+            samples = sorted({left, *observed, right})
+            return _IntervalResult(best, reason is None, reason is None and certified,
+                                   float(np.max(np.diff(samples))), reason, coincidence)
+
+        def check_deadline():
+            if time.monotonic() >= self.deadline:
+                raise _BudgetExhausted("wall-clock budget exhausted enumerating interval contacts")
+
+        def observe(s, bound):
+            nonlocal best, coincidence
+            if s in observed and bound is None:
+                return observed[s]
+            self.evaluations += 1
+            state = path.evaluate(s)
+            positions, lattice = model.forward(state), current_lattice(model, state)
+            radius = self.policy.policy.max_threshold_A + max(self.options.clearance_A, bound or 0.)
+            try:
+                check_deadline()
+                pairs = _screen_pairs(model, self.policy, lattice, positions, radius=radius,
+                                      declared=(), cache=self.adjacency, check_deadline=check_deadline)
+            except _BudgetExhausted:
+                return None
+            separation = radius - self.policy.policy.max_threshold_A
+            for pair in pairs:
+                if time.monotonic() >= self.deadline:
+                    return None
+                distance = float(np.linalg.norm(_pair_displacement(pair, positions, lattice)))
+                margin = distance - self.policy.threshold(*pair.key)
+                separation = min(margin, separation)
+                if margin < self.options.clearance_A:
+                    u = float((s-left)/(right-left))
+                    item = margin, index, u, pair, distance
+                    movable = ((u < 1 and index in self.free_frames)
+                               or (u > 0 and index + 1 in self.free_frames))
+                    if movable and (pair not in witnesses or item[0] < witnesses[pair][0]):
+                        witnesses[pair] = item
+                    if margin < 0 and (best is None or margin < best[0]):
+                        best = item
+                    if distance <= _COINCIDENCE_TOLERANCE_A:
+                        coincidence = item
+            observed[s] = separation
+            return separation
+
+        for s in (left, right):
+            if reason := self.limit_reason():
+                return finish(reason)
+            if observe(s, None) is None:
+                return finish("wall_clock")
+        while stack:
+            if reason := self.limit_reason():
+                return finish(reason)
+            a, b = stack.pop()
+            s = a + (b-a)/2
+            if not a < s < b:
+                return finish("progress_resolution")
+            certificate = self.options.displacement_bound
+            bound = certificate(path, index, a, b) if certificate else None
+            static = np.array_equal(path.states[index].values, path.states[index+1].values)
+            if static:
+                bound = 0.
+            if bound is not None and (not np.isfinite(bound) or bound < 0):
+                raise KinematicError("interval displacement bound must be finite and nonnegative")
+            separation = observe(s, bound)
+            if separation is None:
+                return finish("wall_clock")
+            if bound is not None and separation >= bound:
+                continue
+            near = separation < 0. and not self.options.feasibility_only
+            target_step = self.options.max_step / (4 if near else 1)
+            spacing = (b-a)/2 if self.options.feasibility_only else b-a
+            if spacing > target_step * (1 + 1e-12):
+                stack.extend(((s, b), (a, s)))
+            else:
+                certified = False
+        for s in self.options.probe_progress:
+            if left < s < right and s not in observed:
+                if reason := self.limit_reason():
+                    return finish(reason)
+                if observe(s, None) is None:
+                    return finish("wall_clock")
+        return finish()
+
+
+_Witness = tuple[float, int, float, _Pair, float]
+
+
+class _IntervalResult(NamedTuple):
+    worst: _Witness | None
+    complete: bool
+    certified: bool
+    max_sample_gap: float
+    stop_reason: str | None
+    coincidence: _Witness | None
+
+
+def _contact_witness(model, witness):
+    margin, index, fraction, pair, distance = witness
+    return {"interval_index": index, "fraction": fraction,
+            "atom_ids": [model.atom_ids[pair.first], model.atom_ids[pair.second]],
+            "image": pair.offset, "margin_A": margin, "distance_A": distance}
+
+
+def _scan_detail(model, scanner, reports):
+    complete = all(report.complete for report in reports)
+    certified = complete and all(report.certified for report in reports)
+    worst = min((report.worst for report in reports if report.worst is not None),
+                key=lambda row: row[0], default=None)
+    coincidence = next((report.coincidence for report in reports if report.coincidence is not None), None)
+    status = ("coincident_contact" if coincidence is not None else "violated" if worst is not None
+              else "incomplete" if not complete else "certified" if certified else "sampled")
+    detail = {
+        "status": status,
+        "coverage_complete": complete,
+        "certificate_scope": ("interval_contact_only" if certified and worst is None and coincidence is None
+                              else "sampled_contacts_only"),
+        "max_step": scanner.options.max_step,
+        "max_sample_gap": max((report.max_sample_gap for report in reports), default=0.),
+        "interval_max_sample_gaps": [report.max_sample_gap for report in reports],
+        "unfinished_intervals": {index: report.stop_reason for index, report in enumerate(reports)
+                                 if not report.complete},
+        "certified_intervals": [index for index, report in enumerate(reports) if report.certified],
+        "evaluations": scanner.evaluations,
+        "max_evaluations": scanner.options.max_evaluations,
+        "rescanned_intervals": scanner.rescanned,
+        "scan_wall_seconds": scanner.wall_seconds,
+    }
+    if worst is not None:
+        detail["worst_contact"] = _contact_witness(model, worst)
+    if coincidence is not None:
+        detail["coincident_contact"] = _contact_witness(model, coincidence)
+    return detail
+
+
+def _restoration_direction(path, free, scanner):
+    """Minimum regularized contact correction in the movable knot tangents."""
+    from scipy.optimize import lsq_linear
+    from scipy.sparse import csr_matrix, eye, vstack
+
+    model = path.model
+    size = tangent_size(model)
+    columns = {index: position for position, index in enumerate(free)}
+    rows = []
+    gaps = []
+    geometry_at = {}
+    for group in scanner.witnesses.values():
+        for margin, index, u, pair, _ in group.values():
+            if time.monotonic() >= scanner.deadline:
+                return None
+            first, second = path.states[index:index+2]
+            key = index, u
+            if key not in geometry_at:
+                state, _ = _interpolate_slots(model, first, second, u, path.branch_policy)
+                geometry_at[key] = state, model.forward(state), current_lattice(model, state)
+            state, positions, lattice = geometry_at[key]
+            _, derivative = contact_energy_gradient(
+                model, state, positions, lattice, scanner.policy, [pair],
+                variable_cell=model.cell_chart is not None, clearance_A=scanner.options.clearance_A,
+            )
+            gap = scanner.options.clearance_A - margin
+            left, right = _pullback(model, first, second, u, derivative / (-2 * gap))
+            row = np.zeros((len(free), size))
+            if index in columns:
+                row[columns[index]] = left
+            if index+1 in columns:
+                row[columns[index+1]] = right
+            if np.any(row):
+                rows.append(row.ravel())
+                gaps.append(gap)
+    if not rows:
+        return None
+    width = len(free) * size
+    matrix = vstack([csr_matrix(rows), 0.1*eye(width, format="csr")], format="csr")
+    solution = lsq_linear(matrix, np.r_[gaps, np.zeros(width)], bounds=(-.12, .12),
+                          lsmr_tol="auto", max_iter=40)
+    return solution.x.reshape(len(free), size) if np.isfinite(solution.x).all() else None
+
+
+def _stable_geometry(model, states, constraints, deadline, previous=None):
+    previous = {} if previous is None else previous
+    reports = []
+    current = {}
+    for state in states:
+        if time.monotonic() >= deadline:
+            return None, tuple(reports), current
+        key = state.values.tobytes()
+        if key not in current:
+            cached = previous.get(key)
+            current[key] = constraint_residuals(model, state, constraints) if cached is None else cached
+        reports.extend(current[key])
+    return not any(report.violated() for report in reports), tuple(reports), current
+
+
+def _restoration_loss(scanner):
+    clearance = scanner.options.clearance_A
+    return sum(max(0., clearance - row[0])**2 for group in scanner.witnesses.values() for row in group.values())
+
+
+def _restore_contacts(path, objective, constraints, budget, free, scanner):
+    started = time.monotonic()
+    model = path.model
+    free = _resolve_free_indices(path.n_frames, free)
+    scanner.free_frames = frozenset(free)
+    current = path
+    results = scanner.scan(current)
+    initial = _restoration_loss(scanner)
+    accepted = [initial]
+    witnesses = sum(len(group) for group in scanner.witnesses.values())
+    cycles = 0
+    linear_solve_wall_seconds = 0.
+    guard_wall_seconds = 0.
+    stable, guards, guard_cache = None, (), {}
+    if all(row.complete and row.coincidence is None for row in results):
+        guard_started = time.monotonic()
+        stable, guards, guard_cache = _stable_geometry(model, current.states, constraints, scanner.deadline)
+        guard_wall_seconds += time.monotonic() - guard_started
+    for _ in range(min(scanner.options.max_cycles, budget.max_iterations)):
+        if (accepted[-1] <= 1e-10 or not all(row.complete for row in results) or not free
+                or any(row.coincidence is not None for row in results) or scanner.limit_reason() is not None):
+            break
+        cycles += 1
+        solve_started = time.monotonic()
+        try:
+            direction = _restoration_direction(current, free, scanner)
+        except KinematicError:
+            break
+        finally:
+            linear_solve_wall_seconds += time.monotonic() - solve_started
+        if direction is None:
+            break
+        old_cache, old_witnesses = scanner.cache.copy(), scanner.witnesses.copy()
+        for scale in (1., .5, .25, .125):
+            if time.monotonic() >= scanner.deadline:
+                break
+            states = list(current.states)
+            for index, delta in zip(free, direction):
+                if np.any(delta):
+                    states[index] = clip_state(apply_tangent(model, states[index], scale * delta), model.layout)[0]
+            guard_started = time.monotonic()
+            good, trial_guards, trial_cache = _stable_geometry(model, states, constraints, scanner.deadline, guard_cache)
+            guard_wall_seconds += time.monotonic() - guard_started
+            if not good:
+                continue
+            trial = replace(current, states=tuple(states))
+            trial_results = scanner.scan(trial)
+            loss = _restoration_loss(scanner)
+            if all(row.complete and row.coincidence is None for row in trial_results) and loss < accepted[-1]:
+                current, results, guards, stable = trial, trial_results, trial_guards, True
+                guard_cache = trial_cache
+                accepted.append(loss)
+                break
+            scanner.cache, scanner.witnesses = old_cache.copy(), old_witnesses.copy()
+        else:
+            break
+        if time.monotonic() >= scanner.deadline:
+            break
+    detail = _scan_detail(model, scanner, results)
+    label = detail["status"]
+    if label == "coincident_contact":
+        state = SolverStatus.MODEL_INADEQUATE
+    elif stable is None:
+        state = SolverStatus.BUDGET_EXHAUSTED
+    elif not stable:
+        state = SolverStatus.INFEASIBLE_CONSTRAINTS
+    elif label in {"sampled", "certified"}:
+        state = SolverStatus.CONVERGED
+    else:
+        state = SolverStatus.BUDGET_EXHAUSTED
+    detail.update(active_contacts=witnesses, clearance_target_reached=accepted[-1] <= 1e-10,
+                  restoration_loss_A2=accepted, restoration_cycles=cycles,
+                  linear_solve_wall_seconds=linear_solve_wall_seconds, guard_wall_seconds=guard_wall_seconds,
+                  restoration_wall_seconds=time.monotonic()-started)
+    return OptimizationResult(model, current.states, current.lambdas, state, objective, initial, accepted[-1],
+                              iterations=cycles, objective_history=tuple(accepted), constraint_reports=guards,
+                              contact_report={"interval_contacts": detail},
+                              message=f"Contact feasibility only: {label}")
+
+
+def _interval_optimize(path, objective, constraints, budget, free, options):
+    if not isinstance(options, IntervalContactOptions):
+        raise KinematicError("interval_contacts must be IntervalContactOptions")
+    objective = objective if objective is not None else TrajectoryObjective()
+    budget = budget if budget is not None else SolverBudget()
+    started = time.monotonic()
+    deadline = np.inf if budget.max_wall_seconds is None else started + budget.max_wall_seconds
+    policy = _contact_policy(objective).bind(path.model)
+    scanner = _IntervalScan(policy, options, deadline)
+    if options.feasibility_only:
+        return _restore_contacts(path, objective, constraints, budget, free, scanner)
+    model = path.model
+    active = {}
+    iterations = rebuilds = 0
+    cycles = []
+    current = path
+    solver = None
+    latest_term = None
+    frozen = ()
+
+    def independent_interval_value(states):
+        energy = 0.0
+        for (index, u, pair), weight in frozen:
+            if time.monotonic() >= deadline:
+                raise _BudgetExhausted("wall-clock budget exhausted verifying contact witnesses")
+            state, _ = _interpolate_slots(model, *states[index:index+2], u, path.branch_policy)
+            positions = model.forward(state)
+            lattice = current_lattice(model, state)
+            distance = float(np.linalg.norm(_pair_displacement(pair, positions, lattice)))
+            threshold = policy.threshold(*pair.key) + options.clearance_A
+            energy += weight * _pair_energy(distance, threshold)
+        return energy
+
+    def term(states, free_indices):
+        nonlocal latest_term
+        key = tuple(state.values.tobytes() for state in states)
+        if latest_term is not None and latest_term[0] == key:
+            return latest_term[1]
+        gradient = np.zeros((len(free_indices), tangent_size(model)))
+        indices = {frame: row for row, frame in enumerate(free_indices)}
+        energy = 0.
+        for (index, u, pair), weight in frozen:
+            if time.monotonic() >= deadline:
+                raise _BudgetExhausted("wall-clock budget exhausted evaluating contact witnesses")
+            first, second = states[index:index+2]
+            state, _ = _interpolate_slots(model, first, second, u, path.branch_policy)
+            contribution, derivative = contact_energy_gradient(
+                model, state, model.forward(state), current_lattice(model, state), policy, [pair],
+                variable_cell=model.cell_chart is not None, clearance_A=options.clearance_A,
+            )
+            energy += weight * contribution
+            if not np.any(derivative):
+                continue
+            left, right = _pullback(model, first, second, u, derivative)
+            for frame, value in ((index, left), (index+1, right)):
+                if frame in indices:
+                    gradient[indices[frame]] += weight * value
+        answer = energy, gradient.ravel()
+        latest_term = key, answer
+        return answer
+
+    reports = scanner.scan(current)
+    first_detail = _scan_detail(model, scanner, reports)
+    if (first_detail["status"] == "coincident_contact" or not first_detail["coverage_complete"]
+            or scanner.limit_reason() is not None or budget.max_iterations <= 0):
+        coincident = first_detail["status"] == "coincident_contact"
+        status = SolverStatus.MODEL_INADEQUATE if coincident else SolverStatus.BUDGET_EXHAUSTED
+        reason = ("coincidence" if coincident else scanner.limit_reason()
+                  or next(iter(first_detail["unfinished_intervals"].values()), "iteration_budget"))
+        first_detail.update(active_contacts=0, elapsed_wall_seconds=time.monotonic()-started,
+                            stop_reason=reason)
+        return OptimizationResult(model, path.states, path.lambdas, status, objective, np.nan, np.nan,
+                                  contact_report={"interval_contacts": first_detail},
+                                  message=f"Interval scan stopped before optimisation: {reason}")
+    for cycle in range(options.max_cycles):
+        violations = [row[0] for row in reports if row[0] is not None]
+        available = budget.max_iterations - iterations
+        remaining_time = deadline - time.monotonic()
+        if solver is not None and (available <= 0 or remaining_time <= 0 or not all(row.complete for row in reports)
+                                   or any(row.coincidence is not None for row in reports)
+                                   or scanner.limit_reason() is not None):
+            break
+        if solver is not None and not violations and solver.converged:
+            break
+        for _, index, u, pair, _ in violations:
+            key = index, u, pair
+            active[key] = active[key] * 5 if key in active else options.penalty_weight
+        frozen = tuple(active.items())
+        latest_term = None
+        max_iterations = available if not active else max(1, available // (options.max_cycles - cycle))
+        inner_budget = replace(budget, max_iterations=min(available, max_iterations),
+                               max_pair_list_rebuilds=max(0, budget.max_pair_list_rebuilds - rebuilds),
+                               max_wall_seconds=None if np.isinf(deadline) else max(0., remaining_time))
+        solver = optimize_kinematic_states(model, current.states, lambdas=current.lambdas, objective=objective,
+                                           constraints=constraints, budget=inner_budget, free_indices=free,
+                                           _interval_term=term if frozen else None,
+                                           _independent_interval_value=independent_interval_value if frozen else None)
+        iterations += solver.iterations
+        rebuilds += solver.pair_list_rebuilds
+        cycles.append({"cycle": cycle, "iterations": solver.iterations,
+                       "pair_list_rebuilds": solver.pair_list_rebuilds, "active_contacts": len(frozen),
+                       "penalty_weights": tuple(weight for _, weight in frozen),
+                       "initial_value": solver.initial_value if np.isfinite(solver.initial_value) else None,
+                       "final_value": solver.final_value if np.isfinite(solver.final_value) else None,
+                       "objective_history": solver.objective_history})
+        current = replace(current, states=solver.states)
+        reports = scanner.scan(current)
+        if solver.status in {SolverStatus.INFEASIBLE_CONSTRAINTS, SolverStatus.UNSUPPORTED}:
+            break
+    detail = _scan_detail(model, scanner, reports)
+    detail.update(active_contacts=len(active), elapsed_wall_seconds=time.monotonic()-started, objective_cycles=cycles)
+    status = detail["status"]
+    outcome = solver.status
+    if status == "coincident_contact":
+        outcome = SolverStatus.MODEL_INADEQUATE
+    elif outcome is SolverStatus.CONVERGED and status not in {"sampled", "certified"}:
+        outcome = SolverStatus.BUDGET_EXHAUSTED
+    return replace(solver, status=outcome, iterations=iterations, pair_list_rebuilds=rebuilds,
+                   contact_report={**solver.contact_report, "interval_contacts": detail},
+                   message=f"{solver.message}; interval contact search: {status}")
+
+
+__all__ = ["IntervalContactOptions"]

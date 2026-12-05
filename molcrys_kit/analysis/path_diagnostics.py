@@ -1534,6 +1534,14 @@ def _check_periodic_contact(
     worst: _ContactObservation | None = None
     coincidence: _ContactObservation | None = None
     messages: dict[int, str] = {}
+    overrides: dict[tuple[int, int], list[tuple[int, int, int]]] = {}
+    for first, second, offset in policy.image_thresholds:
+        if (first, second) in excluded and not any(offset):
+            continue
+        shifts = overrides.setdefault((first, second), [])
+        shifts.append(offset)
+        if first == second:
+            shifts.append(tuple(-value for value in offset))
     for index, array in enumerate(positions):
         if array is None or not np.isfinite(array).all():
             messages[index] = "positions unavailable or non-finite"
@@ -1546,25 +1554,33 @@ def _check_periodic_contact(
                     "minimum-image separations were not evaluated"
                 )
                 continue
-            nearest = [
-                nearest_allowed_image(
-                    array[left] - array[right],
-                    lattice,
-                    model.pbc,
-                    exclude_zero=(left == right or (left, right) in excluded),
-                    excluded_offsets=tuple(
+            candidates = []
+            for left, right in pairs:
+                delta = array[left] - array[right]
+                pair = left, right
+                ignored = tuple(
                         candidate
                         for first, second, offset in policy.excluded_images
-                        if (first, second) == (left, right)
+                        if (first, second) == pair
                         for candidate in (
                             (offset, tuple(-value for value in offset))
                             if left == right
                             else (offset,)
                         )
-                    ),
                 )
-                for left, right in pairs
-            ]
+                explicit = overrides.get(pair, ())
+                ordinary = nearest_allowed_image(
+                    delta, lattice, model.pbc, exclude_zero=(left == right or pair in excluded),
+                    excluded_offsets=(*ignored, *explicit),
+                )
+                ids = model.atom_ids[left], model.atom_ids[right]
+                if ordinary is not None:
+                    distance, offset = ordinary
+                    candidates.append(_ContactObservation(index, ids, offset, distance, policy.threshold(*pair)))
+                for offset in explicit:
+                    displacement = delta if lattice is None else delta + np.asarray(offset) @ lattice
+                    distance = float(np.linalg.norm(displacement))
+                    candidates.append(_ContactObservation(index, ids, offset, distance, policy.threshold(*pair, offset)))
         except (
             KinematicError,
             ValueError,
@@ -1573,30 +1589,14 @@ def _check_periodic_contact(
         ) as exc:
             messages[index] = f"periodic images could not be evaluated ({exc})"
             continue
-        separations = np.asarray(
-            [item[0] if item is not None else float("inf") for item in nearest]
-        )
-        if np.isnan(separations).any():
+        if any(np.isnan(item.distance_A) for item in candidates):
             messages[index] = "non-finite pair separation"
             continue
-        thresholds = np.asarray(
-            [policy.threshold(left, right) for left, right in pairs]
-        )
-        position = int(np.argmin(separations - thresholds))
-        distance = float(separations[position])
-        nearest_image = nearest[position]
-        if nearest_image is None or not np.isfinite(distance):
+        if not candidates:
             continue
-        left, right = pairs[position]
-        observation = _ContactObservation(
-            index,
-            (model.atom_ids[left], model.atom_ids[right]),
-            nearest_image[1],
-            distance,
-            float(thresholds[position]),
-        )
-        if distance <= COINCIDENCE_TOLERANCE_A and coincidence is None:
-            coincidence = observation
+        observation = min(candidates, key=lambda item: item.margin_A)
+        if coincidence is None:
+            coincidence = next((item for item in candidates if item.distance_A <= COINCIDENCE_TOLERANCE_A), None)
         if worst is None or observation.margin_A < worst.margin_A:
             worst = observation
     screened = f"{len(pairs)} atom pairs including allowed periodic images screened"

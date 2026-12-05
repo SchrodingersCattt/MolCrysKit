@@ -81,6 +81,7 @@ class ContactPolicy:
     graph_distance_exclusion: int | None = 3
     excluded_atom_pairs: Sequence[tuple[str, str]] = ()
     excluded_atom_image_pairs: Sequence[tuple[str, str, Sequence[int]]] = ()
+    image_pair_thresholds: Mapping[tuple[str, str, tuple[int, int, int]], float] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         default = _threshold(self.default_min_separation_A)
@@ -137,6 +138,19 @@ class ContactPolicy:
             raise KinematicError(
                 "excluded atom/image pairs must be a sequence of triples"
             ) from exc
+        overrides = {}
+        if not isinstance(self.image_pair_thresholds, Mapping):
+            raise KinematicError("image_pair_thresholds must map atom-ID/image triples to thresholds")
+        for entry, value in self.image_pair_thresholds.items():
+            if not isinstance(entry, tuple) or len(entry) != 3:
+                raise KinematicError("image threshold keys require two IDs and an integer shift")
+            key = _canonical_image(*entry)
+            value = _threshold(value)
+            if key in overrides and overrides[key] != value:
+                raise KinematicError("conflicting thresholds for the same atom/image pair")
+            if key in images or key[:2] in excluded:
+                raise KinematicError("an excluded atom/image pair cannot also have a threshold")
+            overrides[key] = value
         object.__setattr__(self, "default_min_separation_A", default)
         object.__setattr__(
             self,
@@ -146,10 +160,11 @@ class ContactPolicy:
         object.__setattr__(self, "pair_thresholds", MappingProxyType(thresholds))
         object.__setattr__(self, "excluded_atom_pairs", tuple(sorted(excluded)))
         object.__setattr__(self, "excluded_atom_image_pairs", tuple(sorted(images)))
+        object.__setattr__(self, "image_pair_thresholds", MappingProxyType(overrides))
 
     @property
     def max_threshold_A(self) -> float:
-        return max((self.default_min_separation_A, *self.pair_thresholds.values()))
+        return max((self.default_min_separation_A, *self.pair_thresholds.values(), *self.image_pair_thresholds.values()))
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-compatible description of the rules, not cached pairs."""
@@ -165,6 +180,10 @@ class ContactPolicy:
                 {"atom_ids": [first, second], "shift": list(shift)}
                 for first, second, shift in self.excluded_atom_image_pairs
             ],
+            **({"image_pair_thresholds": [
+                {"atom_ids": [first, second], "shift": list(shift), "min_separation_A": value}
+                for (first, second, shift), value in sorted(self.image_pair_thresholds.items())
+            ]} if self.image_pair_thresholds else {}),
         }
 
     def bind(self, model: Any) -> "_BoundContactPolicy":
@@ -177,7 +196,7 @@ class ContactPolicy:
         }
         used.update(
             atom
-            for first, second, _ in self.excluded_atom_image_pairs
+            for first, second, _ in (*self.excluded_atom_image_pairs, *self.image_pair_thresholds)
             for atom in (first, second)
         )
         unknown = sorted(used - set(indices))
@@ -186,7 +205,7 @@ class ContactPolicy:
                 f"contact policy references unknown atom ids: {unknown}"
             )
         mask = tuple(bool(x) for x in model.pbc)
-        for _, _, shift in self.excluded_atom_image_pairs:
+        for _, _, shift in (*self.excluded_atom_image_pairs, *self.image_pair_thresholds):
             if any(value and not mask[index] for index, value in enumerate(shift)):
                 raise KinematicError(
                     "contact image shift is non-zero on a non-periodic axis"
@@ -199,16 +218,18 @@ class ContactPolicy:
             index_pair(pair): value for pair, value in self.pair_thresholds.items()
         }
         excluded = frozenset(index_pair(pair) for pair in self.excluded_atom_pairs)
-        images = set()
-        for first, second, shift in self.excluded_atom_image_pairs:
+        def index_image(first, second, shift):
             a, b = indices[first], indices[second]
             if a > b:
                 a, b = b, a
                 shift = tuple(-item for item in shift)
             elif a == b:
                 shift = max(shift, tuple(-item for item in shift))
-            images.add((a, b, shift))
-        return _BoundContactPolicy(self, thresholds, excluded, frozenset(images))
+            return a, b, shift
+
+        images = frozenset(index_image(*key) for key in self.excluded_atom_image_pairs)
+        overrides = {index_image(*key): value for key, value in self.image_pair_thresholds.items()}
+        return _BoundContactPolicy(self, thresholds, excluded, images, overrides)
 
 
 @dataclass(frozen=True)
@@ -217,8 +238,15 @@ class _BoundContactPolicy:
     thresholds: Mapping[tuple[int, int], float]
     excluded_pairs: frozenset[tuple[int, int]]
     excluded_images: frozenset[tuple[int, int, tuple[int, int, int]]]
+    image_thresholds: Mapping[tuple[int, int, tuple[int, int, int]], float]
 
-    def threshold(self, first: int, second: int) -> float:
+    def threshold(self, first: int, second: int, shift: tuple[int, int, int] | None = None) -> float:
+        if shift is not None:
+            if first == second:
+                shift = max(shift, tuple(-value for value in shift))
+            key = first, second, shift
+            if key in self.image_thresholds:
+                return self.image_thresholds[key]
         return self.thresholds.get(
             (first, second), self.policy.default_min_separation_A
         )

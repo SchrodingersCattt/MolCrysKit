@@ -65,6 +65,29 @@ def chain_model(n_atoms: int = 4) -> KinematicModel:
     )
 
 
+def test_distance_constraint_batch_reuses_same_geometry(monkeypatch):
+    from molcrys_kit.kinematics import GeometrySnapshot
+
+    model = chain_model()
+    ids = model.atom_ids
+    state = model.reference_state()
+    constraints = (DistanceConstraint(ids[0], ids[1], 0., target=1.5),
+                   DistanceConstraint(ids[1], ids[2], 0., bounds=(1.4, 1.6)))
+    expected = [evaluate_constraint(model, state, item).residuals for item in constraints]
+    observed_calls = []
+    evaluate = GeometrySnapshot.from_state
+
+    def count(model, state):
+        observed_calls.append(state)
+        return evaluate(model, state)
+
+    monkeypatch.setattr(GeometrySnapshot, "from_state", staticmethod(count))
+    actual = constraint_residuals(model, state, constraints)
+    assert len(observed_calls) == 1
+    for report, reference in zip(actual, expected, strict=True):
+        assert np.array_equal(report.residuals, reference)
+
+
 def rigid_model() -> KinematicModel:
     return KinematicModel.from_structure(
         Atoms("C4", positions=zigzag(4)),

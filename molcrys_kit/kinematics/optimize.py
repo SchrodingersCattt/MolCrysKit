@@ -255,13 +255,10 @@ from ..constants.config import (
     KINEMATICS_REFERENCE_METRIC_FLOOR_A,
 )
 from ..utils.geometry import quaternion_to_rotation_matrix, rotation_log_vector
-from ..utils.lattice_mic import translations_within_cartesian
 from ._contact_objective import (
     _COINCIDENCE_TOLERANCE_A,
     _IndexPair,
     _Pair,
-    _graph_adjacent,
-    _lattice_offset,
     _pair_distance,
     _pair_energy,
     _screen_pairs,
@@ -976,6 +973,8 @@ def _build_screen(
     model: "KinematicModel",
     objective: TrajectoryObjective,
     frames: Sequence[_Frame],
+    *,
+    checkpoint=None,
 ) -> _ContactScreen:
     """Freeze the conservative pair/image list from the screened frames.
 
@@ -996,6 +995,8 @@ def _build_screen(
     anchor_strains: list[np.ndarray] = []
     anchor_lattices: list[np.ndarray] = []
     for _index, state, positions in frames:
+        if checkpoint is not None:
+            checkpoint()
         frame_lattice = current_lattice(model, state)
         if variable_cell:
             block = model.layout.slice_for("cell")
@@ -1022,6 +1023,7 @@ def _build_screen(
             radius=radius,
             declared=declared,
             cache=cache,
+            check_deadline=checkpoint,
         ):
             merged.setdefault(pair.key, None)
     ordered = tuple(
@@ -1054,6 +1056,7 @@ def _contact_sum(
     *,
     include_pairs: bool = False,
     frame_weights: Mapping[int, float] | None = None,
+    checkpoint=None,
 ) -> tuple[float, dict[str, Any]]:
     """Contact energy over the supplied frames, frozen or rebuilt per frame.
 
@@ -1078,6 +1081,8 @@ def _contact_sum(
     displacement_exhausted = False
     missing_pair = False
     for index, state, positions in frames:
+        if checkpoint is not None:
+            checkpoint()
         frame_weight = 1.0 if frame_weights is None else float(frame_weights[index])
         if not np.isfinite(frame_weight) or frame_weight < 0.0:
             raise KinematicError(
@@ -1096,6 +1101,7 @@ def _contact_sum(
                 radius=radius,
                 declared=(),
                 cache=cache,
+                check_deadline=checkpoint,
             )
         else:
             frame_pairs = screen.pairs
@@ -1132,7 +1138,7 @@ def _contact_sum(
                     pair.offset,
                 )
             total += frame_weight * _pair_energy(
-                distance, policy.threshold(pair.first, pair.second)
+                distance, policy.threshold(pair.first, pair.second, pair.offset)
             )
             evaluated += 1
         if screen is not None and not missing_pair:
@@ -1145,10 +1151,11 @@ def _contact_sum(
                 radius=policy.policy.max_threshold_A,
                 declared=(),
                 cache=cache,
+                check_deadline=checkpoint,
             ):
                 if (
                     _pair_distance(pair, positions, frame_lattice)
-                    < policy.threshold(pair.first, pair.second)
+                    < policy.threshold(pair.first, pair.second, pair.offset)
                     and pair.key not in frozen_keys
                 ):
                     missing_pair = True
@@ -1229,6 +1236,8 @@ def _authoritative_screen(
     model: "KinematicModel",
     objective: TrajectoryObjective,
     frames: Sequence[_Frame],
+    *,
+    checkpoint=None,
 ) -> Mapping[str, Any]:
     """Independent pair/image clearance report of a sampled path.
 
@@ -1240,7 +1249,6 @@ def _authoritative_screen(
     separation = float(objective.contact_min_separation_A)
     policy = _contact_policy(objective).bind(model)
     radius = _screen_radius(objective)
-    pbc = np.asarray(model.pbc, dtype=bool)
     cache: dict[_IndexPair, bool] = {}
     atom_ids = model.atom_ids
     violations: list[tuple[str, str]] = []
@@ -1251,55 +1259,26 @@ def _authoritative_screen(
     minimum_distance = float("inf")
     minimum_pair: tuple[str, str] | None = None
     for _index, state, positions in frames:
+        if checkpoint is not None:
+            checkpoint()
         lattice = current_lattice(model, state)
-        n_atoms = positions.shape[0]
-        for first in range(n_atoms):
-            for second in range(first, n_atoms):
-                if (first, second) in policy.excluded_pairs:
-                    continue
-                bonded = first != second and _graph_adjacent(
-                    model,
-                    first,
-                    second,
-                    objective.graph_distance_exclusion,
-                    cache,
-                )
-                delta = positions[first] - positions[second]
-                if lattice is None or not np.any(pbc):
-                    offsets = (
-                        [(0, 0, 0)] if float(np.linalg.norm(delta)) < radius else []
-                    )
-                else:
-                    offsets = [
-                        tuple(int(x) for x in shift)
-                        for shift in translations_within_cartesian(
-                            delta, lattice, pbc, radius
-                        )
-                    ]
-                for offset in offsets:
-                    if (first == second or bonded) and not any(offset):
-                        continue
-                    if first == second and offset < tuple(-x for x in offset):
-                        continue
-                    if policy.excludes(first, second, offset):
-                        continue
-                    distance = float(
-                        np.linalg.norm(
-                            delta + _lattice_offset(lattice, np.asarray(offset))
-                        )
-                    )
-                    screened += 1
-                    if distance < minimum_distance:
-                        minimum_distance = distance
-                        minimum_pair = (atom_ids[first], atom_ids[second])
-                    if distance < policy.threshold(first, second):
-                        violations.append((atom_ids[first], atom_ids[second]))
-                        violating_thresholds.append(policy.threshold(first, second))
-                        violating_images.append(
-                            (atom_ids[first], atom_ids[second], offset)
-                        )
-                    if distance <= _COINCIDENCE_TOLERANCE_A:
-                        coincidences.append((atom_ids[first], atom_ids[second]))
+        fresh = _screen_pairs(model, policy, lattice, positions, radius=radius, declared=(), cache=cache,
+                              check_deadline=checkpoint)
+        for pair in fresh:
+            first, second, offset = pair.key
+            distance = _pair_distance(pair, positions, lattice)
+            threshold = policy.threshold(first, second, offset)
+            labels = atom_ids[first], atom_ids[second]
+            screened += 1
+            if distance < minimum_distance:
+                minimum_distance = distance
+                minimum_pair = labels
+            if distance < threshold:
+                violations.append(labels)
+                violating_thresholds.append(threshold)
+                violating_images.append((*labels, offset))
+            if distance <= _COINCIDENCE_TOLERANCE_A:
+                coincidences.append(labels)
     return {
         "evaluator": "fresh exact pair/image shell enumeration",
         "screened_pair_count": screened,
@@ -1328,13 +1307,15 @@ def _authoritative_screen(
 
 
 def _path_frames(
-    model: "KinematicModel", states: Sequence[KinematicState]
+    model: "KinematicModel", states: Sequence[KinematicState], *, checkpoint=None
 ) -> tuple[_Frame, ...]:
     """Every sampled frame as ``(index, state, positions)`` triples."""
-    return tuple(
-        (index, states[index], evaluate_positions(model, states[index]))
-        for index in range(len(states))
-    )
+    frames = []
+    for index, state in enumerate(states):
+        if checkpoint is not None:
+            checkpoint()
+        frames.append((index, state, evaluate_positions(model, state)))
+    return tuple(frames)
 
 
 def _mesh_widths(
@@ -1392,6 +1373,7 @@ def _path_terms(
     lambdas: Sequence[float] | np.ndarray | None,
     screen: _ContactScreen | None,
     reference_scale: np.ndarray | None = None,
+    checkpoint=None,
 ) -> tuple[
     dict[str, float], tuple[str, ...], np.ndarray, Mapping[str, Any], np.ndarray
 ]:
@@ -1431,12 +1413,13 @@ def _path_terms(
     contact = 0.0
     contact_diagnostics: Mapping[str, Any] = {}
     if widths.size and objective.w_contact > 0.0:
-        frames = _path_frames(model, states)
+        frames = _path_frames(model, states, checkpoint=checkpoint)
         contact_sum, contact_diagnostics = _contact_sum(
             model,
             objective,
             frames,
             screen,
+            checkpoint=checkpoint,
             frame_weights={
                 index: float(weight) for index, weight in enumerate(node_weights)
             },
@@ -1787,6 +1770,8 @@ def optimize_kinematic_states(
     constraints: Sequence["KinematicConstraint"] = (),
     budget: SolverBudget | None = None,
     free_indices: Sequence[int] | None = None,
+    _interval_term=None,
+    _independent_interval_value=None,
 ) -> OptimizationResult:
     """Optimise interior states of a sampled path with frozen endpoints.
 
@@ -1818,6 +1803,17 @@ def optimize_kinematic_states(
     transition-state search.
     """
     call_started = time.monotonic()
+    elapsed_anchor = time.perf_counter()
+    phase_seconds = dict.fromkeys(("pair_list", "objective", "objective_gradient", "constraint_jacobian",
+                                  "optimizer_inclusive", "independent_validation"), 0.0)
+
+    def timed(phase, function, *args, **kwargs):
+        started = time.perf_counter()
+        try:
+            return function(*args, **kwargs)
+        finally:
+            phase_seconds[phase] += time.perf_counter() - started
+
     resolved_objective = objective if objective is not None else TrajectoryObjective()
     resolved_budget = budget if budget is not None else SolverBudget()
     state_tuple = tuple(states)
@@ -1838,6 +1834,8 @@ def optimize_kinematic_states(
     from scipy.optimize import minimize
 
     from ._feasibility import merge_model_constraints
+    from .constraints import constraint_jacobian
+    from ..utils.geometry import _left_jacobian_so3
     from .trajectory_gradient import (
         _retraction_offset_gradient,
         trajectory_objective_gradient,
@@ -2021,6 +2019,7 @@ def optimize_kinematic_states(
         states_now = states_from(x)
         values: list[np.ndarray] = []
         for index in free:
+            check_deadline()
             for report in constraint_residuals(model, states_now[index], hard):
                 values.append(np.asarray(report.residuals, dtype=float))
         if not values:  # pragma: no cover - guarded by an empty hard set
@@ -2029,6 +2028,27 @@ def optimize_kinematic_states(
 
     def physical_offsets(search_offsets: np.ndarray) -> np.ndarray:
         return np.asarray(search_offsets, dtype=float) * search_scale
+
+    def constraint_matrix(search_offsets: np.ndarray) -> np.ndarray:
+        check_deadline()
+        physical = physical_offsets(search_offsets)
+        states_now = states_from(physical)
+        rows_per_frame = sum(report.size for _, report in hard_pairs)
+        matrix = np.zeros((len(free)*rows_per_frame, physical.size), dtype=float)
+        for row, index in enumerate(free):
+            derivatives = []
+            for item in hard:
+                check_deadline()
+                derivatives.append(constraint_jacobian(model, states_now[index], item))
+            jacobian = np.vstack(derivatives)
+            column = row*size
+            for slot in model.layout.roots:
+                root = tangent_slices(model)[f"root:{slot.body_id}"]
+                rotation = slice(root.start, root.start + 3)
+                omega = physical[column+root.start:column+root.start+3]
+                jacobian[:, rotation] = jacobian[:, rotation] @ _left_jacobian_so3(omega)
+            matrix[row*rows_per_frame:(row+1)*rows_per_frame, column:column+size] = jacobian
+        return matrix * search_scale
 
     def cell_feasibility(x: np.ndarray) -> np.ndarray:
         """SLSQP inequality for the complete strain ball of each free frame."""
@@ -2043,11 +2063,28 @@ def optimize_kinematic_states(
             ]
         )
 
+    def cell_matrix(search_offsets: np.ndarray) -> np.ndarray:
+        check_deadline()
+        physical = physical_offsets(search_offsets)
+        states_now = states_from(physical)
+        block = model.layout.slice_for("cell")
+        tangent = tangent_slices(model)["cell"]
+        matrix = np.zeros((len(free), physical.size))
+        for row, index in enumerate(free):
+            strain = states_now[index].values[block]
+            columns = slice(row*size + tangent.start, row*size + tangent.stop)
+            matrix[row, columns] = -strain * np.array([2., 2., 2., 1., 1., 1.])
+        return matrix * search_scale
+
     deadline = (
         None
         if resolved_budget.max_wall_seconds is None
         else call_started + float(resolved_budget.max_wall_seconds)
     )
+
+    def check_deadline():
+        if deadline is not None and time.monotonic() > deadline:
+            raise _BudgetExhausted("max_wall_seconds exceeded")
     history: list[float] = []
     screen: _ContactScreen | None = None
     termination: dict[str, str] = {}
@@ -2064,16 +2101,17 @@ def optimize_kinematic_states(
         bounds_events.append((start_clipped, start_excess))
 
     def evaluate(x: np.ndarray) -> float:
-        if deadline is not None and time.monotonic() > deadline:
-            raise _BudgetExhausted("max_wall_seconds exceeded")
+        check_deadline()
         states_now = states_from(x)
         if screen is not None:
             covered, moved = _screen_coverage(
-                model, resolved_objective, screen, _path_frames(model, states_now)
+                model, resolved_objective, screen, _path_frames(model, states_now, checkpoint=check_deadline),
+                checkpoint=check_deadline,
             )
             if not covered:
                 raise _CoverageExhausted(x, moved)
-        terms, _notes, _scales, _diagnostics, _widths = _path_terms(
+        check_deadline()
+        terms, _notes, _scales, _diagnostics, _widths = timed("objective", _path_terms,
             model,
             states_now,
             resolved_objective,
@@ -2081,8 +2119,12 @@ def optimize_kinematic_states(
             lambdas=lam,
             screen=screen,
             reference_scale=reference_scale,
+            checkpoint=check_deadline,
         )
         value = float(terms["total"])
+        if _interval_term is not None:
+            value += _interval_term(states_now, free)[0]
+        check_deadline()
         if not np.isfinite(value):
             raise _ModelInadequate("the objective is not finite at the trial states")
         return value
@@ -2176,12 +2218,12 @@ def optimize_kinematic_states(
             "cannot find an improving trial within frozen contact coverage"
         )
 
-    if resolved_objective.w_contact > 0.0:
-        start_states = states_from(x0)
-        screen = _build_screen(
-            model, resolved_objective, _path_frames(model, start_states)
-        )
     try:
+        check_deadline()
+        if resolved_objective.w_contact > 0.0:
+            start_states = states_from(x0)
+            screen = timed("pair_list", _build_screen, model, resolved_objective,
+                           _path_frames(model, start_states, checkpoint=check_deadline), checkpoint=check_deadline)
         initial_value = evaluate(x0)
     except _CoverageExhausted as exhausted:
         return _unsupported(
@@ -2247,11 +2289,13 @@ def optimize_kinematic_states(
                 model,
                 resolved_objective,
                 screen,
-                _path_frames(model, states_now),
+                _path_frames(model, states_now, checkpoint=check_deadline),
+                checkpoint=check_deadline,
             )
             if not covered:
                 raise _CoverageExhausted(physical, moved)
-        tangent_gradient = trajectory_objective_gradient(
+        check_deadline()
+        tangent_gradient = timed("objective_gradient", trajectory_objective_gradient,
             model,
             states_now,
             resolved_objective,
@@ -2261,6 +2305,9 @@ def optimize_kinematic_states(
             screen=screen,
             free_indices=free,
         )
+        if _interval_term is not None:
+            tangent_gradient += _interval_term(states_now, free)[1]
+        check_deadline()
         if (
             tangent_gradient.shape != physical.shape
             or not np.isfinite(tangent_gradient).all()
@@ -2300,6 +2347,7 @@ def optimize_kinematic_states(
                         "fun": lambda x, mask=equality_mask: constraint_vector(x)[mask],
                     }
                 )
+                scipy_constraints[-1]["jac"] = lambda x, mask=equality_mask: timed("constraint_jacobian", constraint_matrix, x)[mask]
             if bool(np.any(inequality_mask)):
                 scipy_constraints.append(
                     {
@@ -2309,15 +2357,17 @@ def optimize_kinematic_states(
                         ],
                     }
                 )
+                scipy_constraints[-1]["jac"] = lambda x, mask=inequality_mask: timed("constraint_jacobian", constraint_matrix, x)[mask]
             if cell_constrained:
                 scipy_constraints.append({"type": "ineq", "fun": cell_feasibility})
+                scipy_constraints[-1]["jac"] = lambda x: timed("constraint_jacobian", cell_matrix, x)
         else:
             method = "L-BFGS-B"
             options["ftol"] = float(resolved_budget.convergence_tol)
             options["gtol"] = _PROJECTED_GRADIENT_TOL * float(np.min(search_scale))
         outcome_iterations = 0
         try:
-            outcome = minimize(
+            outcome = timed("optimizer_inclusive", minimize,
                 lambda x: evaluate(physical_offsets(x)),
                 x_current / search_scale,
                 method=method,
@@ -2401,12 +2451,20 @@ def optimize_kinematic_states(
                 final_value = float(accepted_value)
                 break
             coverage_backtracks += reductions
-            trial_frames = _path_frames(model, states_from(x_current))
-            screen = _build_screen(model, resolved_objective, trial_frames)
-            rebuilds += 1
-            covered, _moved = _screen_coverage(
-                model, resolved_objective, screen, trial_frames
-            )
+            try:
+                trial_frames = _path_frames(model, states_from(x_current), checkpoint=check_deadline)
+                screen = timed("pair_list", _build_screen, model, resolved_objective, trial_frames,
+                               checkpoint=check_deadline)
+                rebuilds += 1
+                covered, _moved = _screen_coverage(
+                    model, resolved_objective, screen, trial_frames, checkpoint=check_deadline
+                )
+            except _BudgetExhausted as wall:
+                termination["wall_clock"] = str(wall)
+                inner_message = str(wall)
+                x_current = np.array(accepted_x, copy=True)
+                final_value = float(accepted_value)
+                break
             if not covered:
                 termination["coverage_unsupported"] = (
                     "a rebuilt pair list cannot cover the trial, for example because "
@@ -2508,57 +2566,86 @@ def optimize_kinematic_states(
         break
 
     final_states = states_from(x_current)
-    final_frames = _path_frames(model, final_states)
-    from ._contact_geometry import severe_overlap_report
+    validation_started = time.perf_counter()
+    try:
+        final_frames = _path_frames(model, final_states, checkpoint=check_deadline)
+        from ._contact_geometry import severe_overlap_report
 
-    severe_frames = []
-    severe_error = None
-    for index, state, positions in final_frames:
-        try:
-            entry = dict(severe_overlap_report(model, state, positions))
-        except Exception as exc:  # noqa: BLE001 - an unverifiable result fails closed
-            severe_error = (
-                f"independent severe-overlap check failed at frame {index}: {exc}"
-            )
-            break
-        for key in ("minimum_margin_A", "distance_A"):
-            if not np.isfinite(entry[key]):
-                entry[key] = None
-        severe_frames.append({"frame": index, **entry})
-    severe_violations = sum(int(entry["violation_count"]) for entry in severe_frames)
-    reports, _penalty, _worst, _frames = _constraint_entries(
-        model, final_states, resolved_constraints
-    )
-    satisfied = all(
-        not report.violated()
-        for report in reports
-        if report.kind is not ConstraintKind.DIAGNOSTIC
-    )
-    authoritative = _authoritative_screen(model, resolved_objective, final_frames)
-    (
-        independent_terms,
-        _notes,
-        _scales,
-        independent_diagnostics,
-        widths,
-    ) = _path_terms(
-        model,
-        final_states,
-        resolved_objective,
-        weighting,
-        lambdas=lam,
-        screen=None,
-        reference_scale=reference_scale,
-    )
-    consistency = abs(independent_terms["total"] - final_value) <= (
-        _OBJECTIVE_CONSISTENCY_RTOL * max(1.0, abs(final_value))
-    )
-    coverage_valid = True
-    max_moved = 0.0
-    if screen is not None:
-        coverage_valid, max_moved = _screen_coverage(
-            model, resolved_objective, screen, final_frames
+        severe_frames = []
+        severe_error = None
+        for index, state, positions in final_frames:
+            check_deadline()
+            try:
+                entry = dict(severe_overlap_report(model, state, positions))
+            except Exception as exc:  # noqa: BLE001 - an unverifiable result fails closed
+                severe_error = (
+                    f"independent severe-overlap check failed at frame {index}: {exc}"
+                )
+                break
+            for key in ("minimum_margin_A", "distance_A"):
+                if not np.isfinite(entry[key]):
+                    entry[key] = None
+            severe_frames.append({"frame": index, **entry})
+        severe_violations = sum(int(entry["violation_count"]) for entry in severe_frames)
+        reports = []
+        for state in final_states:
+            check_deadline()
+            reports.extend(constraint_residuals(model, state, resolved_constraints))
+        satisfied = all(
+            not report.violated()
+            for report in reports
+            if report.kind is not ConstraintKind.DIAGNOSTIC
         )
+        authoritative = _authoritative_screen(model, resolved_objective, final_frames, checkpoint=check_deadline)
+        check_deadline()
+        (
+            independent_terms,
+            _notes,
+            _scales,
+            independent_diagnostics,
+            widths,
+        ) = _path_terms(
+            model,
+            final_states,
+            resolved_objective,
+            weighting,
+            lambdas=lam,
+            screen=None,
+            reference_scale=reference_scale,
+            checkpoint=check_deadline,
+        )
+        check_deadline()
+        independent_base = float(independent_terms["total"])
+        if _independent_interval_value is not None:
+            independent_interval = float(_independent_interval_value(final_states))
+        elif _interval_term is not None:
+            independent_interval = float(_interval_term(final_states, free)[0])
+        else:
+            independent_interval = 0.0
+        independent_total = independent_base + independent_interval
+        consistency = abs(independent_total - final_value) <= (
+            _OBJECTIVE_CONSISTENCY_RTOL * max(1.0, abs(final_value))
+        )
+        coverage_valid = True
+        max_moved = 0.0
+        if screen is not None:
+            coverage_valid, max_moved = _screen_coverage(
+                model, resolved_objective, screen, final_frames, checkpoint=check_deadline
+            )
+        check_deadline()
+    except _BudgetExhausted:
+        phase_seconds["independent_validation"] = time.perf_counter() - validation_started
+        return OptimizationResult(
+            model=model, states=final_states, lambdas=lam, status=SolverStatus.BUDGET_EXHAUSTED,
+            objective=resolved_objective, initial_value=initial_value, final_value=final_value,
+            iterations=iterations, objective_history=tuple(history), pair_list_rebuilds=rebuilds,
+            contact_report={"wall_clock_hit": True, "clearance_certificate": "not_evaluated",
+                            "independent_validation_complete": False,
+                            "whole_call_wall_seconds": time.perf_counter() - elapsed_anchor,
+                            "phase_wall_seconds": dict(phase_seconds)},
+            message="budget_exhausted: independent final validation was not completed within the deadline",
+        )
+    phase_seconds["independent_validation"] = time.perf_counter() - validation_started
     violations = int(authoritative["violation_count"])
     coincidences = int(authoritative["coincidence_count"])
     branch_notes = _branch_notes(model, final_states)
@@ -2591,6 +2678,10 @@ def optimize_kinematic_states(
         "inner_success": bool(inner_success),
         "inner_message": inner_message,
         "objective_consistent": bool(consistency),
+        "independent_validation_complete": True,
+        "independent_base_objective": independent_base,
+        "independent_interval_objective": independent_interval,
+        "independent_total_objective": independent_total,
         "independent_violations": violations,
         "independent_coincidences": coincidences,
         "independent_severe_overlap_violations": severe_violations,
@@ -2635,6 +2726,8 @@ def optimize_kinematic_states(
         "inner_solve_iterations": tuple(inner_iterations),
         "inner_solve_count": len(inner_iterations),
         "wall_clock_budget_seconds": resolved_budget.max_wall_seconds,
+        "whole_call_wall_seconds": time.perf_counter() - elapsed_anchor,
+        "phase_wall_seconds": dict(phase_seconds),
         "wall_clock_hit": bool("wall_clock" in termination),
         "deadline_anchor": "start_of_call",
         "interval_widths": tuple(float(width) for width in widths),
@@ -2782,6 +2875,8 @@ def _screen_coverage(
     objective: TrajectoryObjective,
     screen: _ContactScreen,
     frames: Sequence[_Frame],
+    *,
+    checkpoint=None,
 ) -> tuple[bool, float]:
     """Coverage check of a frozen list at the current frames.
 
@@ -2804,6 +2899,8 @@ def _screen_coverage(
     no_possible_pairs = _nonperiodic_contact_topology_empty(model, objective, screen)
     max_moved = 0.0
     for index, state, positions in frames:
+        if checkpoint is not None:
+            checkpoint()
         if index not in screen.frames:
             return False, max_moved
         slot = screen.frames.index(index)
@@ -2826,6 +2923,8 @@ def _screen_coverage(
     if no_possible_pairs:
         return True, max_moved
     for _index, state, positions in frames:
+        if checkpoint is not None:
+            checkpoint()
         if screen.variable_cell:
             lattice = current_lattice(model, state)
         else:
@@ -2840,10 +2939,11 @@ def _screen_coverage(
             radius=policy.policy.max_threshold_A,
             declared=(),
             cache=cache,
+            check_deadline=checkpoint,
         ):
             if (
                 _pair_distance(pair, positions, lattice)
-                < policy.threshold(pair.first, pair.second)
+                < policy.threshold(pair.first, pair.second, pair.offset)
                 and pair.key not in frozen_keys
             ):
                 return False, max_moved

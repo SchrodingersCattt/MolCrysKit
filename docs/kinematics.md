@@ -12,6 +12,103 @@ Cartesian structure model.
 Related documents: [Architecture](architecture.md), [API index](api.md),
 [Crystal interpolation workflows](tutorials.md).
 
+`path.arc_length_schedule(ArcLengthSampling(n_images=...))` integrates the
+existing continuous curve on a refined mesh containing its control knots.
+The result provides original progress values, estimated length, the change
+on the last refinement, and the coefficient of variation of exported chord
+lengths. `path.to_ase_images(sampling=...)` and
+`path.to_crystal_frames(sampling=...)` evaluate those progress values and yield
+exactly the requested count. Reuse the resolved `ArcLengthSchedule` when
+exporting or inspecting the same curve to avoid repeating the integration.
+For a curve with zero metric length the schedule
+is uniform in progress. `ArcLengthMetric(cell_weight=...)` adds a weighted
+relative lattice term to Cartesian motion. A caller may supply a metric taking
+two `(positions, lattice)` tuples, where a missing lattice is `None`.
+`chord_tolerance` optionally requests a bounded refinement of the arc schedule
+using the same metric on the actual chords. It preserves the curve, interval
+order and endpoint samples, and reports the achieved CV.
+
+`FlexibilityPolicy(mode="bounded_exact")` keeps the same pair-derived local
+frames and rejects any residual beyond `max_local_displacement_A`.
+The pair undergoes strict fitting at construction. Bond-distance guards use
+`max_bond_length_change_A` (default twice the displacement limit), and marked
+stereocenters retain the reference handedness. Paths blend exact closure
+amplitudes with a cubic smoothstep on each control interval, using the typed
+mode interpolation setting. Sampling a direct two-state path or inserting
+output samples preserves its control mesh, positions and progress derivatives.
+Optimization takes the stored samples as movable control knots of a new curve.
+`positions_derivative_at` differentiates both the blend and the moving frames.
+
+For moving, unprotected frames, a candidate that exceeds the local bound
+receives a coupled pose fit before refusal. This fits the allowed skeleton
+against the unwrapped mapped atoms, including descendants of underdetermined
+joint attachments, and recomputes each local residual in the resulting frame.
+If necessary, a separate bounded-iteration step adjusts root poses and joint
+angles to reduce the largest local residual. The fitted skeleton's positional
+error and the selected local residual describe different quantities. A failed
+search reports the candidate it achieved. Its result is not a global lower
+bound for that endpoint. The endpoint is still independently reconstructed
+and checked against the original tolerance and `max_local_displacement_A`.
+
+A pair can declare one cyclic backbone with `ring_atoms` in cyclic order.
+Its Cartesian ring chart absorbs the scaffold deformation, and each singly
+attached branch fits in the moving frame of three ring atoms. The existing
+local displacement bound applies to each branch residual. Ring and branch
+bonds retain the declared bond-length change bound. This model supports a
+single finite component with no fused, spiro or bridged attachment.
+Ordinary pair decomposition does not infer a flexible cyclic scaffold.
+Use `ring_atoms` when the endpoint change requires that chart.
+`KinematicModel.paired_endpoint_states` exposes the two verified states for
+bounded-exact models so path initialisers can reuse the fits.
+
+For bounded-exact pairs without a declared ring, `joint_subset_budget` can
+bound an optional search over topology-derived cuts for each component.
+It tries the original partition, the explicitly forced cuts alone, then
+intermediate subsets. Forced cuts and ring closure edges remain fixed. Each
+proposal first receives a direct frame estimate. If none is feasible, the
+same budgeted list is revisited with coupled pose fits. The accepted proposal
+must satisfy the original local displacement bound and strict endpoint
+fitting. The default budget of zero
+keeps the original partitioning behavior.
+
+`ContactPolicy.image_pair_thresholds` applies a threshold to one canonical
+atom/image pair. A shift moves the first atom, so reversal negates the shift.
+`optimize_kinematic_path(..., interval_contacts=IntervalContactOptions(...))`
+adds the worst sampled off-node contacts to a penalty active set. Exact shell
+enumeration uses the state lattice. The outer search rescans the intervals
+incident on changed knots and subdivides near contact. A sampled result states
+the resolution used. Static intervals or intervals bounded by a caller-supplied
+conservative displacement bound can be certified continuously.
+The contact certificate covers only the distance checks indicated in the
+report. Node-level bond, stereochemistry and model-bound checks do not certify
+these invariants between nodes. If a deadline precludes independent validation,
+the result reports budget exhaustion without a clearance certificate.
+The optimizer reports the independently rebuilt node objective and frozen
+interval objective separately. An interval active-set run reports each
+cycle's weights and objective history; the top-level history belongs to the
+last solve, while iteration counts and wall time cover the whole call.
+The phase timings distinguish pair-list rebuild, objective, constraint
+Jacobian and final validation. The inclusive optimizer timing overlaps its
+objective and Jacobian callbacks.
+With `feasibility_only=True` the same scanner drives a sparse, regularized
+restoration step based on the active distance gradients. It checks the
+retracted knots against their model constraints and evaluates each accepted
+step against fresh contact witnesses. Its objective history records contact
+loss relative to the requested clearance at samples that movable knots can
+affect. Final contact status independently uses the declared physical distance
+thresholds, including at frozen endpoints.
+`probe_progress` adds caller-selected sample points to each affected
+interval and charges them to the same evaluation budget.
+The interval report records the largest observed sample gap including gaps
+to the bounding knots, `max_step`, and each unfinished or certified interval.
+Every fresh contact enumeration uses the remaining shared evaluation budget.
+The wall-clock budget is cooperative, with checks between interval samples,
+pair-screening chunks and restoration steps. A completed bound certifies
+the listed contact inequalities over that interval. Bond, stereo and other
+geometric constraints require their own continuous bounds. A coincidence in
+screened contacts is reported as model inadequacy with a witness because the
+hinge cannot supply a separating direction there.
+
 ---
 
 ## 1. Frame and lattice conventions

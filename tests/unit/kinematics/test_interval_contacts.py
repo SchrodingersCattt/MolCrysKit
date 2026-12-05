@@ -21,7 +21,8 @@ from molcrys_kit.kinematics import (
     tangent_size,
     tangent_slices,
 )
-from molcrys_kit.operations import KinematicPath, path_from_states, path_to_ase_images
+from molcrys_kit.operations import IntervalContactOptions, KinematicPath, optimize_kinematic_path, path_from_states, path_to_ase_images
+from molcrys_kit.operations.kinematic_interval import _IntervalScan
 from molcrys_kit.structures.crystal import MolecularCrystal
 
 
@@ -79,6 +80,55 @@ def test_interval_contact_finds_a_crossing_and_keeps_output_nodes(monkeypatch):
     assert worst["threshold_A"] == pytest.approx(1.0)
     assert len(path_to_ase_images(path)) == 4
     json.dumps(sampling, allow_nan=False)
+
+
+@pytest.mark.parametrize("feasibility_only", [False, True])
+def test_interval_active_set_repairs_crossing_with_unchanged_endpoints(feasibility_only):
+    path = _translating_pair(0.4)
+    result = optimize_kinematic_path(path, interval_contacts=IntervalContactOptions(max_step=.08, feasibility_only=feasibility_only))
+    report = result.solver.contact_report["interval_contacts"]
+    assert report["active_contacts"] > 0
+    assert report["status"] == "sampled"
+    assert validate_kinematic_path(result.path, interval_sampling=IntervalSampling(.02, 200)).accepted
+    assert result.path.start is path.start and result.path.stop is path.stop
+
+
+def test_interval_scan_invalidates_only_segments_touching_a_changed_node():
+    path = _translating_pair(0.4)
+    scanner = _IntervalScan(path.contact_policy.bind(path.model), IntervalContactOptions(.2), np.inf)
+    scanner.scan(path)
+    displacement = np.zeros(tangent_size(path.model))
+    displacement[3] = .06
+    states = list(path.states)
+    states[1] = apply_tangent(path.model, states[1], displacement)
+    scanner.scan(path_from_states(path.model, states, lambdas=path.lambdas))
+    assert scanner.rescanned == [(0, 1, 2), (0, 1)]
+
+
+def test_restoration_does_not_require_extra_clearance_at_frozen_nodes():
+    clear = _translating_pair(1.001)
+    result = optimize_kinematic_path(clear, free_frames=(), interval_contacts=IntervalContactOptions(
+        max_step=.1, feasibility_only=True, clearance_A=.02))
+    report = result.solver.contact_report["interval_contacts"]
+    assert report["status"] == "sampled"
+    assert report["clearance_target_reached"]
+    assert result.path.states == clear.states
+
+
+def test_interval_scanner_also_evaluates_explicit_probe_progress(monkeypatch):
+    path = _translating_pair(.4)
+    evaluate = KinematicPath.evaluate
+    seen = []
+
+    def record(self, progress):
+        seen.append(progress)
+        return evaluate(self, progress)
+
+    monkeypatch.setattr(KinematicPath, "evaluate", record)
+    scanner = _IntervalScan(path.contact_policy.bind(path.model),
+                           IntervalContactOptions(.2, probe_progress=(.321, .654)), np.inf)
+    scanner.scan(path)
+    assert {.321, .654} <= set(seen)
 
 
 @pytest.mark.parametrize("height, status", [(0.4, "invalid"), (1.4, "incomplete")])

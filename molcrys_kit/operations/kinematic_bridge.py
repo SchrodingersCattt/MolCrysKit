@@ -43,6 +43,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..kinematics.inverse import FitResult
     from ..kinematics.model import KinematicModel
     from ..structures.crystal import MolecularCrystal
+    from .kinematic_arc import ArcLengthSampling, ArcLengthSchedule
     from .kinematic_path import KinematicPath
 
 #: Per-frame provenance recorded in ``Atoms.info`` and crystal ``metadata``.
@@ -271,7 +272,8 @@ def _refresh_atom_entity(
     atoms.info["kinematic_stereochemistry_verified"] = False
 
 
-def _export_records(path: "KinematicPath", nodes: str) -> list[tuple[int, Any, float]]:
+def _export_records(path: "KinematicPath", nodes: str,
+                    sampling: ArcLengthSampling | ArcLengthSchedule | None = None) -> list[tuple[int, Any, float]]:
     """Select stored samples for export.
 
     ``output`` keeps requested samples, waypoints, and resampled knots.
@@ -282,6 +284,17 @@ def _export_records(path: "KinematicPath", nodes: str) -> list[tuple[int, Any, f
     """
     if nodes not in {"output", "stored"}:
         raise KinematicError("export nodes must be 'output' or 'stored'")
+    if sampling is not None:
+        if nodes != "output":
+            raise KinematicError("arc sampling and stored-node export are mutually exclusive")
+        from .kinematic_arc import ArcLengthSchedule, _arc_schedule
+
+        schedule = sampling if isinstance(sampling, ArcLengthSchedule) else _arc_schedule(path, sampling)
+        grid = np.asarray(schedule.s_grid, dtype=float)
+        if (grid.ndim != 1 or len(grid) < 2 or not np.isfinite(grid).all() or np.any(np.diff(grid) <= 0)
+                or grid[0] != path.lambdas[0] or grid[-1] != path.lambdas[-1]):
+            raise KinematicError("invalid export schedule for this path's progress interval")
+        return [(i, path.evaluate(s), float(s)) for i, s in enumerate(grid)]
     states = tuple(path.states)
     lambdas = np.asarray(getattr(path, "lambdas", None), dtype=float)
     if lambdas.shape != (len(states),):
@@ -405,8 +418,9 @@ def path_to_ase_images(
     *,
     template: "Atoms | None" = None,
     nodes: str = "output",
+    sampling: ArcLengthSampling | ArcLengthSchedule | None = None,
 ) -> list["Atoms"]:
-    """Materialise path samples as ASE frames.
+    """Materialise stored or arc-length-sampled path states as ASE frames.
 
     The template defaults to the model's reference structure (via
     ``MolecularCrystal.to_ase`` or the molecule itself) and is reordered onto
@@ -435,7 +449,7 @@ def path_to_ase_images(
     model = _model_of(path)
     resolved = _resolve_template_atoms(model, template)
     images: list[Atoms] = []
-    for index, state, lam in _export_records(path, nodes):
+    for index, state, lam in _export_records(path, nodes, sampling):
         positions = np.asarray(model.forward(state), dtype=float)
         frame = materialize_atoms_frame(
             resolved,
@@ -635,8 +649,9 @@ def crystal_frames_from_path(
     *,
     template: "MolecularCrystal | None" = None,
     nodes: str = "output",
+    sampling: ArcLengthSampling | ArcLengthSchedule | None = None,
 ) -> list["MolecularCrystal"]:
-    """Materialise path samples as ``MolecularCrystal`` frames.
+    """Materialise stored or arc-length-sampled states as crystal frames.
 
     A ``MolecularCrystal`` template is required (default:
     ``path.model.structure``). Flat forward-kinematics positions are split per
@@ -668,7 +683,7 @@ def crystal_frames_from_path(
         )
     mapping = _molecule_index_map(template, model)
     frames: list[MolecularCrystal] = []
-    for index, state, lam in _export_records(path, nodes):
+    for index, state, lam in _export_records(path, nodes, sampling):
         positions = np.asarray(model.forward(state), dtype=float)
         positions_by_molecule = {
             molecule_index: positions[indices]

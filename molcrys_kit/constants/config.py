@@ -495,6 +495,10 @@ KINEMATICS_DERIVATIVE_REL_TOL = 1e-5
 KINEMATICS_RECONSTRUCTION_TOL_A = 1e-6
 KINEMATICS_CARTESIAN_GAUGE_TOL = 1e-10
 KINEMATICS_ATTACHMENT_FRAME_TOL = 1e-12
+# Bounded pose-recovery work per finite component before rejecting an exact
+# endpoint. These are solver iteration budgets, not geometry tolerances.
+KINEMATICS_ENDPOINT_SKELETON_ITERATIONS = 20
+KINEMATICS_ENDPOINT_TRANSPORT_ITERATIONS = 64
 # Rotation-gauge rejection tolerance for a dimensionless Cartesian cell map.
 KINEMATICS_CELL_ROTATION_GAUGE_TOL = 1e-10
 # Numerical lower bound for each fixed trajectory-metric scale, Angstrom per
@@ -507,6 +511,9 @@ KINEMATICS_CONTACT_RESTART_FRACTION = 0.9
 KINEMATICS_DEFAULT_MAX_STRAIN = 0.05
 # Contact screen: lower bound on a nonbonded heavy-atom separation, Angstrom.
 KINEMATICS_CONTACT_MIN_SEPARATION_A = 1.6
+
+# Upper limit on temporary pair geometry rows while enumerating periodic images.
+KINEMATICS_CONTACT_PAIR_BATCH_SIZE = 16384
 # Soft torsion pull toward the reference joint value during contact-regularized
 # IK. It is much smaller than the default ring angle weight of 1 and is not a
 # torsional energy.
