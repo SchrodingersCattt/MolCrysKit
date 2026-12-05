@@ -3,7 +3,7 @@ import pytest
 from ase import Atoms
 
 from molcrys_kit.kinematics.model import KinematicModel
-from molcrys_kit.kinematics.decomposition import FlexibilityPolicy
+from molcrys_kit.kinematics.decomposition import FlexibilityPolicy, structure_view
 from molcrys_kit.kinematics.errors import EndpointRepresentationError
 
 
@@ -39,6 +39,9 @@ def test_ring_pair_uses_a_backbone_chart_and_bounded_attached_residuals():
     assert model.provenance["ring_chart"] == "cartesian"
     assert len(model.invariants) > len(start)
     assert not first.values.flags.writeable and not last.values.flags.writeable
+    from_view = model.fit(structure_view(stop))
+    assert from_view.accepted
+    np.testing.assert_array_equal(from_view.state.values, last.values)
 
 
 def test_ring_pair_refuses_an_excessive_local_branch_displacement():

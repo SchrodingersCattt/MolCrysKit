@@ -229,13 +229,13 @@ def _target_data(target: Any) -> _Target:
             explicit_pairs=True,
         )
 
-    from .decomposition import structure_view
+    from .decomposition import StructureView, structure_view
 
     try:
-        view = structure_view(target)
+        view = target if isinstance(target, StructureView) else structure_view(target)
     except KinematicError as error:
         raise KinematicError(
-            "targets must be a MolecularCrystal, CrystalMolecule, ASE Atoms or "
+            "targets must be a MolecularCrystal, CrystalMolecule, ASE Atoms, StructureView or "
             f"an (atom_ids, positions) pair: {error}"
         ) from None
     lattice = None

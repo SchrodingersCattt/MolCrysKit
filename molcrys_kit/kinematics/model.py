@@ -461,8 +461,8 @@ class KinematicModel:
             invariants=invariants,
         )
         if exact:
-            start_fit = model.fit(initial)
-            finish_fit = model.fit(final)
+            start_fit = model.fit(view)
+            finish_fit = model.fit(target_view)
             start_fit.require_representable(other=finish_fit)
             finish_fit.require_representable(other=start_fit)
             model._paired_endpoint_states = (start_fit.state, finish_fit.state)
