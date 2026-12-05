@@ -36,6 +36,15 @@ stereocenters retain the reference handedness. Paths blend exact closure
 amplitudes with a cubic smoothstep on each interval. `positions_derivative_at`
 differentiates both the blend and the moving frames.
 
+A pair can declare one cyclic backbone with `ring_atoms` in cyclic order.
+Its Cartesian ring chart absorbs the scaffold deformation, and each singly
+attached branch fits in the moving frame of three ring atoms. The existing
+local displacement bound applies to each branch residual. Ring and branch
+bonds retain the declared bond-length change bound. This model supports a
+single finite component with no fused, spiro or bridged attachment.
+`KinematicModel.paired_endpoint_states` exposes the two verified states for
+bounded-exact models so path initialisers can reuse the fits.
+
 `ContactPolicy.image_pair_thresholds` applies a threshold to one canonical
 atom/image pair. A shift moves the first atom, so reversal negates the shift.
 `optimize_kinematic_path(..., interval_contacts=IntervalContactOptions(...))`

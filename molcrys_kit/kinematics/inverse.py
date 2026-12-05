@@ -1709,6 +1709,8 @@ def _closure_seed(model, state, target):
     for mode in model.modes:
         if mode.provenance == "pair-derived-exact":
             values[model.layout.slice_for(f"mode:{mode.mode_id}")] = 1.
+    for mode_id, coordinates in closure.get("mode_coordinates", {}).items():
+        values[model.layout.slice_for(f"mode:{mode_id}")] = coordinates
     return model.state_from_array(values)
 
 

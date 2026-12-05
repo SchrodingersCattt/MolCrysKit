@@ -299,6 +299,7 @@ class KinematicModel:
     pair_pbc: Mapping[str, tuple[bool, bool, bool]] = field(default_factory=dict)
     invariants: tuple[Any, ...] = ()
     default_objectives: tuple[Any, ...] = ()
+    _paired_endpoint_states: tuple[KinematicState, KinematicState] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         self.invariants = tuple(self.invariants)
@@ -371,6 +372,10 @@ class KinematicModel:
         ``flexibility="approximate"`` the pair is represented by the best rigid
         fit and the model is labelled ``bounded_approximation``.
 
+        ``FlexibilityPolicy(mode="bounded_exact", ring_atoms=...)`` declares a
+        flexible cyclic backbone and fits attached bodies in its moving frames,
+        applying the displacement bound to their local residuals.
+
         Guarantee: ``pair_targets["initial"]`` and ``pair_targets["final"]`` are
         both in ``model.atom_ids`` order - each endpoint's mapped positions are
         permuted into the model's flat atom order with the resolved pairing, so
@@ -393,14 +398,23 @@ class KinematicModel:
             from .decomposition import FlexibilityPolicy
 
             flexibility = FlexibilityPolicy()
-        result = build_decomposition(
-            view,
-            policy=decomposition,
-            flexibility=None if approximate else flexibility,
-            cell=cell,
-            pair=target_view,
-            pair_mapping=mapping,
-        )
+        default_objectives = ()
+        if getattr(flexibility, "ring_atoms", ()):
+            from ._exact_closure import exact_ring_decomposition
+
+            result, ring_invariants, default_objectives = exact_ring_decomposition(
+                view, target_view, mapping, flexibility, decomposition, cell
+            )
+        else:
+            ring_invariants = ()
+            result = build_decomposition(
+                view,
+                policy=decomposition,
+                flexibility=None if approximate else flexibility,
+                cell=cell,
+                pair=target_view,
+                pair_mapping=mapping,
+            )
         if approximate:
             policy = EndpointPolicy.BOUNDED_APPROXIMATION
         elif result.modes:
@@ -436,7 +450,7 @@ class KinematicModel:
         if exact:
             from ._exact_closure import closure_invariants
 
-            invariants = closure_invariants(view, pair_targets["final"], flexibility)
+            invariants = (*closure_invariants(view, pair_targets["final"], flexibility), *ring_invariants)
         model = cls.from_decomposition(
             view,
             result,
@@ -446,13 +460,20 @@ class KinematicModel:
             pair_lattices={"initial": view.lattice, "final": target_view.lattice},
             pair_pbc={"initial": view.pbc, "final": target_view.pbc},
             invariants=invariants,
+            default_objectives=default_objectives,
         )
         if exact:
             start_fit = model.fit(initial)
             finish_fit = model.fit(final)
             start_fit.require_representable(other=finish_fit)
             finish_fit.require_representable(other=start_fit)
+            model._paired_endpoint_states = (start_fit.state, finish_fit.state)
         return model
+
+    @property
+    def paired_endpoint_states(self) -> tuple[KinematicState, KinematicState] | None:
+        """Previously verified start and end states of a bounded-exact pair."""
+        return self._paired_endpoint_states
 
     @classmethod
     def from_decomposition(

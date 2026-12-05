@@ -534,6 +534,7 @@ class FlexibilityPolicy:
     free_bounds: tuple[float, float] | None = None
     freeze_joint_anchors: bool = False
     max_bond_length_change_A: float | None = None
+    ring_atoms: tuple[str | int, ...] = ()
 
     def __post_init__(self) -> None:
         if self.mode not in {"bounded_shape", "bounded_exact", "free"}:
@@ -563,6 +564,9 @@ class FlexibilityPolicy:
             raise DecompositionError("max_bond_length_change_A must be finite and positive")
         if self.mode == "bounded_exact" and tuple(self.eta_bounds) != (0.0, 1.0):
             raise DecompositionError("bounded_exact requires eta_bounds=(0, 1)")
+        object.__setattr__(self, "ring_atoms", tuple(self.ring_atoms))
+        if self.ring_atoms and self.mode != "bounded_exact":
+            raise DecompositionError("ring_atoms requires bounded_exact endpoint pairs")
 
 
 @dataclass(frozen=True)
@@ -620,6 +624,8 @@ def build_decomposition(
     policy = policy or DecompositionPolicy()
     if flexibility is not None and not isinstance(flexibility, FlexibilityPolicy):
         raise DecompositionError("flexibility must be a FlexibilityPolicy")
+    if flexibility is not None and flexibility.ring_atoms:
+        raise DecompositionError("paired ring geometry requires KinematicModel.from_structure_pair")
     if cell is not None and not isinstance(cell, CellPolicy):
         raise DecompositionError("cell must be a CellPolicy")
     if not isinstance(view, StructureView):
