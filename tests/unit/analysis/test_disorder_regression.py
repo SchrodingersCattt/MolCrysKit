@@ -157,6 +157,10 @@ CASES: list[CifCase] = [
         expected_element_totals={"C": 2, "H": 8},
         minimum_random_replicas=1,
     ),
+    CifCase(
+        "synthetic-kinematic-water-pair", "synthetic_kinematic_water_pair.cif", 6,
+        expected_element_totals={"H": 4, "O": 2}, minimum_random_replicas=1,
+    ),
     # --- locked baseline (currently green on main) ---
     CifCase(
         "olex2-embedded-fcf", "olex2_embedded_fcf.cif", 1,
@@ -748,6 +752,25 @@ def test_rigid_motion_methane_topology(cif_data_dir: str):
     moved = translate_molecule(crystal, 0, [0.1, 0.0, 0.0])
     rotated = rotate_molecule(moved, 0, [0.0, 0.0, 1.0], 45.0)
     assert Counter(mol.get_chemical_formula() for mol in rotated.molecules) == Counter({"CH4": 2})
+
+
+def test_synthetic_kinematic_water_pair_topology(cif_data_dir, tmp_path):
+    from molcrys_kit.io.extxyz import read_extxyz, write_extxyz
+    from molcrys_kit.kinematics import ContactPolicy, KinematicModel
+    from molcrys_kit.operations import IntervalContactOptions, optimize_kinematic_path, path_from_states
+
+    source = os.path.join(cif_data_dir, "synthetic_kinematic_water_pair.cif")
+    crystal, _, _, formulas = _resolve(source)
+    assert formulas == Counter({"H2O1": 2})
+    model = KinematicModel.from_structure(crystal)
+    state = model.reference_state()
+    path = path_from_states(model, (state, state), contact_policy=ContactPolicy())
+    result = optimize_kinematic_path(path, interval_contacts=IntervalContactOptions(.1, feasibility_only=True))
+    assert result.solver.converged
+    output = str(tmp_path / "water_path.extxyz")
+    write_extxyz(result.path.to_crystal_frames(), output)
+    for frame in read_extxyz(output, index=":"):
+        assert Counter(mol.get_chemical_formula() for mol in frame.molecules) == Counter({"H2O": 2})
 
 
 def test_olex2_embedded_fcf_topology(cif_data_dir: str):

@@ -28,6 +28,16 @@ two `(positions, lattice)` tuples, where a missing lattice is `None`.
 using the same metric on the actual chords. It preserves the curve, interval
 order and endpoint samples, and reports the achieved CV.
 
+Arc-sampled ASE images store the path's `kinematic_contact_policy` once, on
+the last frame, and mark all frames with
+`kinematic_contact_policy_scope="trajectory"`. ASE reads the last frame by
+default. Stored-node exports keep a policy on each frame by default. Both
+modes accept the explicit `contact_policy_storage="frame"` or
+`contact_policy_storage="trajectory"` argument. The MolCrysKit `write_extxyz`
+batch writer uses the same final-frame storage for ordered frames carrying the
+same declared path policy. It also accepts `contact_policy_storage="frame"`.
+Append and single-frame writes preserve the supplied metadata.
+
 `FlexibilityPolicy(mode="bounded_exact")` keeps the same pair-derived local
 frames and rejects any residual beyond `max_local_displacement_A`.
 The pair undergoes strict fitting at construction. Bond-distance guards use
@@ -90,15 +100,25 @@ last solve, while iteration counts and wall time cover the whole call.
 The phase timings distinguish pair-list rebuild, objective, constraint
 Jacobian and final validation. The inclusive optimizer timing overlaps its
 objective and Jacobian callbacks.
-With `feasibility_only=True` the same scanner drives a sparse, regularized
-restoration step based on the active distance gradients. It checks the
-retracted knots against their model constraints and evaluates each accepted
-step against fresh contact witnesses. Its objective history records contact
+With `feasibility_only=True` the scanner drives a sparse, diagonally
+preconditioned least-squares hinge step. Several pair gradients at the same
+progress share one geometry evaluation. The hinge permits a trial to move
+clear of a contact without attracting the pair back to the clearance target.
+It checks model constraints at retracted knots and checks declared
+`DistanceConstraint` bounds at the interval samples. A trial must preserve the
+sampled bounds and decrease the contact loss. The report identifies sampled
+distance violations and whether restoration stopped at a work limit or
+could not find a feasible decreasing step. If the hinge finds no such step,
+the solver can move toward the active distance targets with a bounded
+least-squares step. Both proposals share the scan, cycle, and wall-clock
+budgets and must pass the same backtracking checks. The report records the
+accepted step models and the reasons trials were rejected. Its objective history records contact
 loss relative to the requested clearance at samples that movable knots can
 affect. Final contact status independently uses the declared physical distance
 thresholds, including at frozen endpoints.
 `probe_progress` adds caller-selected sample points to each affected
-interval and charges them to the same evaluation budget.
+interval and charges new samples to the same evaluation budget. Both intervals
+that meet at a knot can reuse its screened geometry during a scan.
 The interval report records the largest observed sample gap including gaps
 to the bounding knots, `max_step`, and each unfinished or certified interval.
 Every fresh contact enumeration uses the remaining shared evaluation budget.

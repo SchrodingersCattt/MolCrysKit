@@ -8,16 +8,21 @@ from molcrys_kit.kinematics import (
     CellPolicy,
     ContactPolicy,
     DecompositionPolicy,
+    DistanceConstraint,
     FlexibilityPolicy,
     KinematicModel,
     SolverBudget,
     apply_tangent,
+    constraints_satisfied,
     current_lattice,
     tangent_size,
     tangent_slices,
 )
-from molcrys_kit.kinematics._contact_objective import _Pair, _pair_distance, _pair_energy, contact_energy_gradient
-from molcrys_kit.kinematics.optimize import SolverStatus
+from molcrys_kit.kinematics._contact_objective import (
+    _Pair, _distance_gradient_rows, _pair_distance, _pair_energy, contact_energy_gradient,
+)
+from molcrys_kit.kinematics.forward import _build_context
+from molcrys_kit.kinematics.optimize import SolverStatus, TrajectoryObjective
 from molcrys_kit.operations import IntervalContactOptions, optimize_kinematic_path, path_from_states
 from molcrys_kit.operations.kinematic_interval import _IntervalScan, _pullback, _scan_detail
 from molcrys_kit.operations.kinematic_path import _interpolate_slots
@@ -83,6 +88,22 @@ def test_off_node_coincidence_refuses_zero_separating_gradient(feasibility_only)
     assert detail["coincident_contact"]["distance_A"] < 1e-7
 
 
+def test_restoration_refuses_an_off_node_bond_violation():
+    path = _crossing(.4)
+    guard = DistanceConstraint(*path.model.atom_ids, tolerance=0., bounds=(1., 3.), name="bond")
+    assert all(constraints_satisfied(path.model, state, [guard]) for state in path.states)
+    result = optimize_kinematic_path(
+        path, objective=TrajectoryObjective(contact_policy=ContactPolicy(.1)),
+        constraints=[guard],
+        interval_contacts=IntervalContactOptions(.1, feasibility_only=True),
+    )
+    detail = result.solver.contact_report["interval_contacts"]
+    assert result.solver.status is SolverStatus.INFEASIBLE_CONSTRAINTS
+    assert result.path.states == path.states
+    failures = detail["sampled_distance_guards"]["failures"]
+    assert any(row["name"] == "bond" and .2 < row["progress"] < .8 for row in failures)
+
+
 def test_variable_cell_scan_keeps_multiple_contact_witnesses_and_reports_spacing():
     path = _crossing(.4, periodic=True)
     options = IntervalContactOptions(.1, feasibility_only=True)
@@ -131,6 +152,15 @@ def test_interval_contact_pullback_matches_rotation_mode_and_cell_finite_differe
 
     state, positions, current = interpolated(left, right)
     _, upstream = contact_energy_gradient(model, state, positions, current, policy, [pair], variable_cell=True)
+    context = _build_context(model, state)
+    self_image = _Pair(0, 0, (1, 0, 0))
+    rows = _distance_gradient_rows(model, state, context, [pair, self_image])
+    for individual, row in zip((pair, self_image), rows, strict=True):
+        _, expected = contact_energy_gradient(
+            model, state, positions, current, policy, [individual], variable_cell=True
+        )
+        gap = 20. - _pair_distance(individual, positions, current)
+        np.testing.assert_allclose(row, expected/(-2*gap), atol=1e-11)
     gradients = _pullback(model, left, right, u, upstream)
     for endpoint in range(2):
         for index in (*range(root.start, root.stop), *range(cell.start, cell.stop), mode.start):
