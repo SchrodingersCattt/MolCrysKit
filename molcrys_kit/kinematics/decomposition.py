@@ -1430,6 +1430,18 @@ def _select_exact_joint_subset(view, target, mapping, policy, record):
     component = record["component"]
     attempts = 0
     initial_failure = None
+    deferred = []
+
+    def finalize(trial, dropped, refined_attempts):
+        trial["report"] = {
+            **record["report"], "cuts": len(trial["cut_records"]), "fragments": len(trial["ordered_fragments"]),
+            "joint_subset_search": {"attempts": attempts, "budget": int(policy.joint_subset_budget),
+                                    "refined_attempts": refined_attempts,
+                                    "dropped": [tuple(component.atom_ids[index] for index in sorted(pair))
+                                                for pair in dropped]},
+        }
+        return trial
+
     for dropped in _candidate_cut_subsets(optional):
         if attempts == policy.joint_subset_budget:
             break
@@ -1445,18 +1457,24 @@ def _select_exact_joint_subset(view, target, mapping, policy, record):
         bodies = [_body_spec(view, body) for body in body_records]
         try:
             _pair_shape_modes(view, target, mapping, policy, bodies, joints=joints,
-                              warnings=[], closure_seed={})
+                              warnings=[], closure_seed={}, _refine_exact_poses=False)
         except EndpointRepresentationError as error:
             if initial_failure is None:
                 initial_failure = error
+            deferred.append((trial, dropped, bodies, joints))
             continue
-        trial["report"] = {
-            **record["report"], "cuts": len(cuts), "fragments": len(fragments),
-            "joint_subset_search": {"attempts": attempts, "budget": int(policy.joint_subset_budget),
-                                    "dropped": [tuple(component.atom_ids[index] for index in sorted(pair))
-                                                for pair in dropped]},
-        }
-        return trial
+        return finalize(trial, dropped, refined_attempts=0)
+    # A cheap pose need not establish infeasibility. When that pass finds no
+    # viable partition, revisit the same bounded list with coupled pose fits.
+    for refined_attempts, (trial, dropped, bodies, joints) in enumerate(deferred, start=1):
+        try:
+            _pair_shape_modes(view, target, mapping, policy, bodies, joints=joints,
+                              warnings=[], closure_seed={})
+        except EndpointRepresentationError as error:
+            if refined_attempts == 1:
+                initial_failure = error
+            continue
+        return finalize(trial, dropped, refined_attempts)
     raise EndpointRepresentationError(message=(
         f"component {component.index}: no bounded joint partition in {attempts} attempt(s); "
         f"original partition: {initial_failure}"
@@ -1888,6 +1906,8 @@ def _attachment_pair_displacement(
     *,
     transported_frames: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
     joint_angles: dict[str, float] | None = None,
+    prescribed_angle: float | None = None,
+    degenerate_joints: set[str] | None = None,
 ) -> np.ndarray | None:
     """Pair-derived displacement that keeps the joint attachment consistent.
 
@@ -1935,16 +1955,21 @@ def _attachment_pair_displacement(
             "the reconstructed joint axis would be undefined"
         )
     axis = target_from_pivot[anchor_index] / distance
-    products = target_from_pivot.T @ reference_from_pivot
-    # Maximize sum_i (U_i M) . V_i over the one-parameter rotation M about the
-    # target attachment axis; the projected part is already removed by `axis`.
-    cosine_term = float(np.trace(products) - axis @ products @ axis)
-    skew = products - products.T
-    sine_term = float(axis @ np.array([skew[2, 1], skew[0, 2], skew[1, 0]]))
-    degenerate = joint_angles is not None and np.hypot(sine_term, cosine_term) <= (
-        _PAIR_LOCAL_DISPLACEMENT_TOL_A * float(np.linalg.norm(products))
-    )
-    angle = 0.0 if degenerate else float(np.arctan2(sine_term, cosine_term))
+    if prescribed_angle is None:
+        products = target_from_pivot.T @ reference_from_pivot
+        # Maximize sum_i (U_i M) . V_i over the one-parameter rotation M about
+        # the target axis; the projected part is already removed by `axis`.
+        cosine_term = float(np.trace(products) - axis @ products @ axis)
+        skew = products - products.T
+        sine_term = float(axis @ np.array([skew[2, 1], skew[0, 2], skew[1, 0]]))
+        degenerate = joint_angles is not None and np.hypot(sine_term, cosine_term) <= (
+            _PAIR_LOCAL_DISPLACEMENT_TOL_A * float(np.linalg.norm(products))
+        )
+        if degenerate and degenerate_joints is not None:
+            degenerate_joints.add(joint.joint_id)
+        angle = 0.0 if degenerate else float(np.arctan2(sine_term, cosine_term))
+    else:
+        angle = prescribed_angle
     rotation = get_rotation_matrix(axis, angle)
     if transported_frames is not None:
         origin = pivot_deformed + (offset - pivot_deformed) @ rotation.T
@@ -1972,6 +1997,7 @@ def _pair_shape_modes(
     protected_notes: list[dict[str, Any]] | None = None,
     pair_notes: list[str] | None = None,
     closure_seed: dict[str, Any] | None = None,
+    _refine_exact_poses: bool = True,
 ) -> list[LocalModeSpec]:
     """Derive one bounded shape mode per body whose mapped template changed.
 
@@ -2014,6 +2040,18 @@ def _pair_shape_modes(
     collected_notes: list[dict[str, Any]] = []
     attachment_bodies: list[str] = []
     joint_angles: dict[str, float] = {}
+    exact_displacements = None
+    if flexibility.mode == "bounded_exact" and not (
+        flexibility.protected_atom_groups or flexibility.freeze_joint_anchors
+    ):
+        from ._exact_closure import fit_transported_pair_frames
+
+        endpoint_frames, joint_angles, exact_displacements, fit_summary = fit_transported_pair_frames(
+            view, bodies, joints, target_positions, endpoint_frames, reference_centroids,
+            flexibility.max_local_displacement_A, refine=_refine_exact_poses,
+        )
+        if closure_seed is not None:
+            closure_seed["skeleton_fit"] = fit_summary
     delivered: dict[str, np.ndarray] = {
         body.body_id: np.zeros_like(body.local_positions, dtype=float)
         for body in bodies
@@ -2021,9 +2059,9 @@ def _pair_shape_modes(
     for body_id in _parent_first_order(bodies):
         body = body_by_id[body_id]
         local = np.asarray(body.local_positions, dtype=float)
-        displacement = None
+        displacement = None if exact_displacements is None else exact_displacements[body_id]
         joint = joint_of_body.get(body_id)
-        if joint is not None:
+        if joint is not None and displacement is None:
             displacement = _attachment_pair_displacement(
                 body,
                 joint,
@@ -2037,6 +2075,8 @@ def _pair_shape_modes(
             )
             if displacement is not None:
                 attachment_bodies.append(body_id)
+        elif joint is not None and exact_displacements is not None:
+            attachment_bodies.append(body_id)
         if displacement is None:
             target_centroid = endpoint_frames[body_id][1]
             rotation = endpoint_frames[body_id][0]
@@ -2050,7 +2090,8 @@ def _pair_shape_modes(
         if maximum > flexibility.max_local_displacement_A:
             if flexibility.mode == "bounded_exact":
                 raise EndpointRepresentationError(message=(
-                    f"body {body.body_id!r} requires a local displacement of {maximum:.6g} A; "
+                    f"body {body.body_id!r} still has a local displacement of {maximum:.6g} A "
+                    "in the candidate frames; "
                     f"limit is {flexibility.max_local_displacement_A:.6g} A"
                 ))
             scale = float(flexibility.max_local_displacement_A) / maximum

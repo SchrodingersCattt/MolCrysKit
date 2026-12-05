@@ -39,12 +39,25 @@ output samples preserves its control mesh, positions and progress derivatives.
 Optimization takes the stored samples as movable control knots of a new curve.
 `positions_derivative_at` differentiates both the blend and the moving frames.
 
+For moving, unprotected frames, a candidate that exceeds the local bound
+receives a coupled pose fit before refusal. This fits the allowed skeleton
+against the unwrapped mapped atoms, including descendants of underdetermined
+joint attachments, and recomputes each local residual in the resulting frame.
+If necessary, a separate bounded-iteration step adjusts root poses and joint
+angles to reduce the largest local residual. The fitted skeleton's positional
+error and the selected local residual describe different quantities. A failed
+search reports the candidate it achieved. Its result is not a global lower
+bound for that endpoint. The endpoint is still independently reconstructed
+and checked against the original tolerance and `max_local_displacement_A`.
+
 A pair can declare one cyclic backbone with `ring_atoms` in cyclic order.
 Its Cartesian ring chart absorbs the scaffold deformation, and each singly
 attached branch fits in the moving frame of three ring atoms. The existing
 local displacement bound applies to each branch residual. Ring and branch
 bonds retain the declared bond-length change bound. This model supports a
 single finite component with no fused, spiro or bridged attachment.
+Ordinary pair decomposition does not infer a flexible cyclic scaffold.
+Use `ring_atoms` when the endpoint change requires that chart.
 `KinematicModel.paired_endpoint_states` exposes the two verified states for
 bounded-exact models so path initialisers can reuse the fits.
 
@@ -52,8 +65,10 @@ For bounded-exact pairs without a declared ring, `joint_subset_budget` can
 bound an optional search over topology-derived cuts for each component.
 It tries the original partition, the explicitly forced cuts alone, then
 intermediate subsets. Forced cuts and ring closure edges remain fixed. Each
-proposal must satisfy the original local displacement bound, and the accepted
-model still undergoes strict endpoint fitting. The default budget of zero
+proposal first receives a direct frame estimate. If none is feasible, the
+same budgeted list is revisited with coupled pose fits. The accepted proposal
+must satisfy the original local displacement bound and strict endpoint
+fitting. The default budget of zero
 keeps the original partitioning behavior.
 
 `ContactPolicy.image_pair_thresholds` applies a threshold to one canonical

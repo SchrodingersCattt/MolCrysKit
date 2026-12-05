@@ -495,6 +495,10 @@ KINEMATICS_DERIVATIVE_REL_TOL = 1e-5
 KINEMATICS_RECONSTRUCTION_TOL_A = 1e-6
 KINEMATICS_CARTESIAN_GAUGE_TOL = 1e-10
 KINEMATICS_ATTACHMENT_FRAME_TOL = 1e-12
+# Bounded pose-recovery work per finite component before rejecting an exact
+# endpoint. These are solver iteration budgets, not geometry tolerances.
+KINEMATICS_ENDPOINT_SKELETON_ITERATIONS = 20
+KINEMATICS_ENDPOINT_TRANSPORT_ITERATIONS = 64
 # Rotation-gauge rejection tolerance for a dimensionless Cartesian cell map.
 KINEMATICS_CELL_ROTATION_GAUGE_TOL = 1e-10
 # Numerical lower bound for each fixed trajectory-metric scale, Angstrom per

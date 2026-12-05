@@ -27,11 +27,6 @@ def _pair_with_one_rotated_bridge():
 def test_bounded_joint_subset_preserves_forced_bridges_and_reconstructs_endpoint():
     initial, final, moved_edge = _pair_with_one_rotated_bridge()
     decomposition = DecompositionPolicy(force_joints=(moved_edge,))
-    with pytest.raises(EndpointRepresentationError, match="local displacement"):
-        KinematicModel.from_structure_pair(
-            initial, final, decomposition=decomposition,
-            flexibility=FlexibilityPolicy(mode="bounded_exact", max_local_displacement_A=.3),
-        )
     fitted = KinematicModel.from_structure_pair(
         initial, final, decomposition=decomposition,
         flexibility=FlexibilityPolicy(mode="bounded_exact", max_local_displacement_A=.3,
@@ -41,6 +36,7 @@ def test_bounded_joint_subset_preserves_forced_bridges_and_reconstructs_endpoint
     assert moved_edge in [tuple(sorted(joint.chemical_anchor)) for joint in fitted.joints]
     assert report["attempts"] <= report["budget"]
     assert report["dropped"]
+    assert report["refined_attempts"] == 0
     first, last = fitted.paired_endpoint_states
     np.testing.assert_allclose(fitted.forward(first), initial.positions, atol=1e-8)
     np.testing.assert_allclose(fitted.forward(last), final.positions, atol=1e-8)
@@ -48,8 +44,49 @@ def test_bounded_joint_subset_preserves_forced_bridges_and_reconstructs_endpoint
 
 def test_bounded_joint_subset_reports_budget_exhaustion_without_switching_models():
     initial, final, _ = _pair_with_one_rotated_bridge()
+    # Lengthen a mapped edge beyond what either atom can carry under this cap.
+    edge = final.positions[0] - final.positions[1]
+    final.positions[0] += .08 * edge / np.linalg.norm(edge)
     with pytest.raises(EndpointRepresentationError, match=r"no bounded joint partition in 1 attempt"):
         KinematicModel.from_structure_pair(
-            initial, final, flexibility=FlexibilityPolicy(mode="bounded_exact", max_local_displacement_A=.3,
+            initial, final, flexibility=FlexibilityPolicy(mode="bounded_exact", max_local_displacement_A=.01,
                                                           joint_subset_budget=1),
         )
+
+
+def test_downstream_atoms_determine_pose_of_degenerate_child():
+    initial, final, moved_edge = _pair_with_one_rotated_bridge()
+    decomposition = DecompositionPolicy(force_joints=(moved_edge,))
+    skeleton = KinematicModel.from_structure(initial, decomposition=decomposition)
+    values = skeleton.reference_state().as_array()
+    twists = (.75, -.35, .5, -.3, .38)
+    for joint, angle in zip(skeleton.joints, twists, strict=True):
+        values[skeleton.layout.slice_for(f"joint:{joint.joint_id}")] = angle
+    final.positions = skeleton.forward(skeleton.state_from_array(values))
+    fitted = KinematicModel.from_structure_pair(
+        initial, final, decomposition=decomposition,
+        flexibility=FlexibilityPolicy(mode="bounded_exact", max_local_displacement_A=.03),
+    )
+    child = fitted.body(fitted.joints[0].child_body_id)
+    assert len(child.atom_ids) == 1  # no angular information about that bond axis
+    assert len(fitted.joints) == len(twists)
+    diagnostic = next(iter(fitted.provenance["bounded_exact_seed"]["skeleton_fit"].values()))
+    assert diagnostic["initial_max_local_displacement_A"] > .5
+    assert diagnostic["skeleton_max_position_error_A"] < 1e-7
+    assert diagnostic["selected_max_local_displacement_A"] < 1e-7
+    np.testing.assert_allclose(fitted.forward(fitted.paired_endpoint_states[1]), final.positions, atol=1e-8)
+
+
+def test_transported_pose_reduces_maximum_even_when_least_squares_pose_exceeds_bound():
+    start = Atoms("C3", positions=[[0., 0., 0.], [1.5, 0., 0.], [3., 0., 0.]])
+    stop = start.copy()
+    stop.positions[-1, 0] += .15
+    fitted = KinematicModel.from_structure_pair(
+        start, stop, decomposition=DecompositionPolicy(rotatable_policy="none"),
+        flexibility=FlexibilityPolicy(mode="bounded_exact", max_local_displacement_A=.09),
+    )
+    note = next(iter(fitted.provenance["bounded_exact_seed"]["skeleton_fit"].values()))
+    assert note["initial_max_local_displacement_A"] == pytest.approx(.1)
+    assert note["refined_transported_poses"]
+    assert note["selected_max_local_displacement_A"] == pytest.approx(.075, abs=1e-6)
+    np.testing.assert_allclose(fitted.forward(fitted.paired_endpoint_states[1]), stop.positions, atol=1e-8)
