@@ -108,7 +108,11 @@ It checks model constraints at retracted knots and checks declared
 `DistanceConstraint` bounds at the interval samples. A trial must preserve the
 sampled bounds and decrease the contact loss. The report identifies sampled
 distance violations and whether restoration stopped at a work limit or
-could not find a feasible decreasing step. Its objective history records contact
+could not find a feasible decreasing step. If the hinge finds no such step,
+the solver can move toward the active distance targets with a bounded
+least-squares step. Both proposals share the scan, cycle, and wall-clock
+budgets and must pass the same backtracking checks. The report records the
+accepted step models and the reasons trials were rejected. Its objective history records contact
 loss relative to the requested clearance at samples that movable knots can
 affect. Final contact status independently uses the declared physical distance
 thresholds, including at frozen endpoints.

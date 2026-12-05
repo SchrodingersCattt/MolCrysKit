@@ -93,6 +93,25 @@ def test_interval_active_set_repairs_crossing_with_unchanged_endpoints(feasibili
     assert result.path.start is path.start and result.path.stop is path.stop
 
 
+def test_restoration_uses_contact_targets_after_a_flat_hinge_step(monkeypatch):
+    from molcrys_kit.operations import kinematic_interval
+
+    path = _translating_pair(0.4)
+
+    def flat_step(matrix, gaps, seed, free, scanner):
+        return np.zeros(matrix.shape[1])
+
+    monkeypatch.setattr(kinematic_interval, "_hinge_step", flat_step)
+    options = IntervalContactOptions(max_step=.08, max_evaluations=200, feasibility_only=True)
+    result = optimize_kinematic_path(path, interval_contacts=options)
+    detail = result.solver.contact_report["interval_contacts"]
+    assert result.solver.converged
+    assert set(detail["accepted_step_models"]) == {"target"}
+    assert detail["rejected_trials"]["contact_loss"] == 4
+    assert detail["evaluations"] <= options.max_evaluations
+    assert result.path.start is path.start and result.path.stop is path.stop
+
+
 def test_interval_scan_invalidates_only_segments_touching_a_changed_node():
     path = _translating_pair(0.4)
     scanner = _IntervalScan(path.contact_policy.bind(path.model), IntervalContactOptions(.2), np.inf)
