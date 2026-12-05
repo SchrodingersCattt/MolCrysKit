@@ -14,6 +14,7 @@ from molcrys_kit.kinematics.observables import AtomPosition
 from molcrys_kit.kinematics.schedules import ObservableSchedule
 from molcrys_kit.kinematics.solver import IKProblem
 from molcrys_kit.kinematics.tasks import ObservableTarget
+from molcrys_kit.operations import ArcLengthSampling
 from molcrys_kit.operations.kinematic_bridge import (
     crystal_frames_from_path,
     path_to_ase_images,
@@ -95,6 +96,36 @@ def test_declared_policy_survives_extxyz_and_requires_explicit_reapplication():
     rebuilt = path_from_states(model, fitted_states, contact_policy=explicit)
     assert validate_kinematic_path(rebuilt).accepted
     assert explicit.to_dict() == policy.to_dict()
+
+
+def test_arc_sampled_extxyz_stores_one_policy_and_keeps_geometry():
+    model = _model()
+    state = model.reference_state()
+    policy = _policy(model)
+    path = path_from_states(model, (state, state), contact_policy=policy)
+    sampling = ArcLengthSampling(5)
+    template = path.to_ase_images()[0]
+    compact = path.to_ase_images(template=template, sampling=sampling)
+    standalone = path.to_ase_images(
+        template=template, sampling=sampling, contact_policy_storage="frame"
+    )
+    stream = StringIO()
+    write(stream, compact, format="extxyz")
+    stream.seek(0)
+    restored = read(stream, index=":", format="extxyz")
+    key = "kinematic_contact_policy"
+    assert len(restored) == len(standalone) == 5
+    assert all(key not in frame.info for frame in restored[:-1])
+    assert all(frame.info["kinematic_contact_policy_scope"] == "trajectory" for frame in restored)
+    assert restored[-1].info[key] == template.info[key] == policy.to_dict()
+    stream.seek(0)
+    assert read(stream, format="extxyz").info[key] == policy.to_dict()
+    for actual, reference in zip(restored, standalone, strict=True):
+        assert reference.info[key] == policy.to_dict()
+        assert np.array_equal(actual.arrays["mck_atom_id"], reference.arrays["mck_atom_id"])
+        np.testing.assert_allclose(actual.positions, reference.positions)
+        np.testing.assert_allclose(actual.cell, reference.cell)
+        assert np.array_equal(actual.pbc, reference.pbc)
 
 
 def test_report_records_the_effective_caller_override_without_rewriting_frames():

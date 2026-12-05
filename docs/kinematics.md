@@ -28,6 +28,13 @@ two `(positions, lattice)` tuples, where a missing lattice is `None`.
 using the same metric on the actual chords. It preserves the curve, interval
 order and endpoint samples, and reports the achieved CV.
 
+Arc-sampled ASE images store the path's `kinematic_contact_policy` once, on
+the last frame, and mark all frames with
+`kinematic_contact_policy_scope="trajectory"`. ASE reads the last frame by
+default. Stored-node exports keep a policy on each frame by default. Both
+modes accept the explicit `contact_policy_storage="frame"` or
+`contact_policy_storage="trajectory"` argument.
+
 `FlexibilityPolicy(mode="bounded_exact")` keeps the same pair-derived local
 frames and rejects any residual beyond `max_local_displacement_A`.
 The pair undergoes strict fitting at construction. Bond-distance guards use
