@@ -57,7 +57,9 @@ With `feasibility_only=True` the same scanner drives a sparse, regularized
 restoration step based on the active distance gradients. It checks the
 retracted knots against their model constraints and evaluates each accepted
 step against fresh contact witnesses. Its objective history records contact
-loss rather than the path length and smoothness objective.
+loss relative to the requested clearance at samples that movable knots can
+affect. Final contact status independently uses the declared physical distance
+thresholds, including at frozen endpoints.
 `probe_progress` adds caller-selected sample points to each affected
 interval and charges them to the same evaluation budget.
 

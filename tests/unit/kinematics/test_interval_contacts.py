@@ -105,6 +105,16 @@ def test_interval_scan_invalidates_only_segments_touching_a_changed_node():
     assert scanner.rescanned == [(0, 1, 2), (0, 1)]
 
 
+def test_restoration_does_not_require_extra_clearance_at_frozen_nodes():
+    clear = _translating_pair(1.001)
+    result = optimize_kinematic_path(clear, free_frames=(), interval_contacts=IntervalContactOptions(
+        max_step=.1, feasibility_only=True, clearance_A=.02))
+    report = result.solver.contact_report["interval_contacts"]
+    assert report["status"] == "sampled"
+    assert report["clearance_target_reached"]
+    assert result.path.states == clear.states
+
+
 def test_interval_scanner_also_evaluates_explicit_probe_progress(monkeypatch):
     path = _translating_pair(.4)
     evaluate = KinematicPath.evaluate

@@ -101,6 +101,7 @@ class _IntervalScan:
         self.adjacency = {}
         self.rescanned = []
         self.witnesses = {}
+        self.free_frames = frozenset()
 
     def scan(self, path):
         pending = []
@@ -141,8 +142,11 @@ class _IntervalScan:
                 margin = distance - self.policy.threshold(*pair.key)
                 separation = min(margin, separation)
                 if margin < self.options.clearance_A:
-                    item = margin, index, float((s-left)/(right-left)), pair, distance
-                    if pair not in witnesses or item[0] < witnesses[pair][0]:
+                    u = float((s-left)/(right-left))
+                    item = margin, index, u, pair, distance
+                    movable = ((u < 1 and index in self.free_frames)
+                               or (u > 0 and index + 1 in self.free_frames))
+                    if movable and (pair not in witnesses or item[0] < witnesses[pair][0]):
                         witnesses[pair] = item
                     if margin < 0 and (best is None or margin < best[0]):
                         best = item
@@ -228,21 +232,23 @@ def _stable_geometry(model, states, constraints):
     return not any(report.violated() for report in reports), reports
 
 
-def _violation_loss(scanner):
-    return sum(min(0., row[0])**2 for group in scanner.witnesses.values() for row in group.values())
+def _restoration_loss(scanner):
+    clearance = scanner.options.clearance_A
+    return sum(max(0., clearance - row[0])**2 for group in scanner.witnesses.values() for row in group.values())
 
 
 def _restore_contacts(path, objective, constraints, budget, free, scanner):
     model = path.model
     free = _resolve_free_indices(path.n_frames, free)
+    scanner.free_frames = frozenset(free)
     current = path
     results = scanner.scan(current)
-    initial = _violation_loss(scanner)
+    initial = _restoration_loss(scanner)
     accepted = [initial]
     witnesses = sum(len(group) for group in scanner.witnesses.values())
     stable, guards = _stable_geometry(model, current.states, constraints)
     for _ in range(min(scanner.options.max_cycles, budget.max_iterations)):
-        if accepted[-1] == 0 or not all(row[1] for row in results) or not free:
+        if accepted[-1] <= 1e-10 or not all(row[1] for row in results) or not free:
             break
         try:
             direction = _restoration_direction(current, free, scanner)
@@ -262,7 +268,7 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
                 continue
             trial = replace(current, states=tuple(states))
             trial_results = scanner.scan(trial)
-            loss = _violation_loss(scanner)
+            loss = _restoration_loss(scanner)
             if all(row[1] for row in trial_results) and loss < accepted[-1]:
                 current, results, guards, stable = trial, trial_results, trial_guards, True
                 accepted.append(loss)
@@ -273,7 +279,7 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
         if time.monotonic() >= scanner.deadline:
             break
     complete = all(row[1] for row in results)
-    contact_ok = complete and accepted[-1] == 0
+    contact_ok = complete and not any(row[0] is not None for row in results)
     label = "certified" if contact_ok and all(row[2] for row in results) else "sampled" if contact_ok else "incomplete" if not complete else "violated"
     if not stable:
         state = SolverStatus.INFEASIBLE_CONSTRAINTS
@@ -286,6 +292,7 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
                               contact_report={"interval_contacts": {"status": label, "evaluations": scanner.evaluations,
                                                                     "coverage_complete": complete, "active_contacts": witnesses,
                                                                     "rescanned_intervals": scanner.rescanned,
+                                                                    "clearance_target_reached": accepted[-1] <= 1e-10,
                                                                     "restoration_loss_A2": accepted}},
                               message=f"Contact feasibility only: {label}")
 
