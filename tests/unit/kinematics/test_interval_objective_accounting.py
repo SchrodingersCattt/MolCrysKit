@@ -1,3 +1,6 @@
+import time
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -39,8 +42,6 @@ def test_positive_sub_clearance_penalty_is_included_in_independent_objective():
     assert report["independent_interval_objective"] == pytest.approx(.03 ** 2)
     assert report["independent_total_objective"] == pytest.approx(result.final_value)
     assert report["objective_consistent"]
-from types import SimpleNamespace
-import time
 
 
 
