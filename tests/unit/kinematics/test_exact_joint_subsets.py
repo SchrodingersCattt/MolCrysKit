@@ -5,6 +5,7 @@ from ase import Atoms
 from molcrys_kit.constants.config import KEY_ATOM_ID
 from molcrys_kit.kinematics.decomposition import DecompositionPolicy, FlexibilityPolicy
 from molcrys_kit.kinematics.errors import EndpointRepresentationError
+from molcrys_kit.kinematics.forward import local_mode_displacements
 from molcrys_kit.kinematics.model import KinematicModel
 
 
@@ -75,6 +76,51 @@ def test_downstream_atoms_determine_pose_of_degenerate_child():
     assert diagnostic["skeleton_max_position_error_A"] < 1e-7
     assert diagnostic["selected_max_local_displacement_A"] < 1e-7
     np.testing.assert_allclose(fitted.forward(fitted.paired_endpoint_states[1]), final.positions, atol=1e-8)
+
+
+def test_subset_search_refines_single_declared_partition_before_rejecting_seed():
+    initial, final, _ = _pair_with_one_rotated_bridge()
+    declared = (("0", "1"), ("1", "2"), ("2", "3"), ("3", "4"), ("4", "5"))
+    decomposition = DecompositionPolicy(rotatable_policy="none", force_joints=declared)
+    skeleton = KinematicModel.from_structure(initial, decomposition=decomposition)
+    values = skeleton.reference_state().as_array()
+    twists = (0.75, -0.35, 0.5, -0.3, 0.38)
+    for joint, angle in zip(skeleton.joints, twists, strict=True):
+        values[skeleton.layout.slice_for(f"joint:{joint.joint_id}")] = angle
+    final.positions = skeleton.forward(skeleton.state_from_array(values))
+    final.positions[-1] += (0.015, 0.006, -0.004)
+
+    mapping = {atom_id: atom_id for atom_id in skeleton.atom_ids}
+    cap = 0.50
+    fitted = KinematicModel.from_structure_pair(
+        initial,
+        final,
+        mapping=mapping,
+        decomposition=decomposition,
+        flexibility=FlexibilityPolicy(
+            mode="bounded_exact", max_local_displacement_A=cap, joint_subset_budget=1
+        ),
+    )
+    search = fitted.provenance["components"][0]["joint_subset_search"]
+    assert search["attempts"] == search["budget"] == search["refined_attempts"] == 1
+    assert search["dropped"] == []
+    assert fitted.pair_mapping == mapping
+    assert {frozenset(joint.chemical_anchor) for joint in fitted.joints} == set(
+        map(frozenset, declared)
+    )
+    diagnostic = next(
+        iter(fitted.provenance["bounded_exact_seed"]["skeleton_fit"].values())
+    )
+    assert diagnostic["initial_max_local_displacement_A"] > cap
+    start, stop = fitted.paired_endpoint_states
+    np.testing.assert_allclose(fitted.forward(start), initial.positions, atol=1e-8)
+    np.testing.assert_allclose(fitted.forward(stop), final.positions, atol=1e-8)
+    realized = local_mode_displacements(fitted, stop)
+    assert (
+        0.0
+        < max(np.linalg.norm(delta, axis=1).max() for delta in realized.values())
+        <= cap
+    )
 
 
 def test_transported_pose_reduces_maximum_even_when_least_squares_pose_exceeds_bound():
