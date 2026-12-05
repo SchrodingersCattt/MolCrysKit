@@ -82,9 +82,10 @@ def test_interval_contact_finds_a_crossing_and_keeps_output_nodes(monkeypatch):
     json.dumps(sampling, allow_nan=False)
 
 
-def test_interval_active_set_repairs_crossing_with_unchanged_endpoints():
+@pytest.mark.parametrize("feasibility_only", [False, True])
+def test_interval_active_set_repairs_crossing_with_unchanged_endpoints(feasibility_only):
     path = _translating_pair(0.4)
-    result = optimize_kinematic_path(path, interval_contacts=IntervalContactOptions(max_step=.1))
+    result = optimize_kinematic_path(path, interval_contacts=IntervalContactOptions(max_step=.08, feasibility_only=feasibility_only))
     report = result.solver.contact_report["interval_contacts"]
     assert report["active_contacts"] > 0
     assert report["status"] == "sampled"

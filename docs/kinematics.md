@@ -39,6 +39,11 @@ enumeration uses the state lattice. The outer search rescans the intervals
 incident on changed knots and subdivides near contact. A sampled result states
 the resolution used. Static intervals or intervals bounded by a caller-supplied
 conservative displacement bound can be certified continuously.
+With `feasibility_only=True` the same scanner drives a sparse, regularized
+restoration step based on the active distance gradients. It checks the
+retracted knots against their model constraints and evaluates each accepted
+step against fresh contact witnesses. Its objective history records contact
+loss rather than the path length and smoothness objective.
 
 ---
 
