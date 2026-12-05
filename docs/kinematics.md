@@ -45,6 +45,14 @@ single finite component with no fused, spiro or bridged attachment.
 `KinematicModel.paired_endpoint_states` exposes the two verified states for
 bounded-exact models so path initialisers can reuse the fits.
 
+For bounded-exact pairs without a declared ring, `joint_subset_budget` can
+bound an optional search over topology-derived cuts for each component.
+It tries the original partition, the explicitly forced cuts alone, then
+intermediate subsets. Forced cuts and ring closure edges remain fixed. Each
+proposal must satisfy the original local displacement bound, and the accepted
+model still undergoes strict endpoint fitting. The default budget of zero
+keeps the original partitioning behavior.
+
 `ContactPolicy.image_pair_thresholds` applies a threshold to one canonical
 atom/image pair. A shift moves the first atom, so reversal negates the shift.
 `optimize_kinematic_path(..., interval_contacts=IntervalContactOptions(...))`

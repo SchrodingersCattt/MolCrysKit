@@ -26,6 +26,8 @@ component is finite, and an extended component is refused with
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from itertools import combinations
+from numbers import Integral
 from typing import Any, Mapping, Sequence
 
 import numpy as np
@@ -535,6 +537,7 @@ class FlexibilityPolicy:
     freeze_joint_anchors: bool = False
     max_bond_length_change_A: float | None = None
     ring_atoms: tuple[str | int, ...] = ()
+    joint_subset_budget: int = 0
 
     def __post_init__(self) -> None:
         if self.mode not in {"bounded_shape", "bounded_exact", "free"}:
@@ -567,6 +570,11 @@ class FlexibilityPolicy:
         object.__setattr__(self, "ring_atoms", tuple(self.ring_atoms))
         if self.ring_atoms and self.mode != "bounded_exact":
             raise DecompositionError("ring_atoms requires bounded_exact endpoint pairs")
+        if (not isinstance(self.joint_subset_budget, Integral) or isinstance(self.joint_subset_budget, bool)
+                or self.joint_subset_budget < 0):
+            raise DecompositionError("joint_subset_budget must be a nonnegative integer")
+        if self.joint_subset_budget and (self.mode != "bounded_exact" or self.ring_atoms):
+            raise DecompositionError("joint_subset_budget requires a non-ring bounded_exact pair")
 
 
 @dataclass(frozen=True)
@@ -674,6 +682,15 @@ def build_decomposition(
     closure_edges: list[tuple[str, str]] = []
     truncations: list[dict[str, Any]] = []
     component_reports: list[dict[str, Any]] = []
+    mapping: dict[str, str] = {}
+    pair_info: dict[str, Any] = {}
+    search = bool(flexibility is not None and flexibility.joint_subset_budget)
+    if search:
+        if pair is None:
+            raise DecompositionError("joint subset search requires two mapped endpoints")
+        if flexibility.protected_atom_groups or flexibility.freeze_joint_anchors:
+            raise DecompositionError("joint subset search requires unprotected, moving local frames")
+        mapping, pair_info = _resolve_pair_mapping(view, pair, pair_mapping, warnings=warnings)
 
     for component in view.components:
         record = _build_component(
@@ -692,6 +709,8 @@ def build_decomposition(
             truncations=truncations,
             symmetric_components=symmetric_components,
         )
+        if search:
+            record = _select_exact_joint_subset(view, pair, mapping, flexibility, record)
         component_records.append(record)
         closure_edges.extend(record["closure_edges"])
         component_reports.append(record["report"])
@@ -723,14 +742,12 @@ def build_decomposition(
 
     bodies = [_body_spec(view, record) for record in body_records]
 
-    mapping: dict[str, str] = {}
     modes: list[LocalModeSpec] = []
-    pair_info: dict[str, Any] = {}
     protected_notes: list[dict[str, Any]] = []
     attachment_notes: list[str] = []
     closure_seed: dict[str, Any] = {}
     joint_anchor_report: dict[str, Any] | None = None
-    if pair is not None:
+    if pair is not None and not search:
         mapping, pair_info = _resolve_pair_mapping(
             view, pair, pair_mapping, warnings=warnings
         )
@@ -1335,36 +1352,7 @@ def _build_component(
             f"{len(dropped)} joint candidates in component {component.index}"
         )
 
-    # ---- physical bodies -------------------------------------------------
-    fragment_graph = graph.copy()
-    fragment_graph.remove_edges_from(tuple(tuple(key) for key in cut_records))
-    fragments = [
-        tuple(sorted(int(node) for node in block))
-        for block in nx.connected_components(fragment_graph)
-    ]
-    fragments.sort(key=lambda block: global_index[block[0]])
-
-    group_of_node: dict[int, int] = {}
-    for group_index, block in enumerate(nx.connected_components(graph)):
-        for node in block:
-            group_of_node[int(node)] = group_index
-    groups: dict[int, list[tuple[int, ...]]] = {}
-    for fragment in fragments:
-        groups.setdefault(group_of_node[fragment[0]], []).append(fragment)
-
-    ordered_fragments: list[tuple[int, ...]] = []
-    roots: list[tuple[int, ...]] = []
-    for group_index in sorted(
-        groups, key=lambda value: min(global_index[node] for node in groups[value][0])
-    ):
-        members = sorted(groups[group_index], key=lambda block: global_index[block[0]])
-        root = max(
-            members,
-            key=lambda block: (len(block), -global_index[block[0]]),
-        )
-        roots.append(root)
-        ordered_fragments.append(root)
-        ordered_fragments.extend(block for block in members if block is not root)
+    ordered_fragments, roots = _ordered_fragments(graph, cut_records, global_index)
 
     report = {
         "index": component.index,
@@ -1388,6 +1376,91 @@ def _build_component(
         "global_index": global_index,
         "report": report,
     }
+
+
+def _ordered_fragments(graph, cuts, global_index):
+    """Partition the graph at the chosen cuts, retaining deterministic roots."""
+    import networkx as nx
+
+    fragment_graph = graph.copy()
+    fragment_graph.remove_edges_from(tuple(tuple(key) for key in cuts))
+    fragments = [
+        tuple(sorted(int(node) for node in block))
+        for block in nx.connected_components(fragment_graph)
+    ]
+    fragments.sort(key=lambda block: global_index[block[0]])
+
+    group_of_node: dict[int, int] = {}
+    for group_index, block in enumerate(nx.connected_components(graph)):
+        for node in block:
+            group_of_node[int(node)] = group_index
+    groups: dict[int, list[tuple[int, ...]]] = {}
+    for fragment in fragments:
+        groups.setdefault(group_of_node[fragment[0]], []).append(fragment)
+
+    ordered_fragments: list[tuple[int, ...]] = []
+    roots: list[tuple[int, ...]] = []
+    for group_index in sorted(
+        groups, key=lambda value: min(global_index[node] for node in groups[value][0])
+    ):
+        members = sorted(groups[group_index], key=lambda block: global_index[block[0]])
+        root = max(members, key=lambda block: (len(block), -global_index[block[0]]))
+        roots.append(root)
+        ordered_fragments.append(root)
+        ordered_fragments.extend(block for block in members if block is not root)
+    return ordered_fragments, roots
+
+
+def _candidate_cut_subsets(optional):
+    """Try the original partition, the declared cuts alone, then intermediate subsets."""
+    yield ()
+    if optional:
+        yield tuple(optional)
+    for count in range(1, len(optional)):
+        yield from combinations(optional, count)
+
+
+def _select_exact_joint_subset(view, target, mapping, policy, record):
+    """Find a bounded template representation by dropping optional topology cuts."""
+    optional = sorted(
+        (key for key, detail in record["cut_records"].items()
+         if detail["kind"] == "joint" and detail["provenance"] != "forced"),
+        key=lambda pair: tuple(sorted(record["global_index"][index] for index in pair)),
+    )
+    component = record["component"]
+    attempts = 0
+    initial_failure = None
+    for dropped in _candidate_cut_subsets(optional):
+        if attempts == policy.joint_subset_budget:
+            break
+        attempts += 1
+        cuts = {key: value for key, value in record["cut_records"].items() if key not in dropped}
+        fragments, roots = _ordered_fragments(record["graph"], cuts, record["global_index"])
+        trial = {**record, "cut_records": cuts, "ordered_fragments": fragments, "roots": roots}
+        body_records: list[dict[str, Any]] = []
+        _assign_body_ids(trial, body_records)
+        joints: list[JointSpec] = []
+        _attach_joint_forest(view, trial, body_by_id={body["body_id"]: body for body in body_records},
+                             joints=joints, closure_edges=list(record["closure_edges"]), warnings=[])
+        bodies = [_body_spec(view, body) for body in body_records]
+        try:
+            _pair_shape_modes(view, target, mapping, policy, bodies, joints=joints,
+                              warnings=[], closure_seed={})
+        except EndpointRepresentationError as error:
+            if initial_failure is None:
+                initial_failure = error
+            continue
+        trial["report"] = {
+            **record["report"], "cuts": len(cuts), "fragments": len(fragments),
+            "joint_subset_search": {"attempts": attempts, "budget": int(policy.joint_subset_budget),
+                                    "dropped": [tuple(component.atom_ids[index] for index in sorted(pair))
+                                                for pair in dropped]},
+        }
+        return trial
+    raise EndpointRepresentationError(message=(
+        f"component {component.index}: no bounded joint partition in {attempts} attempt(s); "
+        f"original partition: {initial_failure}"
+    ))
 
 
 def _assign_body_ids(
