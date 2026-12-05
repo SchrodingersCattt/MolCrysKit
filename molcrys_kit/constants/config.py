@@ -511,6 +511,9 @@ KINEMATICS_CONTACT_RESTART_FRACTION = 0.9
 KINEMATICS_DEFAULT_MAX_STRAIN = 0.05
 # Contact screen: lower bound on a nonbonded heavy-atom separation, Angstrom.
 KINEMATICS_CONTACT_MIN_SEPARATION_A = 1.6
+
+# Upper limit on temporary pair geometry rows while enumerating periodic images.
+KINEMATICS_CONTACT_PAIR_BATCH_SIZE = 16384
 # Soft torsion pull toward the reference joint value during contact-regularized
 # IK. It is much smaller than the default ring angle weight of 1 and is not a
 # torsional energy.

@@ -1,0 +1,144 @@
+"""Budget, contact evidence, and derivative contracts for interval optimisation."""
+
+import numpy as np
+import pytest
+from ase import Atoms
+
+from molcrys_kit.kinematics import (
+    CellPolicy,
+    ContactPolicy,
+    DecompositionPolicy,
+    FlexibilityPolicy,
+    KinematicModel,
+    SolverBudget,
+    apply_tangent,
+    current_lattice,
+    tangent_size,
+    tangent_slices,
+)
+from molcrys_kit.kinematics._contact_objective import _Pair, _pair_distance, _pair_energy, contact_energy_gradient
+from molcrys_kit.kinematics.optimize import SolverStatus
+from molcrys_kit.operations import IntervalContactOptions, optimize_kinematic_path, path_from_states
+from molcrys_kit.operations.kinematic_interval import _IntervalScan, _pullback, _scan_detail
+from molcrys_kit.operations.kinematic_path import _interpolate_slots
+from molcrys_kit.structures.crystal import MolecularCrystal
+
+
+def _crossing(height, *, periodic=False):
+    lattice = np.array([[12., 0., 0.], [2., 12., 0.], [-1., 1., 12.]])
+    molecules = [Atoms("C", positions=[[0., 0., 0.]]), Atoms("C", positions=[[-2., height, 0.]])]
+    if periodic:
+        molecules.extend([Atoms("C", positions=[[0., 5., 0.]]), Atoms("C", positions=[[-2., 5. + height, 0.]])])
+    model = KinematicModel.from_structure(
+        MolecularCrystal(lattice, molecules, pbc=(periodic,) * 3), cell=CellPolicy() if periodic else None,
+    )
+    slices = tangent_slices(model)
+    pair_ids = [(model.atom_ids[0], model.atom_ids[1])]
+    if periodic:
+        pair_ids.append((model.atom_ids[2], model.atom_ids[3]))
+    policy = ContactPolicy(default_min_separation_A=.1, pair_thresholds=dict.fromkeys(pair_ids, 1.))
+    states = []
+    for dx, shear in zip([0., .8, 3.2, 4.], [0., -.04, .04, .08], strict=True):
+        offset = np.zeros(tangent_size(model))
+        for root in model.layout.roots[1::2]:
+            offset[slices[f"root:{root.body_id}"].start + 3] = dx / lattice[0, 0] if periodic else dx
+        if periodic:
+            offset[slices["cell"].start + 3] = shear
+        states.append(apply_tangent(model, model.reference_state(), offset))
+    return path_from_states(model, states, lambdas=[0., .2, .8, 1.], contact_policy=policy)
+
+
+@pytest.mark.parametrize("budget", [SolverBudget(), SolverBudget(max_wall_seconds=0.)])
+@pytest.mark.parametrize("feasibility_only", [False, True])
+def test_interval_scan_budget_stops_before_inner_solve(monkeypatch, budget, feasibility_only):
+    path = _crossing(.4)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("an exhausted scan cannot start an inner solve")
+
+    monkeypatch.setattr("molcrys_kit.operations.kinematic_interval.optimize_kinematic_states", unexpected)
+    result = optimize_kinematic_path(
+        path, budget=budget,
+        interval_contacts=IntervalContactOptions(.1, max_evaluations=1, feasibility_only=feasibility_only),
+    )
+    report = result.solver.contact_report["interval_contacts"]
+    expected = "wall_clock" if budget.max_wall_seconds == 0 else "sample_budget"
+    assert result.solver.status is SolverStatus.BUDGET_EXHAUSTED
+    assert result.path.states == path.states
+    assert report["status"] == "incomplete"
+    assert report["evaluations"] == (0 if expected == "wall_clock" else 1)
+    assert report["unfinished_intervals"] == dict.fromkeys(range(3), expected)
+    assert report["max_sample_gap"] > report["max_step"]
+
+
+@pytest.mark.parametrize("feasibility_only", [False, True])
+def test_off_node_coincidence_refuses_zero_separating_gradient(feasibility_only):
+    path = _crossing(0.)
+    result = optimize_kinematic_path(path, interval_contacts=IntervalContactOptions(.1, feasibility_only=feasibility_only))
+    detail = result.solver.contact_report["interval_contacts"]
+    assert result.solver.status is SolverStatus.MODEL_INADEQUATE
+    assert result.solver.iterations == 0
+    assert result.path.states == path.states
+    assert detail["status"] == "coincident_contact"
+    assert detail["coincident_contact"]["distance_A"] < 1e-7
+
+
+def test_variable_cell_scan_keeps_multiple_contact_witnesses_and_reports_spacing():
+    path = _crossing(.4, periodic=True)
+    options = IntervalContactOptions(.1, feasibility_only=True)
+    scanner = _IntervalScan(path.contact_policy.bind(path.model), options, np.inf)
+    scanner.free_frames = frozenset({1, 2})
+    detail = _scan_detail(path.model, scanner, scanner.scan(path))
+    assert detail["status"] == "violated"
+    assert detail["coverage_complete"]
+    assert detail["max_sample_gap"] <= options.max_step + 1e-12
+    assert detail["unfinished_intervals"] == {}
+    assert detail["certificate_scope"] == "sampled_contacts_only"
+    assert {pair.key for pair in scanner.witnesses[1]} == {(0, 1, (0, 0, 0)), (2, 3, (0, 0, 0))}
+
+
+@pytest.mark.parametrize("angle", [.2, .01])
+def test_interval_contact_pullback_matches_rotation_mode_and_cell_finite_differences(angle):
+    lattice = np.array([[7., 0., 0.], [1.3, 8., 0.], [.7, -.5, 9.]])
+    start = Atoms("C3", positions=[[0., 0., 0.], [1.4, .1, 0.], [2.1, 1.1, .1]], cell=lattice, pbc=True)
+    target = start.copy()
+    target.positions[2] += [.05, -.02, .03]
+    model = KinematicModel.from_structure_pair(
+        start, target, flexibility=FlexibilityPolicy(mode="bounded_exact"),
+        decomposition=DecompositionPolicy(rotatable_policy="none"), cell=CellPolicy(),
+    )
+    slices = tangent_slices(model)
+    root = slices[f"root:{model.layout.roots[0].body_id}"]
+    cell = slices["cell"]
+    mode = slices[f"mode:{model.modes[0].mode_id}"]
+    shift = np.zeros(tangent_size(model))
+    shift[root.start:root.start+3] = [angle, -.2 * angle, .15 * angle]
+    shift[cell] = [.01, -.02, .02, .04, -.01, .03]
+    shift[mode] = .7
+    left = model.reference_state()
+    right = apply_tangent(model, left, shift)
+    pair = _Pair(0, 2, (1, -1, 0))
+    policy = ContactPolicy(default_min_separation_A=20.).bind(model)
+    u = .37
+
+    def interpolated(a, b):
+        state, _ = _interpolate_slots(model, a, b, u, "shortest")
+        return state, model.forward(state), current_lattice(model, state)
+
+    def energy(a, b):
+        _, positions, current = interpolated(a, b)
+        return _pair_energy(_pair_distance(pair, positions, current), 20.)
+
+    state, positions, current = interpolated(left, right)
+    _, upstream = contact_energy_gradient(model, state, positions, current, policy, [pair], variable_cell=True)
+    gradients = _pullback(model, left, right, u, upstream)
+    for endpoint in range(2):
+        for index in (*range(root.start, root.stop), *range(cell.start, cell.stop), mode.start):
+            tangent = np.zeros(tangent_size(model))
+            tangent[index] = 1e-6
+            plus = [left, right]
+            minus = [left, right]
+            plus[endpoint] = apply_tangent(model, plus[endpoint], tangent)
+            minus[endpoint] = apply_tangent(model, minus[endpoint], -tangent)
+            numeric = (energy(*plus) - energy(*minus)) / (2e-6)
+            assert gradients[endpoint][index] == pytest.approx(numeric, abs=1e-5)

@@ -76,6 +76,9 @@ def test_batched_periodic_pairs_match_per_pair_shell_on_skew_cell(monkeypatch, p
     xyz = model.forward(model.reference_state())
     kwargs = dict(radius=4.1, declared=())
     batched = contacts._screen_pairs(model, rules, np.asarray(lattice), xyz, cache={}, **kwargs)
+    monkeypatch.setattr(contacts, "KINEMATICS_CONTACT_PAIR_BATCH_SIZE", 2)
+    chunked = contacts._screen_pairs(model, rules, np.asarray(lattice), xyz, cache={}, **kwargs)
+    assert chunked == batched
     monkeypatch.setattr(contacts, "_batched_periodic_pairs", lambda *args: None)
     reference = contacts._screen_pairs(model, rules, np.asarray(lattice), xyz, cache={}, **kwargs)
     assert batched and batched == reference

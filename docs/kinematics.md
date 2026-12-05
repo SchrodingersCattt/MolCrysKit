@@ -99,6 +99,15 @@ affect. Final contact status independently uses the declared physical distance
 thresholds, including at frozen endpoints.
 `probe_progress` adds caller-selected sample points to each affected
 interval and charges them to the same evaluation budget.
+The interval report records the largest observed sample gap including gaps
+to the bounding knots, `max_step`, and each unfinished or certified interval.
+Every fresh contact enumeration uses the remaining shared evaluation budget.
+The wall-clock budget is cooperative, with checks between interval samples,
+pair-screening chunks and restoration steps. A completed bound certifies
+the listed contact inequalities over that interval. Bond, stereo and other
+geometric constraints require their own continuous bounds. A coincidence in
+screened contacts is reported as model inadequacy with a witness because the
+hinge cannot supply a separating direction there.
 
 ---
 

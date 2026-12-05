@@ -9,11 +9,11 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from itertools import product
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Callable, Sequence
 
 import numpy as np
 
-from ..constants.config import KINEMATICS_POSITION_TOL_A
+from ..constants.config import KINEMATICS_CONTACT_PAIR_BATCH_SIZE, KINEMATICS_POSITION_TOL_A
 from ..utils.lattice_mic import translations_within_cartesian
 from .contact_policy import _BoundContactPolicy
 from .forward import tangent_size, tangent_slices, vjp
@@ -145,13 +145,37 @@ def _pair_offsets(
     ]
 
 
-def _batched_periodic_pairs(model, policy, lattice, positions, radius, pbc, cache):
+def _pair_index_batches(n_atoms):
+    """Yield bounded-size contiguous chunks of the upper triangle, including self pairs."""
+    rows = np.arange(n_atoms, dtype=np.intp)
+    row_offsets = rows * (2 * n_atoms - rows + 1) // 2
+    total = n_atoms * (n_atoms + 1) // 2
+    for offset in range(0, total, KINEMATICS_CONTACT_PAIR_BATCH_SIZE):
+        flat = np.arange(offset, min(total, offset + KINEMATICS_CONTACT_PAIR_BATCH_SIZE))
+        first = np.searchsorted(row_offsets, flat, side="right") - 1
+        yield first, first + (flat - row_offsets[first])
+
+
+def _batched_periodic_pairs(model, policy, lattice, positions, radius, pbc, cache, check_deadline=None):
     """Enumerate a reciprocal-axis-bounded image box in position batches."""
     if np.linalg.cond(lattice) > 1e6:
         return None
     inverse = np.linalg.inv(lattice)
     limits = radius * np.linalg.norm(inverse, axis=0)
-    first, second = np.triu_indices(len(positions))
+    result = []
+    for first, second in _pair_index_batches(len(positions)):
+        if check_deadline is not None:
+            check_deadline()
+        chunk = _periodic_pair_chunk(model, policy, lattice, positions, radius, pbc, cache,
+                                     inverse, limits, first, second, check_deadline)
+        if chunk is None:
+            return None
+        result.extend(chunk)
+    return tuple(sorted(result, key=lambda pair: pair.key))
+
+
+def _periodic_pair_chunk(model, policy, lattice, positions, radius, pbc, cache, inverse, limits,
+                         first, second, check_deadline):
     direct = positions[first] - positions[second]
     fractional = direct @ inverse
     if np.any(np.abs(fractional) > 2**30):
@@ -166,6 +190,8 @@ def _batched_periodic_pairs(model, policy, lattice, positions, radius, pbc, cach
     centered = direct + center @ lattice
     result = []
     for offset in product(*(range(-w, w+1) for w in width)):
+        if check_deadline is not None:
+            check_deadline()
         # |f_i| / ||L^{-1}[:, i]|| is a lower bound on the norm of f @ L.
         possible = np.flatnonzero((np.abs(fractional + offset) <= limits + roundoff).all(axis=1))
         vectors = centered[possible] + np.asarray(offset) @ lattice
@@ -182,7 +208,7 @@ def _batched_periodic_pairs(model, policy, lattice, positions, radius, pbc, cach
             ):
                 continue
             result.append(_Pair(a, b, shift))
-    return tuple(sorted(result, key=lambda pair: pair.key))
+    return result
 
 
 def _screen_pairs(
@@ -194,6 +220,7 @@ def _screen_pairs(
     radius: float,
     declared: Sequence[tuple[int, int, int]],
     cache: dict[_IndexPair, bool],
+    check_deadline: Callable[[], None] | None = None,
 ) -> tuple[_Pair, ...]:
     """Conservative pair/image superset below ``radius`` at one configuration.
 
@@ -204,17 +231,22 @@ def _screen_pairs(
     pairs: list[_Pair] = []
     pbc = np.asarray(model.pbc, dtype=bool)
     if lattice is not None and pbc.any() and not declared and len(positions):
-        batched = _batched_periodic_pairs(model, policy, lattice, positions, radius, pbc, cache)
+        batched = _batched_periodic_pairs(model, policy, lattice, positions, radius, pbc, cache, check_deadline)
         if batched is not None:
             return batched
-    first_rows, second_rows = np.triu_indices(len(positions))
-    deltas = positions[first_rows] - positions[second_rows]
-    if lattice is None or not pbc.any():
-        candidates = np.linalg.norm(deltas, axis=1) <= radius
-    else:
+    inverse = None
+    if lattice is not None and pbc.any():
         try:
             inverse = np.linalg.inv(lattice)
         except np.linalg.LinAlgError:
+            pass  # An exact search is still available for this periodic subgroup.
+    for first_rows, second_rows in _pair_index_batches(len(positions)):
+        if check_deadline is not None:
+            check_deadline()
+        deltas = positions[first_rows] - positions[second_rows]
+        if lattice is None or not pbc.any():
+            candidates = np.linalg.norm(deltas, axis=1) <= radius
+        elif inverse is None:
             candidates = np.ones(len(deltas), dtype=bool)
         else:
             separated = deltas @ inverse
@@ -224,7 +256,9 @@ def _screen_pairs(
             limits = radius*np.linalg.norm(inverse, axis=0)
             rounding = np.finfo(float).eps * (1 + np.abs(deltas) @ np.abs(inverse)) * 8
             candidates = (np.abs(separated) <= limits + rounding).all(axis=1)
-    for first, second in zip(first_rows[candidates].tolist(), second_rows[candidates].tolist()):
+        for first, second in zip(first_rows[candidates].tolist(), second_rows[candidates].tolist()):
+            if check_deadline is not None:
+                check_deadline()
             delta = positions[first] - positions[second]
             if first == second:
                 offsets = [
