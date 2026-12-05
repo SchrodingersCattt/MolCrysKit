@@ -27,6 +27,9 @@ from ..constants.config import (
     KEY_FRAC_Y,
     KEY_FRAC_Z,
     KEY_IMAGE_SHIFT,
+    KINEMATICS_FRAME_CONTACT_POLICY as _FRAME_INFO_CONTACT_POLICY,
+    KINEMATICS_FRAME_CONTACT_POLICY_ORIGIN as _FRAME_INFO_CONTACT_POLICY_ORIGIN,
+    KINEMATICS_FRAME_CONTACT_POLICY_SCOPE as _FRAME_INFO_CONTACT_POLICY_SCOPE,
 )
 from ..kinematics.errors import EndpointRepresentationError, KinematicError
 from ..kinematics.forward import current_lattice
@@ -52,9 +55,6 @@ _FRAME_INFO_LAMBDA = "kinematic_lambda"
 _FRAME_INFO_SOURCE = "kinematic_path_source"
 _FRAME_INFO_BRANCH = "kinematic_branch_policy"
 _FRAME_INFO_APPROXIMATE = "kinematic_approximate"
-_FRAME_INFO_CONTACT_POLICY = "kinematic_contact_policy"
-_FRAME_INFO_CONTACT_POLICY_ORIGIN = "kinematic_contact_policy_origin"
-_FRAME_INFO_CONTACT_POLICY_SCOPE = "kinematic_contact_policy_scope"
 
 #: Coordinate-dependent arrays that must never reach an intermediate frame.
 _STALE_FRAME_ARRAYS = (
@@ -729,6 +729,7 @@ def crystal_frames_from_path(
         _invalidate_molecule_payloads(frame)
         frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY, None)
         frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY_ORIGIN, None)
+        frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY_SCOPE, None)
         frame.metadata.update(_frame_info(path, index, float(lam)))
         _verify_crystal_frame(frame, template, model, state, positions, mapping)
         frames.append(frame)

@@ -514,6 +514,18 @@ KINEMATICS_CONTACT_MIN_SEPARATION_A = 1.6
 
 # Upper limit on temporary pair geometry rows while enumerating periodic images.
 KINEMATICS_CONTACT_PAIR_BATCH_SIZE = 16384
+
+# Extended XYZ provenance keys shared by the kinematic adapters and writer.
+KINEMATICS_FRAME_CONTACT_POLICY = "kinematic_contact_policy"
+KINEMATICS_FRAME_CONTACT_POLICY_ORIGIN = "kinematic_contact_policy_origin"
+KINEMATICS_FRAME_CONTACT_POLICY_SCOPE = "kinematic_contact_policy_scope"
+
+# Trust region and regularization for a linearized interval-restoration step.
+KINEMATICS_RESTORATION_TANGENT_LIMIT = 0.12
+KINEMATICS_RESTORATION_REGULARIZATION = 0.01
+KINEMATICS_RESTORATION_LINEAR_ITERATIONS = 40
+KINEMATICS_RESTORATION_GRADIENT_BATCH = 32
+
 # Soft torsion pull toward the reference joint value during contact-regularized
 # IK. It is much smaller than the default ring angle weight of 1 and is not a
 # torsional energy.

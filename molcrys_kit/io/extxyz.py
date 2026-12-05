@@ -13,12 +13,17 @@ preserved exactly.
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Any, List, Union
+from typing import Any, List, Literal, Union
 
 import ase.io
 from ase import Atoms
 import numpy as np
 
+from ..constants.config import (
+    KINEMATICS_FRAME_CONTACT_POLICY,
+    KINEMATICS_FRAME_CONTACT_POLICY_ORIGIN,
+    KINEMATICS_FRAME_CONTACT_POLICY_SCOPE,
+)
 from ..structures.crystal import MolecularCrystal
 
 
@@ -39,6 +44,7 @@ def write_extxyz(
     append: bool = False,
     info: Union[Mapping[str, Any], Sequence[Mapping[str, Any]], None] = None,
     arrays: Union[Mapping[str, Any], Sequence[Mapping[str, Any]], None] = None,
+    contact_policy_storage: Literal["frame", "trajectory"] = "trajectory",
     **write_kwargs,
 ) -> None:
     """Write one or more molecular crystals to an Extended XYZ file.
@@ -65,6 +71,11 @@ def write_extxyz(
         single mapping is applied to every frame; a sequence of mappings is
         matched frame-by-frame.  Each array length must equal the atom count of
         the corresponding frame.
+    contact_policy_storage:
+        For an ordered batch from one kinematic path, ``"trajectory"``
+        stores its identical declared contact policy on the final frame.
+        ``"frame"`` keeps the metadata on the supplied frames. Single-frame
+        writes and append operations keep their per-frame metadata.
     **write_kwargs:
         Forwarded to :func:`ase.io.write` (``format="extxyz"``).
         Useful keys include ``write_info=True`` (default), ``write_results=True``,
@@ -79,6 +90,8 @@ def write_extxyz(
     """
     if isinstance(crystals, MolecularCrystal):
         crystals = [crystals]
+    if contact_policy_storage not in ("frame", "trajectory"):
+        raise ValueError("contact_policy_storage must be 'frame' or 'trajectory'")
 
     images = [c.to_ase() for c in crystals]
     frame_infos = _normalise_frame_payload(info, len(images), "info")
@@ -97,6 +110,8 @@ def write_extxyz(
                     )
                 atoms.set_array(name, array)
 
+    if len(images) > 1 and not append and contact_policy_storage == "trajectory":
+        _compact_path_contact_policy(images)
     ase.io.write(
         filepath,
         images,
@@ -106,6 +121,30 @@ def write_extxyz(
         write_results=write_kwargs.pop("write_results", True),
         **write_kwargs,
     )
+
+
+def _compact_path_contact_policy(images: Sequence[Atoms]) -> None:
+    """Keep one copy when the batch consists of frames from one policy."""
+    policy_key = KINEMATICS_FRAME_CONTACT_POLICY
+    origin_key = KINEMATICS_FRAME_CONTACT_POLICY_ORIGIN
+    scope_key = KINEMATICS_FRAME_CONTACT_POLICY_SCOPE
+    first = images[0].info
+    policy = first.get(policy_key)
+    source = first.get("kinematic_path_source")
+    if not isinstance(policy, dict) or source is None:
+        return
+    if any(image.info.get(origin_key) != "path" or image.info.get(policy_key) != policy
+           or image.info.get("kinematic_path_source") != source for image in images):
+        return
+    progress = [image.info.get("kinematic_lambda") for image in images]
+    if (any(not isinstance(value, (int, float)) or not np.isfinite(value) for value in progress)
+            or any(a >= b for a, b in zip(progress[:-1], progress[1:], strict=True))):
+        return
+    for image in images[:-1]:
+        image.info.pop(policy_key)
+        image.info.pop(origin_key)
+    for image in images:
+        image.info[scope_key] = "trajectory"
 
 
 def read_extxyz(

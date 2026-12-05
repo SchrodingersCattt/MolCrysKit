@@ -1041,72 +1041,76 @@ def vjp(
             f"({model.view.n_atoms}, 3)"
         )
     context = _build_context(model, state)
+    return _vjp_rows_with_context(model, state, context, gradient[None])[0]
+
+
+def _vjp_rows_with_context(model, state, context, gradients):
+    """Pull back several position gradients at one evaluated geometry."""
     slices = tangent_slices(model)
-    result = np.zeros(tangent_size(model), dtype=float)
+    result = np.zeros((len(gradients), tangent_size(model)), dtype=float)
     for slot in model.layout.roots:
         key = f"root:{slot.body_id}"
         block = slices[key]
         atoms = context.subtree_atoms[slot.body_id]
-        atom_gradient = gradient[atoms]
+        atom_gradient = gradients[:, atoms]
         relative = context.positions[atoms] - context.translations[slot.body_id]
-        result[block.start : block.start + 3] += np.sum(
-            np.cross(relative, atom_gradient), axis=0
+        result[:, block.start : block.start + 3] += np.sum(
+            np.cross(relative, atom_gradient), axis=1
         )
+        total = atom_gradient.sum(axis=1)
         if slot.periodic:
             assert context.lattice is not None
-            result[block.start + 3 : block.start + 6] += (
-                atom_gradient.sum(axis=0) @ context.lattice.T
-            )
-        else:
-            result[block.start + 3 : block.start + 6] += atom_gradient.sum(axis=0)
+            total = total @ context.lattice.T
+        result[:, block.start + 3 : block.start + 6] += total
     for joint in model.joints:
         block = slices[f"joint:{joint.joint_id}"]
         atoms = context.subtree_atoms[joint.child_body_id]
         frame = context.joint_frames[joint.joint_id]
-        atom_gradient = gradient[atoms]
+        atom_gradient = gradients[:, atoms]
         if joint.kind == "prismatic":
-            result[block] += float(frame.axis_world @ atom_gradient.sum(axis=0))
+            projection = atom_gradient.sum(axis=1) @ frame.axis_world
         else:
             relative = context.positions[atoms] - frame.pivot_world
-            result[block] += float(
-                frame.axis_world @ np.sum(np.cross(relative, atom_gradient), axis=0)
-            )
+            projection = np.sum(np.cross(relative, atom_gradient), axis=1) @ frame.axis_world
+        result[:, block.start] += projection
     body_by_id = {body.body_id: body for body in model.bodies}
     for mode in model.modes:
         block = slices[f"mode:{mode.mode_id}"]
         atoms = context.body_atoms[mode.body_id]
         body = body_by_id[mode.body_id]
-        rotated_gradient = gradient[atoms] @ context.rotations[mode.body_id]
+        rotated_gradient = gradients[:, atoms] @ context.rotations[mode.body_id]
         geometry = _nonlinear_geometry(body)
         displacement_basis = None
         if geometry is None:
-            result[block] += np.einsum("kij,ij->k", mode.basis, rotated_gradient)
+            result[:, block] += np.einsum("kij,bij->bk", mode.basis, rotated_gradient)
         else:
             coordinates = state.values[model.layout.slice_for(f"mode:{mode.mode_id}")]
-            force = np.asarray(geometry.vjp(coordinates, rotated_gradient), dtype=float)
-            if (
-                force.shape != (block.stop - block.start,)
-                or not np.isfinite(force).all()
-            ):
-                raise KinematicModelError(
-                    f"body {body.body_id!r} nonlinear geometry vjp returned an "
-                    "invalid cotangent"
-                )
-            result[block] += force
+            for row, gradient in enumerate(rotated_gradient):
+                force = np.asarray(geometry.vjp(coordinates, gradient), dtype=float)
+                if (
+                    force.shape != (block.stop - block.start,)
+                    or not np.isfinite(force).all()
+                ):
+                    raise KinematicModelError(
+                        f"body {body.body_id!r} nonlinear geometry vjp returned an "
+                        "invalid cotangent"
+                    )
+                result[row, block] += force
             displacement_basis = _instantaneous_displacement_basis(body, coordinates)
         d_rotations, d_translations = _mode_frame_effect(
             model, context, mode, displacement_basis
         )
         for body_id, d_rotation in d_rotations.items():
             body_atoms = context.body_atoms[body_id]
-            body_gradient = gradient[body_atoms]
-            result[block] += np.einsum(
-                "kij,ij->k",
-                body_gradient @ d_rotation,
+            body_gradient = gradients[:, body_atoms]
+            result[:, block] += np.einsum(
+                "bni,kij,nj->bk",
+                body_gradient,
+                d_rotation,
                 context.body_local[body_id],
             )
-            result[block] += np.einsum(
-                "kj,ij->k", d_translations[body_id], body_gradient
+            result[:, block] += np.einsum(
+                "kj,bij->bk", d_translations[body_id], body_gradient
             )
     if model.layout.cell is not None:
         chart = model.layout.cell.chart
@@ -1117,12 +1121,10 @@ def vjp(
             if not slot.periodic:
                 continue
             atoms = context.subtree_atoms[slot.body_id]
-            total = gradient[atoms].sum(axis=0)
+            total = gradients[:, atoms].sum(axis=1)
             fractional = context.fractional_roots[slot.body_id]
             for index, derivative in enumerate(derivatives):
-                result[slices["cell"].start + index] += float(
-                    (fractional @ derivative) @ total
-                )
+                result[:, slices["cell"].start + index] += total @ (fractional @ derivative)
     return result
 
 

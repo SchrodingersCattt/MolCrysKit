@@ -8,6 +8,7 @@ from ase import Atoms
 from ase.io import read, write
 
 from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
+from molcrys_kit.io.extxyz import read_extxyz, write_extxyz
 from molcrys_kit.kinematics import ContactPolicy, KinematicModel, fit_state
 from molcrys_kit.kinematics.continuation import plan_kinematic_continuation
 from molcrys_kit.kinematics.observables import AtomPosition
@@ -126,6 +127,32 @@ def test_arc_sampled_extxyz_stores_one_policy_and_keeps_geometry():
         np.testing.assert_allclose(actual.positions, reference.positions)
         np.testing.assert_allclose(actual.cell, reference.cell)
         assert np.array_equal(actual.pbc, reference.pbc)
+
+
+def test_crystal_batch_writer_compacts_only_a_shared_path_policy(tmp_path):
+    model = _model()
+    state = model.reference_state()
+    policy = _policy(model)
+    path = path_from_states(model, (state, state), contact_policy=policy)
+    frames = path.to_crystal_frames()
+    output = str(tmp_path / "path.extxyz")
+    key = "kinematic_contact_policy"
+
+    write_extxyz(frames, output)
+    restored = read_extxyz(output, index=":")
+    assert key not in restored[0].metadata
+    assert read_extxyz(output).metadata[key] == policy.to_dict()
+    assert all(frame.metadata[key] == policy.to_dict() for frame in frames)
+
+    write_extxyz(frames, output, contact_policy_storage="frame")
+    restored = read_extxyz(output, index=":")
+    assert all(frame.metadata[key] == policy.to_dict() for frame in restored)
+
+    other = ContactPolicy(default_min_separation_A=1.).to_dict()
+    frames[-1].metadata[key] = other
+    write_extxyz(frames, output)
+    restored = read_extxyz(output, index=":")
+    assert [frame.metadata[key] for frame in restored] == [policy.to_dict(), other]
 
 
 def test_report_records_the_effective_caller_override_without_rewriting_frames():
