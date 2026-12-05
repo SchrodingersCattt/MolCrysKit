@@ -16,7 +16,7 @@ import numpy as np
 from ..constants.config import KINEMATICS_CONTACT_PAIR_BATCH_SIZE, KINEMATICS_POSITION_TOL_A
 from ..utils.lattice_mic import translations_within_cartesian
 from .contact_policy import _BoundContactPolicy
-from .forward import tangent_size, tangent_slices, vjp
+from .forward import _vjp_rows_with_context, tangent_size, tangent_slices, vjp
 
 if TYPE_CHECKING:
     from .coordinates import KinematicState
@@ -306,6 +306,35 @@ def _pair_distance(
 def _pair_energy(distance: float, threshold: float) -> float:
     """Squared hinge with a constant floor for coincident sites."""
     return max(0.0, threshold - max(distance, _COINCIDENCE_TOLERANCE_A)) ** 2
+
+
+def _distance_gradient_rows(model, state, context, pairs):
+    """Adjoints of individual pair/image distances on one evaluated geometry."""
+    positions, lattice = context.positions, context.lattice
+    first = np.array([pair.first for pair in pairs], dtype=np.intp)
+    second = np.array([pair.second for pair in pairs], dtype=np.intp)
+    shifts = np.array([pair.offset for pair in pairs], dtype=int)
+    displacements = positions[first] - positions[second]
+    if lattice is not None:
+        displacements += shifts @ lattice
+    lengths = np.linalg.norm(displacements, axis=1)
+    directions = np.divide(
+        displacements, lengths[:, None], out=np.zeros_like(displacements),
+        where=lengths[:, None] > _COINCIDENCE_TOLERANCE_A,
+    )
+    gradients = np.zeros((len(pairs), len(positions), 3))
+    row = np.arange(len(pairs))
+    gradients[row, first] += directions
+    gradients[row, second] -= directions
+    tangent = _vjp_rows_with_context(model, state, context, gradients)
+    if model.cell_chart is not None and np.any(shifts):
+        chart = model.cell_chart
+        strain = state.values[model.layout.slice_for("cell")]
+        cell = tangent_slices(model)["cell"]
+        for index, step in enumerate(np.eye(chart.size)):
+            image_steps = shifts @ chart.jvp(strain, step)
+            tangent[:, cell.start + index] += np.einsum("ij,ij->i", directions, image_steps)
+    return tangent
 
 
 def contact_energy_gradient(

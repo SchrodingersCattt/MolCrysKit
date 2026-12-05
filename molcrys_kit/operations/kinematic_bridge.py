@@ -17,7 +17,7 @@ and a fixed-cell model reports its reference cell at every sample.
 from __future__ import annotations
 
 import copy
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
 
 import numpy as np
 
@@ -27,6 +27,9 @@ from ..constants.config import (
     KEY_FRAC_Y,
     KEY_FRAC_Z,
     KEY_IMAGE_SHIFT,
+    KINEMATICS_FRAME_CONTACT_POLICY as _FRAME_INFO_CONTACT_POLICY,
+    KINEMATICS_FRAME_CONTACT_POLICY_ORIGIN as _FRAME_INFO_CONTACT_POLICY_ORIGIN,
+    KINEMATICS_FRAME_CONTACT_POLICY_SCOPE as _FRAME_INFO_CONTACT_POLICY_SCOPE,
 )
 from ..kinematics.errors import EndpointRepresentationError, KinematicError
 from ..kinematics.forward import current_lattice
@@ -52,8 +55,6 @@ _FRAME_INFO_LAMBDA = "kinematic_lambda"
 _FRAME_INFO_SOURCE = "kinematic_path_source"
 _FRAME_INFO_BRANCH = "kinematic_branch_policy"
 _FRAME_INFO_APPROXIMATE = "kinematic_approximate"
-_FRAME_INFO_CONTACT_POLICY = "kinematic_contact_policy"
-_FRAME_INFO_CONTACT_POLICY_ORIGIN = "kinematic_contact_policy_origin"
 
 #: Coordinate-dependent arrays that must never reach an intermediate frame.
 _STALE_FRAME_ARRAYS = (
@@ -312,7 +313,9 @@ def _export_records(path: "KinematicPath", nodes: str,
     return selected
 
 
-def _frame_info(path: "KinematicPath", index: int, lam: float) -> dict[str, Any]:
+def _frame_info(
+    path: "KinematicPath", index: int, lam: float, *, include_contact_policy: bool = True
+) -> dict[str, Any]:
     """Provenance recorded on every materialised frame."""
     from ..kinematics.model import _path_is_approximate
 
@@ -328,7 +331,7 @@ def _frame_info(path: "KinematicPath", index: int, lam: float) -> dict[str, Any]
     if scope:
         info["kinematic_endpoint_scope"] = str(scope)
     contact_policy = getattr(path, "contact_policy", None)
-    if contact_policy is not None:
+    if include_contact_policy and contact_policy is not None:
         from ..kinematics.contact_policy import ContactPolicy
 
         if not isinstance(contact_policy, ContactPolicy):
@@ -419,6 +422,7 @@ def path_to_ase_images(
     template: "Atoms | None" = None,
     nodes: str = "output",
     sampling: ArcLengthSampling | ArcLengthSchedule | None = None,
+    contact_policy_storage: Literal["frame", "trajectory"] | None = None,
 ) -> list["Atoms"]:
     """Materialise stored or arc-length-sampled path states as ASE frames.
 
@@ -442,24 +446,47 @@ def path_to_ase_images(
     ``kinematic_branch_policy`` and ``kinematic_approximate`` in ``info``.
     Approximate paths also carry ``kinematic_endpoint_residuals`` and
     ``kinematic_actual_endpoints`` as serialization-friendly metadata.
-    A path-declared contact policy is stored in ``kinematic_contact_policy``.
-    This records rules rather than a validation result; reconstructing a path
-    from frames requires the caller to apply the desired policy explicitly.
+    A path-declared policy is stored under ``kinematic_contact_policy``. By
+    default, stored-node exports retain it on each frame. Arc-sampled exports
+    store it only on the final frame, which is also ASE's default read index.
+    Explicitly select ``"frame"`` for independently usable frames or
+    ``"trajectory"`` for one policy payload. Trajectory frames carry
+    ``kinematic_contact_policy_scope="trajectory"``. The payload records input
+    rules; reconstructing a path still requires explicit policy application.
     """
     model = _model_of(path)
     resolved = _resolve_template_atoms(model, template)
+    policy_keys = (
+        _FRAME_INFO_CONTACT_POLICY,
+        _FRAME_INFO_CONTACT_POLICY_ORIGIN,
+        _FRAME_INFO_CONTACT_POLICY_SCOPE,
+    )
+    if any(key in resolved.info for key in policy_keys):
+        resolved = resolved.copy()
+        for key in policy_keys:
+            resolved.info.pop(key, None)
+    if contact_policy_storage is None:
+        contact_policy_storage = "frame" if sampling is None else "trajectory"
+    if contact_policy_storage not in ("frame", "trajectory"):
+        raise KinematicError("contact_policy_storage must be 'frame' or 'trajectory'")
+    trajectory_policy = (contact_policy_storage == "trajectory"
+                         and getattr(path, "contact_policy", None) is not None)
+    records = _export_records(path, nodes, sampling)
+    last_index = records[-1][0]
     images: list[Atoms] = []
-    for index, state, lam in _export_records(path, nodes, sampling):
+    for index, state, lam in records:
         positions = np.asarray(model.forward(state), dtype=float)
+        info = _frame_info(
+            path, index, float(lam), include_contact_policy=not trajectory_policy or index == last_index
+        )
+        if trajectory_policy:
+            info[_FRAME_INFO_CONTACT_POLICY_SCOPE] = "trajectory"
         frame = materialize_atoms_frame(
             resolved,
             positions,
-            info_updates=_frame_info(path, index, float(lam)),
+            info_updates=info,
             drop_arrays=_STALE_FRAME_ARRAYS,
         )
-        if getattr(path, "contact_policy", None) is None:
-            frame.info.pop(_FRAME_INFO_CONTACT_POLICY, None)
-            frame.info.pop(_FRAME_INFO_CONTACT_POLICY_ORIGIN, None)
         cell, pbc = _frame_cell(
             model, state, template_cell=resolved.cell, template_pbc=resolved.pbc
         )
@@ -702,6 +729,7 @@ def crystal_frames_from_path(
         _invalidate_molecule_payloads(frame)
         frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY, None)
         frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY_ORIGIN, None)
+        frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY_SCOPE, None)
         frame.metadata.update(_frame_info(path, index, float(lam)))
         _verify_crystal_frame(frame, template, model, state, positions, mapping)
         frames.append(frame)

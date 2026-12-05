@@ -22,7 +22,7 @@ structure/IO helpers, and it materialises ASE or crystal frames only through
 from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Literal, Mapping, Sequence
 
 import numpy as np
 
@@ -244,12 +244,19 @@ class KinematicPath:
 
         return _arc_schedule(self, sampling)
 
-    def to_ase_images(self, *, template: "Atoms | None" = None,
-                      sampling: ArcLengthSampling | ArcLengthSchedule | None = None) -> list["Atoms"]:
+    def to_ase_images(
+        self,
+        *,
+        template: "Atoms | None" = None,
+        sampling: ArcLengthSampling | ArcLengthSchedule | None = None,
+        contact_policy_storage: Literal["frame", "trajectory"] | None = None,
+    ) -> list["Atoms"]:
         """Optional ASE adapter; see :mod:`molcrys_kit.operations.kinematic_bridge`."""
         from .kinematic_bridge import path_to_ase_images
 
-        return path_to_ase_images(self, template=template, sampling=sampling)
+        return path_to_ase_images(
+            self, template=template, sampling=sampling, contact_policy_storage=contact_policy_storage
+        )
 
     def to_crystal_frames(
         self, *, template: "MolecularCrystal | None" = None,

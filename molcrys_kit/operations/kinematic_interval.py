@@ -7,21 +7,28 @@ from typing import TYPE_CHECKING, Callable, NamedTuple
 
 import numpy as np
 
+from ..constants.config import (
+    KINEMATICS_RESTORATION_GRADIENT_BATCH,
+    KINEMATICS_RESTORATION_LINEAR_ITERATIONS,
+    KINEMATICS_RESTORATION_REGULARIZATION,
+    KINEMATICS_RESTORATION_TANGENT_LIMIT,
+)
 from ..kinematics._contact_objective import (
     _COINCIDENCE_TOLERANCE_A,
     _Pair,
+    _distance_gradient_rows,
     _pair_displacement,
     _pair_energy,
     _screen_pairs,
     contact_energy_gradient,
 )
 from ..kinematics.coordinates import clip_state, root_rotation
-from ..kinematics.constraints import constraint_residuals
+from ..kinematics.constraints import DistanceConstraint, _DEGENERATE_LENGTH_A, constraint_residuals
 from ..kinematics.errors import KinematicError
-from ..kinematics.forward import apply_tangent, current_lattice, tangent_size, tangent_slices
+from ..kinematics.forward import _build_context, apply_tangent, current_lattice, tangent_size, tangent_slices
 from ..kinematics.optimize import (
     OptimizationResult, SolverBudget, SolverStatus, TrajectoryObjective,
-    _BudgetExhausted, _contact_policy, _resolve_free_indices, optimize_kinematic_states,
+    _BudgetExhausted, _contact_policy, _offset_bounds, _resolve_free_indices, optimize_kinematic_states,
 )
 from ..utils.geometry import _left_jacobian_so3, _left_jacobian_so3_inverse, rotation_exp_vector, rotation_log_vector
 from .kinematic_path import _interpolate_slots, _smooth_mode_keys
@@ -74,8 +81,8 @@ def _pullback(model, first, second, u, upstream):
     t = u*u*(3 - 2*u)
     for key in _smooth_mode_keys(model):
         block = slices[key]
-        left[block] = (1-t) * upstream[block]
-        right[block] = t * upstream[block]
+        left[..., block] = (1-t) * upstream[..., block]
+        right[..., block] = t * upstream[..., block]
     for slot in model.layout.roots:
         body = slot.body_id
         block = slices[f"root:{body}"]
@@ -96,13 +103,42 @@ def _pullback(model, first, second, u, upstream):
             coefficient_prime = (theta*angle_prime-angle)/(theta*theta)
             derivative = coefficient*np.eye(3) + coefficient_prime*np.outer(phi, phi)/(4*theta)
         partial = _left_jacobian_so3(coefficient*phi) @ derivative @ _left_jacobian_so3_inverse(phi)
-        left[rotation] = (rotation_exp_vector(coefficient*phi) - partial @ relative).T @ upstream[rotation]
-        right[rotation] = partial.T @ upstream[rotation]
+        angular = upstream[..., rotation]
+        left[..., rotation] = angular @ (rotation_exp_vector(coefficient*phi) - partial @ relative)
+        right[..., rotation] = angular @ partial
     return left, right
 
 
+class _SampledDistanceGuards:
+    """Use the same declared distance bounds at nodes and interval samples."""
+
+    def __init__(self, model, constraints):
+        distances = [item for item in constraints if type(item) is DistanceConstraint]
+        self.first = np.array([model.view.index(item.atom_id_a) for item in distances], dtype=np.intp)
+        self.second = np.array([model.view.index(item.atom_id_b) for item in distances], dtype=np.intp)
+        self.shifts = np.array([item.image_shift for item in distances], dtype=int).reshape(-1, 3)
+        self.names = [item.name for item in distances]
+        bounds = [item.bounds if item.bounds is not None else (item.target, item.target) for item in distances]
+        self.bounds = np.array(bounds, dtype=float).reshape(-1, 2)
+        self.tolerances = np.array([item.tolerance for item in distances], dtype=float)
+
+    def violation(self, positions, lattice, progress):
+        displacements = positions[self.second] - positions[self.first]
+        if lattice is not None:
+            displacements += self.shifts @ lattice
+        values = np.linalg.norm(displacements, axis=1)
+        lower, upper = self.bounds.T
+        failed = np.flatnonzero((values <= _DEGENERATE_LENGTH_A) | (values < lower - self.tolerances)
+                                | (values > upper + self.tolerances))
+        if failed.size:
+            index = failed[0]
+            return {"name": self.names[index], "progress": progress, "distance_A": float(values[index]),
+                    "bounds_A": self.bounds[index].tolist()}
+        return None
+
+
 class _IntervalScan:
-    def __init__(self, policy, options, deadline):
+    def __init__(self, policy, options, deadline, distance_guards=None):
         self.policy = policy
         self.options = options
         self.deadline = deadline
@@ -113,10 +149,12 @@ class _IntervalScan:
         self.witnesses = {}
         self.free_frames = frozenset()
         self.wall_seconds = 0.
+        self.distance_guards = distance_guards
 
     def scan(self, path):
         started = time.monotonic()
         pending = []
+        shared_nodes = {}
         for index in range(path.n_frames - 1):
             first, second = path.states[index:index+2]
             stamp = (first.values.tobytes(), second.values.tobytes(),
@@ -124,7 +162,7 @@ class _IntervalScan:
             if index in self.cache and self.cache[index][0] == stamp:
                 continue
             pending.append(index)
-            result = self._scan_one(path, index)
+            result = self._scan_one(path, index, shared_nodes)
             self.cache[index] = stamp, result
         self.rescanned.append(tuple(pending))
         self.wall_seconds += time.monotonic() - started
@@ -137,12 +175,13 @@ class _IntervalScan:
             return "sample_budget"
         return None
 
-    def _scan_one(self, path, index):
+    def _scan_one(self, path, index, shared_nodes):
         model = path.model
         left, right = path.lambdas[index:index+2]
         stack = [(float(left), float(right))]
         best = None
         coincidence = None
+        distance_violation = None
         certified = True
         witnesses = {}
         self.witnesses[index] = witnesses
@@ -151,26 +190,35 @@ class _IntervalScan:
         def finish(reason=None):
             samples = sorted({left, *observed, right})
             return _IntervalResult(best, reason is None, reason is None and certified,
-                                   float(np.max(np.diff(samples))), reason, coincidence)
+                                   float(np.max(np.diff(samples))), reason, coincidence, distance_violation)
 
         def check_deadline():
             if time.monotonic() >= self.deadline:
                 raise _BudgetExhausted("wall-clock budget exhausted enumerating interval contacts")
 
         def observe(s, bound):
-            nonlocal best, coincidence
+            nonlocal best, coincidence, distance_violation
             if s in observed and bound is None:
                 return observed[s]
-            self.evaluations += 1
-            state = path.evaluate(s)
-            positions, lattice = model.forward(state), current_lattice(model, state)
+            shared = shared_nodes.get(s) if s == left or s == right else None
             radius = self.policy.policy.max_threshold_A + max(self.options.clearance_A, bound or 0.)
-            try:
-                check_deadline()
-                pairs = _screen_pairs(model, self.policy, lattice, positions, radius=radius,
-                                      declared=(), cache=self.adjacency, check_deadline=check_deadline)
-            except _BudgetExhausted:
-                return None
+            if shared is None:
+                self.evaluations += 1
+                state = path.evaluate(s)
+                positions, lattice = model.forward(state), current_lattice(model, state)
+                violation = (self.distance_guards.violation(positions, lattice, float(s))
+                             if self.distance_guards is not None else None)
+                try:
+                    check_deadline()
+                    pairs = _screen_pairs(model, self.policy, lattice, positions, radius=radius,
+                                          declared=(), cache=self.adjacency, check_deadline=check_deadline)
+                except _BudgetExhausted:
+                    return None
+                if s == left or s == right:
+                    shared_nodes[s] = positions, lattice, pairs, violation
+            else:
+                positions, lattice, pairs, violation = shared
+            distance_violation = distance_violation or violation
             separation = radius - self.policy.policy.max_threshold_A
             for pair in pairs:
                 if time.monotonic() >= self.deadline:
@@ -242,6 +290,7 @@ class _IntervalResult(NamedTuple):
     max_sample_gap: float
     stop_reason: str | None
     coincidence: _Witness | None
+    distance_violation: dict | None
 
 
 def _contact_witness(model, witness):
@@ -279,51 +328,108 @@ def _scan_detail(model, scanner, reports):
         detail["worst_contact"] = _contact_witness(model, worst)
     if coincidence is not None:
         detail["coincident_contact"] = _contact_witness(model, coincidence)
+    if scanner.distance_guards is not None:
+        failures = [report.distance_violation for report in reports if report.distance_violation is not None]
+        detail["sampled_distance_guards"] = {"checked": len(scanner.distance_guards.names),
+                                             "failures": failures}
     return detail
 
 
-def _restoration_direction(path, free, scanner):
-    """Minimum regularized contact correction in the movable knot tangents."""
-    from scipy.optimize import lsq_linear
-    from scipy.sparse import csr_matrix, eye, vstack
+def _linear_contact_system(path, free, scanner):
+    """Linearized contact distances in the movable knot tangents."""
+    from scipy.sparse import csr_matrix
 
     model = path.model
     size = tangent_size(model)
     columns = {index: position for position, index in enumerate(free)}
-    rows = []
+    row_indices = [0]
+    column_indices = []
+    values = []
     gaps = []
-    geometry_at = {}
+    observations = {}
     for group in scanner.witnesses.values():
         for margin, index, u, pair, _ in group.values():
+            if margin < scanner.options.clearance_A:
+                observations.setdefault((index, u), []).append((pair, scanner.options.clearance_A - margin))
+    for (index, u), pairs_and_gaps in observations.items():
+        first, second = path.states[index:index+2]
+        state, _ = _interpolate_slots(model, first, second, u, path.branch_policy)
+        context = _build_context(model, state)
+        batch_size = KINEMATICS_RESTORATION_GRADIENT_BATCH
+        for start in range(0, len(pairs_and_gaps), batch_size):
             if time.monotonic() >= scanner.deadline:
                 return None
-            first, second = path.states[index:index+2]
-            key = index, u
-            if key not in geometry_at:
-                state, _ = _interpolate_slots(model, first, second, u, path.branch_policy)
-                geometry_at[key] = state, model.forward(state), current_lattice(model, state)
-            state, positions, lattice = geometry_at[key]
-            _, derivative = contact_energy_gradient(
-                model, state, positions, lattice, scanner.policy, [pair],
-                variable_cell=model.cell_chart is not None, clearance_A=scanner.options.clearance_A,
-            )
-            gap = scanner.options.clearance_A - margin
-            left, right = _pullback(model, first, second, u, derivative / (-2 * gap))
-            row = np.zeros((len(free), size))
-            if index in columns:
-                row[columns[index]] = left
-            if index+1 in columns:
-                row[columns[index+1]] = right
-            if np.any(row):
-                rows.append(row.ravel())
-                gaps.append(gap)
-    if not rows:
+            pairs, batch_gaps = zip(*pairs_and_gaps[start:start+batch_size])
+            gradient = _distance_gradient_rows(model, state, context, pairs)
+            left, right = _pullback(model, first, second, u, gradient)
+            for gap, left_row, right_row in zip(batch_gaps, left, right, strict=True):
+                for frame, block in ((index, left_row), (index+1, right_row)):
+                    if frame in columns:
+                        nonzero = np.flatnonzero(block)
+                        column_indices.extend(columns[frame]*size + nonzero)
+                        values.extend(block[nonzero])
+                if row_indices[-1] != len(values):
+                    row_indices.append(len(values))
+                    gaps.append(gap)
+    if not gaps:
         return None
     width = len(free) * size
-    matrix = vstack([csr_matrix(rows), 0.1*eye(width, format="csr")], format="csr")
-    solution = lsq_linear(matrix, np.r_[gaps, np.zeros(width)], bounds=(-.12, .12),
-                          lsmr_tol="auto", max_iter=40)
-    return solution.x.reshape(len(free), size) if np.isfinite(solution.x).all() else None
+    return csr_matrix((values, column_indices, row_indices), shape=(len(gaps), width)), np.asarray(gaps)
+
+
+def _hinge_step(matrix, gaps, path, free, scanner):
+    """Minimize the diagonally preconditioned contact hinge in the trust box."""
+    from scipy.optimize import minimize
+
+    width = matrix.shape[1]
+    regularization = KINEMATICS_RESTORATION_REGULARIZATION
+    scale = np.sqrt(np.asarray(matrix.power(2).sum(axis=0)).ravel() + regularization)
+    inverse_scale = 1/scale
+    matrix = matrix.multiply(inverse_scale).tocsr()
+    transpose = matrix.T
+    ridge = regularization * inverse_scale**2
+
+    def hinge(scaled):
+        if time.monotonic() >= scanner.deadline:
+            raise _BudgetExhausted("wall-clock budget exhausted solving contact correction")
+        residual = np.maximum(gaps - matrix @ scaled, 0.)
+        ridge_gradient = ridge * scaled
+        return (0.5*(residual @ residual + scaled @ ridge_gradient),
+                ridge_gradient - transpose @ residual)
+
+    limit = KINEMATICS_RESTORATION_TANGENT_LIMIT
+    offsets = _offset_bounds(path.model, path.states, free)
+    bounds = np.clip(offsets, -limit, limit) * scale[:, None]
+    solution = minimize(
+        hinge, np.zeros(width), method="L-BFGS-B", jac=True,
+        bounds=bounds, options={"maxiter": KINEMATICS_RESTORATION_LINEAR_ITERATIONS},
+    )
+    return solution.x * inverse_scale
+
+
+def _target_step(matrix, gaps, _path, _free, scanner):
+    """Try a regularized move towards all active distance targets."""
+    from scipy.optimize import lsq_linear
+    from scipy.sparse import eye, vstack
+    from scipy.sparse.linalg import LinearOperator
+
+    width = matrix.shape[1]
+    ridge = np.sqrt(KINEMATICS_RESTORATION_REGULARIZATION)
+    augmented = vstack([matrix, ridge*eye(width, format="csr")], format="csr")
+    transpose = augmented.T
+
+    def multiply(operator, vector):
+        if time.monotonic() >= scanner.deadline:
+            raise _BudgetExhausted("wall-clock budget exhausted solving contact targets")
+        return operator @ vector
+
+    operator = LinearOperator(augmented.shape, dtype=float,
+                              matvec=lambda v: multiply(augmented, v),
+                              rmatvec=lambda v: multiply(transpose, v))
+    limit = KINEMATICS_RESTORATION_TANGENT_LIMIT
+    solution = lsq_linear(operator, np.r_[gaps, np.zeros(width)], bounds=(-limit, limit),
+                          lsmr_tol="auto", max_iter=KINEMATICS_RESTORATION_LINEAR_ITERATIONS)
+    return solution.x
 
 
 def _stable_geometry(model, states, constraints, deadline, previous=None):
@@ -346,6 +452,40 @@ def _restoration_loss(scanner):
     return sum(max(0., clearance - row[0])**2 for group in scanner.witnesses.values() for row in group.values())
 
 
+def _try_restoration_step(path, free, direction, constraints, scanner, loss_before, guard_cache, counts):
+    model = path.model
+    saved_cache, saved_witnesses = scanner.cache.copy(), scanner.witnesses.copy()
+    guard_wall_seconds = 0.
+    for scale in (1., .5, .25, .125):
+        if scanner.limit_reason() is not None:
+            break
+        states = list(path.states)
+        for index, delta in zip(free, direction.reshape(len(free), -1), strict=True):
+            if np.any(delta):
+                states[index] = clip_state(apply_tangent(model, states[index], scale*delta), model.layout)[0]
+        guard_started = time.monotonic()
+        good, guards, trial_cache = _stable_geometry(model, states, constraints, scanner.deadline, guard_cache)
+        guard_wall_seconds += time.monotonic() - guard_started
+        if not good:
+            counts["knot_constraints"] += 1
+            continue
+        trial = replace(path, states=tuple(states))
+        reports = scanner.scan(trial)
+        loss = _restoration_loss(scanner)
+        if any(not row.complete for row in reports):
+            counts["incomplete_contact_scan"] += 1
+        elif any(row.coincidence is not None for row in reports):
+            counts["coincident_contact"] += 1
+        elif any(row.distance_violation is not None for row in reports):
+            counts["interval_distance"] += 1
+        elif loss >= loss_before:
+            counts["contact_loss"] += 1
+        else:
+            return (trial, reports, loss, guards, trial_cache), guard_wall_seconds
+        scanner.cache, scanner.witnesses = saved_cache.copy(), saved_witnesses.copy()
+    return None, guard_wall_seconds
+
+
 def _restore_contacts(path, objective, constraints, budget, free, scanner):
     started = time.monotonic()
     model = path.model
@@ -360,6 +500,11 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
     linear_solve_wall_seconds = 0.
     guard_wall_seconds = 0.
     stable, guards, guard_cache = None, (), {}
+    stop_reason = None
+    methods = (_hinge_step, _target_step)
+    accepted_methods = []
+    rejected = dict.fromkeys(("knot_constraints", "incomplete_contact_scan", "coincident_contact",
+                              "interval_distance", "contact_loss"), 0)
     if all(row.complete and row.coincidence is None for row in results):
         guard_started = time.monotonic()
         stable, guards, guard_cache = _stable_geometry(model, current.states, constraints, scanner.deadline)
@@ -371,38 +516,42 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
         cycles += 1
         solve_started = time.monotonic()
         try:
-            direction = _restoration_direction(current, free, scanner)
-        except KinematicError:
+            system = _linear_contact_system(current, free, scanner)
+        except (KinematicError, _BudgetExhausted):
+            stop_reason = scanner.limit_reason() or "no_linear_direction"
             break
         finally:
             linear_solve_wall_seconds += time.monotonic() - solve_started
-        if direction is None:
+        if system is None:
+            stop_reason = scanner.limit_reason() or "no_linear_direction"
             break
-        old_cache, old_witnesses = scanner.cache.copy(), scanner.witnesses.copy()
-        for scale in (1., .5, .25, .125):
-            if time.monotonic() >= scanner.deadline:
+        candidate = None
+        for method in methods:
+            if scanner.limit_reason() is not None:
                 break
-            states = list(current.states)
-            for index, delta in zip(free, direction):
-                if np.any(delta):
-                    states[index] = clip_state(apply_tangent(model, states[index], scale * delta), model.layout)[0]
-            guard_started = time.monotonic()
-            good, trial_guards, trial_cache = _stable_geometry(model, states, constraints, scanner.deadline, guard_cache)
-            guard_wall_seconds += time.monotonic() - guard_started
-            if not good:
+            solve_started = time.monotonic()
+            try:
+                direction = method(*system, current, free, scanner)
+            except _BudgetExhausted:
+                break
+            finally:
+                linear_solve_wall_seconds += time.monotonic() - solve_started
+            if not np.isfinite(direction).all():
                 continue
-            trial = replace(current, states=tuple(states))
-            trial_results = scanner.scan(trial)
-            loss = _restoration_loss(scanner)
-            if all(row.complete and row.coincidence is None for row in trial_results) and loss < accepted[-1]:
-                current, results, guards, stable = trial, trial_results, trial_guards, True
-                guard_cache = trial_cache
+            candidate, guard_cost = _try_restoration_step(
+                current, free, direction, constraints, scanner, accepted[-1], guard_cache, rejected
+            )
+            guard_wall_seconds += guard_cost
+            if candidate is not None:
+                current, results, loss, guards, guard_cache = candidate
+                stable = True
                 accepted.append(loss)
+                accepted_methods.append("hinge" if method is _hinge_step else "target")
+                if method is methods[1]:
+                    methods = methods[::-1]
                 break
-            scanner.cache, scanner.witnesses = old_cache.copy(), old_witnesses.copy()
-        else:
-            break
-        if time.monotonic() >= scanner.deadline:
+        if candidate is None:
+            stop_reason = scanner.limit_reason() or "no_feasible_decreasing_step"
             break
     detail = _scan_detail(model, scanner, results)
     label = detail["status"]
@@ -410,7 +559,7 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
         state = SolverStatus.MODEL_INADEQUATE
     elif stable is None:
         state = SolverStatus.BUDGET_EXHAUSTED
-    elif not stable:
+    elif not stable or any(row.distance_violation is not None for row in results):
         state = SolverStatus.INFEASIBLE_CONSTRAINTS
     elif label in {"sampled", "certified"}:
         state = SolverStatus.CONVERGED
@@ -418,8 +567,15 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
         state = SolverStatus.BUDGET_EXHAUSTED
     detail.update(active_contacts=witnesses, clearance_target_reached=accepted[-1] <= 1e-10,
                   restoration_loss_A2=accepted, restoration_cycles=cycles,
+                  accepted_step_models=accepted_methods, rejected_trials=rejected,
                   linear_solve_wall_seconds=linear_solve_wall_seconds, guard_wall_seconds=guard_wall_seconds,
                   restoration_wall_seconds=time.monotonic()-started)
+    if state is SolverStatus.BUDGET_EXHAUSTED:
+        detail["stop_reason"] = (
+            stop_reason or scanner.limit_reason()
+            or ("no_movable_knots" if not free else "iteration_budget"
+                if cycles >= budget.max_iterations else "cycle_budget")
+        )
     return OptimizationResult(model, current.states, current.lambdas, state, objective, initial, accepted[-1],
                               iterations=cycles, objective_history=tuple(accepted), constraint_reports=guards,
                               contact_report={"interval_contacts": detail},
@@ -434,7 +590,8 @@ def _interval_optimize(path, objective, constraints, budget, free, options):
     started = time.monotonic()
     deadline = np.inf if budget.max_wall_seconds is None else started + budget.max_wall_seconds
     policy = _contact_policy(objective).bind(path.model)
-    scanner = _IntervalScan(policy, options, deadline)
+    guards = _SampledDistanceGuards(path.model, constraints) if options.feasibility_only and constraints else None
+    scanner = _IntervalScan(policy, options, deadline, guards)
     if options.feasibility_only:
         return _restore_contacts(path, objective, constraints, budget, free, scanner)
     model = path.model
