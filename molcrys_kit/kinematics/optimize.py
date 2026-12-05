@@ -1023,6 +1023,7 @@ def _build_screen(
             radius=radius,
             declared=declared,
             cache=cache,
+            check_deadline=checkpoint,
         ):
             merged.setdefault(pair.key, None)
     ordered = tuple(
@@ -1055,6 +1056,7 @@ def _contact_sum(
     *,
     include_pairs: bool = False,
     frame_weights: Mapping[int, float] | None = None,
+    checkpoint=None,
 ) -> tuple[float, dict[str, Any]]:
     """Contact energy over the supplied frames, frozen or rebuilt per frame.
 
@@ -1079,6 +1081,8 @@ def _contact_sum(
     displacement_exhausted = False
     missing_pair = False
     for index, state, positions in frames:
+        if checkpoint is not None:
+            checkpoint()
         frame_weight = 1.0 if frame_weights is None else float(frame_weights[index])
         if not np.isfinite(frame_weight) or frame_weight < 0.0:
             raise KinematicError(
@@ -1097,6 +1101,7 @@ def _contact_sum(
                 radius=radius,
                 declared=(),
                 cache=cache,
+                check_deadline=checkpoint,
             )
         else:
             frame_pairs = screen.pairs
@@ -1146,6 +1151,7 @@ def _contact_sum(
                 radius=policy.policy.max_threshold_A,
                 declared=(),
                 cache=cache,
+                check_deadline=checkpoint,
             ):
                 if (
                     _pair_distance(pair, positions, frame_lattice)
@@ -1256,7 +1262,8 @@ def _authoritative_screen(
         if checkpoint is not None:
             checkpoint()
         lattice = current_lattice(model, state)
-        fresh = _screen_pairs(model, policy, lattice, positions, radius=radius, declared=(), cache=cache)
+        fresh = _screen_pairs(model, policy, lattice, positions, radius=radius, declared=(), cache=cache,
+                              check_deadline=checkpoint)
         for pair in fresh:
             first, second, offset = pair.key
             distance = _pair_distance(pair, positions, lattice)
@@ -1366,6 +1373,7 @@ def _path_terms(
     lambdas: Sequence[float] | np.ndarray | None,
     screen: _ContactScreen | None,
     reference_scale: np.ndarray | None = None,
+    checkpoint=None,
 ) -> tuple[
     dict[str, float], tuple[str, ...], np.ndarray, Mapping[str, Any], np.ndarray
 ]:
@@ -1405,12 +1413,13 @@ def _path_terms(
     contact = 0.0
     contact_diagnostics: Mapping[str, Any] = {}
     if widths.size and objective.w_contact > 0.0:
-        frames = _path_frames(model, states)
+        frames = _path_frames(model, states, checkpoint=checkpoint)
         contact_sum, contact_diagnostics = _contact_sum(
             model,
             objective,
             frames,
             screen,
+            checkpoint=checkpoint,
             frame_weights={
                 index: float(weight) for index, weight in enumerate(node_weights)
             },
@@ -2110,6 +2119,7 @@ def optimize_kinematic_states(
             lambdas=lam,
             screen=screen,
             reference_scale=reference_scale,
+            checkpoint=check_deadline,
         )
         value = float(terms["total"])
         if _interval_term is not None:
@@ -2279,7 +2289,8 @@ def optimize_kinematic_states(
                 model,
                 resolved_objective,
                 screen,
-                _path_frames(model, states_now),
+                _path_frames(model, states_now, checkpoint=check_deadline),
+                checkpoint=check_deadline,
             )
             if not covered:
                 raise _CoverageExhausted(physical, moved)
@@ -2601,6 +2612,7 @@ def optimize_kinematic_states(
             lambdas=lam,
             screen=None,
             reference_scale=reference_scale,
+            checkpoint=check_deadline,
         )
         check_deadline()
         independent_base = float(independent_terms["total"])
@@ -2927,6 +2939,7 @@ def _screen_coverage(
             radius=policy.policy.max_threshold_A,
             declared=(),
             cache=cache,
+            check_deadline=checkpoint,
         ):
             if (
                 _pair_distance(pair, positions, lattice)
