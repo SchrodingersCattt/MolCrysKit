@@ -55,6 +55,17 @@ def evaluations(model, policy):
     return energy, authoritative, report
 
 
+def test_periodic_threshold_applies_to_a_non_nearest_image_independently():
+    model = pair_model(gap=1.5, lattice=np.diag([4., 8., 8.]), pbc=(True, False, False))
+    a, b = model.atom_ids
+    rules = ContactPolicy(default_min_separation_A=1., image_pair_thresholds={(b, a, (-1, 0, 0)): 2.8})
+    score, audit, independent = evaluations(model, rules)
+    assert score > 0
+    assert audit["violating_images"] == ((a, b, (1, 0, 0)),)
+    assert independent.check("periodic_contact").worst_value == pytest.approx(2.5)
+    assert not independent.check("periodic_contact").passed
+
+
 def test_pair_specific_short_contact_is_shared_by_objective_and_validator():
     model = pair_model(gap=1.3)
     first, second = model.atom_ids

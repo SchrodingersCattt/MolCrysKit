@@ -12,6 +12,34 @@ Cartesian structure model.
 Related documents: [Architecture](architecture.md), [API index](api.md),
 [Crystal interpolation workflows](tutorials.md).
 
+`path.arc_length_schedule(ArcLengthSampling(n_images=...))` integrates the
+existing continuous curve on a refined mesh containing its control knots.
+The result provides original progress values, estimated length, the change
+on the last refinement, and the coefficient of variation of exported chord
+lengths. `path.to_ase_images(sampling=...)` and
+`path.to_crystal_frames(sampling=...)` evaluate those progress values and yield
+exactly the requested count. For a curve with zero metric length the schedule
+is uniform in progress. `ArcLengthMetric(cell_weight=...)` adds a weighted
+relative lattice term to Cartesian motion. A caller may supply a metric taking
+two `(positions, lattice)` tuples, where a missing lattice is `None`.
+
+`FlexibilityPolicy(mode="bounded_exact")` keeps the same pair-derived local
+frames and rejects any residual beyond `max_local_displacement_A`.
+The pair undergoes strict fitting at construction. Bond-distance guards use
+`max_bond_length_change_A` (default twice the displacement limit), and marked
+stereocenters retain the reference handedness. Paths blend exact closure
+amplitudes with a cubic smoothstep on each interval. `positions_derivative_at`
+differentiates both the blend and the moving frames.
+
+`ContactPolicy.image_pair_thresholds` applies a threshold to one canonical
+atom/image pair. A shift moves the first atom, so reversal negates the shift.
+`optimize_kinematic_path(..., interval_contacts=IntervalContactOptions(...))`
+adds the worst sampled off-node contacts to a penalty active set. Exact shell
+enumeration uses the state lattice. The outer search rescans the intervals
+incident on changed knots and subdivides near contact. A sampled result states
+the resolution used. Static intervals or intervals bounded by a caller-supplied
+conservative displacement bound can be certified continuously.
+
 ---
 
 ## 1. Frame and lattice conventions

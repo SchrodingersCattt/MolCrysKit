@@ -271,7 +271,7 @@ def _refresh_atom_entity(
     atoms.info["kinematic_stereochemistry_verified"] = False
 
 
-def _export_records(path: "KinematicPath", nodes: str) -> list[tuple[int, Any, float]]:
+def _export_records(path: "KinematicPath", nodes: str, sampling=None) -> list[tuple[int, Any, float]]:
     """Select stored samples for export.
 
     ``output`` keeps requested samples, waypoints, and resampled knots.
@@ -282,6 +282,12 @@ def _export_records(path: "KinematicPath", nodes: str) -> list[tuple[int, Any, f
     """
     if nodes not in {"output", "stored"}:
         raise KinematicError("export nodes must be 'output' or 'stored'")
+    if sampling is not None:
+        if nodes != "output":
+            raise KinematicError("arc sampling and stored-node export are mutually exclusive")
+        from .kinematic_arc import _arc_schedule
+
+        return [(i, path.evaluate(s), s) for i, s in enumerate(_arc_schedule(path, sampling).s_grid)]
     states = tuple(path.states)
     lambdas = np.asarray(getattr(path, "lambdas", None), dtype=float)
     if lambdas.shape != (len(states),):
@@ -405,6 +411,7 @@ def path_to_ase_images(
     *,
     template: "Atoms | None" = None,
     nodes: str = "output",
+    sampling=None,
 ) -> list["Atoms"]:
     """Materialise path samples as ASE frames.
 
@@ -435,7 +442,7 @@ def path_to_ase_images(
     model = _model_of(path)
     resolved = _resolve_template_atoms(model, template)
     images: list[Atoms] = []
-    for index, state, lam in _export_records(path, nodes):
+    for index, state, lam in _export_records(path, nodes, sampling):
         positions = np.asarray(model.forward(state), dtype=float)
         frame = materialize_atoms_frame(
             resolved,
@@ -635,6 +642,7 @@ def crystal_frames_from_path(
     *,
     template: "MolecularCrystal | None" = None,
     nodes: str = "output",
+    sampling=None,
 ) -> list["MolecularCrystal"]:
     """Materialise path samples as ``MolecularCrystal`` frames.
 
@@ -668,7 +676,7 @@ def crystal_frames_from_path(
         )
     mapping = _molecule_index_map(template, model)
     frames: list[MolecularCrystal] = []
-    for index, state, lam in _export_records(path, nodes):
+    for index, state, lam in _export_records(path, nodes, sampling):
         positions = np.asarray(model.forward(state), dtype=float)
         positions_by_molecule = {
             molecule_index: positions[indices]

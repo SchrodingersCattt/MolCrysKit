@@ -36,7 +36,7 @@ from ..kinematics.coordinates import (
 )
 from ..kinematics.errors import KinematicError
 from ..kinematics.model import _path_is_approximate
-from ..utils.geometry import rotation_matrix_to_quaternion
+from ..utils.geometry import rotation_log_vector, rotation_matrix_to_quaternion
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ase import Atoms
@@ -164,6 +164,34 @@ class KinematicPath:
         """Cartesian positions at arbitrary progress ``lam``."""
         return self.model.forward(self.evaluate(lam))
 
+    def positions_derivative_at(self, lam: float) -> np.ndarray:
+        """Cartesian progress derivative, using the right segment at an interior knot."""
+        from ..kinematics.forward import jvp, tangent_slices, tangent_size
+
+        state = self.evaluate(lam)
+        progress = np.clip(_scalar_progress(lam), self.lambdas[0], self.lambdas[-1])
+        index = min(np.searchsorted(self.lambdas, progress, side="right") - 1, self.n_frames - 2)
+        span = self.lambdas[index + 1] - self.lambdas[index]
+        u = float((progress - self.lambdas[index]) / span)
+        start, stop = self.states[index:index + 2]
+        change = stop.values - start.values
+        model = self.model
+        tangent = np.zeros(tangent_size(model))
+        for name, target in tangent_slices(model).items():
+            block = model.layout.slice_for(name)
+            if name.startswith("root:"):
+                body = name.split(":", 1)[1]
+                relative = root_rotation(stop, model.layout, body) @ root_rotation(start, model.layout, body).T
+                phi = rotation_log_vector(relative)
+                theta = np.linalg.norm(phi) / 2
+                dot = np.cos(theta)
+                scale = (np.sinc(theta/np.pi) / (1 - 2*u*(1-u)*(1-dot))) if dot > 0.9995 else 1.
+                tangent[target] = np.r_[scale * phi, change[block][4:]]
+            else:
+                blend_rate = 6*u*(1-u) if name in _smooth_mode_keys(model) else 1.
+                tangent[target] = change[block] * blend_rate
+        return jvp(model, state, tangent / span)
+
     def resampled(
         self,
         n_images: int,
@@ -185,19 +213,25 @@ class KinematicPath:
             preserve_knots=preserve_knots,
         )
 
-    def to_ase_images(self, *, template: "Atoms | None" = None) -> list["Atoms"]:
+    def arc_length_schedule(self, sampling):
+        """Integrate this curve and return its progress at equal arc intervals."""
+        from .kinematic_arc import _arc_schedule
+
+        return _arc_schedule(self, sampling)
+
+    def to_ase_images(self, *, template: "Atoms | None" = None, sampling=None) -> list["Atoms"]:
         """Optional ASE adapter; see :mod:`molcrys_kit.operations.kinematic_bridge`."""
         from .kinematic_bridge import path_to_ase_images
 
-        return path_to_ase_images(self, template=template)
+        return path_to_ase_images(self, template=template, sampling=sampling)
 
     def to_crystal_frames(
-        self, *, template: "MolecularCrystal | None" = None
+        self, *, template: "MolecularCrystal | None" = None, sampling=None
     ) -> list["MolecularCrystal"]:
         """Optional crystal adapter; preserves ids, order, cell and pbc."""
         from .kinematic_bridge import crystal_frames_from_path
 
-        return crystal_frames_from_path(self, template=template)
+        return crystal_frames_from_path(self, template=template, sampling=sampling)
 
     def describe(self) -> str:
         """Multi-line summary of the path and its provenance."""
@@ -251,11 +285,23 @@ def _interpolate_slots(
     except TypeError:
         if not model.layout.joints:
             raise
-        return (
-            _interpolate_slots_fallback(model, start, stop, fraction, branch_policy),
-            "chart-primitives",
-        )
-    return state, "interpolate_states"
+        state = _interpolate_slots_fallback(model, start, stop, fraction, branch_policy)
+        source = "chart-primitives"
+    else:
+        source = "interpolate_states"
+    keys = _smooth_mode_keys(model)
+    if keys:
+        values = state.as_array()
+        blend = fraction**2 * (3 - 2*fraction)
+        for key in keys:
+            block = model.layout.slice_for(key)
+            values[block] = (1-blend)*start.values[block] + blend*stop.values[block]
+        state = KinematicState(values)
+    return state, source
+
+
+def _smooth_mode_keys(model):
+    return {f"mode:{mode.mode_id}" for mode in getattr(model, "modes", ()) if mode.provenance == "pair-derived-exact"}
 
 
 def _interpolate_slots_fallback(
@@ -661,6 +707,7 @@ def optimize_kinematic_path(
     constraints: Sequence["KinematicConstraint"] = (),
     budget: "SolverBudget | None" = None,
     free_frames: Sequence[int] | None = None,
+    interval_contacts=None,
 ) -> KinematicOptimizationResult:
     """Optional trajectory optimisation of a fixed-topology path (milestone M4).
 
@@ -693,15 +740,15 @@ def optimize_kinematic_path(
     )
     if objective is None and getattr(path, "contact_policy", None) is not None:
         objective = TrajectoryObjective(contact_policy=path.contact_policy)
-    solver = optimize_kinematic_states(
-        path.model,
-        path.states,
-        lambdas=path.lambdas,
-        objective=objective,
-        constraints=merged_constraints,
-        budget=budget,
-        free_indices=free_frames,
-    )
+    if interval_contacts is None:
+        solver = optimize_kinematic_states(
+            path.model, path.states, lambdas=path.lambdas, objective=objective,
+            constraints=merged_constraints, budget=budget, free_indices=free_frames,
+        )
+    else:
+        from .kinematic_interval import _interval_optimize
+
+        solver = _interval_optimize(path, objective, merged_constraints, budget, free_frames, interval_contacts)
     optimised = KinematicPath(
         model=path.model,
         states=tuple(solver.states),

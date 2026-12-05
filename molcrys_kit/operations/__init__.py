@@ -137,6 +137,8 @@ from .periodic_path import (
     interpolate_periodic_paths,
 )
 from .periodic_chain import build_periodic_chains
+from .kinematic_arc import ArcLengthMetric, ArcLengthSampling, ArcLengthSchedule
+from .kinematic_interval import IntervalContactOptions
 from .kinematic_path import (
     KinematicOptimizationResult,
     KinematicPath,
@@ -360,6 +362,10 @@ __all__ = [
     "select_ordered_realization",
     "KinematicOptimizationResult",
     "KinematicPath",
+    "ArcLengthMetric",
+    "ArcLengthSampling",
+    "ArcLengthSchedule",
+    "IntervalContactOptions",
     "interpolate_kinematic",
     "optimize_kinematic_path",
     "path_from_states",

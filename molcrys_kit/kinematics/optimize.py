@@ -1132,7 +1132,7 @@ def _contact_sum(
                     pair.offset,
                 )
             total += frame_weight * _pair_energy(
-                distance, policy.threshold(pair.first, pair.second)
+                distance, policy.threshold(pair.first, pair.second, pair.offset)
             )
             evaluated += 1
         if screen is not None and not missing_pair:
@@ -1148,7 +1148,7 @@ def _contact_sum(
             ):
                 if (
                     _pair_distance(pair, positions, frame_lattice)
-                    < policy.threshold(pair.first, pair.second)
+                    < policy.threshold(pair.first, pair.second, pair.offset)
                     and pair.key not in frozen_keys
                 ):
                     missing_pair = True
@@ -1292,9 +1292,9 @@ def _authoritative_screen(
                     if distance < minimum_distance:
                         minimum_distance = distance
                         minimum_pair = (atom_ids[first], atom_ids[second])
-                    if distance < policy.threshold(first, second):
+                    if distance < policy.threshold(first, second, offset):
                         violations.append((atom_ids[first], atom_ids[second]))
-                        violating_thresholds.append(policy.threshold(first, second))
+                        violating_thresholds.append(policy.threshold(first, second, offset))
                         violating_images.append(
                             (atom_ids[first], atom_ids[second], offset)
                         )
@@ -1787,6 +1787,7 @@ def optimize_kinematic_states(
     constraints: Sequence["KinematicConstraint"] = (),
     budget: SolverBudget | None = None,
     free_indices: Sequence[int] | None = None,
+    _interval_term=None,
 ) -> OptimizationResult:
     """Optimise interior states of a sampled path with frozen endpoints.
 
@@ -2083,6 +2084,8 @@ def optimize_kinematic_states(
             reference_scale=reference_scale,
         )
         value = float(terms["total"])
+        if _interval_term is not None:
+            value += _interval_term(states_now, free)[0]
         if not np.isfinite(value):
             raise _ModelInadequate("the objective is not finite at the trial states")
         return value
@@ -2261,6 +2264,8 @@ def optimize_kinematic_states(
             screen=screen,
             free_indices=free,
         )
+        if _interval_term is not None:
+            tangent_gradient += _interval_term(states_now, free)[1]
         if (
             tangent_gradient.shape != physical.shape
             or not np.isfinite(tangent_gradient).all()
@@ -2843,7 +2848,7 @@ def _screen_coverage(
         ):
             if (
                 _pair_distance(pair, positions, lattice)
-                < policy.threshold(pair.first, pair.second)
+                < policy.threshold(pair.first, pair.second, pair.offset)
                 and pair.key not in frozen_keys
             ):
                 return False, max_moved

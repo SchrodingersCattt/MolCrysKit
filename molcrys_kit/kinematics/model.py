@@ -431,6 +431,12 @@ class KinematicModel:
                 dtype=float,
             ),
         }
+        exact = getattr(flexibility, "mode", None) == "bounded_exact"
+        invariants = ()
+        if exact:
+            from ._exact_closure import closure_invariants
+
+            invariants = closure_invariants(view, pair_targets["final"], flexibility)
         model = cls.from_decomposition(
             view,
             result,
@@ -439,7 +445,13 @@ class KinematicModel:
             pair_mapping=resolved_pair,
             pair_lattices={"initial": view.lattice, "final": target_view.lattice},
             pair_pbc={"initial": view.pbc, "final": target_view.pbc},
+            invariants=invariants,
         )
+        if exact:
+            start_fit = model.fit(initial)
+            finish_fit = model.fit(final)
+            start_fit.require_representable(other=finish_fit)
+            finish_fit.require_representable(other=start_fit)
         return model
 
     @classmethod

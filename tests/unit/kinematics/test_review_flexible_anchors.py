@@ -27,6 +27,7 @@ import molcrys_kit.kinematics.forward as forward_module
 from molcrys_kit.kinematics import (
     DecompositionError,
     DecompositionPolicy,
+    EndpointRepresentationError,
     FlexibilityPolicy,
     KinematicError,
     KinematicModel,
@@ -41,6 +42,7 @@ from molcrys_kit.kinematics import (
     tangent_size,
     vjp,
 )
+from molcrys_kit.operations import interpolate_kinematic
 from molcrys_kit.structures.records import (
     CONNECTIVITY_REGIME_EXTENDED,
     ComponentConnectivity,
@@ -103,6 +105,36 @@ def two_body_hinge_model(flexibility: FlexibilityPolicy | None = None):
         view, pair=target, flexibility=flexibility or FlexibilityPolicy()
     )
     return view, target, result, KinematicModel.from_decomposition(view, result)
+
+
+def test_exact_closure_attachment_progress_derivative():
+    initial, final = two_body_hinge_views(0.08)
+    mode = FlexibilityPolicy(mode="bounded_exact", max_local_displacement_A=0.2)
+    model = KinematicModel.from_structure_pair(initial.structure, final.structure, flexibility=mode)
+    assert model.joints and model.modes
+    start = model.fit(initial.structure).require_representable().state
+    stop = model.fit(final.structure).require_representable().state
+    path = interpolate_kinematic(model, start, stop, n_images=2)
+    assert np.allclose(path.positions_at(1), final.positions, atol=1e-5)
+    step = 1e-6
+    for u in (.15, .37, .79):
+        numeric = (path.positions_at(u + step) - path.positions_at(u - step)) / (2 * step)
+        assert np.allclose(path.positions_derivative_at(u), numeric, atol=1e-5)
+
+
+def test_exact_closure_refuses_excess_and_marked_stereo_inversion():
+    initial, final = two_body_hinge_views(0.15)
+    with pytest.raises(EndpointRepresentationError, match="local displacement"):
+        KinematicModel.from_structure_pair(initial.structure, final.structure,
+                                          flexibility=FlexibilityPolicy(mode="bounded_exact", max_local_displacement_A=.001))
+    tetrahedron = Atoms("CH4", positions=[[0, 0, 0], [.63, .63, .63], [.63, -.63, -.63],
+                                           [-.63, .63, -.63], [-.63, -.63, .63]])
+    tetrahedron.new_array("stereochemistry", np.array(["R", "", "", "", ""]))
+    target = tetrahedron.copy()
+    target.positions[:, 2] *= -1
+    with pytest.raises(EndpointRepresentationError, match="handedness"):
+        KinematicModel.from_structure_pair(tetrahedron, target,
+                                          flexibility=FlexibilityPolicy(mode="bounded_exact", max_local_displacement_A=2.))
 
 
 def mode_row(result, atom_id: str):

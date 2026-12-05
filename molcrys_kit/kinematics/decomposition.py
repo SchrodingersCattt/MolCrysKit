@@ -35,7 +35,7 @@ from ..constants.config import (
     KEY_ATOM_ID,
 )
 from .coordinates import CellChart
-from .errors import DecompositionError, KinematicError, UnsupportedStructureError
+from .errors import DecompositionError, EndpointRepresentationError, KinematicError, UnsupportedStructureError
 from .model import BodySpec, JointSpec, LocalModeSpec
 
 
@@ -533,9 +533,10 @@ class FlexibilityPolicy:
     free_basis: Mapping[str, np.ndarray] | None = None
     free_bounds: tuple[float, float] | None = None
     freeze_joint_anchors: bool = False
+    max_bond_length_change_A: float | None = None
 
     def __post_init__(self) -> None:
-        if self.mode not in {"bounded_shape", "free"}:
+        if self.mode not in {"bounded_shape", "bounded_exact", "free"}:
             raise DecompositionError(f"unknown flexibility mode {self.mode!r}")
         if self.eta_bounds[0] >= self.eta_bounds[1]:
             raise DecompositionError("eta_bounds must be non-empty")
@@ -555,8 +556,13 @@ class FlexibilityPolicy:
                     "free_bounds must contain two finite, ordered numbers"
                 )
             object.__setattr__(self, "free_bounds", tuple(float(x) for x in bounds))
-        if self.max_local_displacement_A <= 0.0:
+        if not np.isfinite(self.max_local_displacement_A) or self.max_local_displacement_A <= 0.0:
             raise DecompositionError("max_local_displacement_A must be positive")
+        limit = self.max_bond_length_change_A
+        if limit is not None and (not np.isfinite(limit) or limit <= 0.0):
+            raise DecompositionError("max_bond_length_change_A must be finite and positive")
+        if self.mode == "bounded_exact" and tuple(self.eta_bounds) != (0.0, 1.0):
+            raise DecompositionError("bounded_exact requires eta_bounds=(0, 1)")
 
 
 @dataclass(frozen=True)
@@ -1941,6 +1947,11 @@ def _pair_shape_modes(
         if maximum <= _PAIR_LOCAL_DISPLACEMENT_TOL_A:
             continue
         if maximum > flexibility.max_local_displacement_A:
+            if flexibility.mode == "bounded_exact":
+                raise EndpointRepresentationError(message=(
+                    f"body {body.body_id!r} requires a local displacement of {maximum:.6g} A; "
+                    f"limit is {flexibility.max_local_displacement_A:.6g} A"
+                ))
             scale = float(flexibility.max_local_displacement_A) / maximum
             displacement = displacement * scale
             clipped_bodies.append(body.body_id)
@@ -1957,7 +1968,7 @@ def _pair_shape_modes(
                 basis=displacement[None, :, :],
                 kind="bounded_shape",
                 bounds=tuple(flexibility.eta_bounds),
-                provenance="pair-derived",
+                provenance="pair-derived-exact" if flexibility.mode == "bounded_exact" else "pair-derived",
             )
         )
     if pair_notes is not None and attachment_bodies:

@@ -162,8 +162,24 @@ def _screen_pairs(
     """
     pairs: list[_Pair] = []
     pbc = np.asarray(model.pbc, dtype=bool)
-    for first in range(positions.shape[0]):
-        for second in range(first, positions.shape[0]):
+    first_rows, second_rows = np.triu_indices(len(positions))
+    deltas = positions[first_rows] - positions[second_rows]
+    if lattice is None or not pbc.any():
+        candidates = np.linalg.norm(deltas, axis=1) <= radius
+    else:
+        try:
+            inverse = np.linalg.inv(lattice)
+        except np.linalg.LinAlgError:
+            candidates = np.ones(len(deltas), dtype=bool)
+        else:
+            separated = deltas @ inverse
+            separated[:, pbc] -= np.rint(separated[:, pbc])
+            # Each reciprocal-axis projection is a lower bound on every
+            # allowed image's Euclidean distance, including skewed cells.
+            limits = radius*np.linalg.norm(inverse, axis=0)
+            rounding = np.finfo(float).eps * (1 + np.abs(deltas) @ np.abs(inverse)) * 8
+            candidates = (np.abs(separated) <= limits + rounding).all(axis=1)
+    for first, second in zip(first_rows[candidates].tolist(), second_rows[candidates].tolist()):
             delta = positions[first] - positions[second]
             if first == second:
                 offsets = [
@@ -222,6 +238,7 @@ def contact_energy_gradient(
     pairs: Sequence[_Pair],
     *,
     variable_cell: bool,
+    clearance_A: float = 0.0,
 ) -> tuple[float, np.ndarray]:
     """Evaluate the hinge and its state gradient for a supplied set of images."""
     total = 0.0
@@ -230,7 +247,7 @@ def contact_energy_gradient(
     for pair in pairs:
         displacement = _pair_displacement(pair, positions, lattice)
         distance = float(np.linalg.norm(displacement))
-        threshold = policy.threshold(pair.first, pair.second)
+        threshold = policy.threshold(pair.first, pair.second, pair.offset) + clearance_A
         total += _pair_energy(distance, threshold)
         if _COINCIDENCE_TOLERANCE_A < distance < threshold:
             derivative = (2.0 * (distance - threshold) / distance) * displacement
