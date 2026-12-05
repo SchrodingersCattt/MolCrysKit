@@ -1839,6 +1839,8 @@ def optimize_kinematic_states(
     from scipy.optimize import minimize
 
     from ._feasibility import merge_model_constraints
+    from .constraints import constraint_jacobian
+    from ..utils.geometry import _left_jacobian_so3
     from .trajectory_gradient import (
         _retraction_offset_gradient,
         trajectory_objective_gradient,
@@ -2031,6 +2033,23 @@ def optimize_kinematic_states(
     def physical_offsets(search_offsets: np.ndarray) -> np.ndarray:
         return np.asarray(search_offsets, dtype=float) * search_scale
 
+    def constraint_matrix(search_offsets: np.ndarray) -> np.ndarray:
+        check_deadline()
+        physical = physical_offsets(search_offsets)
+        states_now = states_from(physical)
+        rows_per_frame = sum(report.size for _, report in hard_pairs)
+        matrix = np.zeros((len(free)*rows_per_frame, physical.size), dtype=float)
+        for row, index in enumerate(free):
+            jacobian = np.vstack([constraint_jacobian(model, states_now[index], item) for item in hard])
+            column = row*size
+            for slot in model.layout.roots:
+                root = tangent_slices(model)[f"root:{slot.body_id}"]
+                rotation = slice(root.start, root.start + 3)
+                omega = physical[column+root.start:column+root.start+3]
+                jacobian[:, rotation] = jacobian[:, rotation] @ _left_jacobian_so3(omega)
+            matrix[row*rows_per_frame:(row+1)*rows_per_frame, column:column+size] = jacobian
+        return matrix * search_scale
+
     def cell_feasibility(x: np.ndarray) -> np.ndarray:
         """SLSQP inequality for the complete strain ball of each free frame."""
         states_now = states_from(x)
@@ -2044,11 +2063,28 @@ def optimize_kinematic_states(
             ]
         )
 
+    def cell_matrix(search_offsets: np.ndarray) -> np.ndarray:
+        check_deadline()
+        physical = physical_offsets(search_offsets)
+        states_now = states_from(physical)
+        block = model.layout.slice_for("cell")
+        tangent = tangent_slices(model)["cell"]
+        matrix = np.zeros((len(free), physical.size))
+        for row, index in enumerate(free):
+            strain = states_now[index].values[block]
+            columns = slice(row*size + tangent.start, row*size + tangent.stop)
+            matrix[row, columns] = -strain * np.array([2., 2., 2., 1., 1., 1.])
+        return matrix * search_scale
+
     deadline = (
         None
         if resolved_budget.max_wall_seconds is None
         else call_started + float(resolved_budget.max_wall_seconds)
     )
+
+    def check_deadline():
+        if deadline is not None and time.monotonic() > deadline:
+            raise _BudgetExhausted("max_wall_seconds exceeded")
     history: list[float] = []
     screen: _ContactScreen | None = None
     termination: dict[str, str] = {}
@@ -2305,6 +2341,8 @@ def optimize_kinematic_states(
                         "fun": lambda x, mask=equality_mask: constraint_vector(x)[mask],
                     }
                 )
+                if _interval_term is not None:
+                    scipy_constraints[-1]["jac"] = lambda x, mask=equality_mask: constraint_matrix(x)[mask]
             if bool(np.any(inequality_mask)):
                 scipy_constraints.append(
                     {
@@ -2314,8 +2352,12 @@ def optimize_kinematic_states(
                         ],
                     }
                 )
+                if _interval_term is not None:
+                    scipy_constraints[-1]["jac"] = lambda x, mask=inequality_mask: constraint_matrix(x)[mask]
             if cell_constrained:
                 scipy_constraints.append({"type": "ineq", "fun": cell_feasibility})
+                if _interval_term is not None:
+                    scipy_constraints[-1]["jac"] = cell_matrix
         else:
             method = "L-BFGS-B"
             options["ftol"] = float(resolved_budget.convergence_tol)

@@ -722,6 +722,7 @@ def build_decomposition(
     pair_info: dict[str, Any] = {}
     protected_notes: list[dict[str, Any]] = []
     attachment_notes: list[str] = []
+    closure_seed: dict[str, Any] = {}
     joint_anchor_report: dict[str, Any] | None = None
     if pair is not None:
         mapping, pair_info = _resolve_pair_mapping(
@@ -741,6 +742,7 @@ def build_decomposition(
                 warnings=warnings,
                 protected_notes=protected_notes,
                 pair_notes=attachment_notes,
+                closure_seed=closure_seed if flexibility.mode == "bounded_exact" else None,
             )
         else:
             warnings.append(
@@ -760,6 +762,8 @@ def build_decomposition(
         )
 
     cell_chart = None
+    if closure_seed:
+        provenance["bounded_exact_seed"] = closure_seed
     if cell is not None and cell.enabled:
         if view.is_periodic and view.lattice is not None:
             cell_chart = CellChart(
@@ -1802,6 +1806,9 @@ def _attachment_pair_displacement(
     endpoint_frames: Mapping[str, tuple[np.ndarray, np.ndarray]],
     parent_phi: Mapping[str, np.ndarray],
     target_positions: np.ndarray,
+    *,
+    transported_frames: dict[str, tuple[np.ndarray, np.ndarray]] | None = None,
+    joint_angles: dict[str, float] | None = None,
 ) -> np.ndarray | None:
     """Pair-derived displacement that keeps the joint attachment consistent.
 
@@ -1855,8 +1862,19 @@ def _attachment_pair_displacement(
     cosine_term = float(np.trace(products) - axis @ products @ axis)
     skew = products - products.T
     sine_term = float(axis @ np.array([skew[2, 1], skew[0, 2], skew[1, 0]]))
-    angle = float(np.arctan2(sine_term, cosine_term))
+    degenerate = joint_angles is not None and np.hypot(sine_term, cosine_term) <= (
+        _PAIR_LOCAL_DISPLACEMENT_TOL_A * float(np.linalg.norm(products))
+    )
+    angle = 0.0 if degenerate else float(np.arctan2(sine_term, cosine_term))
     rotation = get_rotation_matrix(axis, angle)
+    if transported_frames is not None:
+        origin = pivot_deformed + (offset - pivot_deformed) @ rotation.T
+        transported_frames[body.body_id] = (
+            parent_rotation @ rotation,
+            parent_translation + origin @ parent_rotation.T,
+        )
+    if joint_angles is not None:
+        joint_angles[joint.joint_id] = angle
     # The model measures the body from the *deformed* pivot atom, so the mode also
     # has to carry the parent-side pivot displacement; otherwise the reconstructed
     # axis would be measured from the wrong origin.
@@ -1874,6 +1892,7 @@ def _pair_shape_modes(
     warnings: list[str],
     protected_notes: list[dict[str, Any]] | None = None,
     pair_notes: list[str] | None = None,
+    closure_seed: dict[str, Any] | None = None,
 ) -> list[LocalModeSpec]:
     """Derive one bounded shape mode per body whose mapped template changed.
 
@@ -1915,6 +1934,7 @@ def _pair_shape_modes(
     clipped_bodies: list[str] = []
     collected_notes: list[dict[str, Any]] = []
     attachment_bodies: list[str] = []
+    joint_angles: dict[str, float] = {}
     delivered: dict[str, np.ndarray] = {
         body.body_id: np.zeros_like(body.local_positions, dtype=float)
         for body in bodies
@@ -1933,6 +1953,8 @@ def _pair_shape_modes(
                 endpoint_frames,
                 delivered,
                 target_positions[body_id],
+                transported_frames=endpoint_frames if flexibility.mode == "bounded_exact" else None,
+                joint_angles=joint_angles if closure_seed is not None else None,
             )
             if displacement is not None:
                 attachment_bodies.append(body_id)
@@ -1973,6 +1995,12 @@ def _pair_shape_modes(
         )
     if pair_notes is not None and attachment_bodies:
         pair_notes.extend(attachment_bodies)
+    if closure_seed is not None:
+        closure_seed["root_poses"] = {
+            body.body_id: [array.tolist() for array in endpoint_frames[body.body_id]]
+            for body in bodies if body.is_root
+        }
+        closure_seed["joint_angles"] = joint_angles
     if clipped_bodies:
         warnings.append(
             "kinematics: local deformation of bodies "

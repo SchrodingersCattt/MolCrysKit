@@ -1689,6 +1689,29 @@ def _cell_stage(
     return state, stage, None
 
 
+def _closure_seed(model, state, target):
+    closure = model.provenance.get("bounded_exact_seed")
+    if not closure or not np.array_equal(target, model.pair_targets.get("final")):
+        return state
+
+    from ..utils.geometry import rotation_matrix_to_quaternion
+    from .forward import current_lattice
+
+    values = state.as_array()
+    lattice = current_lattice(model, state)
+    for slot in model.layout.roots:
+        rotation, origin = closure["root_poses"][slot.body_id]
+        block = model.layout.slice_for(f"root:{slot.body_id}")
+        values[block.start:block.start+4] = rotation_matrix_to_quaternion(rotation)
+        values[block.start+4:block.stop] = np.linalg.solve(lattice.T, origin) if slot.periodic else origin
+    for joint_id, angle in closure["joint_angles"].items():
+        values[model.layout.slice_for(f"joint:{joint_id}")] = angle
+    for mode in model.modes:
+        if mode.provenance == "pair-derived-exact":
+            values[model.layout.slice_for(f"mode:{mode.mode_id}")] = 1.
+    return model.state_from_array(values)
+
+
 def fit_state(
     model: "KinematicModel",
     target: Any,
@@ -1833,7 +1856,14 @@ def fit_state(
     subtree = _subtree_indices(model)
     ordered = _body_order(model)
     joint_deltas: dict[str, float] = {}
-    sweeps = 1 + (1 if model.modes else 0)
+    hinted = _closure_seed(model, state, target_positions)
+    if not cell_refusal and model.provenance.get("bounded_exact_seed") and np.max(
+        np.linalg.norm(model.forward(hinted) - target_positions, axis=1)
+    ) <= used_tolerance:
+        state = hinted
+        sweeps = 0
+    else:
+        sweeps = 1 + (1 if model.modes else 0)
     for _ in range(sweeps):
         for body_id in ordered:
             body = model.body(body_id)

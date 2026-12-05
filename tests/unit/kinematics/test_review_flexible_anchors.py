@@ -137,6 +137,28 @@ def test_exact_closure_refuses_excess_and_marked_stereo_inversion():
                                           flexibility=FlexibilityPolicy(mode="bounded_exact", max_local_displacement_A=2.))
 
 
+@pytest.mark.parametrize("ring", [False, True])
+def test_exact_closure_supports_nested_joints_and_a_substituted_cycle(ring):
+    if ring:
+        coordinates = [[0., 0., .1], [1.5, 0., -.1], [1.5, 1.5, .1], [0., 1.5, -.1],
+                       [-1.5, 0., .1], [-2.12, 0., .98], [-1.82, -.95, -.32], [-1.82, .95, -.32]]
+        initial = Atoms("C5H3", positions=coordinates)
+    else:
+        initial = Atoms("C7", positions=zigzag(7))
+    target = initial.copy()
+    target.positions[:, 2] += np.linspace(-.04, .09, len(target))
+    target.positions[2, 0] += .045
+    model = KinematicModel.from_structure_pair(initial, target,
+                                             flexibility=FlexibilityPolicy(mode="bounded_exact", max_local_displacement_A=.25))
+    result = model.fit(target).require_representable()
+    assert model.joints
+    if ring:
+        assert any(len(body.atom_ids) == 4 for body in model.bodies)
+    else:
+        assert len(model.joints) >= 2
+    assert np.allclose(model.forward(result.state), target.positions, atol=1e-6)
+
+
 def mode_row(result, atom_id: str):
     """Return ``(mode, body, local_index, basis block)`` for the mode on ``atom_id``."""
     for mode in result.modes:

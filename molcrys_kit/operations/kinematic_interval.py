@@ -29,11 +29,14 @@ class IntervalContactOptions:
     max_evaluations: int = 2000
     max_cycles: int = 6
     clearance_A: float = 0.005
+    penalty_weight: float = 25.0
     displacement_bound: Callable | None = None
 
     def __post_init__(self):
         if not 0 < self.max_step <= 1 or not np.isfinite(self.clearance_A) or self.clearance_A <= 0:
             raise KinematicError("interval contacts need positive spacing and clearance")
+        if not np.isfinite(self.penalty_weight) or self.penalty_weight <= 0:
+            raise KinematicError("interval penalty_weight must be finite and positive")
         for limit in (self.max_evaluations, self.max_cycles):
             if isinstance(limit, bool) or not isinstance(limit, Integral) or limit < 1:
                 raise KinematicError("interval budgets must be positive integers")
@@ -104,7 +107,6 @@ class _IntervalScan:
         left, right = path.lambdas[index:index+2]
         stack = [(float(left), float(right))]
         best = None
-        complete = True
         certified = True
         while stack:
             if self.evaluations >= self.options.max_evaluations or time.monotonic() >= self.deadline:
@@ -126,7 +128,7 @@ class _IntervalScan:
             pairs = _screen_pairs(model, self.policy, lattice, positions, radius=radius,
                                   declared=(), cache=self.adjacency)
             self.evaluations += 1
-            separation = min(radius-self.policy.policy.max_threshold_A, np.inf)
+            separation = radius - self.policy.policy.max_threshold_A
             for pair in pairs:
                 distance = float(np.linalg.norm(_pair_displacement(pair, positions, lattice)))
                 threshold = self.policy.threshold(*pair.key)
@@ -136,13 +138,13 @@ class _IntervalScan:
                     best = margin, index, float((s-left)/(right-left)), pair, distance
             if bound is not None and separation >= bound:
                 continue
-            near = separation < self.options.clearance_A
+            near = separation < 0.
             target_step = self.options.max_step / (4 if near else 1)
             if b-a > target_step:
                 stack.extend(((s, b), (a, s)))
             else:
                 certified = False
-        return best, complete, certified
+        return best, True, certified
 
 
 def _interval_optimize(path, objective, constraints, budget, free, options):
@@ -160,8 +162,13 @@ def _interval_optimize(path, objective, constraints, budget, free, options):
     history = []
     current = path
     solver = None
+    latest_term = None
 
     def term(states, free_indices):
+        nonlocal latest_term
+        key = tuple(state.values.tobytes() for state in states)
+        if latest_term is not None and latest_term[0] == key:
+            return latest_term[1]
         gradient = np.zeros((len(free_indices), tangent_size(model)))
         indices = {frame: row for row, frame in enumerate(free_indices)}
         energy = 0.
@@ -173,11 +180,15 @@ def _interval_optimize(path, objective, constraints, budget, free, options):
                 variable_cell=model.cell_chart is not None, clearance_A=options.clearance_A,
             )
             energy += weight * contribution
+            if not np.any(derivative):
+                continue
             left, right = _pullback(model, first, second, u, derivative)
             for frame, value in ((index, left), (index+1, right)):
                 if frame in indices:
                     gradient[indices[frame]] += weight * value
-        return energy, gradient.ravel()
+        answer = energy, gradient.ravel()
+        latest_term = key, answer
+        return answer
 
     reports = scanner.scan(current)
     for cycle in range(options.max_cycles):
@@ -190,7 +201,8 @@ def _interval_optimize(path, objective, constraints, budget, free, options):
             break
         for _, index, u, pair, _ in violations:
             key = index, u, pair
-            active[key] = active.get(key, max(1., objective.w_contact)) * 5
+            active[key] = active[key] * 5 if key in active else options.penalty_weight
+        latest_term = None
         max_iterations = available if not active else max(1, available // (options.max_cycles - cycle))
         inner_budget = replace(budget, max_iterations=min(available, max_iterations),
                                max_pair_list_rebuilds=max(0, budget.max_pair_list_rebuilds - rebuilds),
