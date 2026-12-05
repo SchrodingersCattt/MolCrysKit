@@ -40,6 +40,7 @@ class ArcLengthSampling:
     metric: Callable = ArcLengthMetric()
     relative_tolerance: float = 1e-5
     max_refinements: int = 12
+    chord_tolerance: float | None = None
 
     def __post_init__(self):
         if isinstance(self.n_images, bool) or not isinstance(self.n_images, Integral) or self.n_images < 2:
@@ -48,6 +49,8 @@ class ArcLengthSampling:
             raise KinematicError("arc sampling requires a callable metric and tolerance in (0, 1)")
         if not isinstance(self.max_refinements, Integral) or self.max_refinements < 2:
             raise KinematicError("max_refinements must be an integer of at least two")
+        if self.chord_tolerance is not None and not 0 < self.chord_tolerance < 1:
+            raise KinematicError("chord_tolerance must be in (0, 1)")
 
 
 @dataclass(frozen=True)
@@ -96,10 +99,41 @@ def _arc_schedule(path, sampling):
             tolerance = sampling.relative_tolerance
             if error <= tolerance * total and np.max(np.abs(samples - previous[1])) <= tolerance:
                 chords = increments(samples)
-                cv = float(chords.std() / chords.mean()) if chords.mean() else 0.0
+                cv = _chord_cv(chords)
+                if sampling.chord_tolerance is not None and cv > sampling.chord_tolerance:
+                    samples, cv = _balance_chords(samples, increments, cv)
                 return ArcLengthSchedule(tuple(map(float, samples)), total, error, cv)
         previous = total, samples
     raise KinematicError("arc length and inverse progress did not converge within max_refinements")
+
+
+def _chord_cv(chords):
+    mean = float(chords.mean())
+    return float(chords.std() / mean) if mean else 0.0
+
+
+def _balance_chords(samples, increments, initial_cv):
+    from scipy.optimize import least_squares
+
+    lower, upper = samples[[0, -1]]
+    widths = np.diff(samples)
+    if (widths <= 0).any() or len(widths) < 2:
+        return samples, initial_cv
+
+    def schedule(log_steps):
+        ratios = np.exp(np.r_[log_steps, 0.]) * widths
+        point = lower + (upper-lower) * np.r_[0., np.cumsum(ratios[:-1]) / ratios.sum(), 1.]
+        return point
+
+    def residual(log_steps):
+        lengths = increments(schedule(log_steps))
+        mean = float(lengths.mean())
+        return lengths / mean - 1 if mean else np.zeros_like(lengths)
+
+    result = least_squares(residual, np.zeros(len(widths) - 1), bounds=(-3., 3.), max_nfev=45)
+    balanced = schedule(result.x)
+    cv = _chord_cv(increments(balanced))
+    return (balanced, cv) if cv < initial_cv else (samples, initial_cv)
 
 
 __all__ = ["ArcLengthMetric", "ArcLengthSampling", "ArcLengthSchedule"]

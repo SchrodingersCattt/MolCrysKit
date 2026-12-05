@@ -38,6 +38,7 @@ class IntervalContactOptions:
     penalty_weight: float = 25.0
     displacement_bound: Callable | None = None
     feasibility_only: bool = False
+    probe_progress: tuple[float, ...] = ()
 
     def __post_init__(self):
         if not 0 < self.max_step <= 1 or not np.isfinite(self.clearance_A) or self.clearance_A <= 0:
@@ -49,6 +50,10 @@ class IntervalContactOptions:
                 raise KinematicError("interval budgets must be positive integers")
         if self.displacement_bound is not None and not callable(self.displacement_bound):
             raise KinematicError("displacement_bound must be callable")
+        probes = np.asarray(self.probe_progress, dtype=float)
+        if probes.ndim != 1 or not np.isfinite(probes).all() or np.any((probes < 0) | (probes > 1)):
+            raise KinematicError("probe_progress must contain finite progress values in [0, 1]")
+        object.__setattr__(self, "probe_progress", tuple(np.unique(probes)))
 
 
 def _pullback(model, first, second, u, upstream):
@@ -118,9 +123,12 @@ class _IntervalScan:
         certified = True
         witnesses = {}
         self.witnesses[index] = witnesses
+        observed = {}
 
         def observe(s, bound):
             nonlocal best
+            if s in observed and bound is None:
+                return observed[s]
             state = path.evaluate(s)
             positions, lattice = model.forward(state), current_lattice(model, state)
             radius = self.policy.policy.max_threshold_A + max(self.options.clearance_A, bound or 0.)
@@ -138,6 +146,7 @@ class _IntervalScan:
                         witnesses[pair] = item
                     if margin < 0 and (best is None or margin < best[0]):
                         best = item
+            observed[s] = separation
             return separation
 
         if self.options.feasibility_only:
@@ -169,6 +178,11 @@ class _IntervalScan:
                 stack.extend(((s, b), (a, s)))
             else:
                 certified = False
+        for s in self.options.probe_progress:
+            if left < s < right and s not in observed:
+                if self.evaluations >= self.options.max_evaluations or time.monotonic() >= self.deadline:
+                    return best, False, False
+                observe(s, None)
         return best, True, certified
 
 

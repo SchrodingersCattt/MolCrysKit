@@ -38,3 +38,22 @@ def test_cell_metric_and_stationary_curve():
     result = path.arc_length_schedule(ArcLengthSampling(3))
     assert result.s_grid == (0., .5, 1.)
     assert result.total_length == result.chord_cv == 0.
+
+
+def test_chord_refinement_preserves_curve_and_reduces_chord_variation():
+    structure = Atoms("He", positions=[[0., 0., 0.]])
+    model = KinematicModel.from_structure(structure)
+    body = model.layout.roots[0].body_id
+    root = model.layout.slice_for(f"root:{body}")
+    states = []
+    for point in ((0., 0., 0.), (1., 0., 0.), (1., 2., 0.)):
+        values = model.reference_state().as_array()
+        values[root.start+4:root.stop] = point
+        states.append(model.state_from_array(values))
+    path = path_from_states(model, states)
+    arc = path.arc_length_schedule(ArcLengthSampling(5))
+    chords = path.arc_length_schedule(ArcLengthSampling(5, chord_tolerance=.01))
+    assert arc.chord_cv > .04
+    assert chords.chord_cv < .01
+    assert chords.s_grid[0] == 0. and chords.s_grid[-1] == 1.
+    assert chords.total_length == arc.total_length

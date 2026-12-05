@@ -22,6 +22,9 @@ exactly the requested count. For a curve with zero metric length the schedule
 is uniform in progress. `ArcLengthMetric(cell_weight=...)` adds a weighted
 relative lattice term to Cartesian motion. A caller may supply a metric taking
 two `(positions, lattice)` tuples, where a missing lattice is `None`.
+`chord_tolerance` optionally requests a bounded refinement of the arc schedule
+using the same metric on the actual chords. It preserves the curve, interval
+order and endpoint samples, and reports the achieved CV.
 
 `FlexibilityPolicy(mode="bounded_exact")` keeps the same pair-derived local
 frames and rejects any residual beyond `max_local_displacement_A`.
@@ -44,6 +47,8 @@ restoration step based on the active distance gradients. It checks the
 retracted knots against their model constraints and evaluates each accepted
 step against fresh contact witnesses. Its objective history records contact
 loss rather than the path length and smoothness objective.
+`probe_progress` adds caller-selected sample points to each affected
+interval and charges them to the same evaluation budget.
 
 ---
 

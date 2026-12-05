@@ -105,6 +105,22 @@ def test_interval_scan_invalidates_only_segments_touching_a_changed_node():
     assert scanner.rescanned == [(0, 1, 2), (0, 1)]
 
 
+def test_interval_scanner_also_evaluates_explicit_probe_progress(monkeypatch):
+    path = _translating_pair(.4)
+    evaluate = KinematicPath.evaluate
+    seen = []
+
+    def record(self, progress):
+        seen.append(progress)
+        return evaluate(self, progress)
+
+    monkeypatch.setattr(KinematicPath, "evaluate", record)
+    scanner = _IntervalScan(path.contact_policy.bind(path.model),
+                           IntervalContactOptions(.2, probe_progress=(.321, .654)), np.inf)
+    scanner.scan(path)
+    assert {.321, .654} <= set(seen)
+
+
 @pytest.mark.parametrize("height, status", [(0.4, "invalid"), (1.4, "incomplete")])
 def test_spent_budget_preserves_witnesses_and_names_unchecked_intervals(height, status):
     path = _translating_pair(height)
