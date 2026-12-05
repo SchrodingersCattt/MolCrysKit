@@ -66,6 +66,21 @@ def test_periodic_threshold_applies_to_a_non_nearest_image_independently():
     assert not independent.check("periodic_contact").passed
 
 
+@pytest.mark.parametrize("pbc", [(True, True, True), (True, False, True)])
+def test_batched_periodic_pairs_match_per_pair_shell_on_skew_cell(monkeypatch, pbc):
+    import molcrys_kit.kinematics._contact_objective as contacts
+
+    lattice = [[4.2, 0, 0], [1.4, 3.2, 0], [.9, -.5, 3.6]]
+    model = pair_model(gap=9.9, lattice=lattice, pbc=pbc)
+    rules = ContactPolicy().bind(model)
+    xyz = model.forward(model.reference_state())
+    kwargs = dict(radius=4.1, declared=())
+    batched = contacts._screen_pairs(model, rules, np.asarray(lattice), xyz, cache={}, **kwargs)
+    monkeypatch.setattr(contacts, "_batched_periodic_pairs", lambda *args: None)
+    reference = contacts._screen_pairs(model, rules, np.asarray(lattice), xyz, cache={}, **kwargs)
+    assert batched and batched == reference
+
+
 def test_pair_specific_short_contact_is_shared_by_objective_and_validator():
     model = pair_model(gap=1.3)
     first, second = model.atom_ids

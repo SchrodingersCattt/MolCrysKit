@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
+from itertools import product
 from typing import TYPE_CHECKING, Sequence
 
 import numpy as np
@@ -144,6 +145,46 @@ def _pair_offsets(
     ]
 
 
+def _batched_periodic_pairs(model, policy, lattice, positions, radius, pbc, cache):
+    """Enumerate a reciprocal-axis-bounded image box in position batches."""
+    if np.linalg.cond(lattice) > 1e6:
+        return None
+    inverse = np.linalg.inv(lattice)
+    limits = radius * np.linalg.norm(inverse, axis=0)
+    first, second = np.triu_indices(len(positions))
+    direct = positions[first] - positions[second]
+    fractional = direct @ inverse
+    if np.any(np.abs(fractional) > 2**30):
+        return None
+    roundoff = np.finfo(float).eps * (1 + np.max(np.abs(direct) @ np.abs(inverse), axis=0)) * 16
+    width = np.where(pbc, np.floor(limits + .5 + roundoff), 0).astype(int)
+    if np.prod(2 * width + 1, dtype=float) > 125:
+        return None
+    center = np.zeros_like(fractional, dtype=int)
+    center[:, pbc] = -np.rint(fractional[:, pbc]).astype(int)
+    fractional += center
+    centered = direct + center @ lattice
+    result = []
+    for offset in product(*(range(-w, w+1) for w in width)):
+        # |f_i| / ||L^{-1}[:, i]|| is a lower bound on the norm of f @ L.
+        possible = np.flatnonzero((np.abs(fractional + offset) <= limits + roundoff).all(axis=1))
+        vectors = centered[possible] + np.asarray(offset) @ lattice
+        near = possible[np.linalg.norm(vectors, axis=1) < radius]
+        for row in near:
+            a, b = int(first[row]), int(second[row])
+            shift = tuple(int(value) for value in center[row] + offset)
+            if a == b and shift <= tuple(-value for value in shift):
+                continue
+            if policy.excludes(a, b, shift):
+                continue
+            if a != b and not any(shift) and _graph_adjacent(
+                model, a, b, policy.policy.graph_distance_exclusion, cache
+            ):
+                continue
+            result.append(_Pair(a, b, shift))
+    return tuple(sorted(result, key=lambda pair: pair.key))
+
+
 def _screen_pairs(
     model: "KinematicModel",
     policy: _BoundContactPolicy,
@@ -162,6 +203,10 @@ def _screen_pairs(
     """
     pairs: list[_Pair] = []
     pbc = np.asarray(model.pbc, dtype=bool)
+    if lattice is not None and pbc.any() and not declared and len(positions):
+        batched = _batched_periodic_pairs(model, policy, lattice, positions, radius, pbc, cache)
+        if batched is not None:
+            return batched
     first_rows, second_rows = np.triu_indices(len(positions))
     deltas = positions[first_rows] - positions[second_rows]
     if lattice is None or not pbc.any():
