@@ -147,6 +147,12 @@ within that distance of the desired clearance enter the linear hinge with
 their existing slack. The equality fallback keeps its targets on the
 pairs that still need clearance. This option leaves the acceptance
 thresholds and reported contact loss unchanged.
+For a path whose stored knots will be exported, `chord_gauge="model"` or
+`"canonical_lower"` also restores clearance on the chords between those
+knots. The solver finds pair/image minima in the selected gauge and transfers
+their gradients to the two incident kinematic states. Each fresh chord
+enumeration counts towards the same evaluation budget. Final interval and
+chord checks remain separate in the contact report.
 `probe_progress` adds caller-selected sample points to each affected
 interval and charges new samples to the same evaluation budget. Both intervals
 that meet at a knot can reuse its screened geometry during a scan.

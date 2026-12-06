@@ -19,7 +19,8 @@ from molcrys_kit.kinematics import (
     tangent_slices,
 )
 from molcrys_kit.kinematics._contact_objective import (
-    _Pair, _distance_gradient_rows, _pair_distance, _pair_energy, contact_energy_gradient,
+    _Pair, _cartesian_chord_minima, _chord_gauge, _chord_gradient_rows, _distance_gradient_rows,
+    _pair_distance, _pair_energy, contact_energy_gradient,
 )
 from molcrys_kit.kinematics.forward import _build_context
 from molcrys_kit.kinematics.optimize import SolverStatus, TrajectoryObjective
@@ -188,6 +189,43 @@ def test_witness_skin_keeps_nonviolating_pairs_as_linear_slack():
     assert _restoration_loss(scanner) == 0.
     _, gaps = _linear_contact_system(path, free, scanner)
     assert gaps.max() == pytest.approx(.005 - .08)
+
+
+def test_canonical_chord_witness_pulls_back_cell_shear_between_knots():
+    path = _crossing(.4, periodic=True)
+    model = path.model
+    first, second = path.states[1:3]
+    policy = path.contact_policy.bind(model)
+    pair = _Pair(0, 1, (0, 0, 0))
+
+    def corresponding_minimum(left, right):
+        first_frame, last_frame = (
+            _chord_gauge(model.forward(state), current_lattice(model, state), "canonical_lower")[0]
+            for state in (left, right)
+        )
+        return next(item for item in _cartesian_chord_minima(model, policy, first_frame, last_frame, {})
+                    if item.pair == pair)
+
+    witness = corresponding_minimum(first, second)
+    gradient = _chord_gradient_rows(model, first, _build_context(model, first), [witness], "canonical_lower")[0]
+    assert 0. < witness.fraction < 1.
+    step = np.zeros(tangent_size(model))
+    index = tangent_slices(model)["cell"].start+3
+    step[index] = 1e-6
+    plus = corresponding_minimum(apply_tangent(model, first, step), second).distance
+    minus = corresponding_minimum(apply_tangent(model, first, -step), second).distance
+    assert (1.-witness.fraction)*gradient[index] == pytest.approx((plus-minus)/2e-6, abs=1e-7)
+
+
+def test_cartesian_chord_guard_uses_a_complete_budgeted_scan():
+    path = _crossing(.4)
+    options = IntervalContactOptions(.1, max_evaluations=200, feasibility_only=True, chord_gauge="model")
+    result = optimize_kinematic_path(path, interval_contacts=options)
+    detail = result.solver.contact_report["interval_contacts"]
+    assert detail["coverage_complete"]
+    assert detail["cartesian_chords"]["gauge"] == "model"
+    assert detail["evaluations"] <= options.max_evaluations
+    assert result.path.start is path.start and result.path.stop is path.stop
 
 
 def test_variable_cell_scan_keeps_multiple_contact_witnesses_and_reports_spacing():

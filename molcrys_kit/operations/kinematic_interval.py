@@ -16,6 +16,9 @@ from ..constants.config import (
 from ..kinematics._contact_objective import (
     _COINCIDENCE_TOLERANCE_A,
     _Pair,
+    _cartesian_chord_minima,
+    _chord_gauge,
+    _chord_gradient_rows,
     _distance_gradient_rows,
     _pair_displacement,
     _pair_energy,
@@ -52,6 +55,8 @@ class IntervalContactOptions:
     ``trial_probe_stride`` can thin additional progress probes during early
     correction and still run a complete scan before reporting acceptance.
     ``witness_skin_A`` retains near contacts when predicting a trial correction.
+    A declared ``chord_gauge`` also guards the Cartesian chords between the
+    output knots while changing the knots themselves.
     """
 
     max_step: float
@@ -65,6 +70,7 @@ class IntervalContactOptions:
     volume_ratio_bounds: tuple[float, float] | None = None
     trial_probe_stride: int = 1
     witness_skin_A: float = 0.
+    chord_gauge: str | None = None
 
     def __post_init__(self):
         if not 0 < self.max_step <= 1 or not np.isfinite(self.clearance_A) or self.clearance_A <= 0:
@@ -89,6 +95,10 @@ class IntervalContactOptions:
             raise KinematicError("witness_skin_A must be finite and non-negative")
         if self.witness_skin_A and not self.feasibility_only:
             raise KinematicError("witness_skin_A requires feasibility_only")
+        if self.chord_gauge not in (None, "model", "canonical_lower"):
+            raise KinematicError("chord_gauge must be 'model' or 'canonical_lower'")
+        if self.chord_gauge is not None and not self.feasibility_only:
+            raise KinematicError("chord_gauge requires feasibility_only")
         if self.volume_ratio_bounds is not None:
             try:
                 bounds = np.asarray(self.volume_ratio_bounds, dtype=float)
@@ -257,6 +267,7 @@ class _IntervalScan:
         self.adjacency = {}
         self.rescanned = []
         self.witnesses = {}
+        self.chord_witnesses = {}
         self.free_frames = frozenset()
         self.wall_seconds = 0.
         self.distance_guards = distance_guards
@@ -269,12 +280,14 @@ class _IntervalScan:
         self.evaluation_limit = evaluation_limit
         self.cache.clear()
         self.witnesses.clear()
+        self.chord_witnesses.clear()
 
     def full_scan_upper_bound(self, path):
         """Bound the work of one complete feasibility-only scan."""
         log_ratio = np.log2(np.diff(path.lambdas)) - np.log2(2*self.options.max_step)
         levels = np.ceil(np.maximum(log_ratio, 0.)).astype(int)
-        return path.n_frames + len(self.options.probe_progress) + sum(
+        chord_scans = path.n_frames-1 if self.options.chord_gauge is not None else 0
+        return path.n_frames + len(self.options.probe_progress) + chord_scans + sum(
             (1 << (int(level)+1)) - 1 for level in levels
         )
 
@@ -307,17 +320,20 @@ class _IntervalScan:
         left, right = path.lambdas[index:index+2]
         stack = [(float(left), float(right))]
         best = None
+        chord_worst = None
         coincidence = None
         distance_violation = None
         certified = True
         witnesses = {}
         self.witnesses[index] = witnesses
+        self.chord_witnesses[index] = ()
         observed = {}
 
         def finish(reason=None):
             samples = sorted({left, *observed, right})
             return _IntervalResult(best, reason is None, reason is None and certified,
-                                   float(np.max(np.diff(samples))), reason, coincidence, distance_violation)
+                                   float(np.max(np.diff(samples))), reason, coincidence,
+                                   distance_violation, chord_worst)
 
         def check_deadline():
             if time.monotonic() >= self.deadline:
@@ -405,6 +421,33 @@ class _IntervalScan:
                     return finish(reason)
                 if observe(s, None) is None:
                     return finish("wall_clock")
+        convention = self.options.chord_gauge
+        if convention is not None:
+            if reason := self.limit_reason():
+                return finish(reason)
+            self.evaluations += 1
+            first, second = (_chord_gauge(*shared_nodes[s][:2], convention)[0] for s in (left, right))
+            try:
+                minima = _cartesian_chord_minima(
+                    model, self.policy, first, second, self.adjacency,
+                    buffer=self.options.clearance_A + self.options.witness_skin_A,
+                    check_deadline=check_deadline,
+                )
+            except _BudgetExhausted:
+                return finish("wall_clock")
+            if minima is None:
+                return finish("chord_cell_bound")
+            active = []
+            for item in minima:
+                witness = item.margin, index, item.fraction, item.pair, item.distance
+                if item.margin < 0. and (chord_worst is None or item.margin < chord_worst[0]):
+                    chord_worst = witness
+                if item.distance <= _COINCIDENCE_TOLERANCE_A:
+                    coincidence = witness
+                if ((item.fraction < 1 and index in self.free_frames)
+                        or (item.fraction > 0 and index+1 in self.free_frames)):
+                    active.append(item)
+            self.chord_witnesses[index] = tuple(active)
         return finish()
 
 
@@ -419,6 +462,7 @@ class _IntervalResult(NamedTuple):
     stop_reason: str | None
     coincidence: _Witness | None
     distance_violation: dict | None
+    chord_worst: _Witness | None
 
 
 def _contact_witness(model, witness):
@@ -434,7 +478,9 @@ def _scan_detail(model, scanner, reports):
     worst = min((report.worst for report in reports if report.worst is not None),
                 key=lambda row: row[0], default=None)
     coincidence = next((report.coincidence for report in reports if report.coincidence is not None), None)
-    status = ("coincident_contact" if coincidence is not None else "violated" if worst is not None
+    chord_worst = min((report.chord_worst for report in reports if report.chord_worst is not None),
+                      key=lambda row: row[0], default=None)
+    status = ("coincident_contact" if coincidence is not None else "violated" if worst is not None or chord_worst is not None
               else "incomplete" if not complete else "certified" if certified else "sampled")
     detail = {
         "status": status,
@@ -456,6 +502,12 @@ def _scan_detail(model, scanner, reports):
         detail["worst_contact"] = _contact_witness(model, worst)
     if coincidence is not None:
         detail["coincident_contact"] = _contact_witness(model, coincidence)
+    if scanner.options.chord_gauge is not None:
+        detail["cartesian_chords"] = {
+            "gauge": scanner.options.chord_gauge,
+            "violating_intervals": sum(report.chord_worst is not None for report in reports),
+            "worst_contact": _contact_witness(model, chord_worst) if chord_worst is not None else None,
+        }
     if scanner.distance_guards is not None:
         failures = [report.distance_violation for report in reports if report.distance_violation is not None]
         detail["sampled_distance_guards"] = {"checked": len(scanner.distance_guards.names),
@@ -474,6 +526,18 @@ def _linear_contact_system(path, free, scanner):
     column_indices = []
     values = []
     gaps = []
+
+    def append_rows(index, left, right, batch_gaps):
+        for gap, left_row, right_row in zip(batch_gaps, left, right, strict=True):
+            for frame, block in ((index, left_row), (index+1, right_row)):
+                if frame in columns:
+                    nonzero = np.flatnonzero(block)
+                    column_indices.extend(columns[frame]*size + nonzero)
+                    values.extend(block[nonzero])
+            if row_indices[-1] != len(values):
+                row_indices.append(len(values))
+                gaps.append(gap)
+
     observations = {}
     for group in scanner.witnesses.values():
         for margin, index, u, pair, _ in group.values():
@@ -489,15 +553,24 @@ def _linear_contact_system(path, free, scanner):
             pairs, batch_gaps = zip(*pairs_and_gaps[start:start+batch_size])
             gradient = _distance_gradient_rows(model, state, context, pairs)
             left, right = _pullback(model, first, second, u, gradient)
-            for gap, left_row, right_row in zip(batch_gaps, left, right, strict=True):
-                for frame, block in ((index, left_row), (index+1, right_row)):
-                    if frame in columns:
-                        nonzero = np.flatnonzero(block)
-                        column_indices.extend(columns[frame]*size + nonzero)
-                        values.extend(block[nonzero])
-                if row_indices[-1] != len(values):
-                    row_indices.append(len(values))
-                    gaps.append(gap)
+            append_rows(index, left, right, batch_gaps)
+    contexts = {}
+    for index, minima in scanner.chord_witnesses.items():
+        if not minima:
+            continue
+        for node in (index, index+1):
+            if node not in contexts:
+                contexts[node] = _build_context(model, path.states[node])
+        for start in range(0, len(minima), KINEMATICS_RESTORATION_GRADIENT_BATCH):
+            if time.monotonic() >= scanner.deadline:
+                return None
+            batch = minima[start:start+KINEMATICS_RESTORATION_GRADIENT_BATCH]
+            fractions = np.asarray([item.fraction for item in batch])[:, None]
+            left, right = (_chord_gradient_rows(
+                model, path.states[node], contexts[node], batch, scanner.options.chord_gauge
+            ) for node in (index, index+1))
+            append_rows(index, (1-fractions)*left, fractions*right,
+                        (scanner.options.clearance_A - item.margin for item in batch))
     if not gaps:
         return None
     width = len(free) * size
@@ -602,7 +675,9 @@ def _stable_geometry(model, states, constraints, deadline, previous=None):
 
 def _restoration_loss(scanner):
     clearance = scanner.options.clearance_A
-    return sum(max(0., clearance - row[0])**2 for group in scanner.witnesses.values() for row in group.values())
+    native_loss = sum(max(0., clearance - row[0])**2 for group in scanner.witnesses.values() for row in group.values())
+    chord_loss = sum(max(0., clearance - item.margin)**2 for group in scanner.chord_witnesses.values() for item in group)
+    return native_loss + chord_loss
 
 
 def _known_witnesses_can_improve(path, scanner, loss_before):
@@ -639,6 +714,7 @@ def _known_witnesses_can_improve(path, scanner, loss_before):
 def _try_restoration_step(path, free, direction, constraints, scanner, loss_before, guard_cache, counts):
     model = path.model
     saved_cache, saved_witnesses = scanner.cache.copy(), scanner.witnesses.copy()
+    saved_chords = scanner.chord_witnesses.copy()
     guard_wall_seconds = 0.
     use_witness_bound = (scanner.volume_guard is not None or scanner.probe_stride > 1
                          or scanner.options.witness_skin_A)
@@ -679,6 +755,7 @@ def _try_restoration_step(path, free, direction, constraints, scanner, loss_befo
         else:
             return (trial, reports, loss, guards, trial_cache), guard_wall_seconds
         scanner.cache, scanner.witnesses = saved_cache.copy(), saved_witnesses.copy()
+        scanner.chord_witnesses = saved_chords.copy()
     return None, guard_wall_seconds
 
 
@@ -702,7 +779,9 @@ def _restore_phase(current, constraints, free, scanner, cycle_limit, *, stop_whe
     model = current.model
     results = scanner.scan(current)
     history = [_restoration_loss(scanner)]
-    witnesses = sum(len(group) for group in scanner.witnesses.values())
+    witnesses = sum(len(group) for group in scanner.witnesses.values()) + sum(
+        len(group) for group in scanner.chord_witnesses.values()
+    )
     cycles = 0
     linear_solve_wall_seconds = 0.
     guard_wall_seconds = 0.
@@ -719,7 +798,8 @@ def _restore_phase(current, constraints, free, scanner, cycle_limit, *, stop_whe
     for _ in range(cycle_limit):
         if (history[-1] <= 1e-10 or not all(row.complete for row in results) or not free
                 or any(row.coincidence is not None for row in results) or scanner.limit_reason() is not None
-                or (stop_when_sampled_clear and not any(row.worst is not None for row in results))):
+                or (stop_when_sampled_clear and not any(row.worst is not None or row.chord_worst is not None
+                                                       for row in results))):
             break
         cycles += 1
         solve_started = time.monotonic()
