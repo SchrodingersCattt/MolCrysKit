@@ -49,6 +49,8 @@ class IntervalContactOptions:
     any shape or length optimisation. Its objective history is contact loss.
     Set ``volume_ratio_bounds`` to constrain that search's cell volume relative
     to the model reference lattice. Fixed knots must satisfy these bounds.
+    ``trial_probe_stride`` can thin additional progress probes during early
+    correction and still run a complete scan before reporting acceptance.
     """
 
     max_step: float
@@ -60,6 +62,7 @@ class IntervalContactOptions:
     feasibility_only: bool = False
     probe_progress: tuple[float, ...] = ()
     volume_ratio_bounds: tuple[float, float] | None = None
+    trial_probe_stride: int = 1
 
     def __post_init__(self):
         if not 0 < self.max_step <= 1 or not np.isfinite(self.clearance_A) or self.clearance_A <= 0:
@@ -75,6 +78,11 @@ class IntervalContactOptions:
         if probes.ndim != 1 or not np.isfinite(probes).all() or np.any((probes < 0) | (probes > 1)):
             raise KinematicError("probe_progress must contain finite progress values in [0, 1]")
         object.__setattr__(self, "probe_progress", tuple(np.unique(probes)))
+        if (isinstance(self.trial_probe_stride, bool) or not isinstance(self.trial_probe_stride, Integral)
+                or self.trial_probe_stride < 1):
+            raise KinematicError("trial_probe_stride must be a positive integer")
+        if self.trial_probe_stride > 1 and not self.feasibility_only:
+            raise KinematicError("trial_probe_stride requires feasibility_only")
         if self.volume_ratio_bounds is not None:
             try:
                 bounds = np.asarray(self.volume_ratio_bounds, dtype=float)
@@ -247,6 +255,22 @@ class _IntervalScan:
         self.wall_seconds = 0.
         self.distance_guards = distance_guards
         self.volume_guard = None
+        self.probe_stride = 1
+        self.evaluation_limit = options.max_evaluations
+
+    def begin_probe_phase(self, stride, evaluation_limit):
+        self.probe_stride = stride
+        self.evaluation_limit = evaluation_limit
+        self.cache.clear()
+        self.witnesses.clear()
+
+    def full_scan_upper_bound(self, path):
+        """Bound the work of one complete feasibility-only scan."""
+        log_ratio = np.log2(np.diff(path.lambdas)) - np.log2(2*self.options.max_step)
+        levels = np.ceil(np.maximum(log_ratio, 0.)).astype(int)
+        return path.n_frames + len(self.options.probe_progress) + sum(
+            (1 << (int(level)+1)) - 1 for level in levels
+        )
 
     def scan(self, path):
         started = time.monotonic()
@@ -268,7 +292,7 @@ class _IntervalScan:
     def limit_reason(self):
         if time.monotonic() >= self.deadline:
             return "wall_clock"
-        if self.evaluations >= self.options.max_evaluations:
+        if self.evaluations >= self.evaluation_limit:
             return "sample_budget"
         return None
 
@@ -368,7 +392,7 @@ class _IntervalScan:
                 stack.extend(((s, b), (a, s)))
             else:
                 certified = False
-        for s in self.options.probe_progress:
+        for s in self.options.probe_progress[::self.probe_stride]:
             if left < s < right and s not in observed:
                 if reason := self.limit_reason():
                     return finish(reason)
@@ -622,7 +646,7 @@ def _try_restoration_step(path, free, direction, constraints, scanner, loss_befo
             counts["knot_constraints"] += 1
             continue
         trial = replace(path, states=tuple(states))
-        if scanner.volume_guard is not None and scanner.options.displacement_bound is None:
+        if (scanner.volume_guard is not None or scanner.probe_stride > 1) and scanner.options.displacement_bound is None:
             possible = _known_witnesses_can_improve(trial, scanner, loss_before)
             if possible is None:
                 break
@@ -645,18 +669,26 @@ def _try_restoration_step(path, free, direction, constraints, scanner, loss_befo
     return None, guard_wall_seconds
 
 
-def _restore_contacts(path, objective, constraints, budget, free, scanner):
-    started = time.monotonic()
-    model = path.model
-    free = _resolve_free_indices(path.n_frames, free)
-    scanner.free_frames = frozenset(free)
-    current = path
-    if scanner.options.volume_ratio_bounds is not None:
-        scanner.volume_guard = _VolumeGuard(model, scanner.options.volume_ratio_bounds)
-        current = replace(path, states=scanner.volume_guard.initial_states(path, free))
+@dataclass
+class _RestorationPhase:
+    path: "KinematicPath"
+    reports: list[_IntervalResult]
+    history: list[float]
+    initial_witnesses: int
+    cycles: int
+    guard_reports: tuple
+    geometry_stable: bool | None
+    stop_reason: str | None
+    accepted_models: list[str]
+    rejected: dict[str, int]
+    linear_seconds: float
+    guard_seconds: float
+
+
+def _restore_phase(current, constraints, free, scanner, cycle_limit, *, stop_when_sampled_clear=False):
+    model = current.model
     results = scanner.scan(current)
-    initial = _restoration_loss(scanner)
-    accepted = [initial]
+    history = [_restoration_loss(scanner)]
     witnesses = sum(len(group) for group in scanner.witnesses.values())
     cycles = 0
     linear_solve_wall_seconds = 0.
@@ -671,9 +703,10 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
         guard_started = time.monotonic()
         stable, guards, guard_cache = _stable_geometry(model, current.states, constraints, scanner.deadline)
         guard_wall_seconds += time.monotonic() - guard_started
-    for _ in range(min(scanner.options.max_cycles, budget.max_iterations)):
-        if (accepted[-1] <= 1e-10 or not all(row.complete for row in results) or not free
-                or any(row.coincidence is not None for row in results) or scanner.limit_reason() is not None):
+    for _ in range(cycle_limit):
+        if (history[-1] <= 1e-10 or not all(row.complete for row in results) or not free
+                or any(row.coincidence is not None for row in results) or scanner.limit_reason() is not None
+                or (stop_when_sampled_clear and not any(row.worst is not None for row in results))):
             break
         cycles += 1
         solve_started = time.monotonic()
@@ -701,13 +734,13 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
             if not np.isfinite(direction).all():
                 continue
             candidate, guard_cost = _try_restoration_step(
-                current, free, direction, constraints, scanner, accepted[-1], guard_cache, rejected
+                current, free, direction, constraints, scanner, history[-1], guard_cache, rejected
             )
             guard_wall_seconds += guard_cost
             if candidate is not None:
                 current, results, loss, guards, guard_cache = candidate
                 stable = True
-                accepted.append(loss)
+                history.append(loss)
                 accepted_methods.append("hinge" if method is _hinge_step else "target")
                 if method is methods[1]:
                     methods = methods[::-1]
@@ -715,35 +748,89 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
         if candidate is None:
             stop_reason = scanner.limit_reason() or "no_feasible_decreasing_step"
             break
-    detail = _scan_detail(model, scanner, results)
+    return _RestorationPhase(
+        current, results, history, witnesses, cycles, guards, stable, stop_reason,
+        accepted_methods, rejected, linear_solve_wall_seconds, guard_wall_seconds,
+    )
+
+
+def _restore_contacts(path, objective, constraints, budget, free, scanner):
+    started = time.monotonic()
+    model = path.model
+    free = _resolve_free_indices(path.n_frames, free)
+    scanner.free_frames = frozenset(free)
+    current = path
+    if scanner.options.volume_ratio_bounds is not None:
+        scanner.volume_guard = _VolumeGuard(model, scanner.options.volume_ratio_bounds)
+        current = replace(path, states=scanner.volume_guard.initial_states(path, free))
+    cycle_limit = min(scanner.options.max_cycles, budget.max_iterations)
+    stride = scanner.options.trial_probe_stride
+    phases = []
+    probe_phases = []
+    if stride > 1 and scanner.options.probe_progress and cycle_limit >= 2 and free:
+        reserve = scanner.full_scan_upper_bound(current)
+        if reserve < scanner.options.max_evaluations:
+            scanner.begin_probe_phase(stride, scanner.options.max_evaluations - reserve)
+            # The coarse route uses at most two thirds of the outer cycles.
+            coarse = _restore_phase(
+                current, constraints, free, scanner, max(1, 2*cycle_limit//3),
+                stop_when_sampled_clear=True,
+            )
+            current = coarse.path
+            phases.append(coarse)
+            probe_phases.append({
+                "stride": stride, "cycles": coarse.cycles, "evaluations": scanner.evaluations,
+                "loss_A2": coarse.history, "reserved_full_scan_evaluations": reserve,
+            })
+            scanner.begin_probe_phase(1, scanner.options.max_evaluations)
+
+    completed_cycles = sum(phase.cycles for phase in phases)
+    full = _restore_phase(current, constraints, free, scanner, cycle_limit - completed_cycles)
+    phases.append(full)
+    if probe_phases:
+        probe_phases.append({
+            "stride": 1, "cycles": full.cycles,
+            "evaluations": scanner.evaluations - probe_phases[0]["evaluations"],
+            "loss_A2": full.history,
+        })
+    current, reports, history = full.path, full.reports, full.history
+    cycles = sum(phase.cycles for phase in phases)
+    detail = _scan_detail(model, scanner, reports)
     label = detail["status"]
     if label == "coincident_contact":
         state = SolverStatus.MODEL_INADEQUATE
-    elif stable is None:
+    elif full.geometry_stable is None:
         state = SolverStatus.BUDGET_EXHAUSTED
-    elif not stable or any(row.distance_violation is not None for row in results):
+    elif not full.geometry_stable or any(row.distance_violation is not None for row in reports):
         state = SolverStatus.INFEASIBLE_CONSTRAINTS
     elif label in {"sampled", "certified"}:
         state = SolverStatus.CONVERGED
     else:
         state = SolverStatus.BUDGET_EXHAUSTED
-    detail.update(active_contacts=witnesses, clearance_target_reached=accepted[-1] <= 1e-10,
-                  restoration_loss_A2=accepted, restoration_cycles=cycles,
-                  accepted_step_models=accepted_methods, rejected_trials=rejected,
-                  linear_solve_wall_seconds=linear_solve_wall_seconds, guard_wall_seconds=guard_wall_seconds,
-                  restoration_wall_seconds=time.monotonic()-started)
+    rejected = {key: sum(phase.rejected[key] for phase in phases) for key in full.rejected}
+    detail.update(
+        active_contacts=phases[0].initial_witnesses, clearance_target_reached=history[-1] <= 1e-10,
+        restoration_loss_A2=history, restoration_cycles=cycles,
+        accepted_step_models=[method for phase in phases for method in phase.accepted_models],
+        rejected_trials=rejected, linear_solve_wall_seconds=sum(phase.linear_seconds for phase in phases),
+        guard_wall_seconds=sum(phase.guard_seconds for phase in phases),
+        restoration_wall_seconds=time.monotonic()-started,
+    )
     if state is SolverStatus.BUDGET_EXHAUSTED:
         detail["stop_reason"] = (
-            stop_reason or scanner.limit_reason()
+            full.stop_reason or scanner.limit_reason()
             or ("no_movable_knots" if not free else "iteration_budget"
                 if cycles >= budget.max_iterations else "cycle_budget")
         )
     if scanner.volume_guard is not None:
         detail["volume_guard"] = scanner.volume_guard.report(current.states)
-    return OptimizationResult(model, current.states, current.lambdas, state, objective, initial, accepted[-1],
-                              iterations=cycles, objective_history=tuple(accepted), constraint_reports=guards,
-                              contact_report={"interval_contacts": detail},
-                              message=f"Contact feasibility only: {label}")
+    if probe_phases:
+        detail["restoration_probe_phases"] = probe_phases
+    return OptimizationResult(
+        model, current.states, current.lambdas, state, objective, history[0], history[-1],
+        iterations=cycles, objective_history=tuple(history), constraint_reports=full.guard_reports,
+        contact_report={"interval_contacts": detail}, message=f"Contact feasibility only: {label}",
+    )
 
 
 def _interval_optimize(path, objective, constraints, budget, free, options):

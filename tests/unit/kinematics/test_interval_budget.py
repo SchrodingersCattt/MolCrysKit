@@ -23,7 +23,7 @@ from molcrys_kit.kinematics._contact_objective import (
 )
 from molcrys_kit.kinematics.forward import _build_context
 from molcrys_kit.kinematics.optimize import SolverStatus, TrajectoryObjective
-from molcrys_kit.operations import IntervalContactOptions, optimize_kinematic_path, path_from_states
+from molcrys_kit.operations import IntervalContactOptions, KinematicPath, optimize_kinematic_path, path_from_states
 from molcrys_kit.operations.kinematic_interval import (
     _IntervalScan, _VolumeGuard, _known_witnesses_can_improve, _pullback, _restoration_loss, _scan_detail,
 )
@@ -149,6 +149,31 @@ def test_known_contact_lower_bound_rejects_a_worse_trial_without_a_shell_scan():
     worse = path_from_states(path.model, tuple(states), lambdas=path.lambdas, contact_policy=path.contact_policy)
     assert not _known_witnesses_can_improve(worse, scanner, before)
     assert scanner.evaluations == evaluations
+
+
+def test_coarse_probe_phase_reserves_and_checks_all_final_probes(monkeypatch):
+    path = _crossing(.4)
+    probes = (.071, .173, .379, .627, .83, .931)
+    seen = []
+    evaluate = KinematicPath.evaluate
+
+    def record(self, progress):
+        seen.append(progress)
+        return evaluate(self, progress)
+
+    monkeypatch.setattr(KinematicPath, "evaluate", record)
+    options = IntervalContactOptions(
+        .1, max_evaluations=170, feasibility_only=True, probe_progress=probes, trial_probe_stride=3,
+    )
+    result = optimize_kinematic_path(path, interval_contacts=options)
+    detail = result.solver.contact_report["interval_contacts"]
+    phases = detail["restoration_probe_phases"]
+    assert [phase["stride"] for phase in phases] == [3, 1]
+    assert set(probes) <= set(seen)
+    assert detail["coverage_complete"]
+    assert detail["evaluations"] == sum(phase["evaluations"] for phase in phases) <= options.max_evaluations
+    assert sum(phase["cycles"] for phase in phases) <= options.max_cycles
+    assert phases[0]["reserved_full_scan_evaluations"] >= len(probes)
 
 
 def test_variable_cell_scan_keeps_multiple_contact_witnesses_and_reports_spacing():
