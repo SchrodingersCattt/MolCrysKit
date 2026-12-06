@@ -267,6 +267,18 @@ class TestSanityProfiles:
 
 
 class TestCheckBondDistances:
+    def test_periodic_hydrogens_with_and_without_a_bond(self):
+        atoms = Atoms("CHHO", positions=[[8, 0, 0], [9.09, 0, 0],
+                                         [0.15, 0, 0], [1.11, 0, 0]], cell=[10]*3, pbc=True)
+        atoms.set_array("molecule_index", np.zeros(4, dtype=int))
+        details = check_bond_distances(atoms).details
+        pairs = details["intramolecular_nonbonded_contacts"]
+        assert [(p["pair"], p["distance_A"]) for p in pairs] == [((1, 2), pytest.approx(1.06))]
+        assert details["hydrogen_degree_violations"] == []
+        h2 = Atoms("H2", positions=[[9.69, 0, 0], [0.43, 0, 0]], cell=[10]*3, pbc=True)
+        h2.set_array("molecule_index", np.zeros(2, dtype=int))
+        assert check_bond_distances(h2).passed
+
     def test_normal_crystal(self, simple_crystal):
         result = check_bond_distances(simple_crystal)
         assert result.passed is True

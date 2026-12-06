@@ -125,6 +125,11 @@ class CifCase:
 
 CASES: list[CifCase] = [
     CifCase(
+        "synthetic-crowded-oxonium", "synthetic_crowded_oxonium.cif", 7,
+        expected_element_totals={"C": 1, "O": 1, "H": 5},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
         "synthetic-sf4-seesaw",
         "synthetic_sf4_seesaw.cif",
         5,
@@ -706,6 +711,39 @@ def _assert_matches_optimal(case: CifCase, crystal, context: str) -> None:
 # ---------------------------------------------------------------------------
 # Targeted formula assertions (catch silent topology drift)
 # ---------------------------------------------------------------------------
+
+
+def test_synthetic_crowded_oxonium_topology(cif_data_dir: str):
+    """Identify an anchored H-H overlap even when distance perception bonds it."""
+    from ase import Atoms
+    from ase.io import read
+    from molcrys_kit.analysis import check_bond_distances
+    from molcrys_kit.structures import MolecularCrystal
+
+    path = os.path.join(cif_data_dir, "synthetic_crowded_oxonium.cif")
+    _, _, _, formulas = _resolve(path)
+    assert formulas == Counter({"C1H5O1": 1})
+    atoms = read(path, store_tags=True)
+    names = list(atoms.info["_atom_site_label"])
+    atoms.positions[names.index("HO1")] = [5.249, 4.912, 4.0]
+    atoms += Atoms("H2", positions=[[8.5, 8.5, 8.5], [9.24, 8.5, 8.5]])
+    atoms.set_array("molecule_index", np.array([0]*len(names) + [1, 1]))
+    atoms.set_array("label", np.array(names + ["HA", "HB"]))
+    crystal = MolecularCrystal.from_ase_atoms(atoms)
+    labels = {r.global_index: r.label for r in crystal.get_site_records()}
+    graph_edges = {
+        frozenset((labels[b.left_global_index], labels[b.right_global_index]))
+        for b in crystal.get_bond_records()
+    }
+    assert frozenset(("HC1", "HO1")) in graph_edges
+    assert frozenset(("HA", "HB")) in graph_edges
+    result = check_bond_distances(crystal)
+    assert not result.passed
+    clashes = result.details["intramolecular_nonbonded_contacts"]
+    assert len(clashes) == 1
+    assert {labels[i] for i in clashes[0]["pair"]} == {"HC1", "HO1"}
+    assert clashes[0]["distance_A"] == pytest.approx(0.8977, abs=0.0002)
+    assert {labels[h["atom"]] for h in result.details["hydrogen_degree_violations"]} == {"HC1", "HO1"}
 
 
 def test_synthetic_sf4_seesaw_topology(cif_data_dir: str):

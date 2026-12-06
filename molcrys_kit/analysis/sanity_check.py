@@ -33,8 +33,10 @@ from typing import Any, Sequence
 import numpy as np
 from ase.neighborlist import neighbor_list
 
-from ..constants import ATOMIC_RADII
+from ..constants import ATOMIC_RADII, VDW_RADII, is_metal_element
 from ..constants.config import BONDING_CONFIG, SANITY_CHECK_CONFIG
+from ..structures.connectivity import classify_bond_role
+from .interactions.bonding import get_bonding_threshold
 
 
 __all__ = [
@@ -767,6 +769,63 @@ def check_formula_consistency(
     )
 
 
+def _intramolecular_contacts(crystal, atoms, i_idx, j_idx, distances, shifts):
+    """Screen the closest periodic image, retaining suspect H-H graph edges."""
+    bonded = set()
+    neighbors = [set() for _ in atoms]
+    for edge in crystal.get_bond_records():
+        i, j = edge.left_global_index, edge.right_global_index
+        bonded.add((min(i, j), max(i, j)))
+        if edge.role == "covalent":
+            neighbors[i].add(j)
+            neighbors[j].add(i)
+    numbers = atoms.numbers
+    symbols = atoms.get_chemical_symbols()
+    molecules = atoms.arrays["molecule_index"]
+    # An inferred CrystalMolecule graph uses unwrapped Cartesian positions.
+    # Recover covalent H neighbors across a boundary in atom-wrapped inputs.
+    for i, j, distance, shift in zip(i_idx, j_idx, distances, shifts):
+        if i >= j or molecules[i] != molecules[j] or not np.any(shift):
+            continue
+        if (i, j) in bonded or (numbers[i] != 1 and numbers[j] != 1):
+            continue
+        if not crystal.molecules[molecules[i]].graph.graph.get("_molcrys_geometry_inferred"):
+            continue
+        si, sj = symbols[i], symbols[j]
+        if si not in ATOMIC_RADII or sj not in ATOMIC_RADII:
+            continue
+        threshold = get_bonding_threshold(ATOMIC_RADII[si], ATOMIC_RADII[sj],
+                                          is_metal_element(si), is_metal_element(sj))
+        if distance < threshold and classify_bond_role(si, sj, distance) == "covalent":
+            bonded.add((i, j))
+            neighbors[i].add(j)
+            neighbors[j].add(i)
+    molecule_sizes = Counter(molecules)
+    bad_h = [
+        {"atom": i, "degree": len(neighbors[i]), "neighbors": sorted(neighbors[i])}
+        for i in range(len(atoms)) if numbers[i] == 1 and molecule_sizes[molecules[i]] > 1
+        and len(neighbors[i]) != 1
+    ]
+    vdw = np.array([VDW_RADII.get(s, 0.0) for s in symbols])
+    scale = SANITY_CHECK_CONFIG["intramolecular_nonbonded_vdw_scale"]
+    closest = {}
+    for i, j, distance in zip(i_idx, j_idx, distances):
+        if i >= j or molecules[i] != molecules[j]:
+            continue
+        pair = int(i), int(j)
+        if pair in bonded:
+            # A C-H...H-O overlap can itself create a geometric H-H edge.
+            # Only two singly bonded hydrogens can form an isolated H2 bond.
+            if numbers[i] != 1 or numbers[j] != 1 or (neighbors[i] == {j} and neighbors[j] == {i}):
+                continue
+        if not vdw[i] or not vdw[j]:
+            continue
+        limit = float(scale * (vdw[i] + vdw[j]))
+        if distance < limit and (pair not in closest or distance < closest[pair]["distance_A"]):
+            closest[pair] = {"pair": pair, "distance_A": float(distance), "cutoff_A": limit}
+    return list(closest.values()), bad_h
+
+
 def check_bond_distances(
     crystal,
     *,
@@ -778,6 +837,8 @@ def check_bond_distances(
     Uses MolCrysKit-compatible covalent radii thresholds to identify bonds,
     then verifies each bond distance falls within
     ``[min_factor × expected, max_factor × expected]``.
+    Also checks intramolecular nonbonded distances under periodic boundaries
+    and the covalent degree of hydrogen in multiatom molecules.
 
     Parameters
     ----------
@@ -811,8 +872,12 @@ def check_bond_distances(
     for i, sym in enumerate(symbols):
         radii[i] = ATOMIC_RADII.get(sym, 0.7)
 
-    max_cutoff = 2 * radii.max() * bond_scale + 0.1
-    i_idx, j_idx, dists = neighbor_list("ijd", atoms, cutoff=max_cutoff)
+    max_cutoff = max(
+        2 * radii.max() * bond_scale + 0.1,
+        2 * max(VDW_RADII.get(s, 0.0) for s in symbols)
+        * SANITY_CHECK_CONFIG["intramolecular_nonbonded_vdw_scale"],
+    )
+    i_idx, j_idx, dists, shifts = neighbor_list("ijdS", atoms, cutoff=max_cutoff)
 
     # Identify bonds and check their distances
     out_of_range: list[dict] = []
@@ -846,12 +911,16 @@ def check_bond_distances(
             })
 
     n_bad = len(out_of_range)
-    passed = n_bad == 0
-    message = (
-        f"All {n_bonds} bonds within range."
-        if passed
-        else f"{n_bad}/{n_bonds} bond(s) outside [{min_factor:.2f}, {max_factor:.2f}] × expected."
-    )
+    overlaps, bad_h = _intramolecular_contacts(mc, atoms, i_idx, j_idx, dists, shifts)
+    passed = n_bad == 0 and not overlaps and not bad_h
+    findings = []
+    if n_bad:
+        findings.append(f"{n_bad}/{n_bonds} bond(s) outside [{min_factor:.2f}, {max_factor:.2f}] × expected.")
+    if overlaps:
+        findings.append(f"{len(overlaps)} intramolecular nonbonded overlap(s).")
+    if bad_h:
+        findings.append(f"{len(bad_h)} hydrogen(s) with covalent degree other than one.")
+    message = " ".join(findings) or f"All {n_bonds} bonds within range."
 
     return CheckResult(
         name="bond_distances",
@@ -860,6 +929,9 @@ def check_bond_distances(
         details={
             "n_bonds_checked": n_bonds,
             "out_of_range": out_of_range,
+            "intramolecular_nonbonded_contacts": overlaps,
+            "intramolecular_nonbonded_vdw_scale": SANITY_CHECK_CONFIG["intramolecular_nonbonded_vdw_scale"],
+            "hydrogen_degree_violations": bad_h,
             "min_factor_used": min_factor,
             "max_factor_used": max_factor,
         },

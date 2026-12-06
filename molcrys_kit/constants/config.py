@@ -353,6 +353,9 @@ SANITY_CHECK_CONFIG = {
     # min_factor × expected ≤ d ≤ max_factor × expected
     "bond_distance_min_factor": 0.5,
     "bond_distance_max_factor": 1.5,
+    # Conservative severe overlap screen for nonbonded sites in one molecule.
+    # Half the sum of van der Waals radii gives a 1.20 Angstrom H-H cutoff.
+    "intramolecular_nonbonded_vdw_scale": 0.5,
     # Elements whose single-atom molecules indicate unresolved solvent/missing H
     "isolated_atom_elements": {"O", "N", "S", "P", "Se", "Te", "B", "Si"},
 }
