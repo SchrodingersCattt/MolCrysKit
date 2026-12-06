@@ -6,18 +6,19 @@ from collections import deque
 from dataclasses import dataclass
 from numbers import Real
 from types import MappingProxyType
-from typing import Any, Mapping, NamedTuple
+from typing import TYPE_CHECKING, Any, Mapping, NamedTuple
 
 import numpy as np
 
 from ..constants.config import KINEMATICS_CONSERVED_BOND_TOLERANCE_A, KEY_ATOM_ID
-from ..periodic import PeriodicEmbedding, PeriodicQuotientGraph, apply_node_gauge, apply_unimodular_basis, relabel_nodes
-from ..periodic._lattice import ImageShift, add, exact_shift, neg, sub, undirected_shift
-from ..periodic.adapters import CallerGraphProvenance, ChemicalGraphProvenance, PeriodicGraphAdaptation
 from .constraints import DistanceConstraint
 from .contact_policy import ContactPolicy, _canonical_image
 from .decomposition import ComponentView, StructureView
 from .errors import EndpointRepresentationError, KinematicError
+
+if TYPE_CHECKING:
+    from ..periodic import PeriodicQuotientGraph
+    from ..periodic._lattice import ImageShift
 
 _ZERO = (0, 0, 0)
 
@@ -84,10 +85,14 @@ class ConservedSkeleton:
 
     def model_image(self, bond: ConservedBond) -> ImageShift:
         """Return the shift on the second atom in the model's working gauge."""
+        from ..periodic._lattice import add, sub
+
         first, second = bond.atom_ids
         return add(bond.image_of_second, sub(self.image_gauge[first], self.image_gauge[second]))
 
     def _excluded_images(self) -> set[tuple[str, str, ImageShift]]:
+        from ..periodic._lattice import neg
+
         return {
             _canonical_image(*bond.atom_ids, neg(self.model_image(bond)))
             for bond in (*self.E_keep, *self.E_rxn)
@@ -101,6 +106,8 @@ class ConservedSkeleton:
         the owning atom representatives. The resulting policy disables
         graph-distance and whole-pair exemptions.
         """
+        from ..periodic._lattice import add, sub
+
         base = base if base is not None else ContactPolicy()
         if not isinstance(base, ContactPolicy):
             raise KinematicError("base must be a ContactPolicy")
@@ -139,6 +146,8 @@ class ConservedSkeleton:
         criteria. A forming or breaking edge may be present or absent. A
         retained edge must be present at the exact image.
         """
+        from ..periodic._lattice import undirected_shift
+
         graph, _embedding, attributes = _graph_data(observed)
         if set(graph.node_ids) != set(self.image_gauge) or graph.pbc != self.endpoint_graphs[0].pbc:
             raise KinematicError("an observed graph must use the same identities and periodic axes")
@@ -223,6 +232,9 @@ def _bond_order(raw: Any, *, aromatic: bool = False, resonance: object = None) -
 
 
 def _graph_data(supplied):
+    from ..periodic import PeriodicQuotientGraph
+    from ..periodic.adapters import CallerGraphProvenance, ChemicalGraphProvenance, PeriodicGraphAdaptation
+
     if isinstance(supplied, PeriodicQuotientGraph):
         return supplied, None, {}
     if not isinstance(supplied, PeriodicGraphAdaptation):
@@ -241,6 +253,8 @@ def _graph_data(supplied):
 
 
 def _common_embedding(view, supplied, basis, gauges):
+    from ..periodic import PeriodicEmbedding, apply_node_gauge, apply_unimodular_basis
+
     graph, embedded, attributes = _graph_data(supplied)
     if set(graph.node_ids) != set(view.atom_ids) or len(view.atom_ids) != len(graph.nodes):
         raise KinematicError("each declared endpoint lattice graph must cover exactly the endpoint atom IDs")
@@ -274,6 +288,8 @@ def _common_embedding(view, supplied, basis, gauges):
 
 
 def _keyed_bonds(graph, attributes):
+    from ..periodic._lattice import undirected_shift
+
     keyed = {}
     for edge in graph.edges:
         key = _Edge(*undirected_shift(edge.source, edge.target, edge.image_shift))
@@ -293,6 +309,8 @@ def _keyed_bonds(graph, attributes):
 
 
 def _unfold(atom_ids, keys):
+    from ..periodic._lattice import add, neg
+
     adjacency = {atom: [] for atom in atom_ids}
     for first, second, shift in sorted(keys):
         adjacency[first].append((second, shift))
@@ -406,6 +424,8 @@ def _distance(embedding, key):
 def prepare_conserved_pair(
     view, target, mapping, endpoint_graphs, *, gauges=None, bases=None, reactive_stereocenters=(),
 ):
+    from ..periodic import relabel_nodes
+    from ..periodic._lattice import exact_shift
     from ._mapping import validate_endpoint_mapping
     from ._target_lifting import _declared_graph
     from .ring import _marked_stereocenters
