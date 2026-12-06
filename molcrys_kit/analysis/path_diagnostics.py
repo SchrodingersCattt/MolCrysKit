@@ -2562,6 +2562,26 @@ def validate_kinematic_path(
             "a rejected or missing path never proves that no path exists"
         ),
     }
+    if reactive_topology is not None:
+        from ..kinematics.forward import current_lattice
+
+        distances = [
+            reactive_topology.reaction_edge_distances(
+                dict(zip(model.atom_ids, geometry, strict=True)), current_lattice(model, state)
+            )
+            for state, geometry in zip(states, positions, strict=True)
+            if geometry is not None and geometry.shape == (len(model.atom_ids), 3) and np.isfinite(geometry).all()
+        ]
+        provenance["conserved_skeleton"] = reactive_topology.to_dict()
+        provenance["sampled_reaction_geometry"] = {
+            "frames_with_geometry": len(distances),
+            "edges": [
+                {"atom_ids": list(bond.atom_ids),
+                 "model_image_of_second": list(reactive_topology.model_image(bond)),
+                 "min_distance_A": min(values), "max_distance_A": max(values)}
+                for bond, values in zip(reactive_topology.E_rxn, zip(*distances), strict=True)
+            ] if distances else [],
+        }
     if interval_report is not None:
         provenance["interval_sampling"] = interval_report
     return PathValidationReport(

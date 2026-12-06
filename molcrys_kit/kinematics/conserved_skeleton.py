@@ -12,7 +12,7 @@ import numpy as np
 
 from ..constants.config import KINEMATICS_CONSERVED_BOND_TOLERANCE_A, KEY_ATOM_ID
 from ..periodic import PeriodicEmbedding, PeriodicQuotientGraph, apply_node_gauge, apply_unimodular_basis, relabel_nodes
-from ..periodic._lattice import ImageShift, add, neg, sub, undirected_shift
+from ..periodic._lattice import ImageShift, add, exact_shift, neg, sub, undirected_shift
 from ..periodic.adapters import CallerGraphProvenance, ChemicalGraphProvenance, PeriodicGraphAdaptation
 from .constraints import DistanceConstraint
 from .contact_policy import ContactPolicy, _canonical_image
@@ -72,6 +72,9 @@ class ConservedSkeleton:
     E_order: tuple[ConservedBond, ...]
     ambiguous_orders: tuple[ConservedBond, ...]
     image_gauge: Mapping[str, ImageShift]
+    atom_mapping: Mapping[str, str]
+    endpoint_input_gauges: tuple[Mapping[str, ImageShift], Mapping[str, ImageShift]]
+    endpoint_input_bases: tuple[Any, Any]
     reactive_stereocenters: tuple[str, ...] = ()
 
     @property
@@ -125,9 +128,53 @@ class ConservedSkeleton:
 
     def validate_contact_policy(self, policy: ContactPolicy) -> None:
         """Require the exact exclusions in the working coordinate gauge."""
-        if (policy.graph_distance_exclusion is not None or policy.excluded_atom_pairs
+        if (not isinstance(policy, ContactPolicy) or policy.graph_distance_exclusion is not None or policy.excluded_atom_pairs
                 or set(policy.excluded_atom_image_pairs) != self._excluded_images()):
             raise KinematicError("use conserved_skeleton.contact_policy(...) to compile the path's contact rules")
+
+    def audit_observed_graph(self, observed, *, model_gauge: bool = True) -> dict[str, Any]:
+        """Check an independently obtained covalent graph against the declaration.
+
+        The caller supplies the graph perceived with its own documented bond
+        criteria. A forming or breaking edge may be present or absent. A
+        retained edge must be present at the exact image.
+        """
+        graph, _embedding, attributes = _graph_data(observed)
+        if set(graph.node_ids) != set(self.image_gauge) or graph.pbc != self.endpoint_graphs[0].pbc:
+            raise KinematicError("an observed graph must use the same identities and periodic axes")
+        actual = set(_keyed_bonds(graph, attributes))
+
+        def key(bond):
+            shift = self.model_image(bond) if model_gauge else bond.image_of_second
+            return _Edge(*undirected_shift(*bond.atom_ids, shift))
+
+        keep = {key(bond) for bond in self.E_keep}
+        reaction = {key(bond) for bond in self.E_rxn}
+        missing = sorted(keep - actual)
+        extra = sorted(actual - keep - reaction)
+        return {
+            "passed": not missing and not extra,
+            "missing_keep": missing,
+            "undeclared_bonds": extra,
+            "observed_reaction_edges": sorted(actual & reaction),
+        }
+
+    def reaction_edge_distances(self, positions: Mapping[str, Any], lattice: Any = None) -> tuple[float, ...]:
+        """Measure the declared changing edges in model coordinates."""
+        distances = []
+        for bond in self.E_rxn:
+            first, second = bond.atom_ids
+            displacement = np.asarray(positions[second]) - positions[first]
+            shift = self.model_image(bond)
+            if any(shift):
+                if lattice is None:
+                    raise KinematicError("a reaction edge with a periodic image requires a lattice")
+                displacement = displacement + np.asarray(shift) @ lattice
+            distance = float(np.linalg.norm(displacement))
+            if displacement.shape != (3,) or not np.isfinite(distance):
+                raise KinematicError("reaction edge positions must be finite Cartesian 3-vectors")
+            distances.append(distance)
+        return tuple(distances)
 
     def to_dict(self) -> dict[str, Any]:
         """Report graph identities, measured distances, and working gauges."""
@@ -141,6 +188,11 @@ class ConservedSkeleton:
             "image_convention": "r_j + image_of_second @ row_cell - r_i",
             "endpoint_graphs": [graph.to_dict() for graph in self.endpoint_graphs],
             "image_gauge": {atom: list(shift) for atom, shift in self.image_gauge.items()},
+            "atom_mapping": dict(self.atom_mapping),
+            "endpoint_input_gauges": [{atom: list(shift) for atom, shift in item.items()}
+                                     for item in self.endpoint_input_gauges],
+            "endpoint_input_bases": [None if basis is None else [list(row) for row in basis]
+                                     for basis in self.endpoint_input_bases],
             "reactive_stereocenters": list(self.reactive_stereocenters),
             **records,
         }
@@ -209,6 +261,9 @@ def _common_embedding(view, supplied, basis, gauges):
     try:
         if basis is not None:
             transformed = apply_unimodular_basis(graph, basis, embedding)
+            if any(value for i, row in enumerate(basis) for j, value in enumerate(row)
+                   if graph.pbc[i] != graph.pbc[j]):
+                raise KinematicError("an endpoint basis change mixes periodic and nonperiodic axes")
             graph, embedding = transformed.graph, transformed.embedding
         if gauges:
             transformed = apply_node_gauge(graph, gauges, embedding)
@@ -353,6 +408,7 @@ def prepare_conserved_pair(
 ):
     from ._mapping import validate_endpoint_mapping
     from ._target_lifting import _declared_graph
+    from .ring import _marked_stereocenters
 
     if mapping is None:
         raise KinematicError("conserved_skeleton requires an explicit complete atom mapping")
@@ -367,6 +423,8 @@ def prepare_conserved_pair(
         raise KinematicError("endpoint_gauges and endpoint_basis_changes each describe both endpoints")
     left, a, left_meta = _common_embedding(view, endpoint_graphs[0], bases[0], gauges[0])
     right, b, right_meta = _common_embedding(target, endpoint_graphs[1], bases[1], gauges[1])
+    if any(embed.lattice_A is not None and np.linalg.det(embed.lattice_A) <= 0. for embed in (a, b)):
+        raise KinematicError("conserved skeleton endpoints require a right-handed common cell basis")
     reversed_mapping = {value: atom for atom, value in mapping.items()}
     relabelled = relabel_nodes(right, reversed_mapping, b)
     right, b = relabelled.graph, relabelled.embedding
@@ -378,6 +436,7 @@ def prepare_conserved_pair(
         raise KinematicError("reactive_stereocenters references an unknown initial atom ID")
     start_atoms = _declared_graph(view)[0]
     finish_atoms = _declared_graph(target)[0]
+    marked = set(_marked_stereocenters(view))
     isotopes, stereo = {}, {}
     for atom, destination in mapping.items():
         start = start_atoms.get(atom, {})
@@ -385,8 +444,8 @@ def prepare_conserved_pair(
         if start.get("isotope") != finish.get("isotope"):
             raise KinematicError(f"isotope mismatch for mapped atoms {atom!r} and {destination!r}")
         isotopes[atom] = start.get("isotope")
-        if atom not in variable and start.get("stereochemistry"):
-            stereo[atom] = start["stereochemistry"]
+        if atom not in variable and (atom in marked or start.get("stereochemistry")):
+            stereo[atom] = start.get("stereochemistry") or "declared"
 
     def record(key):
         before, after = first.get(key, (None, ())), second.get(key, (None, ()))
@@ -404,7 +463,11 @@ def prepare_conserved_pair(
 
     topology = ConservedSkeleton(
         (left, right), records(kept), records(first.keys()-second.keys()),
-        records(second.keys()-first.keys()), records(changed), records(unknown), gauge, variable,
+        records(second.keys()-first.keys()), records(changed), records(unknown), gauge,
+        MappingProxyType(dict(mapping)),
+        tuple(MappingProxyType({atom: exact_shift(shift) for atom, shift in (part or {}).items()}) for part in gauges),
+        tuple(None if basis is None else tuple(tuple(map(int, row)) for row in basis) for basis in bases),
+        variable,
     )
     working_left = _working_view(view, view.atom_ids, {atom: atom for atom in view.atom_ids}, a,
                                  groups, isotopes, stereo, topology)

@@ -196,6 +196,13 @@ caller thresholds in the common input representation. This preserves other
 images of the same atom pair. Severe-overlap checking remains independent
 of the contact exemptions. Pass `reactive_stereocenters` to identify marked
 centers whose handedness may change.
+Use `audit_observed_graph` to compare an independently perceived covalent
+graph with the declared edges. It verifies the retained images and flags
+undeclared edges. The caller controls and records the bond perception used
+for that observed graph. Geometry validation also reports sampled distances
+of the changing edges. A caller can add a `DistanceConstraint` with
+`image_shift=model.reactive_topology.model_image(bond)` when a reaction
+edge has a declared distance domain.
 
 ASE trajectory exports carry `kinematic_reaction_topology` with the contact
 policy. In trajectory mode both records reside on the last frame. The
