@@ -51,6 +51,7 @@ class IntervalContactOptions:
     to the model reference lattice. Fixed knots must satisfy these bounds.
     ``trial_probe_stride`` can thin additional progress probes during early
     correction and still run a complete scan before reporting acceptance.
+    ``witness_skin_A`` retains near contacts when predicting a trial correction.
     """
 
     max_step: float
@@ -63,6 +64,7 @@ class IntervalContactOptions:
     probe_progress: tuple[float, ...] = ()
     volume_ratio_bounds: tuple[float, float] | None = None
     trial_probe_stride: int = 1
+    witness_skin_A: float = 0.
 
     def __post_init__(self):
         if not 0 < self.max_step <= 1 or not np.isfinite(self.clearance_A) or self.clearance_A <= 0:
@@ -83,6 +85,10 @@ class IntervalContactOptions:
             raise KinematicError("trial_probe_stride must be a positive integer")
         if self.trial_probe_stride > 1 and not self.feasibility_only:
             raise KinematicError("trial_probe_stride requires feasibility_only")
+        if not np.isfinite(self.witness_skin_A) or self.witness_skin_A < 0.:
+            raise KinematicError("witness_skin_A must be finite and non-negative")
+        if self.witness_skin_A and not self.feasibility_only:
+            raise KinematicError("witness_skin_A requires feasibility_only")
         if self.volume_ratio_bounds is not None:
             try:
                 bounds = np.asarray(self.volume_ratio_bounds, dtype=float)
@@ -322,7 +328,8 @@ class _IntervalScan:
             if s in observed and bound is None:
                 return observed[s]
             shared = shared_nodes.get(s) if s == left or s == right else None
-            radius = self.policy.policy.max_threshold_A + max(self.options.clearance_A, bound or 0.)
+            witness_margin = self.options.clearance_A + self.options.witness_skin_A
+            radius = self.policy.policy.max_threshold_A + max(witness_margin, bound or 0.)
             if shared is None:
                 self.evaluations += 1
                 state = path.evaluate(s)
@@ -347,7 +354,7 @@ class _IntervalScan:
                 distance = float(np.linalg.norm(_pair_displacement(pair, positions, lattice)))
                 margin = distance - self.policy.threshold(*pair.key)
                 separation = min(margin, separation)
-                if margin < self.options.clearance_A:
+                if margin < witness_margin:
                     u = float((s-left)/(right-left))
                     item = margin, index, u, pair, distance
                     movable = ((u < 1 and index in self.free_frames)
@@ -470,8 +477,7 @@ def _linear_contact_system(path, free, scanner):
     observations = {}
     for group in scanner.witnesses.values():
         for margin, index, u, pair, _ in group.values():
-            if margin < scanner.options.clearance_A:
-                observations.setdefault((index, u), []).append((pair, scanner.options.clearance_A - margin))
+            observations.setdefault((index, u), []).append((pair, scanner.options.clearance_A - margin))
     for (index, u), pairs_and_gaps in observations.items():
         first, second = path.states[index:index+2]
         state, _ = _interpolate_slots(model, first, second, u, path.branch_policy)
@@ -539,6 +545,11 @@ def _target_step(matrix, gaps, path, free, scanner):
     from scipy.sparse.linalg import LinearOperator
 
     width = matrix.shape[1]
+    # An inactive hinge row guards against a new collision. Its signed
+    # clearance slack is not a target for the equality fallback.
+    active = gaps > 0.
+    if not np.all(active):
+        matrix, gaps = matrix[active], gaps[active]
     limit = KINEMATICS_RESTORATION_TANGENT_LIMIT
     box = (-limit, limit)
     transform = None
@@ -629,6 +640,8 @@ def _try_restoration_step(path, free, direction, constraints, scanner, loss_befo
     model = path.model
     saved_cache, saved_witnesses = scanner.cache.copy(), scanner.witnesses.copy()
     guard_wall_seconds = 0.
+    use_witness_bound = (scanner.volume_guard is not None or scanner.probe_stride > 1
+                         or scanner.options.witness_skin_A)
     for scale in (1., .5, .25, .125):
         if scanner.limit_reason() is not None:
             break
@@ -646,7 +659,7 @@ def _try_restoration_step(path, free, direction, constraints, scanner, loss_befo
             counts["knot_constraints"] += 1
             continue
         trial = replace(path, states=tuple(states))
-        if (scanner.volume_guard is not None or scanner.probe_stride > 1) and scanner.options.displacement_bound is None:
+        if use_witness_bound and scanner.options.displacement_bound is None:
             possible = _known_witnesses_can_improve(trial, scanner, loss_before)
             if possible is None:
                 break

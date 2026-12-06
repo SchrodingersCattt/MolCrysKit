@@ -142,6 +142,11 @@ caller-specified probes during early corrections. The solver reserves the
 budget for a complete full-probe scan. The final phase uses every declared
 probe and the same distance rules. The two phases share the total evaluation,
 cycle and wall-clock limits and report their losses separately.
+`witness_skin_A` lets the feasibility step anticipate near contacts. Pairs
+within that distance of the desired clearance enter the linear hinge with
+their existing slack. The equality fallback keeps its targets on the
+pairs that still need clearance. This option leaves the acceptance
+thresholds and reported contact loss unchanged.
 `probe_progress` adds caller-selected sample points to each affected
 interval and charges new samples to the same evaluation budget. Both intervals
 that meet at a knot can reuse its screened geometry during a scan.

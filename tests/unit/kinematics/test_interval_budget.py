@@ -25,7 +25,8 @@ from molcrys_kit.kinematics.forward import _build_context
 from molcrys_kit.kinematics.optimize import SolverStatus, TrajectoryObjective
 from molcrys_kit.operations import IntervalContactOptions, KinematicPath, optimize_kinematic_path, path_from_states
 from molcrys_kit.operations.kinematic_interval import (
-    _IntervalScan, _VolumeGuard, _known_witnesses_can_improve, _pullback, _restoration_loss, _scan_detail,
+    _IntervalScan, _VolumeGuard, _known_witnesses_can_improve, _linear_contact_system, _pullback,
+    _restoration_loss, _scan_detail,
 )
 from molcrys_kit.operations.kinematic_path import _interpolate_slots
 from molcrys_kit.structures.crystal import MolecularCrystal
@@ -174,6 +175,19 @@ def test_coarse_probe_phase_reserves_and_checks_all_final_probes(monkeypatch):
     assert detail["evaluations"] == sum(phase["evaluations"] for phase in phases) <= options.max_evaluations
     assert sum(phase["cycles"] for phase in phases) <= options.max_cycles
     assert phases[0]["reserved_full_scan_evaluations"] >= len(probes)
+
+
+def test_witness_skin_keeps_nonviolating_pairs_as_linear_slack():
+    path = _crossing(1.08)
+    policy = path.contact_policy.bind(path.model)
+    free = (1, 2)
+    scanner = _IntervalScan(policy, IntervalContactOptions(.1, feasibility_only=True, witness_skin_A=.1), np.inf)
+    scanner.free_frames = frozenset(free)
+    reports = scanner.scan(path)
+    assert _scan_detail(path.model, scanner, reports)["status"] == "sampled"
+    assert _restoration_loss(scanner) == 0.
+    _, gaps = _linear_contact_system(path, free, scanner)
+    assert gaps.max() == pytest.approx(.005 - .08)
 
 
 def test_variable_cell_scan_keeps_multiple_contact_witnesses_and_reports_spacing():
