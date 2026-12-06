@@ -168,6 +168,60 @@ hinge cannot supply a separating direction there.
 
 ---
 
+## Declared topology changes
+
+Use `KinematicModel.from_structure_pair(..., topology_mode="conserved_skeleton")`
+with a complete atom mapping and two declared covalent quotient graphs. A
+`PeriodicGraphAdaptation` from `adapt_caller_graph` can supply bond orders in
+its `edge_attributes`. The graph shift moves the second atom. Optional
+`endpoint_basis_changes` and `endpoint_gauges` apply exact integer transforms
+to the two input representations before comparison. Apply any needed
+supercell replication to the structures and their graphs before calling the
+pair builder.
+
+The intersection of the two edge sets forms the rigid bodies and joints.
+Unattached atoms, including transferable atoms, keep independent roots. Each
+retained edge has a distance constraint at its declared image, including
+edges that span periodic images. The range spans the two measured bond
+lengths with `conserved_bond_tolerance_A` padding. Bounded-exact fitting
+verifies the declared Cartesian branch at both endpoints.
+If the initial bounded-exact partition exceeds its local displacement bound,
+the model can retry on retained nonterminal bridges that change to or from a
+single bond. It tries the complete eligible set first, then smaller prefixes
+ranked by covalent distance to the reaction and mapped endpoint torsion
+change. Explicitly excluded or forbidden joints remain excluded. A custom
+rotatable policy or a declared cap on rotatable bonds keeps the caller's
+partition rules. The model records refused trials and the selected joints.
+`reaction_joint_search_budget=0` selects only the original partition.
+
+`model.reactive_topology` records `E_keep`, `E_break`, `E_form`, `E_order`,
+the original orders and the model's integer image gauge. Explicit aromatic
+labels are canonicalized. A caller can give equivalent resonance edges the
+same `resonance_group` attribute. Unassigned orders are reported separately.
+Only named covalent and reaction images are exempted by the default path
+contact policy. Use `model.reactive_topology.contact_policy(base)` to apply
+caller thresholds in the common input representation. This preserves other
+images of the same atom pair. Severe-overlap checking remains independent
+of the contact exemptions. Pass `reactive_stereocenters` to identify marked
+centers whose handedness may change.
+Use `audit_observed_graph` to compare an independently perceived covalent
+graph with the declared edges. It verifies the retained images and flags
+undeclared edges. The caller controls and records the bond perception used
+for that observed graph. Geometry validation also reports sampled distances
+of the changing edges. A caller can add a `DistanceConstraint` with
+`image_shift=model.reactive_topology.model_image(bond)` when a reaction
+edge has a declared distance domain.
+
+ASE trajectory exports carry `kinematic_reaction_topology` with the contact
+policy. In trajectory mode both records reside on the last frame. The
+`kinematic_fragment_index` array labels the model's conserved fragments.
+Endpoint molecule grouping and frame-specific chemistry annotations are
+dropped from the export template. Stable atom IDs remain available, and
+`image_gauge` gives the integers to subtract from the output representatives
+if a consumer needs the original common-cell coordinates.
+Export these paths with `KinematicPath.to_ase_images`. MolecularCrystal frame
+exports use the reference molecule partition and its chemistry.
+
 ## 1. Frame and lattice conventions
 
 MolCrysKit uses **row** lattice vectors everywhere.

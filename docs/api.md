@@ -79,6 +79,7 @@
 | Build periodic fragment chains | `build_periodic_chains` | templates, connection rules, cell, and closure | `PeriodicBundle` | [Periodic chains](periodic-chains.md) |
 | Validate periodic bundle | `validate_periodic_bundle` | bundle structure and sidecar metadata | integrity, graph, and periodic-distance report | [Periodic chains](periodic-chains.md) |
 | Build a kinematic model | `KinematicModel.from_structure`, `KinematicModel.from_structure_pair` | structure or mapped endpoint pair | rigid or bounded-flexibility model | [Kinematics](kinematics.md) |
+| Build a reaction model | `KinematicModel.from_structure_pair` with `topology_mode="conserved_skeleton"`, `ConservedSkeleton`, `ConservedBond` | explicitly mapped endpoint structures and declared periodic covalent graphs | bounded-exact conserved skeleton and image-specific contact rules | [Kinematics](kinematics.md) |
 | Vary a kinematic crystal cell | `CellChart`, `CellPolicy` | reference row lattice + bounded Cartesian strain | deformed lattice and tangent derivatives | [Kinematics](kinematics.md) |
 | Fit generalized coordinates | `fit_state`, `KinematicModel.fit` | model + target structure or explicit coordinates | `FitResult` with residuals and distinct structure/positional status | [Kinematics](kinematics.md) |
 | Constrain a periodic distance | `DistanceConstraint` | model + atom IDs + optional declared image offset | distance residual and state-lattice derivative | [Kinematics](kinematics.md) |
@@ -258,7 +259,7 @@ Geometry-only kinematic intermediate representation: how a structure is allowed 
 - Task-space IK and continuation: `ObservableTarget`, `TaskReport`, `IKProblem`, `IKResult` (final observable and regularizer costs), `IKStatus`, `solve_kinematic_ik`, `ObservableSchedule`, `CompositeSchedule`, `ContinuationError`, `ContinuationPath`, `ContinuationResult`, `plan_kinematic_continuation`, `resample_continuation`
 - Monocyclic models: `RingPolicy`, `RingModel`, `build_ring_model`
 - Classified ring systems: `RingSystemPolicy`, `build_ring_system_model`
-- Model: `KinematicModel`, `BodySpec`, `JointSpec`, `JointKind`, `LocalModeSpec`, `EndpointPolicy`, `KinematicTolerances`, `DEFAULT_TOLERANCES`
+- Model: `KinematicModel`, `BodySpec`, `JointSpec`, `JointKind`, `LocalModeSpec`, `EndpointPolicy`, `ConservedSkeleton`, `ConservedBond`, `KinematicTolerances`, `DEFAULT_TOLERANCES`
 - Decomposition and structure views: `DecompositionPolicy`, `DecompositionResult`, `FlexibilityPolicy`, `CellPolicy`, `StructureView`, `ComponentView`, `structure_view`, `build_decomposition`
 - Charts and state: `CoordinateLayout`, `KinematicState`, `RootSlot`, `JointSlot`, `LocalModeSlot`, `CellSlot`, `CellChart`, `BranchPolicy`, `ANGULAR_PERIOD`, `STRAIN_GENERATORS`, `build_layout`, `clip_state`, `coerce_branch_policy`, `interpolate_states`, `interpolate_rotation`, `interpolate_scalar`, `lift_angle`, `wrap_angle`, `replace_root_pose`, `root_rotation`, `root_slot`, `root_translation`
   `CellChart` uses right-acting Cartesian logarithmic strain, with its strain bound

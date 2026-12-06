@@ -23,6 +23,8 @@ import numpy as np
 
 from ..constants.config import (
     KEY_ATOM_ID,
+    KEY_FORMAL_CHARGE,
+    KEY_FORMAL_CHARGE_KNOWN,
     KEY_FRAC_X,
     KEY_FRAC_Y,
     KEY_FRAC_Z,
@@ -55,6 +57,7 @@ _FRAME_INFO_LAMBDA = "kinematic_lambda"
 _FRAME_INFO_SOURCE = "kinematic_path_source"
 _FRAME_INFO_BRANCH = "kinematic_branch_policy"
 _FRAME_INFO_APPROXIMATE = "kinematic_approximate"
+_FRAME_INFO_REACTIVE_TOPOLOGY = "kinematic_reaction_topology"
 
 #: Coordinate-dependent arrays that must never reach an intermediate frame.
 _STALE_FRAME_ARRAYS = (
@@ -62,6 +65,10 @@ _STALE_FRAME_ARRAYS = (
     KEY_FRAC_Y,
     KEY_FRAC_Z,
     KEY_IMAGE_SHIFT,
+)
+_REACTIVE_FRAME_ARRAYS = (
+    "molecule_index", "mck_molecule_id", KEY_FORMAL_CHARGE, KEY_FORMAL_CHARGE_KNOWN,
+    "stereochemistry", "cip_code", "stereo",
 )
 
 #: Largest tolerated deviation of an exported frame cell from the state
@@ -339,6 +346,9 @@ def _frame_info(
         contact_policy.bind(path.model)
         info[_FRAME_INFO_CONTACT_POLICY] = contact_policy.to_dict()
         info[_FRAME_INFO_CONTACT_POLICY_ORIGIN] = "path"
+    topology = getattr(path.model, "reactive_topology", None)
+    if include_contact_policy and topology is not None:
+        info[_FRAME_INFO_REACTIVE_TOPOLOGY] = topology.to_dict()
     model_provenance = getattr(path.model, "provenance", {}) or {}
     for field in (
         "stereochemistry_verified",
@@ -456,11 +466,19 @@ def path_to_ase_images(
     """
     model = _model_of(path)
     resolved = _resolve_template_atoms(model, template)
+    topology = getattr(model, "reactive_topology", None)
     policy_keys = (
         _FRAME_INFO_CONTACT_POLICY,
         _FRAME_INFO_CONTACT_POLICY_ORIGIN,
         _FRAME_INFO_CONTACT_POLICY_SCOPE,
+        _FRAME_INFO_REACTIVE_TOPOLOGY,
     )
+    drop_arrays = _STALE_FRAME_ARRAYS
+    if topology is not None:
+        from ..structures._chemistry_metadata import CHEMISTRY_INFO_KEY
+
+        policy_keys = (*policy_keys, CHEMISTRY_INFO_KEY)
+        drop_arrays = (*drop_arrays, *_REACTIVE_FRAME_ARRAYS)
     if any(key in resolved.info for key in policy_keys):
         resolved = resolved.copy()
         for key in policy_keys:
@@ -474,6 +492,10 @@ def path_to_ase_images(
     records = _export_records(path, nodes, sampling)
     last_index = records[-1][0]
     images: list[Atoms] = []
+    fragments = np.empty(len(model.atom_ids), dtype=int) if topology is not None else None
+    if fragments is not None:
+        for component in model.view.components:
+            fragments[list(component.global_indices)] = component.index
     for index, state, lam in records:
         positions = np.asarray(model.forward(state), dtype=float)
         info = _frame_info(
@@ -485,7 +507,7 @@ def path_to_ase_images(
             resolved,
             positions,
             info_updates=info,
-            drop_arrays=_STALE_FRAME_ARRAYS,
+            drop_arrays=drop_arrays,
         )
         cell, pbc = _frame_cell(
             model, state, template_cell=resolved.cell, template_pbc=resolved.pbc
@@ -493,6 +515,10 @@ def path_to_ase_images(
         if cell is not None:
             frame.cell = cell
         frame.pbc = pbc
+        if fragments is not None:
+            frame.set_array("kinematic_fragment_index", fragments.copy())
+            if getattr(frame, "chemical_entity", None) is not None:
+                frame.chemical_entity = None
         _refresh_atom_entity(frame, cell, model.atom_ids)
         images.append(frame)
     return images
@@ -697,10 +723,15 @@ def crystal_frames_from_path(
     frame is verified against the state expectation - atom ids, molecule
     partition, positions, pbc and cell - before it is returned, and records its
     provenance in ``metadata``.
+
+    Export conserved skeleton paths as ASE images so the evolving path can
+    carry a fragment index together with its two declared endpoint graphs.
     """
     from ..structures.crystal import MolecularCrystal
 
     model = _model_of(path)
+    if getattr(model, "reactive_topology", None) is not None:
+        raise KinematicError("conserved skeleton paths require ASE frames from path_to_ase_images")
     if template is None:
         template = model.structure
     if not isinstance(template, MolecularCrystal):
@@ -730,6 +761,7 @@ def crystal_frames_from_path(
         frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY, None)
         frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY_ORIGIN, None)
         frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY_SCOPE, None)
+        frame.metadata.pop(_FRAME_INFO_REACTIVE_TOPOLOGY, None)
         frame.metadata.update(_frame_info(path, index, float(lam)))
         _verify_crystal_frame(frame, template, model, state, positions, mapping)
         frames.append(frame)
