@@ -13,6 +13,7 @@ from molcrys_kit.operations import (
     ArcLengthSampling, IntervalContactOptions, interpolate_kinematic, optimize_kinematic_path,
 )
 from molcrys_kit.periodic import PeriodicEmbedding, adapt_caller_graph, apply_node_gauge, apply_unimodular_basis
+from molcrys_kit.structures._chemistry_metadata import CHEMISTRY_INFO_KEY
 
 
 def _atoms(symbols, xyz, ids, cell=None):
@@ -82,6 +83,23 @@ def test_conserved_skeleton_rejects_an_isotope_mismatch_and_partial_mapping():
     left.set_array("isotope", np.array([0, 0, 2]))
     with pytest.raises(KinematicError, match="isotope mismatch"):
         _model(left, right, first, last)
+
+
+def test_reactive_export_keeps_fragment_ids_and_drops_endpoint_chemistry():
+    left, right, first, last = _transfer()
+    model = _model(left, right, first, last)
+    template = left.copy()
+    template.set_array("molecule_index", np.array([0, 1, 0]))
+    template.set_array("formal_charge", np.array([0, -1, 0]))
+    template.info[CHEMISTRY_INFO_KEY] = {"kind": "original partition"}
+    path = interpolate_kinematic(model, *model.paired_endpoint_states)
+    frames = path.to_ase_images(template=template)
+    for image in frames:
+        assert CHEMISTRY_INFO_KEY not in image.info
+        assert "molecule_index" not in image.arrays
+        assert "formal_charge" not in image.arrays
+        np.testing.assert_array_equal(image.arrays["kinematic_fragment_index"], np.array([0, 1, 2]))
+    assert CHEMISTRY_INFO_KEY in template.info and "molecule_index" in template.arrays
 
 
 def test_formation_across_a_boundary_survives_reordering_wrapping_and_basis_change():

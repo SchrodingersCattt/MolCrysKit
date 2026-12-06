@@ -206,9 +206,11 @@ edge has a declared distance domain.
 
 ASE trajectory exports carry `kinematic_reaction_topology` with the contact
 policy. In trajectory mode both records reside on the last frame. The
-template and atom IDs remain available for ASE export, and `image_gauge`
-gives the integers to subtract from the output representatives if a consumer
-needs the original common-cell coordinates.
+`kinematic_fragment_index` array labels the model's conserved fragments.
+Endpoint molecule grouping and frame-specific chemistry annotations are
+dropped from the export template. Stable atom IDs remain available, and
+`image_gauge` gives the integers to subtract from the output representatives
+if a consumer needs the original common-cell coordinates.
 
 ## 1. Frame and lattice conventions
 
