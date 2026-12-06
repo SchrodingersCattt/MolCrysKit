@@ -55,6 +55,7 @@ _FRAME_INFO_LAMBDA = "kinematic_lambda"
 _FRAME_INFO_SOURCE = "kinematic_path_source"
 _FRAME_INFO_BRANCH = "kinematic_branch_policy"
 _FRAME_INFO_APPROXIMATE = "kinematic_approximate"
+_FRAME_INFO_REACTIVE_TOPOLOGY = "kinematic_reaction_topology"
 
 #: Coordinate-dependent arrays that must never reach an intermediate frame.
 _STALE_FRAME_ARRAYS = (
@@ -339,6 +340,9 @@ def _frame_info(
         contact_policy.bind(path.model)
         info[_FRAME_INFO_CONTACT_POLICY] = contact_policy.to_dict()
         info[_FRAME_INFO_CONTACT_POLICY_ORIGIN] = "path"
+    topology = getattr(path.model, "reactive_topology", None)
+    if include_contact_policy and topology is not None:
+        info[_FRAME_INFO_REACTIVE_TOPOLOGY] = topology.to_dict()
     model_provenance = getattr(path.model, "provenance", {}) or {}
     for field in (
         "stereochemistry_verified",
@@ -460,6 +464,7 @@ def path_to_ase_images(
         _FRAME_INFO_CONTACT_POLICY,
         _FRAME_INFO_CONTACT_POLICY_ORIGIN,
         _FRAME_INFO_CONTACT_POLICY_SCOPE,
+        _FRAME_INFO_REACTIVE_TOPOLOGY,
     )
     if any(key in resolved.info for key in policy_keys):
         resolved = resolved.copy()
@@ -730,6 +735,7 @@ def crystal_frames_from_path(
         frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY, None)
         frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY_ORIGIN, None)
         frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY_SCOPE, None)
+        frame.metadata.pop(_FRAME_INFO_REACTIVE_TOPOLOGY, None)
         frame.metadata.update(_frame_info(path, index, float(lam)))
         _verify_crystal_frame(frame, template, model, state, positions, mapping)
         frames.append(frame)

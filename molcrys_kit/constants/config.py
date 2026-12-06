@@ -487,6 +487,8 @@ KINEMATICS_POSITION_TOL_A = 1e-8
 KINEMATICS_FIT_POSITION_TOL_A = 1e-6
 # Hard constraint residual classes: positions in Angstrom, angles in radians.
 KINEMATICS_CONSTRAINT_POSITION_TOL_A = 1e-6
+# Padding of the measured endpoint bond-length envelope for a declared skeleton.
+KINEMATICS_CONSERVED_BOND_TOLERANCE_A = 0.05
 KINEMATICS_CONSTRAINT_ANGLE_TOL_RAD = 1e-6
 KINEMATICS_STEREO_COSINE_TOL = 1e-6
 # Agreement between analytic tangent blocks and central finite differences.

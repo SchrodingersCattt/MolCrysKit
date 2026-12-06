@@ -100,11 +100,16 @@ class KinematicPath:
     _curve: _ControlMesh | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
+        topology = getattr(self.model, "reactive_topology", None)
+        if self.contact_policy is None and topology is not None:
+            object.__setattr__(self, "contact_policy", topology.contact_policy())
         if self.contact_policy is not None:
             from ..kinematics.contact_policy import ContactPolicy
 
             if not isinstance(self.contact_policy, ContactPolicy):
                 raise KinematicError("path contact_policy must be a ContactPolicy")
+            if topology is not None:
+                topology.validate_contact_policy(self.contact_policy)
             self.contact_policy.bind(self.model)
         lambdas = np.array(self.lambdas, dtype=float, copy=True)
         if lambdas.ndim != 1:
@@ -781,6 +786,9 @@ def optimize_kinematic_path(
     )
     if objective is None and getattr(path, "contact_policy", None) is not None:
         objective = TrajectoryObjective(contact_policy=path.contact_policy)
+    topology = getattr(path.model, "reactive_topology", None)
+    if objective is not None and topology is not None:
+        topology.validate_contact_policy(_contact_policy(objective))
     if interval_contacts is None:
         solver = optimize_kinematic_states(
             path.model, path.states, lambdas=path.lambdas, objective=objective,

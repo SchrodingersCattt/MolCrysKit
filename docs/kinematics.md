@@ -168,6 +168,41 @@ hinge cannot supply a separating direction there.
 
 ---
 
+## Declared topology changes
+
+Use `KinematicModel.from_structure_pair(..., topology_mode="conserved_skeleton")`
+with a complete atom mapping and two declared covalent quotient graphs. A
+`PeriodicGraphAdaptation` from `adapt_caller_graph` can supply bond orders in
+its `edge_attributes`. The graph shift moves the second atom. Optional
+`endpoint_basis_changes` and `endpoint_gauges` apply exact integer transforms
+to the two input representations before comparison. Apply any needed
+supercell replication to the structures and their graphs before calling the
+pair builder.
+
+The intersection of the two edge sets forms the rigid bodies and joints.
+Unattached atoms, including transferable atoms, keep independent roots. Each
+retained edge has a distance constraint at its declared image, including
+edges that span periodic images. The range spans the two measured bond
+lengths with `conserved_bond_tolerance_A` padding. Bounded-exact fitting
+verifies the declared Cartesian branch at both endpoints.
+
+`model.reactive_topology` records `E_keep`, `E_break`, `E_form`, `E_order`,
+the original orders and the model's integer image gauge. Explicit aromatic
+labels are canonicalized. A caller can give equivalent resonance edges the
+same `resonance_group` attribute. Unassigned orders are reported separately.
+Only named covalent and reaction images are exempted by the default path
+contact policy. Use `model.reactive_topology.contact_policy(base)` to apply
+caller thresholds in the common input representation. This preserves other
+images of the same atom pair. Severe-overlap checking remains independent
+of the contact exemptions. Pass `reactive_stereocenters` to identify marked
+centers whose handedness may change.
+
+ASE trajectory exports carry `kinematic_reaction_topology` with the contact
+policy. In trajectory mode both records reside on the last frame. The
+template and atom IDs remain available for ASE export, and `image_gauge`
+gives the integers to subtract from the output representatives if a consumer
+needs the original common-cell coordinates.
+
 ## 1. Frame and lattice conventions
 
 MolCrysKit uses **row** lattice vectors everywhere.

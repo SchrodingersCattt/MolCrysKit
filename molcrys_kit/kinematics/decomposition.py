@@ -94,6 +94,7 @@ class StructureView:
     index_of: Mapping[str, int]
     connectivity_regime: str | None = None
     connectivity_report: Any = None
+    preserve_image_branches: bool = False
 
     def __post_init__(self) -> None:
         positions = np.array(self.positions, dtype=float, copy=True)
@@ -189,6 +190,7 @@ class StructureView:
             pbc=self.pbc,
             components=tuple(components),
             index_of={atom_id: i for i, atom_id in enumerate(kept_ids)},
+            preserve_image_branches=self.preserve_image_branches,
             connectivity_regime=self.connectivity_regime,
             connectivity_report=self.connectivity_report,
         )

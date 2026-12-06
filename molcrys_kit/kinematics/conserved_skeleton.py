@@ -1,0 +1,447 @@
+"""Declared atom/image topology for kinematics with changing endpoint bonds."""
+
+from __future__ import annotations
+
+from collections import deque
+from dataclasses import dataclass
+from numbers import Real
+from types import MappingProxyType
+from typing import Any, Mapping, NamedTuple
+
+import numpy as np
+
+from ..constants.config import KINEMATICS_CONSERVED_BOND_TOLERANCE_A, KEY_ATOM_ID
+from ..periodic import PeriodicEmbedding, PeriodicQuotientGraph, apply_node_gauge, apply_unimodular_basis, relabel_nodes
+from ..periodic._lattice import ImageShift, add, neg, sub, undirected_shift
+from ..periodic.adapters import CallerGraphProvenance, ChemicalGraphProvenance, PeriodicGraphAdaptation
+from .constraints import DistanceConstraint
+from .contact_policy import ContactPolicy, _canonical_image
+from .decomposition import ComponentView, StructureView
+from .errors import EndpointRepresentationError, KinematicError
+
+_ZERO = (0, 0, 0)
+
+
+class _Edge(NamedTuple):
+    first: str
+    second: str
+    image: ImageShift
+
+
+_Order = str | float | None
+
+
+@dataclass(frozen=True)
+class ConservedBond:
+    """One declared pair/image identity with measurements at both endpoints.
+
+    The shift moves the second atom. An absent bond has a null order at that
+    endpoint. Membership of the successive graphs distinguishes absent bonds
+    from present bonds whose orders are unspecified.
+    """
+
+    atom_ids: tuple[str, str]
+    image_of_second: ImageShift
+    endpoint_orders: tuple[_Order, _Order]
+    endpoint_distances_A: tuple[float, float]
+    endpoint_edge_ids: tuple[tuple[str, ...], tuple[str, ...]]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "atom_ids": list(self.atom_ids),
+            "image_of_second": list(self.image_of_second),
+            "endpoint_orders": list(self.endpoint_orders),
+            "endpoint_distances_A": list(self.endpoint_distances_A),
+            "endpoint_edge_ids": [list(ids) for ids in self.endpoint_edge_ids],
+        }
+
+
+@dataclass(frozen=True)
+class ConservedSkeleton:
+    """Two mapped quotient graphs and their common kinematic skeleton.
+
+    Edge identities use the common cell supplied by the caller. The image
+    gauge moves each atom from that cell's representatives into the model's
+    working coordinates. It is applied to both endpoints.
+    """
+
+    endpoint_graphs: tuple[PeriodicQuotientGraph, PeriodicQuotientGraph]
+    E_keep: tuple[ConservedBond, ...]
+    E_break: tuple[ConservedBond, ...]
+    E_form: tuple[ConservedBond, ...]
+    E_order: tuple[ConservedBond, ...]
+    ambiguous_orders: tuple[ConservedBond, ...]
+    image_gauge: Mapping[str, ImageShift]
+    reactive_stereocenters: tuple[str, ...] = ()
+
+    @property
+    def E_rxn(self) -> tuple[ConservedBond, ...]:
+        """Declared breaking and forming edges, each at its named image."""
+        return (*self.E_break, *self.E_form)
+
+    def model_image(self, bond: ConservedBond) -> ImageShift:
+        """Return the shift on the second atom in the model's working gauge."""
+        first, second = bond.atom_ids
+        return add(bond.image_of_second, sub(self.image_gauge[first], self.image_gauge[second]))
+
+    def _excluded_images(self) -> set[tuple[str, str, ImageShift]]:
+        return {
+            _canonical_image(*bond.atom_ids, neg(self.model_image(bond)))
+            for bond in (*self.E_keep, *self.E_rxn)
+        }
+
+    def contact_policy(self, base: ContactPolicy | None = None) -> ContactPolicy:
+        """Compile contact rules from the caller's common cell into the model.
+
+        Exact covalent and reaction images are exempt. Other images of those
+        pairs remain screened. Image cutoffs supplied in ``base`` move with
+        the owning atom representatives. The resulting policy disables
+        graph-distance and whole-pair exemptions.
+        """
+        base = base if base is not None else ContactPolicy()
+        if not isinstance(base, ContactPolicy):
+            raise KinematicError("base must be a ContactPolicy")
+        if base.excluded_atom_pairs:
+            raise KinematicError("a conserved skeleton requires image-specific contact exclusions")
+        excluded = self._excluded_images()
+
+        def working(first, second, shift):
+            if first not in self.image_gauge or second not in self.image_gauge:
+                raise KinematicError("a contact image references an atom outside the conserved skeleton")
+            return _canonical_image(first, second, add(shift, sub(self.image_gauge[second], self.image_gauge[first])))
+
+        if any(working(*key) not in excluded for key in base.excluded_atom_image_pairs):
+            raise KinematicError("a contact exclusion does not name a declared covalent or reaction image")
+        image_cutoffs = {}
+        for key, threshold in base.image_pair_thresholds.items():
+            effective_key = working(*key)
+            if effective_key not in excluded:
+                image_cutoffs[effective_key] = threshold
+        return ContactPolicy(
+            default_min_separation_A=base.default_min_separation_A,
+            pair_thresholds=base.pair_thresholds, graph_distance_exclusion=None,
+            excluded_atom_image_pairs=sorted(excluded), image_pair_thresholds=image_cutoffs,
+        )
+
+    def validate_contact_policy(self, policy: ContactPolicy) -> None:
+        """Require the exact exclusions in the working coordinate gauge."""
+        if (policy.graph_distance_exclusion is not None or policy.excluded_atom_pairs
+                or set(policy.excluded_atom_image_pairs) != self._excluded_images()):
+            raise KinematicError("use conserved_skeleton.contact_policy(...) to compile the path's contact rules")
+
+    def to_dict(self) -> dict[str, Any]:
+        """Report graph identities, measured distances, and working gauges."""
+        records = {
+            key: [bond.to_dict() | {"model_image_of_second": list(self.model_image(bond))}
+                  for bond in getattr(self, key)]
+            for key in ("E_keep", "E_break", "E_form", "E_order", "ambiguous_orders")
+        }
+        return {
+            "topology_mode": "conserved_skeleton",
+            "image_convention": "r_j + image_of_second @ row_cell - r_i",
+            "endpoint_graphs": [graph.to_dict() for graph in self.endpoint_graphs],
+            "image_gauge": {atom: list(shift) for atom, shift in self.image_gauge.items()},
+            "reactive_stereocenters": list(self.reactive_stereocenters),
+            **records,
+        }
+
+
+def _bond_order(raw: Any, *, aromatic: bool = False, resonance: object = None) -> _Order:
+    if aromatic or isinstance(raw, str) and raw.strip().lower() in {"ar", "aromatic"}:
+        return "aromatic"
+    if resonance:
+        return f"resonance:{resonance}" if isinstance(resonance, str) else "delocalized"
+    if raw is None:
+        return None
+    if isinstance(raw, str):
+        label = raw.strip().lower()
+        labels = {"single": 1., "double": 2., "triple": 3., "quadruple": 4.,
+                  "delocalised": "delocalized", "delocalized": "delocalized"}
+        if label in {"", "unknown", "unspecified", "?"}:
+            return None
+        if label in labels:
+            return labels[label]
+        try:
+            raw = float(label)
+        except ValueError:
+            raise KinematicError(f"unknown declared bond order {raw!r}") from None
+    if isinstance(raw, bool) or not isinstance(raw, Real) or not np.isfinite(raw) or raw <= 0.:
+        raise KinematicError("a declared bond order must be positive and finite")
+    return float(raw)
+
+
+def _graph_data(supplied):
+    if isinstance(supplied, PeriodicQuotientGraph):
+        return supplied, None, {}
+    if not isinstance(supplied, PeriodicGraphAdaptation):
+        raise KinematicError("endpoint_graphs must contain PeriodicQuotientGraph or PeriodicGraphAdaptation objects")
+    attributes = {}
+    if isinstance(supplied.provenance, CallerGraphProvenance):
+        attributes = {
+            edge_id: {item.key: item.to_dict()["value"] for item in fields}
+            for edge_id, fields in supplied.provenance.edge_attributes
+        }
+    elif isinstance(supplied.provenance, ChemicalGraphProvenance):
+        attributes = {
+            record["edge_id"]: record for record in supplied.provenance.to_dict()["bonds"]
+        }
+    return supplied.graph, supplied.embedding, attributes
+
+
+def _common_embedding(view, supplied, basis, gauges):
+    graph, embedded, attributes = _graph_data(supplied)
+    if set(graph.node_ids) != set(view.atom_ids) or len(view.atom_ids) != len(graph.nodes):
+        raise KinematicError("each declared endpoint lattice graph must cover exactly the endpoint atom IDs")
+    if graph.pbc != tuple(view.pbc):
+        raise KinematicError("endpoint graph and structure have different periodic axes")
+    if any(view.pbc) and view.lattice is None:
+        raise KinematicError("periodic conserved skeleton endpoints require nonsingular cells")
+    embedding = PeriodicEmbedding(
+        tuple(zip(view.atom_ids, map(tuple, view.positions), strict=True)),
+        None if view.lattice is None else tuple(map(tuple, view.lattice)),
+    )
+    if embedded is not None:
+        if ((embedded.lattice_A is None) != (embedding.lattice_A is None)
+                or (embedded.lattice_A is not None and not np.allclose(embedded.lattice_A, view.lattice, atol=1e-7, rtol=0.))
+                or any(not np.allclose(embedded.position(atom), embedding.position(atom), atol=1e-7, rtol=0.)
+                       for atom in view.atom_ids)):
+            raise KinematicError("declared graph embedding and endpoint geometry disagree")
+    try:
+        if basis is not None:
+            transformed = apply_unimodular_basis(graph, basis, embedding)
+            graph, embedding = transformed.graph, transformed.embedding
+        if gauges:
+            transformed = apply_node_gauge(graph, gauges, embedding)
+            graph, embedding = transformed.graph, transformed.embedding
+    except ValueError as error:
+        raise KinematicError(f"incompatible declared endpoint lattice gauge: {error}") from error
+    return graph, embedding, attributes
+
+
+def _keyed_bonds(graph, attributes):
+    keyed = {}
+    for edge in graph.edges:
+        key = _Edge(*undirected_shift(edge.source, edge.target, edge.image_shift))
+        if key.first == key.second and not any(key.image):
+            raise KinematicError("a declared covalent edge cannot link an atom to its zero image")
+        metadata = attributes.get(edge.edge_id, {})
+        role = metadata.get("kind", metadata.get("role"))
+        if role not in (None, "unknown", "covalent"):
+            raise KinematicError("conserved skeleton endpoint graphs must declare covalent edges")
+        order = _bond_order(metadata.get("order"), aromatic=metadata.get("aromatic", False),
+                            resonance=metadata.get("resonance_group"))
+        prior, evidence = keyed.get(key, (None, ()))
+        if prior is not None and order is not None and prior != order:
+            raise KinematicError(f"conflicting bond orders on a repeated periodic covalent edge {key!r}")
+        keyed[key] = order if order is not None else prior, (*evidence, edge.edge_id)
+    return keyed
+
+
+def _unfold(atom_ids, keys):
+    adjacency = {atom: [] for atom in atom_ids}
+    for first, second, shift in sorted(keys):
+        adjacency[first].append((second, shift))
+        adjacency[second].append((first, neg(shift)))
+    gauges = {}
+    groups = []
+    for root in sorted(atom_ids):
+        if root in gauges:
+            continue
+        gauges[root] = _ZERO
+        members = []
+        queue = deque([root])
+        while queue:
+            current = queue.popleft()
+            members.append(current)
+            for neighbor, shift in adjacency[current]:
+                if neighbor not in gauges:
+                    gauges[neighbor] = add(gauges[current], shift)
+                    queue.append(neighbor)
+        groups.append(tuple(members))
+    order = {atom: index for index, atom in enumerate(atom_ids)}
+    groups = [tuple(sorted(group, key=order.__getitem__)) for group in groups]
+    return MappingProxyType(gauges), tuple(sorted(groups, key=lambda group: order[group[0]]))
+
+
+@dataclass(frozen=True)
+class _Fragment:
+    graph: Any
+    chemical_entity: Any
+
+    def get_graph(self):
+        return self.graph
+
+
+def _working_view(original, ids, mapped_ids, embedding, groups, isotope, stereo, topology):
+    import networkx as nx
+
+    from ..chemistry.models import BondKind, ChemicalAtom, ChemicalBond, FiniteChemicalEntity
+    from ..structures._chemistry_metadata import CHEMISTRY_INFO_KEY
+
+    lattice = None if embedding.lattice_A is None else np.asarray(embedding.lattice_A)
+    coordinates = {}
+    for atom in ids:
+        position = np.array(embedding.position(atom), dtype=float)
+        if lattice is not None:
+            position += np.asarray(topology.image_gauge[atom]) @ lattice
+        coordinates[atom] = position
+    symbol = dict(zip(original.atom_ids, original.symbols, strict=True))
+    index = {atom: i for i, atom in enumerate(ids)}
+    owner = {atom: i for i, group in enumerate(groups) for atom in group}
+    internal = [[] for _ in groups]
+    for bond in topology.E_keep:
+        if not any(topology.model_image(bond)):
+            internal[owner[bond.atom_ids[0]]].append(bond)
+    components = []
+    for number, group in enumerate(groups):
+        local = {atom: i for i, atom in enumerate(group)}
+        graph = nx.Graph()
+        graph.add_nodes_from(range(len(group)))
+        atoms = tuple(ChemicalAtom(mapped_ids[atom], symbol[mapped_ids[atom]],
+                                   isotope=isotope.get(atom), stereochemistry=stereo.get(atom))
+                      for atom in group)
+        typed = []
+        for bond in internal[number]:
+            first, second = bond.atom_ids
+            graph.add_edge(local[first], local[second], role="covalent", image_shift=_ZERO)
+            orders = bond.endpoint_orders
+            # Only a single bond at both endpoints is a known rotor candidate.
+            known = [order for order in orders if isinstance(order, float)]
+            ringlike = any(isinstance(order, str) for order in orders)
+            order = max(known) if len(known) == 2 or (known and max(known) > 1.) else None
+            typed.append(ChemicalBond(mapped_ids[first], mapped_ids[second], order=order,
+                                      kind=BondKind.COVALENT, aromatic=ringlike))
+        fragment = _Fragment(nx.freeze(graph), FiniteChemicalEntity(f"fragment-{number}", atoms, tuple(typed)))
+        components.append(ComponentView(
+            number, fragment, tuple(mapped_ids[atom] for atom in group),
+            tuple(symbol[mapped_ids[atom]] for atom in group),
+            np.asarray([coordinates[atom] for atom in group]),
+            tuple(index[atom] for atom in group), finite_graph_rank=0,
+        ))
+    # The original endpoint may carry chemistry for the complete reactive graph.
+    # Working views instead carry the authoritative skeleton on each component.
+    template = original.structure
+    if hasattr(template, "to_ase"):
+        template = template.to_ase()
+    if CHEMISTRY_INFO_KEY in getattr(template, "info", {}):
+        template = template.copy()
+        template.info.pop(CHEMISTRY_INFO_KEY)
+    names = tuple(mapped_ids[atom] for atom in ids)
+    if KEY_ATOM_ID in getattr(template, "arrays", {}):
+        template = template.copy()
+        # Conversion of a crystal can preserve an interleaved import order.
+        template_ids = set(map(str, template.arrays[KEY_ATOM_ID]))
+        if template_ids != set(names):
+            raise KinematicError("the endpoint export template has different atom IDs")
+    return StructureView(
+        template, names, tuple(symbol[atom] for atom in names),
+        np.asarray([coordinates[atom] for atom in ids]), lattice, original.pbc,
+        tuple(components), {atom: i for i, atom in enumerate(names)}, preserve_image_branches=True,
+    )
+
+
+def _distance(embedding, key):
+    first, second, shift = key
+    delta = np.asarray(embedding.position(second)) - embedding.position(first)
+    if any(shift):
+        delta += np.asarray(shift) @ np.asarray(embedding.lattice_A)
+    return float(np.linalg.norm(delta))
+
+
+def prepare_conserved_pair(
+    view, target, mapping, endpoint_graphs, *, gauges=None, bases=None, reactive_stereocenters=(),
+):
+    from ._mapping import validate_endpoint_mapping
+    from ._target_lifting import _declared_graph
+
+    if mapping is None:
+        raise KinematicError("conserved_skeleton requires an explicit complete atom mapping")
+    validate_endpoint_mapping(view.atom_ids, target.atom_ids, view.symbols, target.symbols, mapping)
+    if view.pbc != target.pbc:
+        raise KinematicError("conserved skeleton endpoints must use the same periodic axes")
+    if endpoint_graphs is None or len(endpoint_graphs) != 2:
+        raise KinematicError("conserved_skeleton requires exactly two endpoint_graphs")
+    gauges = (None, None) if gauges is None else gauges
+    bases = (None, None) if bases is None else bases
+    if len(gauges) != 2 or len(bases) != 2:
+        raise KinematicError("endpoint_gauges and endpoint_basis_changes each describe both endpoints")
+    left, a, left_meta = _common_embedding(view, endpoint_graphs[0], bases[0], gauges[0])
+    right, b, right_meta = _common_embedding(target, endpoint_graphs[1], bases[1], gauges[1])
+    reversed_mapping = {value: atom for atom, value in mapping.items()}
+    relabelled = relabel_nodes(right, reversed_mapping, b)
+    right, b = relabelled.graph, relabelled.embedding
+    first, second = _keyed_bonds(left, left_meta), _keyed_bonds(right, right_meta)
+    kept = first.keys() & second.keys()
+    gauge, groups = _unfold(view.atom_ids, kept)
+    variable = tuple(sorted(set(reactive_stereocenters)))
+    if not set(variable) <= set(view.atom_ids):
+        raise KinematicError("reactive_stereocenters references an unknown initial atom ID")
+    start_atoms = _declared_graph(view)[0]
+    finish_atoms = _declared_graph(target)[0]
+    isotopes, stereo = {}, {}
+    for atom, destination in mapping.items():
+        start = start_atoms.get(atom, {})
+        finish = finish_atoms.get(destination, {})
+        if start.get("isotope") != finish.get("isotope"):
+            raise KinematicError(f"isotope mismatch for mapped atoms {atom!r} and {destination!r}")
+        isotopes[atom] = start.get("isotope")
+        if atom not in variable and start.get("stereochemistry"):
+            stereo[atom] = start["stereochemistry"]
+
+    def record(key):
+        before, after = first.get(key, (None, ())), second.get(key, (None, ()))
+        distances = _distance(a, key), _distance(b, key)
+        if not np.isfinite(distances).all():
+            raise KinematicError("declared endpoint bond distances must be finite")
+        return ConservedBond(key[:2], key.image, (before[0], after[0]), distances, (before[1], after[1]))
+
+    all_records = {key: record(key) for key in first.keys() | second.keys()}
+    unknown = {key for key in kept if None in all_records[key].endpoint_orders}
+    changed = {key for key in kept - unknown if first[key][0] != second[key][0]}
+
+    def records(keys):
+        return tuple(all_records[key] for key in sorted(keys))
+
+    topology = ConservedSkeleton(
+        (left, right), records(kept), records(first.keys()-second.keys()),
+        records(second.keys()-first.keys()), records(changed), records(unknown), gauge, variable,
+    )
+    working_left = _working_view(view, view.atom_ids, {atom: atom for atom in view.atom_ids}, a,
+                                 groups, isotopes, stereo, topology)
+    working_right = _working_view(target, view.atom_ids, mapping, b, groups, isotopes, stereo, topology)
+    return working_left, working_right, topology
+
+
+def conserved_invariants(view, topology, flexibility, bond_tolerance=None):
+    from .observables import GeometrySnapshot
+    from .ring_system import _atom_stereo_invariants
+    from .ring import _marked_stereocenters
+
+    tol = KINEMATICS_CONSERVED_BOND_TOLERANCE_A if bond_tolerance is None else _bond_tolerance(bond_tolerance)
+    initial = GeometrySnapshot(view.atom_ids, view.positions, view.lattice, view.pbc)
+    invariants = _atom_stereo_invariants(view, set(_marked_stereocenters(view)), initial)
+    maximum = flexibility.max_bond_length_change_A
+    if maximum is None:
+        maximum = 2 * flexibility.max_local_displacement_A
+    for bond in topology.E_keep:
+        low, high = sorted(bond.endpoint_distances_A)
+        if low <= 0. or high-low > maximum:
+            raise EndpointRepresentationError(message=f"conserved bond {bond.atom_ids!r} exceeds its endpoint length bound")
+        image = topology.model_image(bond)
+        name = f"conserved_bond:{bond.atom_ids[0]}:{bond.atom_ids[1]}:{image}"
+        if low == high and tol == 0.:
+            invariants.append(DistanceConstraint(*bond.atom_ids, tolerance=0., target=low, image_shift=image, name=name))
+        else:
+            invariants.append(DistanceConstraint(*bond.atom_ids, tolerance=0., bounds=(max(0.,low-tol),high+tol),
+                                                 image_shift=image, name=name))
+    return tuple(invariants)
+
+
+def _bond_tolerance(value):
+    tol = float(value)
+    if not np.isfinite(tol) or tol < 0.:
+        raise KinematicError("conserved_bond_tolerance_A must be finite and non-negative")
+    return tol
+
+
+__all__ = ["ConservedBond", "ConservedSkeleton"]

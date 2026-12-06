@@ -2351,6 +2351,9 @@ def validate_kinematic_path(
             graph_distance_exclusion=exclusion,
         )
     )
+    reactive_topology = getattr(model, "reactive_topology", None)
+    if reactive_topology is not None:
+        reactive_topology.validate_contact_policy(contact_policy)
     bound_contact_policy = contact_policy.bind(model)
     approximate = _path_is_approximate(model, getattr(path, "approximate", False))
 
