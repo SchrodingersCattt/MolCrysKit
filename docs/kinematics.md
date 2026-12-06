@@ -116,6 +116,14 @@ accepted step models and the reasons trials were rejected. Its objective history
 loss relative to the requested clearance at samples that movable knots can
 affect. Final contact status independently uses the declared physical distance
 thresholds, including at frozen endpoints.
+For feasibility restoration, `volume_ratio_bounds=(lower, upper)` places a
+hard bound on volume relative to the model reference lattice. Fixed knots
+must satisfy the bound. The solver separates the trace and traceless
+components of the log strain, constrains the trace in both linear step
+models, and retracts trials onto the intersection with the strain ball.
+Log volume interpolates linearly on each curve interval, so extrema at knots
+bound the entire kinematic curve. The report gives that curve's volume range.
+Exported Cartesian chord cells also need their own volume check.
 `probe_progress` adds caller-selected sample points to each affected
 interval and charges new samples to the same evaluation budget. Both intervals
 that meet at a knot can reuse its screened geometry during a scan.

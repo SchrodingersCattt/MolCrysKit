@@ -22,7 +22,8 @@ from ..kinematics._contact_objective import (
     _screen_pairs,
     contact_energy_gradient,
 )
-from ..kinematics.coordinates import clip_state, root_rotation
+from ..kinematics._feasibility import BOUND_TOLERANCE
+from ..kinematics.coordinates import KinematicState, clip_state, root_rotation
 from ..kinematics.constraints import DistanceConstraint, _DEGENERATE_LENGTH_A, constraint_residuals
 from ..kinematics.errors import KinematicError
 from ..kinematics.forward import _build_context, apply_tangent, current_lattice, tangent_size, tangent_slices
@@ -46,6 +47,8 @@ class IntervalContactOptions:
     to anywhere in that subinterval, including the change of the lattice.
     ``feasibility_only`` seeks clearance with minimum local corrections before
     any shape or length optimisation. Its objective history is contact loss.
+    Set ``volume_ratio_bounds`` to constrain that search's cell volume relative
+    to the model reference lattice. Fixed knots must satisfy these bounds.
     """
 
     max_step: float
@@ -56,6 +59,7 @@ class IntervalContactOptions:
     displacement_bound: Callable[["KinematicPath", int, float, float], float | None] | None = None
     feasibility_only: bool = False
     probe_progress: tuple[float, ...] = ()
+    volume_ratio_bounds: tuple[float, float] | None = None
 
     def __post_init__(self):
         if not 0 < self.max_step <= 1 or not np.isfinite(self.clearance_A) or self.clearance_A <= 0:
@@ -71,6 +75,16 @@ class IntervalContactOptions:
         if probes.ndim != 1 or not np.isfinite(probes).all() or np.any((probes < 0) | (probes > 1)):
             raise KinematicError("probe_progress must contain finite progress values in [0, 1]")
         object.__setattr__(self, "probe_progress", tuple(np.unique(probes)))
+        if self.volume_ratio_bounds is not None:
+            try:
+                bounds = np.asarray(self.volume_ratio_bounds, dtype=float)
+            except (TypeError, ValueError) as exc:
+                raise KinematicError("volume_ratio_bounds requires two numbers") from exc
+            if bounds.shape != (2,) or not np.isfinite(bounds).all() or not 0 < bounds[0] < bounds[1]:
+                raise KinematicError("volume_ratio_bounds must be positive, finite and increasing")
+            if not self.feasibility_only:
+                raise KinematicError("volume_ratio_bounds requires feasibility_only")
+            object.__setattr__(self, "volume_ratio_bounds", tuple(map(float, bounds)))
 
 
 def _pullback(model, first, second, u, upstream):
@@ -137,6 +151,88 @@ class _SampledDistanceGuards:
         return None
 
 
+class _VolumeGuard:
+    """Restrict the log-cell trace and leave the shear/shape directions free."""
+
+    # Columns are the isotropic and two traceless orthonormal stretch axes.
+    _STRETCH_AXES = np.column_stack((
+        np.array([1., 1., 1.])/np.sqrt(3.),
+        np.array([1., -1., 0.])/np.sqrt(2.),
+        np.array([1., 1., -2.])/np.sqrt(6.),
+    ))
+
+    def __init__(self, model, bounds):
+        if model.view.lattice is None or np.linalg.det(model.view.lattice) <= 0.:
+            raise KinematicError("volume_ratio_bounds requires a positive-volume model lattice")
+        self.model = model
+        self.bounds = bounds
+        self.log_bounds = np.log(bounds)
+        self.chart = model.cell_chart if model.cell_chart and model.cell_chart.max_strain else None
+        self.cell = model.layout.slice_for("cell") if self.chart is not None else None
+
+    def trace(self, state):
+        return 0. if self.cell is None else float(np.sum(state.values[self.cell.start:self.cell.start + 3]))
+
+    def accepts(self, state):
+        lo, hi = self.log_bounds
+        return lo - BOUND_TOLERANCE <= self.trace(state) <= hi + BOUND_TOLERANCE
+
+    def retract(self, original, clipped):
+        if self.cell is None or self.accepts(clipped):
+            return clipped
+        # The trace is orthogonal to all traceless strain, including shear.
+        # When the strain-ball projection leaves the trace slab, project onto
+        # the ball's cross-section on the nearer boundary plane.
+        trace = float(np.clip(self.trace(clipped), *self.log_bounds))
+        values = clipped.as_array()
+        strain = original.values[self.cell].copy()
+        strain[:3] -= np.mean(strain[:3])
+        transverse_limit = np.sqrt(max(0., self.chart.max_strain**2 - trace**2/3.))
+        norm = self.chart.strain_norm(strain)
+        if norm > transverse_limit:
+            strain *= transverse_limit/norm
+        strain[:3] += trace/3.
+        values[self.cell] = strain
+        return KinematicState(values)
+
+    def initial_states(self, path, free):
+        states = list(path.states)
+        movable = frozenset(free)
+        for index, state in enumerate(states):
+            if self.accepts(state):
+                continue
+            if index not in movable:
+                raise KinematicError(f"fixed knot {index} violates volume_ratio_bounds")
+            states[index] = self.retract(state, state)
+        return tuple(states)
+
+    def step_coordinates(self, matrix, bounds, path, free):
+        from scipy.sparse import eye
+
+        if self.cell is None:
+            return matrix, bounds, None
+        size = tangent_size(self.model)
+        cell = tangent_slices(self.model)["cell"].start
+        transform = eye(matrix.shape[1], format="lil")
+        limit = self.chart.max_strain
+        scaled_volume_bounds = self.log_bounds/np.sqrt(3.)
+        for slot, index in enumerate(free):
+            start = slot*size + cell
+            stretch = slice(start, start + 3)
+            transform[stretch, stretch] = self._STRETCH_AXES
+            current = path.states[index].values[self.cell.start:self.cell.start + 3] @ self._STRETCH_AXES
+            bounds[stretch] = np.column_stack((-limit-current, limit-current))
+            bounds[start] = np.clip(scaled_volume_bounds, -limit, limit) - current[0]
+        transform = transform.tocsr()
+        return matrix @ transform, bounds, transform
+
+    def report(self, states):
+        traces = [self.trace(state) for state in states]
+        return {"bounds_ratio": list(self.bounds),
+                "curve_ratio_range": [float(np.exp(min(traces))), float(np.exp(max(traces)))],
+                "scope": "interpolated_log_cell"}
+
+
 class _IntervalScan:
     def __init__(self, policy, options, deadline, distance_guards=None):
         self.policy = policy
@@ -150,6 +246,7 @@ class _IntervalScan:
         self.free_frames = frozenset()
         self.wall_seconds = 0.
         self.distance_guards = distance_guards
+        self.volume_guard = None
 
     def scan(self, path):
         started = time.monotonic()
@@ -382,6 +479,10 @@ def _hinge_step(matrix, gaps, path, free, scanner):
     from scipy.optimize import minimize
 
     width = matrix.shape[1]
+    transform = None
+    offsets = _offset_bounds(path.model, path.states, free)
+    if scanner.volume_guard is not None:
+        matrix, offsets, transform = scanner.volume_guard.step_coordinates(matrix, offsets, path, free)
     regularization = KINEMATICS_RESTORATION_REGULARIZATION
     scale = np.sqrt(np.asarray(matrix.power(2).sum(axis=0)).ravel() + regularization)
     inverse_scale = 1/scale
@@ -398,24 +499,38 @@ def _hinge_step(matrix, gaps, path, free, scanner):
                 ridge_gradient - transpose @ residual)
 
     limit = KINEMATICS_RESTORATION_TANGENT_LIMIT
-    offsets = _offset_bounds(path.model, path.states, free)
     bounds = np.clip(offsets, -limit, limit) * scale[:, None]
     solution = minimize(
         hinge, np.zeros(width), method="L-BFGS-B", jac=True,
         bounds=bounds, options={"maxiter": KINEMATICS_RESTORATION_LINEAR_ITERATIONS},
     )
-    return solution.x * inverse_scale
+    step = solution.x * inverse_scale
+    return transform @ step if transform is not None else step
 
 
-def _target_step(matrix, gaps, _path, _free, scanner):
+def _target_step(matrix, gaps, path, free, scanner):
     """Try a regularized move towards all active distance targets."""
     from scipy.optimize import lsq_linear
     from scipy.sparse import eye, vstack
     from scipy.sparse.linalg import LinearOperator
 
     width = matrix.shape[1]
+    limit = KINEMATICS_RESTORATION_TANGENT_LIMIT
+    box = (-limit, limit)
+    transform = None
+    movable = None
+    if scanner.volume_guard is not None:
+        offsets = np.tile(box, (width, 1))
+        matrix, offsets, transform = scanner.volume_guard.step_coordinates(matrix, offsets, path, free)
+        bounds = np.clip(offsets, -limit, limit)
+        movable = bounds[:, 1] > bounds[:, 0]
+        if not movable.any():
+            return np.zeros(width)
+        box = bounds[movable].T
+        matrix = matrix[:, movable]
+    dofs = matrix.shape[1]
     ridge = np.sqrt(KINEMATICS_RESTORATION_REGULARIZATION)
-    augmented = vstack([matrix, ridge*eye(width, format="csr")], format="csr")
+    augmented = vstack([matrix, ridge*eye(dofs, format="csr")], format="csr")
     transpose = augmented.T
 
     def multiply(operator, vector):
@@ -426,10 +541,13 @@ def _target_step(matrix, gaps, _path, _free, scanner):
     operator = LinearOperator(augmented.shape, dtype=float,
                               matvec=lambda v: multiply(augmented, v),
                               rmatvec=lambda v: multiply(transpose, v))
-    limit = KINEMATICS_RESTORATION_TANGENT_LIMIT
-    solution = lsq_linear(operator, np.r_[gaps, np.zeros(width)], bounds=(-limit, limit),
+    solution = lsq_linear(operator, np.r_[gaps, np.zeros(dofs)], bounds=box,
                           lsmr_tol="auto", max_iter=KINEMATICS_RESTORATION_LINEAR_ITERATIONS)
-    return solution.x
+    if movable is None:
+        return solution.x
+    step = np.zeros(width)
+    step[movable] = solution.x
+    return transform @ step if transform is not None else step
 
 
 def _stable_geometry(model, states, constraints, deadline, previous=None):
@@ -462,7 +580,10 @@ def _try_restoration_step(path, free, direction, constraints, scanner, loss_befo
         states = list(path.states)
         for index, delta in zip(free, direction.reshape(len(free), -1), strict=True):
             if np.any(delta):
-                states[index] = clip_state(apply_tangent(model, states[index], scale*delta), model.layout)[0]
+                unretracted = apply_tangent(model, states[index], scale*delta)
+                clipped, _ = clip_state(unretracted, model.layout)
+                states[index] = (scanner.volume_guard.retract(unretracted, clipped)
+                                 if scanner.volume_guard is not None else clipped)
         guard_started = time.monotonic()
         good, guards, trial_cache = _stable_geometry(model, states, constraints, scanner.deadline, guard_cache)
         guard_wall_seconds += time.monotonic() - guard_started
@@ -492,6 +613,9 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
     free = _resolve_free_indices(path.n_frames, free)
     scanner.free_frames = frozenset(free)
     current = path
+    if scanner.options.volume_ratio_bounds is not None:
+        scanner.volume_guard = _VolumeGuard(model, scanner.options.volume_ratio_bounds)
+        current = replace(path, states=scanner.volume_guard.initial_states(path, free))
     results = scanner.scan(current)
     initial = _restoration_loss(scanner)
     accepted = [initial]
@@ -576,6 +700,8 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
             or ("no_movable_knots" if not free else "iteration_budget"
                 if cycles >= budget.max_iterations else "cycle_budget")
         )
+    if scanner.volume_guard is not None:
+        detail["volume_guard"] = scanner.volume_guard.report(current.states)
     return OptimizationResult(model, current.states, current.lambdas, state, objective, initial, accepted[-1],
                               iterations=cycles, objective_history=tuple(accepted), constraint_reports=guards,
                               contact_report={"interval_contacts": detail},

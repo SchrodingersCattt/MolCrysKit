@@ -24,7 +24,7 @@ from molcrys_kit.kinematics._contact_objective import (
 from molcrys_kit.kinematics.forward import _build_context
 from molcrys_kit.kinematics.optimize import SolverStatus, TrajectoryObjective
 from molcrys_kit.operations import IntervalContactOptions, optimize_kinematic_path, path_from_states
-from molcrys_kit.operations.kinematic_interval import _IntervalScan, _pullback, _scan_detail
+from molcrys_kit.operations.kinematic_interval import _IntervalScan, _VolumeGuard, _pullback, _scan_detail
 from molcrys_kit.operations.kinematic_path import _interpolate_slots
 from molcrys_kit.structures.crystal import MolecularCrystal
 
@@ -102,6 +102,31 @@ def test_restoration_refuses_an_off_node_bond_violation():
     assert result.path.states == path.states
     failures = detail["sampled_distance_guards"]["failures"]
     assert any(row["name"] == "bond" and .2 < row["progress"] < .8 for row in failures)
+
+
+def test_volume_guard_preserves_shape_and_bounds_the_interpolated_curve():
+    path = _crossing(1.5, periodic=True)
+    model = path.model
+    high = np.zeros(tangent_size(model))
+    high[tangent_slices(model)["cell"]] = [.027, .020, .020, .016, 0., 0.]
+    candidate = apply_tangent(model, model.reference_state(), high)
+    guard = _VolumeGuard(model, (.96, 1.03))
+    projected = guard.retract(candidate, candidate)
+    assert guard.trace(projected) == pytest.approx(np.log(1.03))
+    assert model.cell_chart.strain_norm(projected.values[guard.cell]) <= model.cell_chart.max_strain
+    assert not np.isclose(projected.values[guard.cell][3], 0.)
+    seeded = path_from_states(
+        model, (path.start, projected, path.stop), contact_policy=path.contact_policy,
+    )
+    settings = IntervalContactOptions(.1, feasibility_only=True, volume_ratio_bounds=(.96, 1.03))
+    solved = optimize_kinematic_path(seeded, interval_contacts=settings)
+    report = solved.solver.contact_report["interval_contacts"]["volume_guard"]
+    assert report["curve_ratio_range"] == pytest.approx([1., 1.03])
+    reference = np.linalg.det(model.view.lattice)
+    ratios = [np.linalg.det(current_lattice(model, solved.path.evaluate(s)))/reference
+              for s in np.linspace(0, 1, 31)]
+    assert max(ratios) == pytest.approx(1.03)
+    assert solved.path.start is seeded.start and solved.path.stop is seeded.stop
 
 
 def test_variable_cell_scan_keeps_multiple_contact_witnesses_and_reports_spacing():
