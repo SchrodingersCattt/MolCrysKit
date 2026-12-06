@@ -124,6 +124,11 @@ models, and retracts trials onto the intersection with the strain ball.
 Log volume interpolates linearly on each curve interval, so extrema at knots
 bound the entire kinematic curve. The report gives that curve's volume range.
 Exported Cartesian chord cells also need their own volume check.
+On the volume-constrained route, each previous contact witness is also a
+lower bound on the next trial's full sampled contact loss. Restoration can
+reject a trial through those witnesses before spending another periodic
+shell enumeration. This shortcut applies to the fixed sampling schedule
+without a caller-supplied displacement bound.
 `probe_progress` adds caller-selected sample points to each affected
 interval and charges new samples to the same evaluation budget. Both intervals
 that meet at a knot can reuse its screened geometry during a scan.

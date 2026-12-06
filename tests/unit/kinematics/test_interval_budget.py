@@ -24,7 +24,9 @@ from molcrys_kit.kinematics._contact_objective import (
 from molcrys_kit.kinematics.forward import _build_context
 from molcrys_kit.kinematics.optimize import SolverStatus, TrajectoryObjective
 from molcrys_kit.operations import IntervalContactOptions, optimize_kinematic_path, path_from_states
-from molcrys_kit.operations.kinematic_interval import _IntervalScan, _VolumeGuard, _pullback, _scan_detail
+from molcrys_kit.operations.kinematic_interval import (
+    _IntervalScan, _VolumeGuard, _known_witnesses_can_improve, _pullback, _restoration_loss, _scan_detail,
+)
 from molcrys_kit.operations.kinematic_path import _interpolate_slots
 from molcrys_kit.structures.crystal import MolecularCrystal
 
@@ -127,6 +129,26 @@ def test_volume_guard_preserves_shape_and_bounds_the_interpolated_curve():
               for s in np.linspace(0, 1, 31)]
     assert max(ratios) == pytest.approx(1.03)
     assert solved.path.start is seeded.start and solved.path.stop is seeded.stop
+
+
+def test_known_contact_lower_bound_rejects_a_worse_trial_without_a_shell_scan():
+    path = _crossing(.4)
+    scanner = _IntervalScan(
+        path.contact_policy.bind(path.model), IntervalContactOptions(.1, feasibility_only=True), np.inf
+    )
+    scanner.free_frames = frozenset((1, 2))
+    scanner.scan(path)
+    before = _restoration_loss(scanner)
+    evaluations = scanner.evaluations
+    root = tangent_slices(path.model)[f"root:{path.model.layout.roots[1].body_id}"]
+    step = np.zeros(tangent_size(path.model))
+    step[root.start + 4] = -.2
+    states = list(path.states)
+    for index in scanner.free_frames:
+        states[index] = apply_tangent(path.model, states[index], step)
+    worse = path_from_states(path.model, tuple(states), lambdas=path.lambdas, contact_policy=path.contact_policy)
+    assert not _known_witnesses_can_improve(worse, scanner, before)
+    assert scanner.evaluations == evaluations
 
 
 def test_variable_cell_scan_keeps_multiple_contact_witnesses_and_reports_spacing():

@@ -570,6 +570,37 @@ def _restoration_loss(scanner):
     return sum(max(0., clearance - row[0])**2 for group in scanner.witnesses.values() for row in group.values())
 
 
+def _known_witnesses_can_improve(path, scanner, loss_before):
+    """Check a lower bound on trial loss without enumerating any periodic shell."""
+    observations = {}
+    for group in scanner.witnesses.values():
+        for _, index, fraction, pair, _ in group.values():
+            observations.setdefault((index, fraction), []).append(pair)
+    accumulated = 0.
+    for (index, fraction), pairs in observations.items():
+        if time.monotonic() >= scanner.deadline:
+            return None
+        state, _ = _interpolate_slots(
+            path.model, *path.states[index:index+2], fraction, path.branch_policy
+        )
+        context = _build_context(path.model, state)
+        first = np.asarray([pair.first for pair in pairs], dtype=np.intp)
+        second = np.asarray([pair.second for pair in pairs], dtype=np.intp)
+        vectors = context.positions[first] - context.positions[second]
+        if context.lattice is not None:
+            images = np.asarray([pair.offset for pair in pairs], dtype=int)
+            vectors += images @ context.lattice
+        distances = np.linalg.norm(vectors, axis=1)
+        targets = np.asarray([scanner.policy.threshold(*pair.key) for pair in pairs]) + scanner.options.clearance_A
+        deficits = np.maximum(targets - distances, 0.)
+        accumulated += float(deficits @ deficits)
+        # A full scan can only increase the worst deficit for each pair and
+        # interval. Keep a roundoff allowance near an exact tie.
+        if accumulated > loss_before + BOUND_TOLERANCE*max(1., loss_before):
+            return False
+    return True
+
+
 def _try_restoration_step(path, free, direction, constraints, scanner, loss_before, guard_cache, counts):
     model = path.model
     saved_cache, saved_witnesses = scanner.cache.copy(), scanner.witnesses.copy()
@@ -591,6 +622,13 @@ def _try_restoration_step(path, free, direction, constraints, scanner, loss_befo
             counts["knot_constraints"] += 1
             continue
         trial = replace(path, states=tuple(states))
+        if scanner.volume_guard is not None and scanner.options.displacement_bound is None:
+            possible = _known_witnesses_can_improve(trial, scanner, loss_before)
+            if possible is None:
+                break
+            if not possible:
+                counts["known_contact_lower_bound"] += 1
+                continue
         reports = scanner.scan(trial)
         loss = _restoration_loss(scanner)
         if any(not row.complete for row in reports):
@@ -628,7 +666,7 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
     methods = (_hinge_step, _target_step)
     accepted_methods = []
     rejected = dict.fromkeys(("knot_constraints", "incomplete_contact_scan", "coincident_contact",
-                              "interval_distance", "contact_loss"), 0)
+                              "interval_distance", "contact_loss", "known_contact_lower_bound"), 0)
     if all(row.complete and row.coincidence is None for row in results):
         guard_started = time.monotonic()
         stable, guards, guard_cache = _stable_geometry(model, current.states, constraints, scanner.deadline)
