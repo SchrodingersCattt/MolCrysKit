@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from numbers import Real
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Mapping, NamedTuple
@@ -525,6 +525,106 @@ def _bond_tolerance(value):
     if not np.isfinite(tol) or tol < 0.:
         raise KinematicError("conserved_bond_tolerance_A must be finite and non-negative")
     return tol
+
+
+def _bridge_torsion_change(view, target, mapping, graph, first, second) -> float:
+    """Largest mapped endpoint torsion change over neighbors of a bridge."""
+    changes = []
+    for left in sorted(set(graph[first]) - {second}):
+        for right in sorted(set(graph[second]) - {first}):
+            atoms = (left, first, second, right)
+            angles = []
+            for positions in (view.positions_of(atoms), target.positions_of([mapping[atom] for atom in atoms])):
+                axis = positions[2] - positions[1]
+                length = np.linalg.norm(axis)
+                if length == 0.:
+                    break
+                axis /= length
+                before, after = positions[0]-positions[1], positions[3]-positions[2]
+                before -= axis*(axis @ before)
+                after -= axis*(axis @ after)
+                if np.linalg.norm(before)*np.linalg.norm(after) == 0.:
+                    break
+                angles.append(float(np.arctan2(axis @ np.cross(before, after), before @ after)))
+            if len(angles) == 2:
+                delta = angles[1]-angles[0]
+                changes.append(abs(float(np.arctan2(np.sin(delta), np.cos(delta)))))
+    return max(changes, default=0.)
+
+
+def _reaction_bridge_candidates(view, target, mapping, topology, policy):
+    from .decomposition import _both_sides_nontrivial
+
+    if policy.rotatable_policy != "single_bonds" or policy.max_rotatable_bonds is not None:
+        return ()
+    import networkx as nx
+
+    graph = nx.Graph()
+    graph.add_nodes_from(view.atom_ids)
+    graph.add_edges_from(bond.atom_ids for bond in topology.E_keep if not any(topology.model_image(bond)))
+    bridges = {frozenset(edge) for edge in nx.bridges(graph)}
+    protected = {frozenset(pair) for pair in (*policy.forbid_joints, *policy.exclude_atom_pairs, *policy.force_joints)}
+    centers = {atom for bond in topology.E_rxn for atom in bond.atom_ids}
+    if not centers:
+        centers = {atom for bond in topology.E_order for atom in bond.atom_ids}
+    distances = nx.multi_source_dijkstra_path_length(graph, centers) if centers else {}
+    choices = []
+    for bond in topology.E_order:
+        first, second = bond.atom_ids
+        identity = frozenset(bond.atom_ids)
+        if (1. not in bond.endpoint_orders or any(topology.model_image(bond))
+                or identity not in bridges or identity in protected
+                or not _both_sides_nontrivial(graph, first, second)):
+            continue
+        nearby = min(distances.get(first, np.inf), distances.get(second, np.inf))
+        rotation = _bridge_torsion_change(view, target, mapping, graph, first, second)
+        choices.append((nearby, -rotation, first, second))
+    return tuple((first, second) for _, _, first, second in sorted(choices))
+
+
+def build_reactive_decomposition(view, target, mapping, topology, decomposition, flexibility, cell, search_budget):
+    """Retry a refused reaction fit with bounded, declared bridge choices."""
+    from .decomposition import DecompositionPolicy, build_decomposition
+
+    policy = decomposition if decomposition is not None else DecompositionPolicy()
+
+    def fit(specification):
+        return build_decomposition(
+            view, policy=specification, flexibility=flexibility, cell=cell,
+            pair=target, pair_mapping=mapping,
+        )
+
+    def record(result, added, rejected):
+        settings = {
+            "max_retries": search_budget, "added_joints": [list(pair) for pair in added],
+            "rejected_attempts": rejected,
+        }
+        return replace(result, provenance=dict(result.provenance) | {"reaction_joint_search": settings})
+
+    try:
+        result = fit(policy)
+    except EndpointRepresentationError as initial_error:
+        if not search_budget:
+            raise
+        candidates = _reaction_bridge_candidates(view, target, mapping, topology, policy)
+        if not candidates:
+            raise
+        rejected = [{"added_joints": [], "reason": str(initial_error)}]
+        # The complete set represents equivalent reactive fragments together.
+        # Later trials prioritize nearby bridges with larger mapped rotations.
+        trials = (candidates, candidates[:max(1, len(candidates)//2)], candidates[:1])
+        for added in tuple(dict.fromkeys(trials))[:search_budget]:
+            proposal = replace(policy, force_joints=(*policy.force_joints, *added))
+            try:
+                result = fit(proposal)
+            except EndpointRepresentationError as error:
+                rejected.append({"added_joints": [list(pair) for pair in added], "reason": str(error)})
+                continue
+            return record(result, added, rejected)
+        raise EndpointRepresentationError(
+            message=f"{initial_error}; {len(rejected)-1} reaction bridge retries refused: {rejected[-1]['reason']}"
+        ) from initial_error
+    return record(result, (), [])
 
 
 __all__ = ["ConservedBond", "ConservedSkeleton"]

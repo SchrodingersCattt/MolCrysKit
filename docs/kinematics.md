@@ -185,6 +185,14 @@ retained edge has a distance constraint at its declared image, including
 edges that span periodic images. The range spans the two measured bond
 lengths with `conserved_bond_tolerance_A` padding. Bounded-exact fitting
 verifies the declared Cartesian branch at both endpoints.
+If the initial bounded-exact partition exceeds its local displacement bound,
+the model can retry on retained nonterminal bridges that change to or from a
+single bond. It tries the complete eligible set first, then smaller prefixes
+ranked by covalent distance to the reaction and mapped endpoint torsion
+change. Explicitly excluded or forbidden joints remain excluded. A custom
+rotatable policy or a declared cap on rotatable bonds keeps the caller's
+partition rules. The model records refused trials and the selected joints.
+`reaction_joint_search_budget=0` selects only the original partition.
 
 `model.reactive_topology` records `E_keep`, `E_break`, `E_form`, `E_order`,
 the original orders and the model's integer image gauge. Explicit aromatic

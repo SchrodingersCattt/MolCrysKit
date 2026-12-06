@@ -375,6 +375,7 @@ class KinematicModel:
         endpoint_basis_changes: Sequence[Sequence[Sequence[int]] | None] | None = None,
         conserved_bond_tolerance_A: float | None = None,
         reactive_stereocenters: Sequence[str] = (),
+        reaction_joint_search_budget: int | None = None,
     ) -> "KinematicModel":
         """Build one common model from two mapped endpoints.
 
@@ -402,8 +403,11 @@ class KinematicModel:
         same cell basis. Gauges move the atoms by integer images in the new
         basis. Use the resulting ``reactive_topology`` for edge identities
         and contact rules in the model gauge. This mode uses bounded-exact
-        endpoint fitting.
+        endpoint fitting. A refused local fit can retry a bounded number of
+        partitions on retained bridges that change to or from single bonds.
+        Set ``reaction_joint_search_budget=0`` to use the original partition.
         """
+        from ..constants.config import KINEMATICS_REACTION_JOINT_RETRIES
         from .decomposition import (
             FlexibilityPolicy,
             StructureView,
@@ -416,7 +420,8 @@ class KinematicModel:
             raise KinematicModelError(f"unknown topology_mode {topology_mode!r}")
         if topology_mode == "equal" and (
             any(option is not None for option in
-                (endpoint_graphs, endpoint_gauges, endpoint_basis_changes, conserved_bond_tolerance_A))
+                (endpoint_graphs, endpoint_gauges, endpoint_basis_changes,
+                 conserved_bond_tolerance_A, reaction_joint_search_budget))
             or reactive_stereocenters
         ):
             raise KinematicModelError("the supplied topology options require conserved_skeleton mode")
@@ -434,6 +439,11 @@ class KinematicModel:
                 view, target_view, mapping, endpoint_graphs, gauges=endpoint_gauges,
                 bases=endpoint_basis_changes, reactive_stereocenters=reactive_stereocenters,
             )
+            if reaction_joint_search_budget is None:
+                reaction_joint_search_budget = KINEMATICS_REACTION_JOINT_RETRIES
+            if (isinstance(reaction_joint_search_budget, bool) or not isinstance(reaction_joint_search_budget, Integral)
+                    or reaction_joint_search_budget < 0):
+                raise KinematicModelError("reaction_joint_search_budget must be a non-negative integer")
         approximate = flexibility == "approximate"
         if flexibility is None and not approximate:
             flexibility = FlexibilityPolicy()
@@ -442,6 +452,14 @@ class KinematicModel:
 
             result, ring_invariants = exact_ring_decomposition(
                 view, target_view, mapping, flexibility, decomposition, cell
+            )
+        elif reactive_topology is not None:
+            from .conserved_skeleton import build_reactive_decomposition
+
+            ring_invariants = ()
+            result = build_reactive_decomposition(
+                view, target_view, mapping, reactive_topology, decomposition,
+                flexibility, cell, reaction_joint_search_budget,
             )
         else:
             ring_invariants = ()

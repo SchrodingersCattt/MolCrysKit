@@ -8,7 +8,9 @@ from ase import Atoms
 from ase.io import read, write
 
 from molcrys_kit.analysis import validate_kinematic_path
-from molcrys_kit.kinematics import CellPolicy, ContactPolicy, FlexibilityPolicy, KinematicError, KinematicModel, SolverBudget
+from molcrys_kit.kinematics import (
+    CellPolicy, ContactPolicy, DecompositionPolicy, FlexibilityPolicy, KinematicError, KinematicModel, SolverBudget,
+)
 from molcrys_kit.operations import (
     ArcLengthSampling, IntervalContactOptions, interpolate_kinematic, optimize_kinematic_path,
 )
@@ -282,3 +284,28 @@ def test_explicit_equal_mode_preserves_the_default_pair_results():
     assert implicit.reactive_topology is explicit.reactive_topology is None
     for old, new in zip(implicit.paired_endpoint_states, explicit.paired_endpoint_states, strict=True):
         np.testing.assert_array_equal(old.values, new.values)
+
+
+def test_automatic_bridge_retry_preserves_the_endpoint_local_bound():
+    ids = ("left", "a", "b", "right")
+    first = _atoms("NCCN", [[-1.5, 1.6, 0], [0, 0, 0], [1.5, 0, 0], [3., 1.6, 0]], ids)
+    final = first.copy()
+    angle = 2.4
+    final.positions[-1, 1:] = [1.6 * np.cos(angle), 1.6 * np.sin(angle)]
+    edges = [("left", "a", (0, 0, 0)), ("a", "b", (0, 0, 0)), ("b", "right", (0, 0, 0))]
+    source = _graph(first, edges, ["Single", "Double", "Single"])
+    target = _graph(final, edges, ["Single", "Single", "Single"])
+    flex = FlexibilityPolicy(mode="bounded_exact", max_local_displacement_A=.5)
+    with pytest.raises(KinematicError, match="local displacement"):
+        _model(first, final, source, target, flexibility=flex, reaction_joint_search_budget=0)
+
+    model = _model(first, final, source, target, flexibility=flex)
+    search = model.provenance["reaction_joint_search"]
+    assert search["added_joints"] == [["a", "b"]]
+    assert len(search["rejected_attempts"]) == 1
+    assert len(model.joints) == 1
+    np.testing.assert_allclose(model.forward(model.paired_endpoint_states[1]), final.positions, atol=1e-9)
+    assert model.reactive_topology.E_order[0].endpoint_orders == (2., 1.)
+    with pytest.raises(KinematicError, match="local displacement"):
+        _model(first, final, source, target, flexibility=flex,
+               decomposition=DecompositionPolicy(forbid_joints=(("a", "b"),)))
