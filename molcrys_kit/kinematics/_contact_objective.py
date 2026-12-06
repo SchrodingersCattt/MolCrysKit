@@ -308,6 +308,50 @@ def _pair_energy(distance: float, threshold: float) -> float:
     return max(0.0, threshold - max(distance, _COINCIDENCE_TOLERANCE_A)) ** 2
 
 
+def _cartesian_chord_contact_loss(model, policy, first, second, adjacency):
+    """Sum contact deficits at the pair/image minima of one exported chord."""
+    positions0, lattice0 = first
+    positions1, lattice1 = second
+    midpoint = (positions0 + positions1)/2
+    motion = positions1 - positions0
+    cutoff = policy.policy.max_threshold_A
+    if lattice0 is None:
+        lattice = delta_lattice = None
+        radius = cutoff + np.linalg.norm(np.ptp(motion, axis=0))/2
+    else:
+        lattice = (lattice0 + lattice1)/2
+        delta_lattice = lattice1 - lattice0
+        half_cell_step = np.linalg.norm(delta_lattice, ord=2)/2
+        lower_singular = np.linalg.svd(lattice, compute_uv=False)[-1] - half_cell_step
+        lower_singular -= np.finfo(float).eps * max(1., np.linalg.norm(lattice, ord=2)) * 32
+        if lower_singular <= 0:
+            return None
+        # For q the midpoint fractional displacement including the image,
+        # the vector at u is q @ L(u) plus (u-1/2) times the residual motion.
+        residual = motion - midpoint @ np.linalg.solve(lattice, delta_lattice)
+        half_motion = np.linalg.norm(np.ptp(residual, axis=0))/2
+        radius = (cutoff + half_motion)*(1 + half_cell_step/lower_singular)
+    radius += np.finfo(float).eps * max(1., radius) * 16
+    pairs = _screen_pairs(model, policy, lattice, midpoint, radius=radius, declared=(), cache=adjacency)
+    if not pairs:
+        return 0.
+    i = np.array([pair.first for pair in pairs], dtype=np.intp)
+    j = np.array([pair.second for pair in pairs], dtype=np.intp)
+    start = positions0[i] - positions0[j]
+    change = motion[i] - motion[j]
+    if lattice is not None:
+        images = np.array([pair.offset for pair in pairs], dtype=int)
+        start += images @ lattice0
+        change += images @ delta_lattice
+    norm2 = np.einsum("ij,ij->i", change, change)
+    projection = -np.einsum("ij,ij->i", start, change)
+    location = np.divide(projection, norm2, out=np.zeros_like(projection), where=norm2 > 0)
+    closest = np.linalg.norm(start + np.clip(location, 0., 1.)[:, None]*change, axis=1)
+    thresholds = np.asarray([policy.threshold(*pair.key) for pair in pairs])
+    deficits = np.maximum(thresholds - closest, 0.)
+    return float(deficits @ deficits)
+
+
 def _distance_gradient_rows(model, state, context, pairs):
     """Adjoints of individual pair/image distances on one evaluated geometry."""
     positions, lattice = context.positions, context.lattice

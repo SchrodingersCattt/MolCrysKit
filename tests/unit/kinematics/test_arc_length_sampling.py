@@ -3,9 +3,11 @@ import pytest
 from ase import Atoms
 
 from molcrys_kit.kinematics import (
-    CellPolicy, FlexibilityPolicy, KinematicModel, apply_tangent, tangent_size, tangent_slices,
+    CellPolicy, ContactPolicy, FlexibilityPolicy, KinematicModel, apply_tangent, tangent_size, tangent_slices,
 )
+from molcrys_kit.kinematics._contact_objective import _cartesian_chord_contact_loss
 from molcrys_kit.operations import ArcLengthMetric, ArcLengthSampling, interpolate_kinematic, path_from_states
+from molcrys_kit.structures.crystal import MolecularCrystal
 
 
 def test_arc_schedule_inverts_uneven_knots_and_exports_exact_count():
@@ -61,6 +63,47 @@ def test_chord_refinement_preserves_curve_and_reduces_chord_variation():
     assert chords.chord_cv < .01
     assert chords.s_grid[0] == 0. and chords.s_grid[-1] == 1.
     assert chords.total_length == arc.total_length
+
+
+def test_contact_refinement_moves_samples_on_the_curve_to_clear_a_chord():
+    a = np.array([-1.2, 0., 0.])
+    model = KinematicModel.from_structure(MolecularCrystal(
+        20*np.eye(3), [Atoms("C", positions=[[0., 0., 0.]]), Atoms("C", positions=[a])],
+        pbc=(False, False, False),
+    ))
+    root = tangent_slices(model)[f"root:{model.layout.roots[1].body_id}"]
+    states = []
+    for point in (a, (-1.2, 1.2, 0.), (.6, 1.2, 0.)):
+        step = np.zeros(tangent_size(model))
+        step[root.start+3:root.stop] = np.asarray(point)-a
+        states.append(apply_tangent(model, model.reference_state(), step))
+    path = path_from_states(model, states, lambdas=(0., .4, 1.), contact_policy=ContactPolicy(1.18))
+    unadjusted = path.arc_length_schedule(ArcLengthSampling(3, chord_tolerance=.25))
+    adjusted = path.arc_length_schedule(ArcLengthSampling(3, chord_tolerance=.25, chord_contact_budget=40))
+    frames = path.to_ase_images(sampling=unadjusted)
+    policy = path.contact_policy.bind(model)
+    loss = _cartesian_chord_contact_loss(
+        model, policy, (frames[0].positions, frames[0].cell.array),
+        (frames[1].positions, frames[1].cell.array), {},
+    )
+    assert loss > 0.
+    assert adjusted.s_grid[0] == 0. and adjusted.s_grid[-1] == 1.
+    assert abs(adjusted.s_grid[1] - .4) < abs(unadjusted.s_grid[1] - .4)
+    assert adjusted.chord_contact_loss_A2 == pytest.approx(0.)
+    assert 0 < adjusted.chord_contact_evaluations <= 40
+    assert adjusted.chord_cv <= .25
+
+
+def test_cartesian_chord_scores_the_exact_shifted_minimum_in_a_changing_cell():
+    left_cell = np.diag([8., 20., 20.])
+    right_cell = np.diag([9., 20., 20.])
+    left = np.array([[0., 0., 0.], [8., -1., .6]])
+    right = np.array([[0., 0., 0.], [9., 1., .6]])
+    model = KinematicModel.from_structure(MolecularCrystal(
+        left_cell, [Atoms("C", positions=[point]) for point in left], pbc=(True, True, True),
+    ))
+    policy = ContactPolicy(1.).bind(model)
+    assert _cartesian_chord_contact_loss(model, policy, (left, left_cell), (right, right_cell), {}) == pytest.approx(.16)
 
 
 def test_smooth_path_positions_derivatives_and_arc_are_invariant_under_sampling():

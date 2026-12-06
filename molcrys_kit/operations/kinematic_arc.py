@@ -7,6 +7,8 @@ from typing import Callable
 
 import numpy as np
 
+from ..constants.config import KINEMATICS_CHORD_PROGRESS_FRACTIONS
+from ..kinematics._contact_objective import _cartesian_chord_contact_loss
 from ..kinematics.errors import KinematicError
 from ..kinematics.forward import current_lattice
 
@@ -34,13 +36,20 @@ class ArcLengthMetric:
 
 @dataclass(frozen=True)
 class ArcLengthSampling:
-    """Schedule and a metric acting on two (positions, lattice) pairs."""
+    """Schedule and a metric acting on two (positions, lattice) pairs.
+
+    A positive ``chord_contact_budget`` refines progress values against the
+    declared path contact policy. ``chord_geometry`` may transform each
+    geometry into the intended export gauge before checking its chords.
+    """
 
     n_images: int
     metric: Callable = ArcLengthMetric()
     relative_tolerance: float = 1e-5
     max_refinements: int = 12
     chord_tolerance: float | None = None
+    chord_contact_budget: int = 0
+    chord_geometry: Callable | None = None
 
     def __post_init__(self):
         if isinstance(self.n_images, bool) or not isinstance(self.n_images, Integral) or self.n_images < 2:
@@ -51,6 +60,13 @@ class ArcLengthSampling:
             raise KinematicError("max_refinements must be an integer of at least two")
         if self.chord_tolerance is not None and not 0 < self.chord_tolerance < 1:
             raise KinematicError("chord_tolerance must be in (0, 1)")
+        if (isinstance(self.chord_contact_budget, bool) or not isinstance(self.chord_contact_budget, Integral)
+                or self.chord_contact_budget < 0):
+            raise KinematicError("chord_contact_budget must be a non-negative integer")
+        if self.chord_contact_budget and self.chord_tolerance is None:
+            raise KinematicError("chord contact refinement requires chord_tolerance")
+        if self.chord_geometry is not None and not callable(self.chord_geometry):
+            raise KinematicError("chord_geometry must be callable")
 
 
 @dataclass(frozen=True)
@@ -61,6 +77,8 @@ class ArcLengthSchedule:
     total_length: float
     integration_error: float
     chord_cv: float
+    chord_contact_evaluations: int = 0
+    chord_contact_loss_A2: float | None = None
 
 
 def _arc_schedule(path, sampling):
@@ -102,7 +120,10 @@ def _arc_schedule(path, sampling):
                 cv = _chord_cv(chords)
                 if sampling.chord_tolerance is not None and cv > sampling.chord_tolerance:
                     samples, cv = _balance_chords(samples, increments, cv)
-                return ArcLengthSchedule(tuple(map(float, samples)), total, error, cv)
+                checked, contact_loss = 0, None
+                if sampling.chord_contact_budget:
+                    samples, cv, checked, contact_loss = _adjust_contact_chords(path, sampling, samples, evaluate, cv)
+                return ArcLengthSchedule(tuple(map(float, samples)), total, error, cv, checked, contact_loss)
         previous = total, samples
     raise KinematicError("arc length and inverse progress did not converge within max_refinements")
 
@@ -134,6 +155,84 @@ def _balance_chords(samples, increments, initial_cv):
     balanced = schedule(result.x)
     cv = _chord_cv(increments(balanced))
     return (balanced, cv) if cv < initial_cv else (samples, initial_cv)
+
+
+def _nearby_progress_moves(grid, segment):
+    affected = [index for index in (segment, segment+1) if 0 < index < len(grid)-1]
+    widths = {index: min(grid[index]-grid[index-1], grid[index+1]-grid[index]) for index in affected}
+    for fraction in KINEMATICS_CHORD_PROGRESS_FRACTIONS:
+        for index in affected:
+            yield {index: -fraction*widths[index]}
+            yield {index: fraction*widths[index]}
+        if len(affected) == 2:
+            left, right = affected
+            yield {left: fraction*widths[left], right: -fraction*widths[right]}
+            for direction in (-1, 1):
+                yield {index: direction*fraction*widths[index] for index in affected}
+
+
+def _adjust_contact_chords(path, sampling, samples, evaluate, cv):
+    """Try local one- and two-image progress changes within the CV bound."""
+    if path.contact_policy is None:
+        raise KinematicError("chord contact refinement requires a declared path contact policy")
+    policy = path.contact_policy.bind(path.model)
+    adjacency = {}
+    checked = 0
+
+    @cache
+    def geometry(progress):
+        frame = evaluate(progress)
+        return frame if sampling.chord_geometry is None else sampling.chord_geometry(frame)
+
+    @cache
+    def contact_loss(a, b):
+        nonlocal checked
+        if checked == sampling.chord_contact_budget:
+            return None
+        checked += 1
+        return _cartesian_chord_contact_loss(path.model, policy, geometry(a), geometry(b), adjacency)
+
+    def distance(a, b):
+        return sampling.metric(evaluate(a), evaluate(b))
+
+    nodes = samples.copy()
+    losses = [contact_loss(a, b) for a, b in zip(nodes[:-1], nodes[1:], strict=True)]
+    if any(loss is None for loss in losses):
+        return nodes, cv, checked, None
+    if cv > sampling.chord_tolerance or not any(losses):
+        return nodes, cv, checked, float(sum(losses))
+
+    lengths = np.array([distance(a, b) for a, b in zip(nodes[:-1], nodes[1:], strict=True)])
+    while any(losses) and checked < sampling.chord_contact_budget:
+        improved = False
+        for segment in [index for index, loss in enumerate(losses) if loss > 0]:
+            best = None
+            best_delta = 0.
+            for move in _nearby_progress_moves(nodes, segment):
+                trial = nodes.copy()
+                for index, change in move.items():
+                    trial[index] += change
+                adjacent = sorted({index+side for index in move for side in (-1, 0)})
+                proposed = lengths.copy()
+                proposed[adjacent] = [distance(trial[k], trial[k+1]) for k in adjacent]
+                trial_cv = _chord_cv(proposed)
+                if trial_cv > sampling.chord_tolerance:
+                    continue
+                costs = [contact_loss(trial[k], trial[k+1]) for k in adjacent]
+                if any(cost is None for cost in costs):
+                    continue
+                delta = float(sum(costs) - sum(losses[k] for k in adjacent))
+                if delta < best_delta:
+                    best_delta = delta
+                    best = trial, proposed, trial_cv, adjacent, costs
+            if best is not None:
+                nodes, lengths, cv, adjacent, costs = best
+                for index, cost in zip(adjacent, costs, strict=True):
+                    losses[index] = cost
+                improved = True
+        if not improved:
+            break
+    return nodes, cv, checked, float(sum(losses))
 
 
 __all__ = ["ArcLengthMetric", "ArcLengthSampling", "ArcLengthSchedule"]

@@ -28,6 +28,14 @@ two `(positions, lattice)` tuples, where a missing lattice is `None`.
 using the same metric on the actual chords. It preserves the curve, interval
 order and endpoint samples, and reports the achieved CV.
 
+`chord_contact_budget` optionally tests chord contact distances and refines
+the export progress values within the declared `chord_tolerance`. The
+search uses exact pair/image distance minima along each Cartesian segment.
+For a custom export gauge, `chord_geometry` maps each state geometry into that
+gauge before checking its chords. The schedule reports how many chords were
+checked and their residual contact loss when available. Each selected image
+remains a state of the original curve with fixed endpoint samples.
+
 Arc-sampled ASE images store the path's `kinematic_contact_policy` once, on
 the last frame, and mark all frames with
 `kinematic_contact_policy_scope="trajectory"`. ASE reads the last frame by
