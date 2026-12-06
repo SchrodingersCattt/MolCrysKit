@@ -19,12 +19,16 @@ from molcrys_kit.kinematics import (
     tangent_slices,
 )
 from molcrys_kit.kinematics._contact_objective import (
-    _Pair, _distance_gradient_rows, _pair_distance, _pair_energy, contact_energy_gradient,
+    _Pair, _cartesian_chord_minima, _chord_gauge, _chord_gradient_rows, _distance_gradient_rows,
+    _pair_distance, _pair_energy, contact_energy_gradient,
 )
 from molcrys_kit.kinematics.forward import _build_context
 from molcrys_kit.kinematics.optimize import SolverStatus, TrajectoryObjective
-from molcrys_kit.operations import IntervalContactOptions, optimize_kinematic_path, path_from_states
-from molcrys_kit.operations.kinematic_interval import _IntervalScan, _pullback, _scan_detail
+from molcrys_kit.operations import IntervalContactOptions, KinematicPath, optimize_kinematic_path, path_from_states
+from molcrys_kit.operations.kinematic_interval import (
+    _IntervalScan, _VolumeGuard, _known_witnesses_can_improve, _linear_contact_system, _pullback,
+    _restoration_loss, _scan_detail,
+)
 from molcrys_kit.operations.kinematic_path import _interpolate_slots
 from molcrys_kit.structures.crystal import MolecularCrystal
 
@@ -102,6 +106,126 @@ def test_restoration_refuses_an_off_node_bond_violation():
     assert result.path.states == path.states
     failures = detail["sampled_distance_guards"]["failures"]
     assert any(row["name"] == "bond" and .2 < row["progress"] < .8 for row in failures)
+
+
+def test_volume_guard_preserves_shape_and_bounds_the_interpolated_curve():
+    path = _crossing(1.5, periodic=True)
+    model = path.model
+    high = np.zeros(tangent_size(model))
+    high[tangent_slices(model)["cell"]] = [.027, .020, .020, .016, 0., 0.]
+    candidate = apply_tangent(model, model.reference_state(), high)
+    guard = _VolumeGuard(model, (.96, 1.03))
+    projected = guard.retract(candidate, candidate)
+    assert guard.trace(projected) == pytest.approx(np.log(1.03))
+    assert model.cell_chart.strain_norm(projected.values[guard.cell]) <= model.cell_chart.max_strain
+    assert not np.isclose(projected.values[guard.cell][3], 0.)
+    seeded = path_from_states(
+        model, (path.start, projected, path.stop), contact_policy=path.contact_policy,
+    )
+    settings = IntervalContactOptions(.1, feasibility_only=True, volume_ratio_bounds=(.96, 1.03))
+    solved = optimize_kinematic_path(seeded, interval_contacts=settings)
+    report = solved.solver.contact_report["interval_contacts"]["volume_guard"]
+    assert report["curve_ratio_range"] == pytest.approx([1., 1.03])
+    reference = np.linalg.det(model.view.lattice)
+    ratios = [np.linalg.det(current_lattice(model, solved.path.evaluate(s)))/reference
+              for s in np.linspace(0, 1, 31)]
+    assert max(ratios) == pytest.approx(1.03)
+    assert solved.path.start is seeded.start and solved.path.stop is seeded.stop
+
+
+def test_known_contact_lower_bound_rejects_a_worse_trial_without_a_shell_scan():
+    path = _crossing(.4)
+    scanner = _IntervalScan(
+        path.contact_policy.bind(path.model), IntervalContactOptions(.1, feasibility_only=True), np.inf
+    )
+    scanner.free_frames = frozenset((1, 2))
+    scanner.scan(path)
+    before = _restoration_loss(scanner)
+    evaluations = scanner.evaluations
+    root = tangent_slices(path.model)[f"root:{path.model.layout.roots[1].body_id}"]
+    step = np.zeros(tangent_size(path.model))
+    step[root.start + 4] = -.2
+    states = list(path.states)
+    for index in scanner.free_frames:
+        states[index] = apply_tangent(path.model, states[index], step)
+    worse = path_from_states(path.model, tuple(states), lambdas=path.lambdas, contact_policy=path.contact_policy)
+    assert not _known_witnesses_can_improve(worse, scanner, before)
+    assert scanner.evaluations == evaluations
+
+
+def test_coarse_probe_phase_reserves_and_checks_all_final_probes(monkeypatch):
+    path = _crossing(.4)
+    probes = (.071, .173, .379, .627, .83, .931)
+    seen = []
+    evaluate = KinematicPath.evaluate
+
+    def record(self, progress):
+        seen.append(progress)
+        return evaluate(self, progress)
+
+    monkeypatch.setattr(KinematicPath, "evaluate", record)
+    options = IntervalContactOptions(
+        .1, max_evaluations=170, feasibility_only=True, probe_progress=probes, trial_probe_stride=3,
+    )
+    result = optimize_kinematic_path(path, interval_contacts=options)
+    detail = result.solver.contact_report["interval_contacts"]
+    phases = detail["restoration_probe_phases"]
+    assert [phase["stride"] for phase in phases] == [3, 1]
+    assert set(probes) <= set(seen)
+    assert detail["coverage_complete"]
+    assert detail["evaluations"] == sum(phase["evaluations"] for phase in phases) <= options.max_evaluations
+    assert sum(phase["cycles"] for phase in phases) <= options.max_cycles
+    assert phases[0]["reserved_full_scan_evaluations"] >= len(probes)
+
+
+def test_witness_skin_keeps_nonviolating_pairs_as_linear_slack():
+    path = _crossing(1.08)
+    policy = path.contact_policy.bind(path.model)
+    free = (1, 2)
+    scanner = _IntervalScan(policy, IntervalContactOptions(.1, feasibility_only=True, witness_skin_A=.1), np.inf)
+    scanner.free_frames = frozenset(free)
+    reports = scanner.scan(path)
+    assert _scan_detail(path.model, scanner, reports)["status"] == "sampled"
+    assert _restoration_loss(scanner) == 0.
+    _, gaps = _linear_contact_system(path, free, scanner)
+    assert gaps.max() == pytest.approx(.005 - .08)
+
+
+def test_canonical_chord_witness_pulls_back_cell_shear_between_knots():
+    path = _crossing(.4, periodic=True)
+    model = path.model
+    first, second = path.states[1:3]
+    policy = path.contact_policy.bind(model)
+    pair = _Pair(0, 1, (0, 0, 0))
+
+    def corresponding_minimum(left, right):
+        first_frame, last_frame = (
+            _chord_gauge(model.forward(state), current_lattice(model, state), "canonical_lower")[0]
+            for state in (left, right)
+        )
+        return next(item for item in _cartesian_chord_minima(model, policy, first_frame, last_frame, {})
+                    if item.pair == pair)
+
+    witness = corresponding_minimum(first, second)
+    gradient = _chord_gradient_rows(model, first, _build_context(model, first), [witness], "canonical_lower")[0]
+    assert 0. < witness.fraction < 1.
+    step = np.zeros(tangent_size(model))
+    index = tangent_slices(model)["cell"].start+3
+    step[index] = 1e-6
+    plus = corresponding_minimum(apply_tangent(model, first, step), second).distance
+    minus = corresponding_minimum(apply_tangent(model, first, -step), second).distance
+    assert (1.-witness.fraction)*gradient[index] == pytest.approx((plus-minus)/2e-6, abs=1e-7)
+
+
+def test_cartesian_chord_guard_uses_a_complete_budgeted_scan():
+    path = _crossing(.4)
+    options = IntervalContactOptions(.1, max_evaluations=200, feasibility_only=True, chord_gauge="model")
+    result = optimize_kinematic_path(path, interval_contacts=options)
+    detail = result.solver.contact_report["interval_contacts"]
+    assert detail["coverage_complete"]
+    assert detail["cartesian_chords"]["gauge"] == "model"
+    assert detail["evaluations"] <= options.max_evaluations
+    assert result.path.start is path.start and result.path.stop is path.stop
 
 
 def test_variable_cell_scan_keeps_multiple_contact_witnesses_and_reports_spacing():

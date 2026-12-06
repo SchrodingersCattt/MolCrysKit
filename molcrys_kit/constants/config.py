@@ -529,6 +529,9 @@ KINEMATICS_RESTORATION_REGULARIZATION = 0.01
 KINEMATICS_RESTORATION_LINEAR_ITERATIONS = 40
 KINEMATICS_RESTORATION_GRADIENT_BATCH = 32
 
+# Trial progress changes for local export chord refinement.
+KINEMATICS_CHORD_PROGRESS_FRACTIONS = (0.05, 0.10, 0.20, 0.30)
+
 # Soft torsion pull toward the reference joint value during contact-regularized
 # IK. It is much smaller than the default ring angle weight of 1 and is not a
 # torsional energy.
