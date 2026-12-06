@@ -723,10 +723,15 @@ def crystal_frames_from_path(
     frame is verified against the state expectation - atom ids, molecule
     partition, positions, pbc and cell - before it is returned, and records its
     provenance in ``metadata``.
+
+    Export conserved skeleton paths as ASE images so the evolving path can
+    carry a fragment index together with its two declared endpoint graphs.
     """
     from ..structures.crystal import MolecularCrystal
 
     model = _model_of(path)
+    if getattr(model, "reactive_topology", None) is not None:
+        raise KinematicError("conserved skeleton paths require ASE frames from path_to_ase_images")
     if template is None:
         template = model.structure
     if not isinstance(template, MolecularCrystal):

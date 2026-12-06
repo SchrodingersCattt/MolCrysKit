@@ -14,6 +14,8 @@ from molcrys_kit.operations import (
 )
 from molcrys_kit.periodic import PeriodicEmbedding, adapt_caller_graph, apply_node_gauge, apply_unimodular_basis
 from molcrys_kit.structures._chemistry_metadata import CHEMISTRY_INFO_KEY
+from molcrys_kit.structures.crystal import MolecularCrystal
+from molcrys_kit.structures.molecule import CrystalMolecule
 
 
 def _atoms(symbols, xyz, ids, cell=None):
@@ -100,6 +102,20 @@ def test_reactive_export_keeps_fragment_ids_and_drops_endpoint_chemistry():
         assert "formal_charge" not in image.arrays
         np.testing.assert_array_equal(image.arrays["kinematic_fragment_index"], np.array([0, 1, 2]))
     assert CHEMISTRY_INFO_KEY in template.info and "molecule_index" in template.arrays
+
+
+def test_reactive_crystal_export_refuses_even_a_matching_fragment_partition():
+    left, right, first, last = _transfer()
+    model = _model(left, right, first, last)
+    template = MolecularCrystal(
+        left.cell.array, [CrystalMolecule(left[[i]], check_pbc=False) for i in range(len(left))],
+        pbc=tuple(map(bool, left.pbc)),
+    )
+    path = interpolate_kinematic(model, *model.paired_endpoint_states)
+    assert len(template.molecules) == len(model.view.components)
+    with pytest.raises(KinematicError, match="conserved skeleton paths require ASE frames"):
+        path.to_crystal_frames(template=template)
+    assert len(path.to_ase_images()) == path.n_frames
 
 
 def test_formation_across_a_boundary_survives_reordering_wrapping_and_basis_change():

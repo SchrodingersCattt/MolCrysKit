@@ -211,6 +211,8 @@ Endpoint molecule grouping and frame-specific chemistry annotations are
 dropped from the export template. Stable atom IDs remain available, and
 `image_gauge` gives the integers to subtract from the output representatives
 if a consumer needs the original common-cell coordinates.
+Export these paths with `KinematicPath.to_ase_images`. MolecularCrystal frame
+exports use the reference molecule partition and its chemistry.
 
 ## 1. Frame and lattice conventions
 
