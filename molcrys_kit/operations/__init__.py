@@ -137,6 +137,19 @@ from .periodic_path import (
     interpolate_periodic_paths,
 )
 from .periodic_chain import build_periodic_chains
+from .packing import (
+    ArticulatedPolicy,
+    EnsemblePolicy,
+    PackingComponent,
+    PackingDomain,
+    PackingOptions,
+    PackingProblem,
+    PackingRegion,
+    PackingResult,
+    PackingStatus,
+    RigidPolicy,
+    pack_molecules,
+)
 from .kinematic_arc import ArcLengthMetric, ArcLengthSampling, ArcLengthSchedule
 from .path_sampling import PathSampling, UniformIndexSampling, UniformProgressSampling, sample_path_frames
 from .kinematic_interval import IntervalContactOptions
@@ -215,6 +228,17 @@ from .chemical_edit import (
 )
 
 __all__ = [
+    "ArticulatedPolicy",
+    "EnsemblePolicy",
+    "PackingComponent",
+    "PackingDomain",
+    "PackingOptions",
+    "PackingProblem",
+    "PackingRegion",
+    "PackingResult",
+    "PackingStatus",
+    "RigidPolicy",
+    "pack_molecules",
     "ChemicalAtomMapping",
     "ChemicalEdit",
     "CrystalEditSpec",

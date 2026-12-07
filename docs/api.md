@@ -91,6 +91,7 @@
 | Follow an observable schedule | `ObservableSchedule`, `plan_kinematic_continuation` | IK problem + target schedule, optional waypoints and adaptive subdivision | corrected samples, internal solve nodes, and typed failure reports; the certificate stays sampled | [Kinematics](kinematics.md) |
 | Set or interpolate ring puckering | `set_ring_conformation`, `interpolate_ring_conformation` | ring atoms + CP target or complete endpoint | independently checked structure or sampled path | [Kinematics](kinematics.md) |
 | Generate kinematic path | `interpolate_kinematic` | model + two states | `KinematicPath` | [Kinematics](kinematics.md) |
+| Pack explicit molecular inventories | `PackingProblem`, `PackingOptions`, `pack_molecules` | fixed cell, finite templates, regions and contact rules | validated packing or a typed search outcome | [Packing](packing.md) |
 | Compile explicit molecular instances | `MolecularTemplate`, `MolecularInstance`, `TemplateKinematics` | declared finite topology, reference geometry and poses | independent instance state, stable atom IDs and pose mapping | [Kinematics](kinematics.md) |
 | Export at equal geometric arc intervals | `KinematicPath.arc_length_schedule`, `ArcLengthSampling`, `ArcLengthMetric`, `ArcLengthSchedule` | continuous path + image count and metric | original progress, total length, an integration refinement difference and chord-length CV | [Kinematics](kinematics.md) |
 | Validate a kinematic path | `validate_kinematic_path`, `IntervalSampling` | path, tolerances, optional interval resolution and budget | `PathValidationReport` with effective contact rules and sampled interval evidence | [Kinematics](kinematics.md) |
@@ -163,6 +164,7 @@ Read/write interfaces.
 
 ### `mck.operations`
 Structure-changing workflows. Prefer functional helpers for simple tasks and classes for repeated/custom workflows.
+- Geometry-only packing: `PackingDomain`, `PackingComponent`, `PackingProblem`, `PackingOptions`, `PackingRegion`, `PackingResult`, `PackingStatus`, `RigidPolicy`, `EnsemblePolicy`, `ArticulatedPolicy`, `pack_molecules`; see [Packing](packing.md).
 
 - Bond fragments: `BondPartition`, `BondRotationError`, `BondNotFoundError`, `BondRotationSelectionError`, `RingBondRotationError`, `partition_at_bond`, `rotate_fragment_about_bond`, `rotate_fragment_in_crystal`
 - Perturb/rotate: `apply_gaussian_displacement_molecule`, `apply_gaussian_displacement_crystal`, `apply_directional_displacement`, `apply_random_rotation`, `rotate_molecule_at_center`, `rotate_molecule_at_com`

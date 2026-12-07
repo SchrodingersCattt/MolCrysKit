@@ -95,6 +95,7 @@ see [Mercury import limitations](mryx.md). `--resolve-disorder` is rejected for 
 | `mck operate vacancy INPUT` | Generate vacancy defects | `-o/--output OUTPUT`, `--species SPECIES_ID COUNT` (repeatable), `--seed-index INT`, `--method STR`, `--random-seed INT` |
 | `mck operate desolvate INPUT` | Remove solvent molecules | `-o/--output OUTPUT`, `--targets STR` (repeatable, required), `--allow-unmatched`, `--allow-lossy-occupancy` |
 | `mck operate interpolate START END` | Interpolate between structures | `-o/--output OUTPUT`, `--method {se3_screw,com_so3,slerp}`, `--n-images INT`, `--n-output-images INT`, `--sampling uniform-index`, `--include-endpoints/--exclude-endpoints` |
+| `mck operate pack SPEC` | Build a geometry-only molecular packing from a validated JSON spec | `-o/--output OUTPUT`, `--json` |
 | `mck operate transform-cell INPUT` | Change the periodic cell while keeping molecules intact | `-o/--output OUTPUT`, `--lattice` (9 values) or `--matrix` (9 values), `--position-mode {rigid_molecule,affine}`, `--wrap-mode {centroid,atom,none}`, `--json` |
 | `mck operate reorient INPUT` | Reorient crystal for axis-aligned simulations | `-o/--output OUTPUT`, `--direction H K L`, `--target-axis {x,y,z}` (default: z), `--no-reduce` |
 

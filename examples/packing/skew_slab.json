@@ -1,0 +1,26 @@
+{
+  "cell": [[18, 0, 0], [3, 16, 0], [0.5, 0, 14]],
+  "pbc": [true, true, false],
+  "contact_policy": {"default_A": 1.4, "tolerance_A": 0.0001},
+  "options": {"seed": 42, "max_attempts": 4, "max_iterations": 100},
+  "components": [
+    {
+      "name": "water",
+      "count": 6,
+      "template": {
+        "identifier": "water",
+        "symbols": ["O", "H", "H"],
+        "positions": [[0, 0, 0], [0.9572, 0, 0], [-0.23999, 0.92663, 0]],
+        "bonds": [[0, 1, 1], [0, 2, 1]]
+      },
+      "regions": [
+        {"shape": {"kind": "box", "size": [30, 24, 10]}, "center": [11, 8, 7]}
+      ]
+    },
+    {
+      "name": "neon",
+      "count": 2,
+      "template": {"symbols": ["Ne"], "positions": [[0, 0, 0]], "identifier": "neon"}
+    }
+  ]
+}

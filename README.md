@@ -169,6 +169,7 @@ use `--help` at any level to see the exact arguments for your installed version:
 mck --help
 mck io --help
 mck operate --help
+mck operate pack examples/packing/skew_slab.json -o packed.extxyz --json
 mck analyze --help
 mck operate cluster --help
 mck operate nanocluster --help
