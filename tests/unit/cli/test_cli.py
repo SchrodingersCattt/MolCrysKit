@@ -10,6 +10,7 @@ from ase import Atoms
 from ase.io import read, write
 from click.testing import CliRunner
 
+from molcrys_kit.analysis.sanity_check import _SINGLE_CRYSTAL_CHECKS
 from molcrys_kit.cli import main
 from molcrys_kit.__main__ import main as module_main
 
@@ -782,7 +783,10 @@ def test_analyze_sanity_check_accepts_cif() -> None:
     assert result.exit_code == 0, result.output
     report = json.loads(result.output)
     assert report["n_frames"] == 1
-    assert len(report["frames"][0]["results"]) == 6
+    names = [item["name"] for item in report["frames"][0]["results"]]
+    assert names == list(_SINGLE_CRYSTAL_CHECKS)
+    assert "intramolecular_overlap" in names
+    assert "covalent_degree" in names
 
 
 def test_analyze_sanity_check_reads_all_extxyz_frames(tmp_path: Path) -> None:
