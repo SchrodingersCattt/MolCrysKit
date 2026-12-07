@@ -91,14 +91,18 @@ class EnsemblePolicy:
 class ArticulatedPolicy:
     """Allow typed torsions or motion on a supported single-state ring model."""
 
-    decomposition: DecompositionPolicy = field(
-        default_factory=lambda: DecompositionPolicy(allow_untyped_bridges=False)
-    )
+    decomposition: DecompositionPolicy | None = None
     ring: RingPolicy | None = None
     joint_bounds_rad: Mapping[str, tuple[float, float]] = field(default_factory=dict)
     reference_weight: float = 0.
 
     def __post_init__(self):
+        if self.ring is not None and self.decomposition is not None:
+            raise ValueError("choose ring or torsional decomposition for a component")
+        if self.ring is None and self.decomposition is None:
+            object.__setattr__(
+                self, "decomposition", DecompositionPolicy(allow_untyped_bridges=False)
+            )
         if not np.isfinite(self.reference_weight) or self.reference_weight < 0:
             raise ValueError("reference_weight must be finite and nonnegative")
         bounds = {}

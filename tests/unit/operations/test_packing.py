@@ -6,6 +6,7 @@ from molcrys_kit.constants.config import KEY_ATOM_ID
 from molcrys_kit.geometry.contacts import ContactRules, iter_contact_violations
 from molcrys_kit.geometry.regions import ImplicitShape, RegionConstraint
 from molcrys_kit.kinematics import RingPolicy, TemplateKinematics
+from molcrys_kit.kinematics.decomposition import DecompositionPolicy
 from molcrys_kit.kinematics.forward import apply_tangent, tangent_slices, tangent_size
 from molcrys_kit.operations import (
     ArticulatedPolicy, EnsemblePolicy, MolecularPose, MolecularTemplate, PackingComponent,
@@ -184,3 +185,17 @@ def test_projected_ring_steps_change_puckering_and_keep_closure():
     initial_bonds = np.linalg.norm(reference - np.roll(reference, 1, axis=0), axis=1)
     final_bonds = np.linalg.norm(final - np.roll(final, 1, axis=0), axis=1)
     np.testing.assert_allclose(final_bonds, initial_bonds, atol=1e-6)
+
+
+def test_articulated_policy_refuses_ring_with_decomposition():
+    """Python API must match the CLI: ring and decomposition are exclusive."""
+    with pytest.raises(ValueError, match="choose ring or torsional decomposition"):
+        ArticulatedPolicy(
+            ring=RingPolicy((0, 1, 2, 3, 4)),
+            decomposition=DecompositionPolicy(allow_untyped_bridges=True),
+        )
+    # Default torsional packing still exposes a typed decomposition policy.
+    assert ArticulatedPolicy().decomposition.allow_untyped_bridges is False
+    # Ring-only construction leaves decomposition unset rather than silently ignoring one.
+    assert ArticulatedPolicy(ring=RingPolicy((0, 1, 2, 3, 4))).decomposition is None
+
