@@ -166,6 +166,10 @@ CASES: list[CifCase] = [
         "synthetic-kinematic-water-pair", "synthetic_kinematic_water_pair.cif", 6,
         expected_element_totals={"H": 4, "O": 2}, minimum_random_replicas=1,
     ),
+    CifCase(
+        "synthetic-conserved-carbonyl-pair", "synthetic_conserved_carbonyl_pair.cif", 4,
+        expected_element_totals={"C": 2, "O": 2}, minimum_random_replicas=1,
+    ),
     # --- locked baseline (currently green on main) ---
     CifCase(
         "olex2-embedded-fcf", "olex2_embedded_fcf.cif", 1,
@@ -809,6 +813,14 @@ def test_synthetic_kinematic_water_pair_topology(cif_data_dir, tmp_path):
     write_extxyz(result.path.to_crystal_frames(), output)
     for frame in read_extxyz(output, index=":"):
         assert Counter(mol.get_chemical_formula() for mol in frame.molecules) == Counter({"H2O": 2})
+
+
+def test_synthetic_conserved_carbonyl_pair_topology(cif_data_dir):
+    source = os.path.join(cif_data_dir, "synthetic_conserved_carbonyl_pair.cif")
+    crystal, count, _, formulas = _resolve(source)
+    assert count == 4
+    assert formulas == Counter({"C1O1": 2})
+    assert Counter(mol.get_chemical_formula() for mol in crystal.molecules) == Counter({"CO": 2})
 
 
 def test_olex2_embedded_fcf_topology(cif_data_dir: str):

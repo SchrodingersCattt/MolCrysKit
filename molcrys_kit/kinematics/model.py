@@ -42,6 +42,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from .attachments import AttachmentFrame
     from .decomposition import DecompositionResult, StructureView
     from .inverse import FitResult
+    from .conserved_skeleton import ConservedSkeleton
 
 
 class EndpointPolicy(str, Enum):
@@ -302,6 +303,7 @@ class KinematicModel:
     pair_pbc: Mapping[str, tuple[bool, bool, bool]] = field(default_factory=dict)
     invariants: tuple[Any, ...] = ()
     default_objectives: tuple[Any, ...] = ()
+    reactive_topology: "ConservedSkeleton | None" = None
     _paired_endpoint_states: tuple[KinematicState, KinematicState] | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -367,6 +369,13 @@ class KinematicModel:
         decomposition: Any = None,
         flexibility: Any = None,
         cell: Any = None,
+        topology_mode: Literal["equal", "conserved_skeleton"] = "equal",
+        endpoint_graphs: Sequence[Any] | None = None,
+        endpoint_gauges: Sequence[Mapping[str, Sequence[int]] | None] | None = None,
+        endpoint_basis_changes: Sequence[Sequence[Sequence[int]] | None] | None = None,
+        conserved_bond_tolerance_A: float | None = None,
+        reactive_stereocenters: Sequence[str] = (),
+        reaction_joint_search_budget: int | None = None,
     ) -> "KinematicModel":
         """Build one common model from two mapped endpoints.
 
@@ -387,25 +396,70 @@ class KinematicModel:
         when supplied, otherwise the resolution the decomposition derived), and
         ``fit_state(target, mapping=None)`` reuses it for the paired target;
         fitting the original reference object uses the identity mapping.
+
+        ``topology_mode="conserved_skeleton"`` takes an explicit mapping and
+        two covalent periodic quotient graphs. Optional basis changes and
+        node gauges relate the two declared endpoint representations to the
+        same cell basis. Gauges move the atoms by integer images in the new
+        basis. Use the resulting ``reactive_topology`` for edge identities
+        and contact rules in the model gauge. This mode uses bounded-exact
+        endpoint fitting. A refused local fit can retry a bounded number of
+        partitions on retained bridges that change to or from single bonds.
+        Set ``reaction_joint_search_budget=0`` to use the original partition.
         """
+        from ..constants.config import KINEMATICS_REACTION_JOINT_RETRIES
         from .decomposition import (
+            FlexibilityPolicy,
+            StructureView,
             _resolve_pair_mapping,
             build_decomposition,
             structure_view,
         )
 
-        view = structure_view(initial)
-        target_view = structure_view(final)
+        if topology_mode not in {"equal", "conserved_skeleton"}:
+            raise KinematicModelError(f"unknown topology_mode {topology_mode!r}")
+        if topology_mode == "equal" and (
+            any(option is not None for option in
+                (endpoint_graphs, endpoint_gauges, endpoint_basis_changes,
+                 conserved_bond_tolerance_A, reaction_joint_search_budget))
+            or reactive_stereocenters
+        ):
+            raise KinematicModelError("the supplied topology options require conserved_skeleton mode")
+        view = initial if isinstance(initial, StructureView) else structure_view(initial)
+        target_view = final if isinstance(final, StructureView) else structure_view(final)
+        reactive_topology = None
+        if topology_mode == "conserved_skeleton":
+            from .conserved_skeleton import prepare_conserved_pair
+
+            if flexibility is None:
+                flexibility = FlexibilityPolicy(mode="bounded_exact")
+            if not isinstance(flexibility, FlexibilityPolicy) or flexibility.mode != "bounded_exact":
+                raise KinematicModelError("conserved_skeleton requires bounded_exact flexibility")
+            view, target_view, reactive_topology = prepare_conserved_pair(
+                view, target_view, mapping, endpoint_graphs, gauges=endpoint_gauges,
+                bases=endpoint_basis_changes, reactive_stereocenters=reactive_stereocenters,
+            )
+            if reaction_joint_search_budget is None:
+                reaction_joint_search_budget = KINEMATICS_REACTION_JOINT_RETRIES
+            if (isinstance(reaction_joint_search_budget, bool) or not isinstance(reaction_joint_search_budget, Integral)
+                    or reaction_joint_search_budget < 0):
+                raise KinematicModelError("reaction_joint_search_budget must be a non-negative integer")
         approximate = flexibility == "approximate"
         if flexibility is None and not approximate:
-            from .decomposition import FlexibilityPolicy
-
             flexibility = FlexibilityPolicy()
         if getattr(flexibility, "ring_atoms", ()):
             from ._exact_closure import exact_ring_decomposition
 
             result, ring_invariants = exact_ring_decomposition(
                 view, target_view, mapping, flexibility, decomposition, cell
+            )
+        elif reactive_topology is not None:
+            from .conserved_skeleton import build_reactive_decomposition
+
+            ring_invariants = ()
+            result = build_reactive_decomposition(
+                view, target_view, mapping, reactive_topology, decomposition,
+                flexibility, cell, reaction_joint_search_budget,
             )
         else:
             ring_invariants = ()
@@ -449,7 +503,12 @@ class KinematicModel:
         }
         exact = getattr(flexibility, "mode", None) == "bounded_exact"
         invariants = ()
-        if exact:
+        if reactive_topology is not None:
+            from .conserved_skeleton import conserved_invariants
+
+            invariants = (*conserved_invariants(view, reactive_topology, flexibility,
+                                               conserved_bond_tolerance_A), *ring_invariants)
+        elif exact:
             from ._exact_closure import closure_invariants
 
             invariants = (*closure_invariants(view, pair_targets["final"], flexibility), *ring_invariants)
@@ -463,11 +522,23 @@ class KinematicModel:
             pair_pbc={"initial": view.pbc, "final": target_view.pbc},
             invariants=invariants,
         )
+        model.reactive_topology = reactive_topology
         if exact:
             start_fit = model.fit(view)
             finish_fit = model.fit(target_view)
             start_fit.require_representable(other=finish_fit)
             finish_fit.require_representable(other=start_fit)
+            if reactive_topology is not None:
+                from .errors import EndpointRepresentationError
+
+                for name, fit in zip(("initial", "final"), (start_fit, finish_fit), strict=True):
+                    reconstructed = model.forward(fit.state)
+                    residual = float(np.max(np.linalg.norm(reconstructed - pair_targets[name], axis=1)))
+                    if residual > model.tolerances.fit_position_A:
+                        raise EndpointRepresentationError(
+                            message=f"{name} conserved skeleton fit changed its declared periodic image branch "
+                                    f"(maximum Cartesian residual {residual:.6g} A)",
+                        )
             model._paired_endpoint_states = (start_fit.state, finish_fit.state)
         return model
 

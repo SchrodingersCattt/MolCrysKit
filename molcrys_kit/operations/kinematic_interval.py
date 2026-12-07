@@ -27,7 +27,7 @@ from ..kinematics._contact_objective import (
 )
 from ..kinematics._feasibility import BOUND_TOLERANCE
 from ..kinematics.coordinates import KinematicState, clip_state, root_rotation
-from ..kinematics.constraints import DistanceConstraint, _DEGENERATE_LENGTH_A, constraint_residuals
+from ..kinematics.constraints import DistanceConstraint, _DEGENERATE_LENGTH_A, constraint_residuals, evaluate_constraint
 from ..kinematics.errors import KinematicError
 from ..kinematics.forward import _build_context, apply_tangent, current_lattice, tangent_size, tangent_slices
 from ..kinematics.optimize import (
@@ -151,6 +151,11 @@ class _SampledDistanceGuards:
     """Use the same declared distance bounds at nodes and interval samples."""
 
     def __init__(self, model, constraints):
+        self.model = model
+        self.stereocenters = (
+            tuple(item for item in constraints if str(getattr(item, "name", "")).startswith("stereo_"))
+            if getattr(model, "reactive_topology", None) is not None else ()
+        )
         distances = [item for item in constraints if type(item) is DistanceConstraint]
         self.first = np.array([model.view.index(item.atom_id_a) for item in distances], dtype=np.intp)
         self.second = np.array([model.view.index(item.atom_id_b) for item in distances], dtype=np.intp)
@@ -160,7 +165,7 @@ class _SampledDistanceGuards:
         self.bounds = np.array(bounds, dtype=float).reshape(-1, 2)
         self.tolerances = np.array([item.tolerance for item in distances], dtype=float)
 
-    def violation(self, positions, lattice, progress):
+    def violation(self, positions, lattice, progress, state):
         displacements = positions[self.second] - positions[self.first]
         if lattice is not None:
             displacements += self.shifts @ lattice
@@ -172,6 +177,10 @@ class _SampledDistanceGuards:
             index = failed[0]
             return {"name": self.names[index], "progress": progress, "distance_A": float(values[index]),
                     "bounds_A": self.bounds[index].tolist()}
+        for item in self.stereocenters:
+            report = evaluate_constraint(self.model, state, item)
+            if report.violated():
+                return {"name": report.name, "progress": progress, "residual": report.residuals.tolist()}
         return None
 
 
@@ -350,7 +359,7 @@ class _IntervalScan:
                 self.evaluations += 1
                 state = path.evaluate(s)
                 positions, lattice = model.forward(state), current_lattice(model, state)
-                violation = (self.distance_guards.violation(positions, lattice, float(s))
+                violation = (self.distance_guards.violation(positions, lattice, float(s), state)
                              if self.distance_guards is not None else None)
                 try:
                     check_deadline()
@@ -512,6 +521,8 @@ def _scan_detail(model, scanner, reports):
         failures = [report.distance_violation for report in reports if report.distance_violation is not None]
         detail["sampled_distance_guards"] = {"checked": len(scanner.distance_guards.names),
                                              "failures": failures}
+        if scanner.distance_guards.stereocenters:
+            detail["sampled_distance_guards"]["stereo_checks"] = len(scanner.distance_guards.stereocenters)
     return detail
 
 
