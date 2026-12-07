@@ -9,7 +9,7 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass
 from itertools import product
-from typing import TYPE_CHECKING, Callable, Sequence
+from typing import TYPE_CHECKING, Callable, NamedTuple, Sequence
 
 import numpy as np
 
@@ -308,20 +308,85 @@ def _pair_energy(distance: float, threshold: float) -> float:
     return max(0.0, threshold - max(distance, _COINCIDENCE_TOLERANCE_A)) ** 2
 
 
-def _distance_gradient_rows(model, state, context, pairs):
+class _ChordMinimum(NamedTuple):
+    pair: _Pair
+    fraction: float
+    distance: float
+    direction: np.ndarray
+    margin: float
+
+
+def _cartesian_chord_minima(model, policy, first, second, adjacency, *, buffer=0., check_deadline=None):
+    """Enumerate pair/image minima inside the chord's contact shell."""
+    positions0, lattice0 = first
+    positions1, lattice1 = second
+    midpoint = (positions0 + positions1)/2
+    motion = positions1 - positions0
+    cutoff = policy.policy.max_threshold_A + buffer
+    if lattice0 is None:
+        lattice = delta_lattice = None
+        radius = cutoff + np.linalg.norm(np.ptp(motion, axis=0))/2
+    else:
+        lattice = (lattice0 + lattice1)/2
+        delta_lattice = lattice1 - lattice0
+        half_cell_step = np.linalg.norm(delta_lattice, ord=2)/2
+        lower_singular = np.linalg.svd(lattice, compute_uv=False)[-1] - half_cell_step
+        lower_singular -= np.finfo(float).eps * max(1., np.linalg.norm(lattice, ord=2)) * 32
+        if lower_singular <= 0:
+            return None
+        # For q the midpoint fractional displacement including the image,
+        # the vector at u is q @ L(u) plus (u-1/2) times the residual motion.
+        residual = motion - midpoint @ np.linalg.solve(lattice, delta_lattice)
+        half_motion = np.linalg.norm(np.ptp(residual, axis=0))/2
+        radius = (cutoff + half_motion)*(1 + half_cell_step/lower_singular)
+    radius += np.finfo(float).eps * max(1., radius) * 16
+    pairs = _screen_pairs(model, policy, lattice, midpoint, radius=radius, declared=(),
+                          cache=adjacency, check_deadline=check_deadline)
+    if not pairs:
+        return ()
+    i = np.array([pair.first for pair in pairs], dtype=np.intp)
+    j = np.array([pair.second for pair in pairs], dtype=np.intp)
+    start = positions0[i] - positions0[j]
+    change = motion[i] - motion[j]
+    if lattice is not None:
+        images = np.array([pair.offset for pair in pairs], dtype=int)
+        start += images @ lattice0
+        change += images @ delta_lattice
+    norm2 = np.einsum("ij,ij->i", change, change)
+    projection = -np.einsum("ij,ij->i", start, change)
+    location = np.clip(np.divide(projection, norm2, out=np.zeros_like(projection), where=norm2 > 0), 0., 1.)
+    points = start + location[:, None]*change
+    closest = np.linalg.norm(points, axis=1)
+    thresholds = np.asarray([policy.threshold(*pair.key) for pair in pairs])
+    directions = np.divide(points, closest[:, None], out=np.zeros_like(points),
+                           where=closest[:, None] > _COINCIDENCE_TOLERANCE_A)
+    margins = closest - thresholds
+    return tuple(_ChordMinimum(pairs[index], float(location[index]), float(closest[index]),
+                               directions[index], float(margins[index]))
+                 for index in np.flatnonzero(margins < buffer))
+
+
+def _cartesian_chord_contact_loss(model, policy, first, second, adjacency):
+    """Sum contact deficits at the pair/image minima of one exported chord."""
+    minima = _cartesian_chord_minima(model, policy, first, second, adjacency)
+    return None if minima is None else sum(item.margin**2 for item in minima)
+
+
+def _distance_gradient_rows(model, state, context, pairs, directions=None):
     """Adjoints of individual pair/image distances on one evaluated geometry."""
     positions, lattice = context.positions, context.lattice
     first = np.array([pair.first for pair in pairs], dtype=np.intp)
     second = np.array([pair.second for pair in pairs], dtype=np.intp)
     shifts = np.array([pair.offset for pair in pairs], dtype=int)
-    displacements = positions[first] - positions[second]
-    if lattice is not None:
-        displacements += shifts @ lattice
-    lengths = np.linalg.norm(displacements, axis=1)
-    directions = np.divide(
-        displacements, lengths[:, None], out=np.zeros_like(displacements),
-        where=lengths[:, None] > _COINCIDENCE_TOLERANCE_A,
-    )
+    if directions is None:
+        displacements = positions[first] - positions[second]
+        if lattice is not None:
+            displacements += shifts @ lattice
+        lengths = np.linalg.norm(displacements, axis=1)
+        directions = np.divide(
+            displacements, lengths[:, None], out=np.zeros_like(displacements),
+            where=lengths[:, None] > _COINCIDENCE_TOLERANCE_A,
+        )
     gradients = np.zeros((len(pairs), len(positions), 3))
     row = np.arange(len(pairs))
     gradients[row, first] += directions
@@ -335,6 +400,38 @@ def _distance_gradient_rows(model, state, context, pairs):
             image_steps = shifts @ chart.jvp(strain, step)
             tangent[:, cell.start + index] += np.einsum("ij,ij->i", directions, image_steps)
     return tangent
+
+
+def _chord_gauge(positions, lattice, convention):
+    if convention == "model" or lattice is None:
+        return (positions, lattice), np.eye(3)
+    lower = np.linalg.cholesky(lattice @ lattice.T)
+    rotation = np.linalg.solve(lattice, lower)
+    return (positions @ rotation, lower), rotation
+
+
+def _chord_gradient_rows(model, state, context, minima, convention):
+    """Differentiate the witness vectors in the declared output gauge."""
+    (_, lower), rotation = _chord_gauge(context.positions, context.lattice, convention)
+    normals = np.stack([record.direction for record in minima])
+    pairs = [record.pair for record in minima]
+    gradient = _distance_gradient_rows(model, state, context, pairs, normals @ rotation.T)
+    if convention == "model" or model.cell_chart is None:
+        return gradient
+    lattice = context.lattice
+    raw_vectors = np.stack([_pair_displacement(pair, context.positions, lattice) for pair in pairs])
+    inverse_lower = np.linalg.inv(lower)
+    chart = model.cell_chart
+    strain = state.values[model.layout.slice_for("cell")]
+    cell = tangent_slices(model)["cell"]
+    for index, basis in enumerate(np.eye(chart.size)):
+        derivative = chart.jvp(strain, basis)
+        metric = derivative @ lattice.T + lattice @ derivative.T
+        normalized = inverse_lower @ metric @ inverse_lower.T
+        d_lower = lower @ (np.tril(normalized) - .5*np.diag(np.diag(normalized)))
+        d_rotation = np.linalg.solve(lattice, d_lower - derivative @ rotation)
+        gradient[:, cell.start+index] += np.einsum("ij,ij->i", normals, raw_vectors @ d_rotation)
+    return gradient
 
 
 def contact_energy_gradient(

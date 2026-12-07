@@ -28,6 +28,14 @@ two `(positions, lattice)` tuples, where a missing lattice is `None`.
 using the same metric on the actual chords. It preserves the curve, interval
 order and endpoint samples, and reports the achieved CV.
 
+`chord_contact_budget` optionally tests chord contact distances and refines
+the export progress values within the declared `chord_tolerance`. The
+search uses exact pair/image distance minima along each Cartesian segment.
+For a custom export gauge, `chord_geometry` maps each state geometry into that
+gauge before checking its chords. The schedule reports how many chords were
+checked and their residual contact loss when available. Each selected image
+remains a state of the original curve with fixed endpoint samples.
+
 Arc-sampled ASE images store the path's `kinematic_contact_policy` once, on
 the last frame, and mark all frames with
 `kinematic_contact_policy_scope="trajectory"`. ASE reads the last frame by
@@ -116,6 +124,35 @@ accepted step models and the reasons trials were rejected. Its objective history
 loss relative to the requested clearance at samples that movable knots can
 affect. Final contact status independently uses the declared physical distance
 thresholds, including at frozen endpoints.
+For feasibility restoration, `volume_ratio_bounds=(lower, upper)` places a
+hard bound on volume relative to the model reference lattice. Fixed knots
+must satisfy the bound. The solver separates the trace and traceless
+components of the log strain, constrains the trace in both linear step
+models, and retracts trials onto the intersection with the strain ball.
+Log volume interpolates linearly on each curve interval, so extrema at knots
+bound the entire kinematic curve. The report gives that curve's volume range.
+Exported Cartesian chord cells also need their own volume check.
+On the volume-constrained route, each previous contact witness is also a
+lower bound on the next trial's full sampled contact loss. Restoration can
+reject a trial through those witnesses before spending another periodic
+shell enumeration. This shortcut applies to the fixed sampling schedule
+without a caller-supplied displacement bound.
+For feasibility restoration, `trial_probe_stride` optionally subsamples the
+caller-specified probes during early corrections. The solver reserves the
+budget for a complete full-probe scan. The final phase uses every declared
+probe and the same distance rules. The two phases share the total evaluation,
+cycle and wall-clock limits and report their losses separately.
+`witness_skin_A` lets the feasibility step anticipate near contacts. Pairs
+within that distance of the desired clearance enter the linear hinge with
+their existing slack. The equality fallback keeps its targets on the
+pairs that still need clearance. This option leaves the acceptance
+thresholds and reported contact loss unchanged.
+For a path whose stored knots will be exported, `chord_gauge="model"` or
+`"canonical_lower"` also restores clearance on the chords between those
+knots. The solver finds pair/image minima in the selected gauge and transfers
+their gradients to the two incident kinematic states. Each fresh chord
+enumeration counts towards the same evaluation budget. Final interval and
+chord checks remain separate in the contact report.
 `probe_progress` adds caller-selected sample points to each affected
 interval and charges new samples to the same evaluation budget. Both intervals
 that meet at a knot can reuse its screened geometry during a scan.

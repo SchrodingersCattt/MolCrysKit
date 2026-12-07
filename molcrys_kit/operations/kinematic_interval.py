@@ -16,13 +16,17 @@ from ..constants.config import (
 from ..kinematics._contact_objective import (
     _COINCIDENCE_TOLERANCE_A,
     _Pair,
+    _cartesian_chord_minima,
+    _chord_gauge,
+    _chord_gradient_rows,
     _distance_gradient_rows,
     _pair_displacement,
     _pair_energy,
     _screen_pairs,
     contact_energy_gradient,
 )
-from ..kinematics.coordinates import clip_state, root_rotation
+from ..kinematics._feasibility import BOUND_TOLERANCE
+from ..kinematics.coordinates import KinematicState, clip_state, root_rotation
 from ..kinematics.constraints import DistanceConstraint, _DEGENERATE_LENGTH_A, constraint_residuals
 from ..kinematics.errors import KinematicError
 from ..kinematics.forward import _build_context, apply_tangent, current_lattice, tangent_size, tangent_slices
@@ -46,6 +50,13 @@ class IntervalContactOptions:
     to anywhere in that subinterval, including the change of the lattice.
     ``feasibility_only`` seeks clearance with minimum local corrections before
     any shape or length optimisation. Its objective history is contact loss.
+    Set ``volume_ratio_bounds`` to constrain that search's cell volume relative
+    to the model reference lattice. Fixed knots must satisfy these bounds.
+    ``trial_probe_stride`` can thin additional progress probes during early
+    correction and still run a complete scan before reporting acceptance.
+    ``witness_skin_A`` retains near contacts when predicting a trial correction.
+    A declared ``chord_gauge`` also guards the Cartesian chords between the
+    output knots while changing the knots themselves.
     """
 
     max_step: float
@@ -56,6 +67,10 @@ class IntervalContactOptions:
     displacement_bound: Callable[["KinematicPath", int, float, float], float | None] | None = None
     feasibility_only: bool = False
     probe_progress: tuple[float, ...] = ()
+    volume_ratio_bounds: tuple[float, float] | None = None
+    trial_probe_stride: int = 1
+    witness_skin_A: float = 0.
+    chord_gauge: str | None = None
 
     def __post_init__(self):
         if not 0 < self.max_step <= 1 or not np.isfinite(self.clearance_A) or self.clearance_A <= 0:
@@ -71,6 +86,29 @@ class IntervalContactOptions:
         if probes.ndim != 1 or not np.isfinite(probes).all() or np.any((probes < 0) | (probes > 1)):
             raise KinematicError("probe_progress must contain finite progress values in [0, 1]")
         object.__setattr__(self, "probe_progress", tuple(np.unique(probes)))
+        if (isinstance(self.trial_probe_stride, bool) or not isinstance(self.trial_probe_stride, Integral)
+                or self.trial_probe_stride < 1):
+            raise KinematicError("trial_probe_stride must be a positive integer")
+        if self.trial_probe_stride > 1 and not self.feasibility_only:
+            raise KinematicError("trial_probe_stride requires feasibility_only")
+        if not np.isfinite(self.witness_skin_A) or self.witness_skin_A < 0.:
+            raise KinematicError("witness_skin_A must be finite and non-negative")
+        if self.witness_skin_A and not self.feasibility_only:
+            raise KinematicError("witness_skin_A requires feasibility_only")
+        if self.chord_gauge not in (None, "model", "canonical_lower"):
+            raise KinematicError("chord_gauge must be 'model' or 'canonical_lower'")
+        if self.chord_gauge is not None and not self.feasibility_only:
+            raise KinematicError("chord_gauge requires feasibility_only")
+        if self.volume_ratio_bounds is not None:
+            try:
+                bounds = np.asarray(self.volume_ratio_bounds, dtype=float)
+            except (TypeError, ValueError) as exc:
+                raise KinematicError("volume_ratio_bounds requires two numbers") from exc
+            if bounds.shape != (2,) or not np.isfinite(bounds).all() or not 0 < bounds[0] < bounds[1]:
+                raise KinematicError("volume_ratio_bounds must be positive, finite and increasing")
+            if not self.feasibility_only:
+                raise KinematicError("volume_ratio_bounds requires feasibility_only")
+            object.__setattr__(self, "volume_ratio_bounds", tuple(map(float, bounds)))
 
 
 def _pullback(model, first, second, u, upstream):
@@ -137,6 +175,88 @@ class _SampledDistanceGuards:
         return None
 
 
+class _VolumeGuard:
+    """Restrict the log-cell trace and leave the shear/shape directions free."""
+
+    # Columns are the isotropic and two traceless orthonormal stretch axes.
+    _STRETCH_AXES = np.column_stack((
+        np.array([1., 1., 1.])/np.sqrt(3.),
+        np.array([1., -1., 0.])/np.sqrt(2.),
+        np.array([1., 1., -2.])/np.sqrt(6.),
+    ))
+
+    def __init__(self, model, bounds):
+        if model.view.lattice is None or np.linalg.det(model.view.lattice) <= 0.:
+            raise KinematicError("volume_ratio_bounds requires a positive-volume model lattice")
+        self.model = model
+        self.bounds = bounds
+        self.log_bounds = np.log(bounds)
+        self.chart = model.cell_chart if model.cell_chart and model.cell_chart.max_strain else None
+        self.cell = model.layout.slice_for("cell") if self.chart is not None else None
+
+    def trace(self, state):
+        return 0. if self.cell is None else float(np.sum(state.values[self.cell.start:self.cell.start + 3]))
+
+    def accepts(self, state):
+        lo, hi = self.log_bounds
+        return lo - BOUND_TOLERANCE <= self.trace(state) <= hi + BOUND_TOLERANCE
+
+    def retract(self, original, clipped):
+        if self.cell is None or self.accepts(clipped):
+            return clipped
+        # The trace is orthogonal to all traceless strain, including shear.
+        # When the strain-ball projection leaves the trace slab, project onto
+        # the ball's cross-section on the nearer boundary plane.
+        trace = float(np.clip(self.trace(clipped), *self.log_bounds))
+        values = clipped.as_array()
+        strain = original.values[self.cell].copy()
+        strain[:3] -= np.mean(strain[:3])
+        transverse_limit = np.sqrt(max(0., self.chart.max_strain**2 - trace**2/3.))
+        norm = self.chart.strain_norm(strain)
+        if norm > transverse_limit:
+            strain *= transverse_limit/norm
+        strain[:3] += trace/3.
+        values[self.cell] = strain
+        return KinematicState(values)
+
+    def initial_states(self, path, free):
+        states = list(path.states)
+        movable = frozenset(free)
+        for index, state in enumerate(states):
+            if self.accepts(state):
+                continue
+            if index not in movable:
+                raise KinematicError(f"fixed knot {index} violates volume_ratio_bounds")
+            states[index] = self.retract(state, state)
+        return tuple(states)
+
+    def step_coordinates(self, matrix, bounds, path, free):
+        from scipy.sparse import eye
+
+        if self.cell is None:
+            return matrix, bounds, None
+        size = tangent_size(self.model)
+        cell = tangent_slices(self.model)["cell"].start
+        transform = eye(matrix.shape[1], format="lil")
+        limit = self.chart.max_strain
+        scaled_volume_bounds = self.log_bounds/np.sqrt(3.)
+        for slot, index in enumerate(free):
+            start = slot*size + cell
+            stretch = slice(start, start + 3)
+            transform[stretch, stretch] = self._STRETCH_AXES
+            current = path.states[index].values[self.cell.start:self.cell.start + 3] @ self._STRETCH_AXES
+            bounds[stretch] = np.column_stack((-limit-current, limit-current))
+            bounds[start] = np.clip(scaled_volume_bounds, -limit, limit) - current[0]
+        transform = transform.tocsr()
+        return matrix @ transform, bounds, transform
+
+    def report(self, states):
+        traces = [self.trace(state) for state in states]
+        return {"bounds_ratio": list(self.bounds),
+                "curve_ratio_range": [float(np.exp(min(traces))), float(np.exp(max(traces)))],
+                "scope": "interpolated_log_cell"}
+
+
 class _IntervalScan:
     def __init__(self, policy, options, deadline, distance_guards=None):
         self.policy = policy
@@ -147,9 +267,29 @@ class _IntervalScan:
         self.adjacency = {}
         self.rescanned = []
         self.witnesses = {}
+        self.chord_witnesses = {}
         self.free_frames = frozenset()
         self.wall_seconds = 0.
         self.distance_guards = distance_guards
+        self.volume_guard = None
+        self.probe_stride = 1
+        self.evaluation_limit = options.max_evaluations
+
+    def begin_probe_phase(self, stride, evaluation_limit):
+        self.probe_stride = stride
+        self.evaluation_limit = evaluation_limit
+        self.cache.clear()
+        self.witnesses.clear()
+        self.chord_witnesses.clear()
+
+    def full_scan_upper_bound(self, path):
+        """Bound the work of one complete feasibility-only scan."""
+        log_ratio = np.log2(np.diff(path.lambdas)) - np.log2(2*self.options.max_step)
+        levels = np.ceil(np.maximum(log_ratio, 0.)).astype(int)
+        chord_scans = path.n_frames-1 if self.options.chord_gauge is not None else 0
+        return path.n_frames + len(self.options.probe_progress) + chord_scans + sum(
+            (1 << (int(level)+1)) - 1 for level in levels
+        )
 
     def scan(self, path):
         started = time.monotonic()
@@ -171,7 +311,7 @@ class _IntervalScan:
     def limit_reason(self):
         if time.monotonic() >= self.deadline:
             return "wall_clock"
-        if self.evaluations >= self.options.max_evaluations:
+        if self.evaluations >= self.evaluation_limit:
             return "sample_budget"
         return None
 
@@ -180,17 +320,20 @@ class _IntervalScan:
         left, right = path.lambdas[index:index+2]
         stack = [(float(left), float(right))]
         best = None
+        chord_worst = None
         coincidence = None
         distance_violation = None
         certified = True
         witnesses = {}
         self.witnesses[index] = witnesses
+        self.chord_witnesses[index] = ()
         observed = {}
 
         def finish(reason=None):
             samples = sorted({left, *observed, right})
             return _IntervalResult(best, reason is None, reason is None and certified,
-                                   float(np.max(np.diff(samples))), reason, coincidence, distance_violation)
+                                   float(np.max(np.diff(samples))), reason, coincidence,
+                                   distance_violation, chord_worst)
 
         def check_deadline():
             if time.monotonic() >= self.deadline:
@@ -201,7 +344,8 @@ class _IntervalScan:
             if s in observed and bound is None:
                 return observed[s]
             shared = shared_nodes.get(s) if s == left or s == right else None
-            radius = self.policy.policy.max_threshold_A + max(self.options.clearance_A, bound or 0.)
+            witness_margin = self.options.clearance_A + self.options.witness_skin_A
+            radius = self.policy.policy.max_threshold_A + max(witness_margin, bound or 0.)
             if shared is None:
                 self.evaluations += 1
                 state = path.evaluate(s)
@@ -226,7 +370,7 @@ class _IntervalScan:
                 distance = float(np.linalg.norm(_pair_displacement(pair, positions, lattice)))
                 margin = distance - self.policy.threshold(*pair.key)
                 separation = min(margin, separation)
-                if margin < self.options.clearance_A:
+                if margin < witness_margin:
                     u = float((s-left)/(right-left))
                     item = margin, index, u, pair, distance
                     movable = ((u < 1 and index in self.free_frames)
@@ -271,12 +415,39 @@ class _IntervalScan:
                 stack.extend(((s, b), (a, s)))
             else:
                 certified = False
-        for s in self.options.probe_progress:
+        for s in self.options.probe_progress[::self.probe_stride]:
             if left < s < right and s not in observed:
                 if reason := self.limit_reason():
                     return finish(reason)
                 if observe(s, None) is None:
                     return finish("wall_clock")
+        convention = self.options.chord_gauge
+        if convention is not None:
+            if reason := self.limit_reason():
+                return finish(reason)
+            self.evaluations += 1
+            first, second = (_chord_gauge(*shared_nodes[s][:2], convention)[0] for s in (left, right))
+            try:
+                minima = _cartesian_chord_minima(
+                    model, self.policy, first, second, self.adjacency,
+                    buffer=self.options.clearance_A + self.options.witness_skin_A,
+                    check_deadline=check_deadline,
+                )
+            except _BudgetExhausted:
+                return finish("wall_clock")
+            if minima is None:
+                return finish("chord_cell_bound")
+            active = []
+            for item in minima:
+                witness = item.margin, index, item.fraction, item.pair, item.distance
+                if item.margin < 0. and (chord_worst is None or item.margin < chord_worst[0]):
+                    chord_worst = witness
+                if item.distance <= _COINCIDENCE_TOLERANCE_A:
+                    coincidence = witness
+                if ((item.fraction < 1 and index in self.free_frames)
+                        or (item.fraction > 0 and index+1 in self.free_frames)):
+                    active.append(item)
+            self.chord_witnesses[index] = tuple(active)
         return finish()
 
 
@@ -291,6 +462,7 @@ class _IntervalResult(NamedTuple):
     stop_reason: str | None
     coincidence: _Witness | None
     distance_violation: dict | None
+    chord_worst: _Witness | None
 
 
 def _contact_witness(model, witness):
@@ -306,7 +478,9 @@ def _scan_detail(model, scanner, reports):
     worst = min((report.worst for report in reports if report.worst is not None),
                 key=lambda row: row[0], default=None)
     coincidence = next((report.coincidence for report in reports if report.coincidence is not None), None)
-    status = ("coincident_contact" if coincidence is not None else "violated" if worst is not None
+    chord_worst = min((report.chord_worst for report in reports if report.chord_worst is not None),
+                      key=lambda row: row[0], default=None)
+    status = ("coincident_contact" if coincidence is not None else "violated" if worst is not None or chord_worst is not None
               else "incomplete" if not complete else "certified" if certified else "sampled")
     detail = {
         "status": status,
@@ -328,6 +502,12 @@ def _scan_detail(model, scanner, reports):
         detail["worst_contact"] = _contact_witness(model, worst)
     if coincidence is not None:
         detail["coincident_contact"] = _contact_witness(model, coincidence)
+    if scanner.options.chord_gauge is not None:
+        detail["cartesian_chords"] = {
+            "gauge": scanner.options.chord_gauge,
+            "violating_intervals": sum(report.chord_worst is not None for report in reports),
+            "worst_contact": _contact_witness(model, chord_worst) if chord_worst is not None else None,
+        }
     if scanner.distance_guards is not None:
         failures = [report.distance_violation for report in reports if report.distance_violation is not None]
         detail["sampled_distance_guards"] = {"checked": len(scanner.distance_guards.names),
@@ -346,11 +526,22 @@ def _linear_contact_system(path, free, scanner):
     column_indices = []
     values = []
     gaps = []
+
+    def append_rows(index, left, right, batch_gaps):
+        for gap, left_row, right_row in zip(batch_gaps, left, right, strict=True):
+            for frame, block in ((index, left_row), (index+1, right_row)):
+                if frame in columns:
+                    nonzero = np.flatnonzero(block)
+                    column_indices.extend(columns[frame]*size + nonzero)
+                    values.extend(block[nonzero])
+            if row_indices[-1] != len(values):
+                row_indices.append(len(values))
+                gaps.append(gap)
+
     observations = {}
     for group in scanner.witnesses.values():
         for margin, index, u, pair, _ in group.values():
-            if margin < scanner.options.clearance_A:
-                observations.setdefault((index, u), []).append((pair, scanner.options.clearance_A - margin))
+            observations.setdefault((index, u), []).append((pair, scanner.options.clearance_A - margin))
     for (index, u), pairs_and_gaps in observations.items():
         first, second = path.states[index:index+2]
         state, _ = _interpolate_slots(model, first, second, u, path.branch_policy)
@@ -362,15 +553,24 @@ def _linear_contact_system(path, free, scanner):
             pairs, batch_gaps = zip(*pairs_and_gaps[start:start+batch_size])
             gradient = _distance_gradient_rows(model, state, context, pairs)
             left, right = _pullback(model, first, second, u, gradient)
-            for gap, left_row, right_row in zip(batch_gaps, left, right, strict=True):
-                for frame, block in ((index, left_row), (index+1, right_row)):
-                    if frame in columns:
-                        nonzero = np.flatnonzero(block)
-                        column_indices.extend(columns[frame]*size + nonzero)
-                        values.extend(block[nonzero])
-                if row_indices[-1] != len(values):
-                    row_indices.append(len(values))
-                    gaps.append(gap)
+            append_rows(index, left, right, batch_gaps)
+    contexts = {}
+    for index, minima in scanner.chord_witnesses.items():
+        if not minima:
+            continue
+        for node in (index, index+1):
+            if node not in contexts:
+                contexts[node] = _build_context(model, path.states[node])
+        for start in range(0, len(minima), KINEMATICS_RESTORATION_GRADIENT_BATCH):
+            if time.monotonic() >= scanner.deadline:
+                return None
+            batch = minima[start:start+KINEMATICS_RESTORATION_GRADIENT_BATCH]
+            fractions = np.asarray([item.fraction for item in batch])[:, None]
+            left, right = (_chord_gradient_rows(
+                model, path.states[node], contexts[node], batch, scanner.options.chord_gauge
+            ) for node in (index, index+1))
+            append_rows(index, (1-fractions)*left, fractions*right,
+                        (scanner.options.clearance_A - item.margin for item in batch))
     if not gaps:
         return None
     width = len(free) * size
@@ -382,6 +582,10 @@ def _hinge_step(matrix, gaps, path, free, scanner):
     from scipy.optimize import minimize
 
     width = matrix.shape[1]
+    transform = None
+    offsets = _offset_bounds(path.model, path.states, free)
+    if scanner.volume_guard is not None:
+        matrix, offsets, transform = scanner.volume_guard.step_coordinates(matrix, offsets, path, free)
     regularization = KINEMATICS_RESTORATION_REGULARIZATION
     scale = np.sqrt(np.asarray(matrix.power(2).sum(axis=0)).ravel() + regularization)
     inverse_scale = 1/scale
@@ -398,24 +602,43 @@ def _hinge_step(matrix, gaps, path, free, scanner):
                 ridge_gradient - transpose @ residual)
 
     limit = KINEMATICS_RESTORATION_TANGENT_LIMIT
-    offsets = _offset_bounds(path.model, path.states, free)
     bounds = np.clip(offsets, -limit, limit) * scale[:, None]
     solution = minimize(
         hinge, np.zeros(width), method="L-BFGS-B", jac=True,
         bounds=bounds, options={"maxiter": KINEMATICS_RESTORATION_LINEAR_ITERATIONS},
     )
-    return solution.x * inverse_scale
+    step = solution.x * inverse_scale
+    return transform @ step if transform is not None else step
 
 
-def _target_step(matrix, gaps, _path, _free, scanner):
+def _target_step(matrix, gaps, path, free, scanner):
     """Try a regularized move towards all active distance targets."""
     from scipy.optimize import lsq_linear
     from scipy.sparse import eye, vstack
     from scipy.sparse.linalg import LinearOperator
 
     width = matrix.shape[1]
+    # An inactive hinge row guards against a new collision. Its signed
+    # clearance slack is not a target for the equality fallback.
+    active = gaps > 0.
+    if not np.all(active):
+        matrix, gaps = matrix[active], gaps[active]
+    limit = KINEMATICS_RESTORATION_TANGENT_LIMIT
+    box = (-limit, limit)
+    transform = None
+    movable = None
+    if scanner.volume_guard is not None:
+        offsets = np.tile(box, (width, 1))
+        matrix, offsets, transform = scanner.volume_guard.step_coordinates(matrix, offsets, path, free)
+        bounds = np.clip(offsets, -limit, limit)
+        movable = bounds[:, 1] > bounds[:, 0]
+        if not movable.any():
+            return np.zeros(width)
+        box = bounds[movable].T
+        matrix = matrix[:, movable]
+    dofs = matrix.shape[1]
     ridge = np.sqrt(KINEMATICS_RESTORATION_REGULARIZATION)
-    augmented = vstack([matrix, ridge*eye(width, format="csr")], format="csr")
+    augmented = vstack([matrix, ridge*eye(dofs, format="csr")], format="csr")
     transpose = augmented.T
 
     def multiply(operator, vector):
@@ -426,10 +649,13 @@ def _target_step(matrix, gaps, _path, _free, scanner):
     operator = LinearOperator(augmented.shape, dtype=float,
                               matvec=lambda v: multiply(augmented, v),
                               rmatvec=lambda v: multiply(transpose, v))
-    limit = KINEMATICS_RESTORATION_TANGENT_LIMIT
-    solution = lsq_linear(operator, np.r_[gaps, np.zeros(width)], bounds=(-limit, limit),
+    solution = lsq_linear(operator, np.r_[gaps, np.zeros(dofs)], bounds=box,
                           lsmr_tol="auto", max_iter=KINEMATICS_RESTORATION_LINEAR_ITERATIONS)
-    return solution.x
+    if movable is None:
+        return solution.x
+    step = np.zeros(width)
+    step[movable] = solution.x
+    return transform @ step if transform is not None else step
 
 
 def _stable_geometry(model, states, constraints, deadline, previous=None):
@@ -449,20 +675,59 @@ def _stable_geometry(model, states, constraints, deadline, previous=None):
 
 def _restoration_loss(scanner):
     clearance = scanner.options.clearance_A
-    return sum(max(0., clearance - row[0])**2 for group in scanner.witnesses.values() for row in group.values())
+    native_loss = sum(max(0., clearance - row[0])**2 for group in scanner.witnesses.values() for row in group.values())
+    chord_loss = sum(max(0., clearance - item.margin)**2 for group in scanner.chord_witnesses.values() for item in group)
+    return native_loss + chord_loss
+
+
+def _known_witnesses_can_improve(path, scanner, loss_before):
+    """Check a lower bound on trial loss without enumerating any periodic shell."""
+    observations = {}
+    for group in scanner.witnesses.values():
+        for _, index, fraction, pair, _ in group.values():
+            observations.setdefault((index, fraction), []).append(pair)
+    accumulated = 0.
+    for (index, fraction), pairs in observations.items():
+        if time.monotonic() >= scanner.deadline:
+            return None
+        state, _ = _interpolate_slots(
+            path.model, *path.states[index:index+2], fraction, path.branch_policy
+        )
+        context = _build_context(path.model, state)
+        first = np.asarray([pair.first for pair in pairs], dtype=np.intp)
+        second = np.asarray([pair.second for pair in pairs], dtype=np.intp)
+        vectors = context.positions[first] - context.positions[second]
+        if context.lattice is not None:
+            images = np.asarray([pair.offset for pair in pairs], dtype=int)
+            vectors += images @ context.lattice
+        distances = np.linalg.norm(vectors, axis=1)
+        targets = np.asarray([scanner.policy.threshold(*pair.key) for pair in pairs]) + scanner.options.clearance_A
+        deficits = np.maximum(targets - distances, 0.)
+        accumulated += float(deficits @ deficits)
+        # A full scan can only increase the worst deficit for each pair and
+        # interval. Keep a roundoff allowance near an exact tie.
+        if accumulated > loss_before + BOUND_TOLERANCE*max(1., loss_before):
+            return False
+    return True
 
 
 def _try_restoration_step(path, free, direction, constraints, scanner, loss_before, guard_cache, counts):
     model = path.model
     saved_cache, saved_witnesses = scanner.cache.copy(), scanner.witnesses.copy()
+    saved_chords = scanner.chord_witnesses.copy()
     guard_wall_seconds = 0.
+    use_witness_bound = (scanner.volume_guard is not None or scanner.probe_stride > 1
+                         or scanner.options.witness_skin_A)
     for scale in (1., .5, .25, .125):
         if scanner.limit_reason() is not None:
             break
         states = list(path.states)
         for index, delta in zip(free, direction.reshape(len(free), -1), strict=True):
             if np.any(delta):
-                states[index] = clip_state(apply_tangent(model, states[index], scale*delta), model.layout)[0]
+                unretracted = apply_tangent(model, states[index], scale*delta)
+                clipped, _ = clip_state(unretracted, model.layout)
+                states[index] = (scanner.volume_guard.retract(unretracted, clipped)
+                                 if scanner.volume_guard is not None else clipped)
         guard_started = time.monotonic()
         good, guards, trial_cache = _stable_geometry(model, states, constraints, scanner.deadline, guard_cache)
         guard_wall_seconds += time.monotonic() - guard_started
@@ -470,6 +735,13 @@ def _try_restoration_step(path, free, direction, constraints, scanner, loss_befo
             counts["knot_constraints"] += 1
             continue
         trial = replace(path, states=tuple(states))
+        if use_witness_bound and scanner.options.displacement_bound is None:
+            possible = _known_witnesses_can_improve(trial, scanner, loss_before)
+            if possible is None:
+                break
+            if not possible:
+                counts["known_contact_lower_bound"] += 1
+                continue
         reports = scanner.scan(trial)
         loss = _restoration_loss(scanner)
         if any(not row.complete for row in reports):
@@ -483,19 +755,33 @@ def _try_restoration_step(path, free, direction, constraints, scanner, loss_befo
         else:
             return (trial, reports, loss, guards, trial_cache), guard_wall_seconds
         scanner.cache, scanner.witnesses = saved_cache.copy(), saved_witnesses.copy()
+        scanner.chord_witnesses = saved_chords.copy()
     return None, guard_wall_seconds
 
 
-def _restore_contacts(path, objective, constraints, budget, free, scanner):
-    started = time.monotonic()
-    model = path.model
-    free = _resolve_free_indices(path.n_frames, free)
-    scanner.free_frames = frozenset(free)
-    current = path
+@dataclass
+class _RestorationPhase:
+    path: "KinematicPath"
+    reports: list[_IntervalResult]
+    history: list[float]
+    initial_witnesses: int
+    cycles: int
+    guard_reports: tuple
+    geometry_stable: bool | None
+    stop_reason: str | None
+    accepted_models: list[str]
+    rejected: dict[str, int]
+    linear_seconds: float
+    guard_seconds: float
+
+
+def _restore_phase(current, constraints, free, scanner, cycle_limit, *, stop_when_sampled_clear=False):
+    model = current.model
     results = scanner.scan(current)
-    initial = _restoration_loss(scanner)
-    accepted = [initial]
-    witnesses = sum(len(group) for group in scanner.witnesses.values())
+    history = [_restoration_loss(scanner)]
+    witnesses = sum(len(group) for group in scanner.witnesses.values()) + sum(
+        len(group) for group in scanner.chord_witnesses.values()
+    )
     cycles = 0
     linear_solve_wall_seconds = 0.
     guard_wall_seconds = 0.
@@ -504,14 +790,16 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
     methods = (_hinge_step, _target_step)
     accepted_methods = []
     rejected = dict.fromkeys(("knot_constraints", "incomplete_contact_scan", "coincident_contact",
-                              "interval_distance", "contact_loss"), 0)
+                              "interval_distance", "contact_loss", "known_contact_lower_bound"), 0)
     if all(row.complete and row.coincidence is None for row in results):
         guard_started = time.monotonic()
         stable, guards, guard_cache = _stable_geometry(model, current.states, constraints, scanner.deadline)
         guard_wall_seconds += time.monotonic() - guard_started
-    for _ in range(min(scanner.options.max_cycles, budget.max_iterations)):
-        if (accepted[-1] <= 1e-10 or not all(row.complete for row in results) or not free
-                or any(row.coincidence is not None for row in results) or scanner.limit_reason() is not None):
+    for _ in range(cycle_limit):
+        if (history[-1] <= 1e-10 or not all(row.complete for row in results) or not free
+                or any(row.coincidence is not None for row in results) or scanner.limit_reason() is not None
+                or (stop_when_sampled_clear and not any(row.worst is not None or row.chord_worst is not None
+                                                       for row in results))):
             break
         cycles += 1
         solve_started = time.monotonic()
@@ -539,13 +827,13 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
             if not np.isfinite(direction).all():
                 continue
             candidate, guard_cost = _try_restoration_step(
-                current, free, direction, constraints, scanner, accepted[-1], guard_cache, rejected
+                current, free, direction, constraints, scanner, history[-1], guard_cache, rejected
             )
             guard_wall_seconds += guard_cost
             if candidate is not None:
                 current, results, loss, guards, guard_cache = candidate
                 stable = True
-                accepted.append(loss)
+                history.append(loss)
                 accepted_methods.append("hinge" if method is _hinge_step else "target")
                 if method is methods[1]:
                     methods = methods[::-1]
@@ -553,33 +841,95 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
         if candidate is None:
             stop_reason = scanner.limit_reason() or "no_feasible_decreasing_step"
             break
-    detail = _scan_detail(model, scanner, results)
+    return _RestorationPhase(
+        current, results, history, witnesses, cycles, guards, stable, stop_reason,
+        accepted_methods, rejected, linear_solve_wall_seconds, guard_wall_seconds,
+    )
+
+
+def _restore_contacts(path, objective, constraints, budget, free, scanner):
+    started = time.monotonic()
+    model = path.model
+    free = _resolve_free_indices(path.n_frames, free)
+    scanner.free_frames = frozenset(free)
+    current = path
+    if scanner.options.volume_ratio_bounds is not None:
+        scanner.volume_guard = _VolumeGuard(model, scanner.options.volume_ratio_bounds)
+        current = replace(path, states=scanner.volume_guard.initial_states(path, free))
+    cycle_limit = min(scanner.options.max_cycles, budget.max_iterations)
+    stride = scanner.options.trial_probe_stride
+    phases = []
+    probe_phases = []
+    if stride > 1 and scanner.options.probe_progress and cycle_limit >= 2 and free:
+        reserve = scanner.full_scan_upper_bound(current)
+        if reserve < scanner.options.max_evaluations:
+            scanner.begin_probe_phase(stride, scanner.options.max_evaluations - reserve)
+            # The coarse route uses at most two thirds of the outer cycles.
+            coarse = _restore_phase(
+                current, constraints, free, scanner, max(1, 2*cycle_limit//3),
+                stop_when_sampled_clear=True,
+            )
+            current = coarse.path
+            phases.append(coarse)
+            probe_phases.append({
+                "stride": stride, "cycles": coarse.cycles, "evaluations": scanner.evaluations,
+                "loss_A2": coarse.history, "reserved_full_scan_evaluations": reserve,
+            })
+            scanner.begin_probe_phase(1, scanner.options.max_evaluations)
+
+    completed_cycles = sum(phase.cycles for phase in phases)
+    full = _restore_phase(current, constraints, free, scanner, cycle_limit - completed_cycles)
+    phases.append(full)
+    if probe_phases:
+        probe_phases.append({
+            "stride": 1, "cycles": full.cycles,
+            "evaluations": scanner.evaluations - probe_phases[0]["evaluations"],
+            "loss_A2": full.history,
+        })
+    current, reports = full.path, full.reports
+    history = []
+    for phase in phases:
+        series = phase.history
+        if history and series and history[-1] == series[0]:
+            series = series[1:]
+        history.extend(series)
+    cycles = sum(phase.cycles for phase in phases)
+    detail = _scan_detail(model, scanner, reports)
     label = detail["status"]
     if label == "coincident_contact":
         state = SolverStatus.MODEL_INADEQUATE
-    elif stable is None:
+    elif full.geometry_stable is None:
         state = SolverStatus.BUDGET_EXHAUSTED
-    elif not stable or any(row.distance_violation is not None for row in results):
+    elif not full.geometry_stable or any(row.distance_violation is not None for row in reports):
         state = SolverStatus.INFEASIBLE_CONSTRAINTS
     elif label in {"sampled", "certified"}:
         state = SolverStatus.CONVERGED
     else:
         state = SolverStatus.BUDGET_EXHAUSTED
-    detail.update(active_contacts=witnesses, clearance_target_reached=accepted[-1] <= 1e-10,
-                  restoration_loss_A2=accepted, restoration_cycles=cycles,
-                  accepted_step_models=accepted_methods, rejected_trials=rejected,
-                  linear_solve_wall_seconds=linear_solve_wall_seconds, guard_wall_seconds=guard_wall_seconds,
-                  restoration_wall_seconds=time.monotonic()-started)
+    rejected = {key: sum(phase.rejected[key] for phase in phases) for key in full.rejected}
+    detail.update(
+        active_contacts=phases[0].initial_witnesses, clearance_target_reached=history[-1] <= 1e-10,
+        restoration_loss_A2=history, restoration_cycles=cycles,
+        accepted_step_models=[method for phase in phases for method in phase.accepted_models],
+        rejected_trials=rejected, linear_solve_wall_seconds=sum(phase.linear_seconds for phase in phases),
+        guard_wall_seconds=sum(phase.guard_seconds for phase in phases),
+        restoration_wall_seconds=time.monotonic()-started,
+    )
     if state is SolverStatus.BUDGET_EXHAUSTED:
         detail["stop_reason"] = (
-            stop_reason or scanner.limit_reason()
+            full.stop_reason or scanner.limit_reason()
             or ("no_movable_knots" if not free else "iteration_budget"
                 if cycles >= budget.max_iterations else "cycle_budget")
         )
-    return OptimizationResult(model, current.states, current.lambdas, state, objective, initial, accepted[-1],
-                              iterations=cycles, objective_history=tuple(accepted), constraint_reports=guards,
-                              contact_report={"interval_contacts": detail},
-                              message=f"Contact feasibility only: {label}")
+    if scanner.volume_guard is not None:
+        detail["volume_guard"] = scanner.volume_guard.report(current.states)
+    if probe_phases:
+        detail["restoration_probe_phases"] = probe_phases
+    return OptimizationResult(
+        model, current.states, current.lambdas, state, objective, history[0], history[-1],
+        iterations=cycles, objective_history=tuple(history), constraint_reports=full.guard_reports,
+        contact_report={"interval_contacts": detail}, message=f"Contact feasibility only: {label}",
+    )
 
 
 def _interval_optimize(path, objective, constraints, budget, free, options):
