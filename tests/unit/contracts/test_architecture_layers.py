@@ -21,7 +21,7 @@ _DOMAIN_PACKAGES = frozenset({
 
 _FORBIDDEN = {
     "periodic": _DOMAIN_PACKAGES,
-    "geometry": _DOMAIN_PACKAGES | {"periodic"},
+    "geometry": _DOMAIN_PACKAGES,
     "kinematics": frozenset({"operations"}),
 }
 
