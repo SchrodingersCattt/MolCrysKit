@@ -792,7 +792,8 @@ class CovalentDegreePolicy:
 
     Other main-group elements are flagged only when covalent degree exceeds a
     generous upper bound that still admits common protonated and hypervalent
-    species (oxonium, ammonium, SF4/SF6, phosphoranes). Under-coordination is
+    species (oxonium, ammonium, SF6, and hexafluoride pnictogen anions).
+    Under-coordination is
     not flagged here: it is often an incomplete model or a deliberate fragment
     and is left to other checks or human review.
 
@@ -820,8 +821,9 @@ DEFAULT_COVALENT_DEGREE_POLICY = CovalentDegreePolicy(
         "Se": 6,
         "Te": 6,
         "N": 4,
-        "P": 5,
-        "As": 5,
+        "P": 6,
+        "As": 6,
+        "Sb": 6,
         "C": 4,
         "Si": 6,
         "B": 4,

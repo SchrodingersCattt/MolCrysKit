@@ -22,6 +22,9 @@
 - Intramolecular nonbonded-overlap and covalent-degree diagnostics are no
   longer side effects buried in `check_bond_distances`; that check reports
   bonded distance ranges only. Use the new first-class checks instead.
+- Default covalent-degree maxima for phosphorus and arsenic are 6, and
+  antimony is listed at 6, so octahedral hexafluoride anions of the
+  pnictogens are admitted the same way as sulfur hexafluoride.
 
 - `find_polyhedra` defaults to `major` for the central site. Alternative
   orientations are not fused into the moiety or the centre, so a disordered

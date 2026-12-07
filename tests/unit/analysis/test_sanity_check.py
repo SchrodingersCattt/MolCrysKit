@@ -362,6 +362,58 @@ class TestIntramolecularOverlapAndDegree:
         assert ox.passed is True
         assert all(v["symbol"] != "O" for v in ox.details["violations"])
 
+    def test_octahedral_hexafluoride_pnictogens_pass_and_higher_degree_fails(self):
+        """PF6- and AsF6- (degree 6) pass; a seventh P ligand fails."""
+        assert expected_covalent_degree_bounds("P") == ("max", None, 6)
+        assert expected_covalent_degree_bounds("As") == ("max", None, 6)
+        assert expected_covalent_degree_bounds("Sb") == ("max", None, 6)
+
+        def octahedral_xf6(center: str, bond: float):
+            origin = np.array([5.0, 5.0, 5.0])
+            offsets = bond * np.array(
+                [
+                    [1.0, 0.0, 0.0],
+                    [-1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.0, -1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [0.0, 0.0, -1.0],
+                ]
+            )
+            atoms = Atoms(
+                f"{center}FFFFFF",
+                positions=np.vstack([origin, origin + offsets]),
+                cell=[12.0, 12.0, 12.0],
+                pbc=True,
+            )
+            atoms.set_array("molecule_index", np.zeros(7, dtype=int))
+            return atoms
+
+        pf6 = octahedral_xf6("P", 1.58)
+        pf6_result = check_covalent_degree(pf6)
+        assert pf6_result.passed is True
+        assert all(v["symbol"] != "P" for v in pf6_result.details["violations"])
+
+        asf6 = octahedral_xf6("As", 1.72)
+        assert check_covalent_degree(asf6).passed is True
+
+        # Seventh ligand along a body diagonal, still within the P–F bond cutoff
+        # but clear of F–F bonding distances.
+        extra = np.array([5.0, 5.0, 5.0]) + 1.80 * np.array([1.0, 1.0, 1.0]) / np.sqrt(3.0)
+        pf7 = Atoms(
+            "PFFFFFFF",
+            positions=np.vstack([pf6.positions, extra]),
+            cell=[12.0, 12.0, 12.0],
+            pbc=True,
+        )
+        pf7.set_array("molecule_index", np.zeros(8, dtype=int))
+        pf7_result = check_covalent_degree(pf7)
+        assert pf7_result.passed is False
+        phosphorus = [v for v in pf7_result.details["violations"] if v["symbol"] == "P"]
+        assert len(phosphorus) == 1
+        assert phosphorus[0]["degree"] == 7
+        assert phosphorus[0]["expected"] == {"mode": "max", "value": 6}
+
 
 class TestCheckTopologyPreservation:
     def test_same_structure(self, simple_crystal):
