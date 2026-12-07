@@ -138,6 +138,7 @@ from .periodic_path import (
 )
 from .periodic_chain import build_periodic_chains
 from .kinematic_arc import ArcLengthMetric, ArcLengthSampling, ArcLengthSchedule
+from .path_sampling import PathSampling, UniformIndexSampling, UniformProgressSampling, sample_path_frames
 from .kinematic_interval import IntervalContactOptions
 from .kinematic_path import (
     KinematicOptimizationResult,
@@ -365,6 +366,10 @@ __all__ = [
     "ArcLengthMetric",
     "ArcLengthSampling",
     "ArcLengthSchedule",
+    "PathSampling",
+    "UniformIndexSampling",
+    "UniformProgressSampling",
+    "sample_path_frames",
     "IntervalContactOptions",
     "interpolate_kinematic",
     "optimize_kinematic_path",

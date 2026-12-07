@@ -12,6 +12,70 @@ Cartesian structure model.
 Related documents: [Architecture](architecture.md), [API index](api.md),
 [Crystal interpolation workflows](tutorials.md).
 
+## Path output sampling
+
+Generate or optimize a path once, then export it at different resolutions.
+
+```python
+from molcrys_kit.operations import (
+    UniformIndexSampling,
+    UniformProgressSampling,
+    interpolate_crystal,
+    interpolate_kinematic,
+    sample_path_frames,
+)
+
+path = interpolate_kinematic(model, start, end, n_images=1000)
+images = path.to_ase_images(sampling=UniformIndexSampling(10))
+progress_images = path.to_ase_images(sampling=UniformProgressSampling(10))
+discrete_frames = interpolate_crystal(start_crystal, end_crystal, n_images=1000)
+selected = sample_path_frames(discrete_frames, sampling=UniformIndexSampling(10))
+```
+
+The same sampling options apply to `to_crystal_frames()`, `path_to_ase_images()`,
+and `crystal_frames_from_path()`. Without a strategy, exports keep their usual
+node selection. `nodes="output"` keeps requested, waypoint, and resampled nodes.
+`nodes="stored"` also includes internal correction nodes.
+
+- `UniformIndexSampling` selects from the eligible list for either node policy.
+  For `N` eligible frames and `M` output frames, it rounds `i*(N-1)/(M-1)`
+  to the nearest index, with ties rounded up. Counts must satisfy `2 <= M <= N`.
+  The indices are unique and ordered and include the first and last eligible
+  frames. A discrete sequence generated with endpoint exclusion keeps that
+  exclusion. `sample_path_frames()` returns the original frame objects in a
+  new list. Pass pairs of frames and per-frame metadata to select both together.
+- `UniformProgressSampling` evaluates evenly spaced values over the native
+  progress interval, including its bounds. `ArcLengthSampling` spaces samples
+  by the chosen geometric metric. Both require a native evaluator and
+  `nodes="output"`. The discrete helper supports index sampling only.
+  Continuation evaluates off-grid samples with its checked IK correction and
+  propagates typed correction failures.
+
+Explicit sampling can omit waypoints. Pass `require_waypoints=True` to a native
+export to reject a schedule that omits any stored waypoint. This check keeps the
+requested count and spacing rule. Default, unsampled exports retain waypoints.
+
+Sampled native frames carry `path_sampling` in ASE `info` or crystal `metadata`.
+It records the strategy, requested generation count, stored and eligible counts,
+export count, zero-based export ordinal (`export_index`), native `progress`, and
+`source_index` when the progress matches a stored node exactly. Off-grid samples
+have `source_index=None`. The role comes from the matched stored node when one
+exists. For compatibility, `kinematic_frame_index` retains its source-index
+meaning for stored exports and its export-ordinal meaning for arc sampling.
+Uniform-progress exports also use the export ordinal in that legacy field.
+Arc configs record metric and refinement settings. A resolved schedule records
+its available integration and chord diagnostics. Existing certificate fields
+refer to the source path.
+
+The generation grid, control or solve nodes, and validation samples serve
+different purposes. For direct interpolation, more stored frames can sample the
+same control curve. Validate the full path with `validate_kinematic_path()`.
+Exporting leaves the control mesh, stored states and full-path diagnostics
+intact. The sparse frames carry no new clearance certificate for the curve or
+for downstream interpolation.
+
+### Arc-length schedules
+
 `path.arc_length_schedule(ArcLengthSampling(n_images=...))` integrates the
 existing continuous curve on a refined mesh containing its control knots.
 The result provides original progress values, estimated length, the change

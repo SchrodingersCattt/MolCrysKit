@@ -18,6 +18,7 @@ from molcrys_kit.kinematics.observables import AtomPosition
 from molcrys_kit.kinematics.schedules import ObservableSchedule
 from molcrys_kit.kinematics.solver import IKProblem
 from molcrys_kit.kinematics.tasks import ObservableTarget
+from molcrys_kit.operations import UniformIndexSampling, UniformProgressSampling, path_to_ase_images
 
 
 def position_problem(*, frozen=False, max_iterations=200):
@@ -132,6 +133,44 @@ def test_adaptive_subdivision_inserts_an_internal_node():
     exact = resample_continuation(path, n_images=2, preserve_knots=False)
     assert exact.n_frames == 2
     assert "internal" not in exact.node_roles
+
+
+def test_sampled_continuation_exports_keep_source_roles_and_full_path_report():
+    problem, schedule = position_problem(max_iterations=2)
+    result = plan_kinematic_continuation(
+        problem, schedule, n_images=2, adaptive=True, max_subdivisions=1
+    )
+    path = result.path
+    assert path is not None
+    baseline = validate_kinematic_path(path)
+    reports, roles = path.reports, path.node_roles
+
+    thinned = path_to_ase_images(path, sampling=UniformIndexSampling(2))
+    assert [frame.info["kinematic_frame_index"] for frame in thinned] == [0, 2]
+    assert [frame.info["kinematic_node_role"] for frame in thinned] == ["output", "output"]
+    assert thinned[0].info["path_sampling"]["eligible_frame_count"] == 2
+    assert thinned[0].info["path_sampling"]["stored_frame_count"] == 3
+    with pytest.raises(KinematicError, match="3 output images from 2 eligible frames"):
+        path_to_ase_images(path, sampling=UniformIndexSampling(3))
+    stored = path_to_ase_images(path, nodes="stored", sampling=UniformIndexSampling(3))
+    assert stored[1].info["kinematic_node_role"] == "internal"
+
+    assert result.accepted and path.node_roles is roles and path.reports is reports
+    assert validate_kinematic_path(path) == baseline
+
+
+def test_sampled_export_checks_required_waypoints():
+    problem, schedule = position_problem()
+    path = plan_kinematic_continuation(problem, schedule, n_images=2, waypoints=(0.5,)).path
+    assert path is not None
+    for strategy in (UniformIndexSampling, UniformProgressSampling):
+        thinned = path_to_ase_images(path, sampling=strategy(2))
+        assert thinned[0].info["path_sampling"]["requested_frame_count"] == 2
+        assert thinned[0].info["path_sampling"]["eligible_frame_count"] == 3
+        with pytest.raises(KinematicError, match="omits required waypoints"):
+            path_to_ase_images(path, sampling=strategy(2), require_waypoints=True)
+        kept = path_to_ase_images(path, sampling=strategy(3), require_waypoints=True)
+        assert kept[1].info["kinematic_node_role"] == "waypoint"
 
 
 def test_crystal_export_keeps_waypoints_and_drops_internal_nodes():

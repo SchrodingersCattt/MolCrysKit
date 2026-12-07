@@ -52,6 +52,7 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..structures.crystal import MolecularCrystal
     from .kinematic_arc import ArcLengthSampling, ArcLengthSchedule
     from .kinematic_interval import IntervalContactOptions
+    from .path_sampling import PathSampling
 
 #: Absolute progress tolerance of :meth:`KinematicPath.evaluate`. A progress
 #: value inside ``[lambdas[0] - LAMBDA_TOLERANCE, lambdas[-1] + LAMBDA_TOLERANCE]``
@@ -253,7 +254,9 @@ class KinematicPath:
         self,
         *,
         template: "Atoms | None" = None,
-        sampling: ArcLengthSampling | ArcLengthSchedule | None = None,
+        nodes: str = "output",
+        sampling: PathSampling | ArcLengthSchedule | None = None,
+        require_waypoints: bool = False,
         contact_policy_storage: Literal["frame", "trajectory"] | None = None,
         strict: bool = False,
     ) -> list["Atoms"]:
@@ -261,20 +264,26 @@ class KinematicPath:
         from .kinematic_bridge import path_to_ase_images
 
         return path_to_ase_images(
-            self, template=template, sampling=sampling,
-            contact_policy_storage=contact_policy_storage, strict=strict,
+            self, template=template, nodes=nodes, sampling=sampling,
+            require_waypoints=require_waypoints, contact_policy_storage=contact_policy_storage,
+            strict=strict,
         )
 
     def to_crystal_frames(
-        self, *, template: "MolecularCrystal | None" = None,
-        sampling: ArcLengthSampling | ArcLengthSchedule | None = None,
+        self,
+        *,
+        template: "MolecularCrystal | None" = None,
+        nodes: str = "output",
+        sampling: PathSampling | ArcLengthSchedule | None = None,
+        require_waypoints: bool = False,
         strict: bool = False,
     ) -> list["MolecularCrystal"]:
         """Optional crystal adapter; preserves ids, order, cell and pbc."""
         from .kinematic_bridge import crystal_frames_from_path
 
         return crystal_frames_from_path(
-            self, template=template, sampling=sampling, strict=strict,
+            self, template=template, nodes=nodes, sampling=sampling,
+            require_waypoints=require_waypoints, strict=strict,
         )
 
     def describe(self) -> str:
