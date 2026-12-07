@@ -4,6 +4,13 @@
 
 ### Added
 
+- First-class sanity checks `check_intramolecular_overlap` and
+  `check_covalent_degree`, with discoverable exports
+  `CovalentDegreePolicy`, `DEFAULT_COVALENT_DEGREE_POLICY`, and
+  `expected_covalent_degree_bounds`. The default degree policy keeps the
+  strict hydrogen exact-degree rule, allows oxonium and other common
+  hypervalent/main-group maxima, and skips metals.
+
 - Disorder policy for site-centred ligand shells and, when requested, for
   molecule identification. `disorder_realizations` exposes the same rules.
   `find_polyhedra` records `disorder_policy` and `disorder_component_ids`.
@@ -11,6 +18,10 @@
   parent molecule list (a realization does not invent a new molecule index).
 
 ### Changed
+
+- Intramolecular nonbonded-overlap and covalent-degree diagnostics are no
+  longer side effects buried in `check_bond_distances`; that check reports
+  bonded distance ranges only. Use the new first-class checks instead.
 
 - `find_polyhedra` defaults to `major` for the central site. Alternative
   orientations are not fused into the moiety or the centre, so a disordered

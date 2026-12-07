@@ -42,6 +42,8 @@ from .interactions.bonding import get_bonding_threshold
 __all__ = [
     "CheckResult",
     "SanityReport",
+    "CovalentDegreePolicy",
+    "DEFAULT_COVALENT_DEGREE_POLICY",
     "check_hard_clash",
     "check_intermolecular_clash",
     "check_isolated_atoms",
@@ -49,6 +51,9 @@ __all__ = [
     "check_topology_preservation",
     "check_formula_consistency",
     "check_bond_distances",
+    "check_intramolecular_overlap",
+    "check_covalent_degree",
+    "expected_covalent_degree_bounds",
     "sanity_check",
 ]
 
@@ -61,6 +66,8 @@ _SINGLE_CRYSTAL_CHECKS = (
     "hydrogen_presence",
     "formula_consistency",
     "bond_distances",
+    "intramolecular_overlap",
+    "covalent_degree",
 )
 
 # Profiles describe which checks are meaningful for the declared scope of an
@@ -74,6 +81,8 @@ _PROFILE_CHECKS = {
         "intermolecular_clash",
         "isolated_atoms",
         "bond_distances",
+        "intramolecular_overlap",
+        "covalent_degree",
     ),
 }
 _FRAGMENT_SCOPES = frozenset({"fragment", "partial", "subset", "atom_group", "group"})
@@ -769,61 +778,394 @@ def check_formula_consistency(
     )
 
 
-def _intramolecular_contacts(crystal, atoms, i_idx, j_idx, distances, shifts):
-    """Screen the closest periodic image, retaining suspect H-H graph edges."""
-    bonded = set()
-    neighbors = [set() for _ in atoms]
+# ─── Covalent-degree policy ───────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class CovalentDegreePolicy:
+    """Chemically defensible covalent-degree policy for molecular crystals.
+
+    Hydrogen isotopes in multi-atom molecules must have covalent degree exactly
+    one. Isolated diatomic pairs of terminal elements (both atoms neighbour only
+    each other) are exempt from that exact-degree rule and from the bonded-pair
+    overlap exception, so an isolated H2 (or F2) passes.
+
+    Other main-group elements are flagged only when covalent degree exceeds a
+    generous upper bound that still admits common protonated and hypervalent
+    species (oxonium, ammonium, SF4/SF6, phosphoranes). Under-coordination is
+    not flagged here: it is often an incomplete model or a deliberate fragment
+    and is left to other checks or human review.
+
+    Metals are skipped. The ranges do not claim completeness for exotic
+    oxidation states; callers that need those cases should pass an explicit
+    override policy later.
+    """
+
+    exact_degree: dict[str, int]
+    max_degree: dict[str, int]
+    terminal_elements: frozenset[str]
+
+
+# Exact degree for hydrogen isotopes (bridging / multiply bonded H is diagnostic).
+# Upper bounds elsewhere are deliberately generous; see CovalentDegreePolicy.
+DEFAULT_COVALENT_DEGREE_POLICY = CovalentDegreePolicy(
+    exact_degree={"H": 1, "D": 1, "T": 1},
+    max_degree={
+        "F": 1,
+        "Cl": 3,
+        "Br": 3,
+        "I": 3,
+        "O": 4,
+        "S": 6,
+        "Se": 6,
+        "Te": 6,
+        "N": 4,
+        "P": 5,
+        "As": 5,
+        "C": 4,
+        "Si": 6,
+        "B": 4,
+    },
+    terminal_elements=frozenset({"H", "D", "T", "F"}),
+)
+
+
+def expected_covalent_degree_bounds(
+    symbol: str,
+    *,
+    policy: CovalentDegreePolicy | None = None,
+) -> tuple[str, int | None, int | None]:
+    """Return ``(mode, minimum, maximum)`` for one element under *policy*.
+
+    Modes
+    -----
+    ``exact``
+        Degree must equal ``minimum`` (``maximum`` is the same value).
+    ``max``
+        Degree may be any non-negative integer up to ``maximum``.
+    ``skip``
+        Element is not checked (metals and unlisted species).
+    """
+    policy = policy or DEFAULT_COVALENT_DEGREE_POLICY
+    sym = str(symbol)
+    if is_metal_element(sym):
+        return ("skip", None, None)
+    if sym in policy.exact_degree:
+        value = int(policy.exact_degree[sym])
+        return ("exact", value, value)
+    if sym in policy.max_degree:
+        return ("max", None, int(policy.max_degree[sym]))
+    return ("skip", None, None)
+
+
+def _covalent_neighborhood(crystal, atoms, i_idx, j_idx, distances, shifts):
+    """Build covalent neighbour sets and the bonded-pair set for one crystal.
+
+    Recovers covalent H (and other) contacts across periodic boundaries when
+    the molecule graph was inferred from unwrapped Cartesian positions.
+    """
+    bonded: set[tuple[int, int]] = set()
+    neighbors: list[set[int]] = [set() for _ in range(len(atoms))]
     for edge in crystal.get_bond_records():
         i, j = edge.left_global_index, edge.right_global_index
         bonded.add((min(i, j), max(i, j)))
         if edge.role == "covalent":
             neighbors[i].add(j)
             neighbors[j].add(i)
+
     numbers = atoms.numbers
     symbols = atoms.get_chemical_symbols()
     molecules = atoms.arrays["molecule_index"]
-    # An inferred CrystalMolecule graph uses unwrapped Cartesian positions.
-    # Recover covalent H neighbors across a boundary in atom-wrapped inputs.
     for i, j, distance, shift in zip(i_idx, j_idx, distances, shifts):
         if i >= j or molecules[i] != molecules[j] or not np.any(shift):
             continue
-        if (i, j) in bonded or (numbers[i] != 1 and numbers[j] != 1):
+        if (i, j) in bonded:
             continue
+        # Recover missing cross-boundary covalent contacts for inferred graphs.
         if not crystal.molecules[molecules[i]].graph.graph.get("_molcrys_geometry_inferred"):
             continue
         si, sj = symbols[i], symbols[j]
         if si not in ATOMIC_RADII or sj not in ATOMIC_RADII:
             continue
-        threshold = get_bonding_threshold(ATOMIC_RADII[si], ATOMIC_RADII[sj],
-                                          is_metal_element(si), is_metal_element(sj))
+        threshold = get_bonding_threshold(
+            ATOMIC_RADII[si],
+            ATOMIC_RADII[sj],
+            is_metal_element(si),
+            is_metal_element(sj),
+        )
         if distance < threshold and classify_bond_role(si, sj, distance) == "covalent":
             bonded.add((i, j))
             neighbors[i].add(j)
             neighbors[j].add(i)
-    molecule_sizes = Counter(molecules)
-    bad_h = [
-        {"atom": i, "degree": len(neighbors[i]), "neighbors": sorted(neighbors[i])}
-        for i in range(len(atoms)) if numbers[i] == 1 and molecule_sizes[molecules[i]] > 1
-        and len(neighbors[i]) != 1
-    ]
+    return bonded, neighbors
+
+
+def _is_isolated_diatomic_pair(
+    i: int,
+    j: int,
+    neighbors: Sequence[set[int]],
+    symbols: Sequence[str],
+    policy: CovalentDegreePolicy,
+) -> bool:
+    """True when i-j is a lone terminal–terminal diatomic (e.g. isolated H2)."""
+    if symbols[i] not in policy.terminal_elements:
+        return False
+    if symbols[j] not in policy.terminal_elements:
+        return False
+    return neighbors[i] == {j} and neighbors[j] == {i}
+
+
+def _intramolecular_overlap_records(
+    crystal,
+    atoms,
+    i_idx,
+    j_idx,
+    distances,
+    shifts,
+    *,
+    vdw_scale: float,
+    policy: CovalentDegreePolicy,
+) -> list[dict]:
+    """Severe intramolecular nonbonded overlaps under periodic boundaries.
+
+    Ordinary bonded pairs are skipped. A graph edge between two terminal
+    elements remains an overlap candidate when it is not an isolated diatomic
+    (at least one partner has another covalent neighbour). That generalises the
+    crowded H–H / shared-contact case from the original bond-distance side
+    effect.
+    """
+    bonded, neighbors = _covalent_neighborhood(
+        crystal, atoms, i_idx, j_idx, distances, shifts
+    )
+    symbols = atoms.get_chemical_symbols()
+    molecules = atoms.arrays["molecule_index"]
     vdw = np.array([VDW_RADII.get(s, 0.0) for s in symbols])
-    scale = SANITY_CHECK_CONFIG["intramolecular_nonbonded_vdw_scale"]
-    closest = {}
+    closest: dict[tuple[int, int], dict] = {}
     for i, j, distance in zip(i_idx, j_idx, distances):
         if i >= j or molecules[i] != molecules[j]:
             continue
-        pair = int(i), int(j)
+        pair = (int(i), int(j))
         if pair in bonded:
-            # A C-H...H-O overlap can itself create a geometric H-H edge.
-            # Only two singly bonded hydrogens can form an isolated H2 bond.
-            if numbers[i] != 1 or numbers[j] != 1 or (neighbors[i] == {j} and neighbors[j] == {i}):
+            if _is_isolated_diatomic_pair(i, j, neighbors, symbols, policy):
+                continue
+            # Shared contact of terminal elements (e.g. C–H···H–O perceived as H–H).
+            if (
+                symbols[i] not in policy.terminal_elements
+                or symbols[j] not in policy.terminal_elements
+            ):
                 continue
         if not vdw[i] or not vdw[j]:
             continue
-        limit = float(scale * (vdw[i] + vdw[j]))
+        limit = float(vdw_scale * (vdw[i] + vdw[j]))
         if distance < limit and (pair not in closest or distance < closest[pair]["distance_A"]):
-            closest[pair] = {"pair": pair, "distance_A": float(distance), "cutoff_A": limit}
-    return list(closest.values()), bad_h
+            closest[pair] = {
+                "pair": pair,
+                "distance_A": float(distance),
+                "cutoff_A": limit,
+                "symbols": (symbols[i], symbols[j]),
+            }
+    return list(closest.values())
+
+
+def _covalent_degree_violations(
+    crystal,
+    atoms,
+    i_idx,
+    j_idx,
+    distances,
+    shifts,
+    *,
+    policy: CovalentDegreePolicy,
+) -> list[dict]:
+    """List atoms whose covalent degree violates *policy*."""
+    _, neighbors = _covalent_neighborhood(
+        crystal, atoms, i_idx, j_idx, distances, shifts
+    )
+    symbols = atoms.get_chemical_symbols()
+    molecules = atoms.arrays["molecule_index"]
+    molecule_sizes = Counter(molecules)
+    violations: list[dict] = []
+    for index, symbol in enumerate(symbols):
+        if molecule_sizes[molecules[index]] <= 1:
+            continue
+        degree = len(neighbors[index])
+        # Isolated diatomic terminals satisfy the exact-degree spirit (degree 1).
+        mode, minimum, maximum = expected_covalent_degree_bounds(symbol, policy=policy)
+        if mode == "skip":
+            continue
+        if mode == "exact":
+            # Isolated H2 already has degree 1 and therefore satisfies exact=1.
+            if degree == minimum:
+                continue
+            violations.append(
+                {
+                    "atom": index,
+                    "symbol": symbol,
+                    "degree": degree,
+                    "expected": {"mode": "exact", "value": minimum},
+                    "neighbors": sorted(neighbors[index]),
+                }
+            )
+            continue
+        if mode == "max" and maximum is not None and degree > maximum:
+            violations.append(
+                {
+                    "atom": index,
+                    "symbol": symbol,
+                    "degree": degree,
+                    "expected": {"mode": "max", "value": maximum},
+                    "neighbors": sorted(neighbors[index]),
+                }
+            )
+    return violations
+
+
+def _neighbor_list_for_sanity(atoms):
+    """ASE neighbour list covering covalent and intramolecular-overlap cutoffs."""
+    symbols = atoms.get_chemical_symbols()
+    radii = np.array([ATOMIC_RADII.get(sym, 0.7) for sym in symbols], dtype=float)
+    bond_scale = BONDING_CONFIG["NON_METAL_THRESHOLD_FACTOR"]
+    max_cutoff = max(
+        2 * radii.max() * bond_scale + 0.1,
+        2 * max((VDW_RADII.get(s, 0.0) for s in symbols), default=0.0)
+        * SANITY_CHECK_CONFIG["intramolecular_nonbonded_vdw_scale"],
+    )
+    return neighbor_list("ijdS", atoms, cutoff=max_cutoff)
+
+
+def check_intramolecular_overlap(
+    crystal,
+    *,
+    vdw_scale: float | None = None,
+    policy: CovalentDegreePolicy | None = None,
+) -> CheckResult:
+    """Flag severe intramolecular nonbonded overlaps (element-general).
+
+    A pair in the same molecule fails when the closest periodic image is closer
+    than ``vdw_scale`` times the sum of van der Waals radii. Ordinary covalent
+    bonds are exempt. A perceived bond between two terminal elements remains an
+    overlap when it is not an isolated diatomic (shared-contact exception).
+
+    Parameters
+    ----------
+    crystal : MolecularCrystal or ASE Atoms
+        Structure to validate.
+    vdw_scale : float, optional
+        Scale applied to the sum of van der Waals radii. Default from config
+        (0.5).
+    policy : CovalentDegreePolicy, optional
+        Supplies the terminal-element set used for the shared-contact exception.
+
+    Returns
+    -------
+    CheckResult
+        ``details`` contains ``contacts``, ``vdw_scale_used``.
+    """
+    policy = policy or DEFAULT_COVALENT_DEGREE_POLICY
+    vdw_scale = _get_config("intramolecular_nonbonded_vdw_scale", vdw_scale)
+    mc = _ensure_molecular_crystal(crystal)
+    atoms = mc.to_ase()
+    if "molecule_index" not in atoms.arrays or len(atoms) < 2:
+        return CheckResult(
+            name="intramolecular_overlap",
+            passed=True,
+            message="Fewer than 2 atoms or no molecule index; nothing to check.",
+            details={"contacts": [], "vdw_scale_used": vdw_scale},
+        )
+    i_idx, j_idx, dists, shifts = _neighbor_list_for_sanity(atoms)
+    contacts = _intramolecular_overlap_records(
+        mc,
+        atoms,
+        i_idx,
+        j_idx,
+        dists,
+        shifts,
+        vdw_scale=float(vdw_scale),
+        policy=policy,
+    )
+    passed = not contacts
+    message = (
+        "No intramolecular nonbonded overlaps."
+        if passed
+        else f"{len(contacts)} intramolecular nonbonded overlap(s)."
+    )
+    return CheckResult(
+        name="intramolecular_overlap",
+        passed=passed,
+        message=message,
+        details={"contacts": contacts, "vdw_scale_used": float(vdw_scale)},
+    )
+
+
+def check_covalent_degree(
+    crystal,
+    *,
+    policy: CovalentDegreePolicy | None = None,
+) -> CheckResult:
+    """Flag atoms whose covalent degree violates the element policy.
+
+    See :class:`CovalentDegreePolicy` for the chemically defensible defaults:
+    hydrogen isotopes must have degree one (isolated H2 exempt); other
+    main-group elements fail only above a generous maximum; metals are skipped.
+
+    Parameters
+    ----------
+    crystal : MolecularCrystal or ASE Atoms
+        Structure to validate.
+    policy : CovalentDegreePolicy, optional
+        Override for the default expected-degree policy.
+
+    Returns
+    -------
+    CheckResult
+        ``details`` contains ``violations`` and a serialisable ``policy`` summary.
+    """
+    policy = policy or DEFAULT_COVALENT_DEGREE_POLICY
+    mc = _ensure_molecular_crystal(crystal)
+    atoms = mc.to_ase()
+    if "molecule_index" not in atoms.arrays or len(atoms) < 2:
+        return CheckResult(
+            name="covalent_degree",
+            passed=True,
+            message="Fewer than 2 atoms or no molecule index; nothing to check.",
+            details={
+                "violations": [],
+                "policy": {
+                    "exact_degree": dict(policy.exact_degree),
+                    "max_degree": dict(policy.max_degree),
+                    "terminal_elements": sorted(policy.terminal_elements),
+                },
+            },
+        )
+    i_idx, j_idx, dists, shifts = _neighbor_list_for_sanity(atoms)
+    violations = _covalent_degree_violations(
+        mc,
+        atoms,
+        i_idx,
+        j_idx,
+        dists,
+        shifts,
+        policy=policy,
+    )
+    passed = not violations
+    message = (
+        "Covalent degrees within policy."
+        if passed
+        else f"{len(violations)} covalent-degree violation(s)."
+    )
+    return CheckResult(
+        name="covalent_degree",
+        passed=passed,
+        message=message,
+        details={
+            "violations": violations,
+            "policy": {
+                "exact_degree": dict(policy.exact_degree),
+                "max_degree": dict(policy.max_degree),
+                "terminal_elements": sorted(policy.terminal_elements),
+            },
+        },
+    )
 
 
 def check_bond_distances(
@@ -837,8 +1179,11 @@ def check_bond_distances(
     Uses MolCrysKit-compatible covalent radii thresholds to identify bonds,
     then verifies each bond distance falls within
     ``[min_factor × expected, max_factor × expected]``.
-    Also checks intramolecular nonbonded distances under periodic boundaries
-    and the covalent degree of hydrogen in multiatom molecules.
+
+    Intramolecular nonbonded overlaps and covalent-degree violations are
+    first-class checks: :func:`check_intramolecular_overlap` and
+    :func:`check_covalent_degree`. They are no longer side effects of this
+    routine.
 
     Parameters
     ----------
@@ -862,7 +1207,6 @@ def check_bond_distances(
     mc = _ensure_molecular_crystal(crystal)
     atoms = mc.to_ase()
 
-    # Build bond pairs using MCK-compatible thresholds
     bond_scale = BONDING_CONFIG["NON_METAL_THRESHOLD_FACTOR"]
     min_dist = BONDING_CONFIG["MIN_COVALENT_DISTANCE"]
 
@@ -872,14 +1216,9 @@ def check_bond_distances(
     for i, sym in enumerate(symbols):
         radii[i] = ATOMIC_RADII.get(sym, 0.7)
 
-    max_cutoff = max(
-        2 * radii.max() * bond_scale + 0.1,
-        2 * max(VDW_RADII.get(s, 0.0) for s in symbols)
-        * SANITY_CHECK_CONFIG["intramolecular_nonbonded_vdw_scale"],
-    )
-    i_idx, j_idx, dists, shifts = neighbor_list("ijdS", atoms, cutoff=max_cutoff)
+    max_cutoff = 2 * radii.max() * bond_scale + 0.1
+    i_idx, j_idx, dists = neighbor_list("ijd", atoms, cutoff=max_cutoff)
 
-    # Identify bonds and check their distances
     out_of_range: list[dict] = []
     seen: set[tuple[int, int]] = set()
     n_bonds = 0
@@ -891,14 +1230,13 @@ def check_bond_distances(
 
         expected_max = (radii[ii] + radii[jj]) * bond_scale
         if dd > expected_max:
-            continue  # Not a bond
+            continue
         if dd < min_dist:
-            continue  # Below minimum covalent distance (handled by hard_clash)
+            continue
 
         seen.add(pair_key)
         n_bonds += 1
 
-        # Expected bond length is approximately (r_i + r_j)
         expected = radii[ii] + radii[jj]
         factor = float(dd) / expected if expected > 0 else float("inf")
 
@@ -911,16 +1249,12 @@ def check_bond_distances(
             })
 
     n_bad = len(out_of_range)
-    overlaps, bad_h = _intramolecular_contacts(mc, atoms, i_idx, j_idx, dists, shifts)
-    passed = n_bad == 0 and not overlaps and not bad_h
-    findings = []
-    if n_bad:
-        findings.append(f"{n_bad}/{n_bonds} bond(s) outside [{min_factor:.2f}, {max_factor:.2f}] × expected.")
-    if overlaps:
-        findings.append(f"{len(overlaps)} intramolecular nonbonded overlap(s).")
-    if bad_h:
-        findings.append(f"{len(bad_h)} hydrogen(s) with covalent degree other than one.")
-    message = " ".join(findings) or f"All {n_bonds} bonds within range."
+    passed = n_bad == 0
+    message = (
+        f"All {n_bonds} bonds within range."
+        if passed
+        else f"{n_bad}/{n_bonds} bond(s) outside [{min_factor:.2f}, {max_factor:.2f}] × expected."
+    )
 
     return CheckResult(
         name="bond_distances",
@@ -929,9 +1263,6 @@ def check_bond_distances(
         details={
             "n_bonds_checked": n_bonds,
             "out_of_range": out_of_range,
-            "intramolecular_nonbonded_contacts": overlaps,
-            "intramolecular_nonbonded_vdw_scale": SANITY_CHECK_CONFIG["intramolecular_nonbonded_vdw_scale"],
-            "hydrogen_degree_violations": bad_h,
             "min_factor_used": min_factor,
             "max_factor_used": max_factor,
         },
@@ -1028,7 +1359,8 @@ def sanity_check(
         profile-excluded checks are returned as skipped.
         Valid names: ``"hard_clash"``, ``"intermolecular_clash"``,
         ``"isolated_atoms"``, ``"hydrogen_presence"``,
-        ``"formula_consistency"``, ``"bond_distances"``.
+        ``"formula_consistency"``, ``"bond_distances"``,
+        ``"intramolecular_overlap"``, ``"covalent_degree"``.
     hard_clash_scale : float, optional
         Override for hard clash scale factor.
     hard_clash_tolerance : float, optional
@@ -1117,6 +1449,10 @@ def sanity_check(
                 min_factor=bond_distance_min_factor,
                 max_factor=bond_distance_max_factor,
             )
+        elif check_name == "intramolecular_overlap":
+            result = check_intramolecular_overlap(crystal)
+        elif check_name == "covalent_degree":
+            result = check_covalent_degree(crystal)
         else:
             result = CheckResult(
                 name=check_name,

@@ -10,11 +10,14 @@ from molcrys_kit.analysis.sanity_check import (
     CheckResult,
     SanityReport,
     check_bond_distances,
+    check_covalent_degree,
     check_hard_clash,
     check_hydrogen_presence,
     check_intermolecular_clash,
+    check_intramolecular_overlap,
     check_isolated_atoms,
     check_topology_preservation,
+    expected_covalent_degree_bounds,
     sanity_check,
 )
 from molcrys_kit.structures.crystal import MolecularCrystal
@@ -267,22 +270,12 @@ class TestSanityProfiles:
 
 
 class TestCheckBondDistances:
-    def test_periodic_hydrogens_with_and_without_a_bond(self):
-        atoms = Atoms("CHHO", positions=[[8, 0, 0], [9.09, 0, 0],
-                                         [0.15, 0, 0], [1.11, 0, 0]], cell=[10]*3, pbc=True)
-        atoms.set_array("molecule_index", np.zeros(4, dtype=int))
-        details = check_bond_distances(atoms).details
-        pairs = details["intramolecular_nonbonded_contacts"]
-        assert [(p["pair"], p["distance_A"]) for p in pairs] == [((1, 2), pytest.approx(1.06))]
-        assert details["hydrogen_degree_violations"] == []
-        h2 = Atoms("H2", positions=[[9.69, 0, 0], [0.43, 0, 0]], cell=[10]*3, pbc=True)
-        h2.set_array("molecule_index", np.zeros(2, dtype=int))
-        assert check_bond_distances(h2).passed
-
     def test_normal_crystal(self, simple_crystal):
         result = check_bond_distances(simple_crystal)
         assert result.passed is True
         assert result.details["n_bonds_checked"] > 0
+        assert "intramolecular_nonbonded_contacts" not in result.details
+        assert "hydrogen_degree_violations" not in result.details
 
     def test_strict_factor(self, simple_crystal):
         # Very strict factor should catch even slightly non-ideal bonds
@@ -291,6 +284,83 @@ class TestCheckBondDistances:
         # So factor ≈ 1.01 — borderline, could go either way
         # Just verify the function runs without error
         assert isinstance(result, CheckResult)
+
+
+class TestIntramolecularOverlapAndDegree:
+    def test_periodic_hydrogens_shared_contact_and_isolated_h2(self):
+        atoms = Atoms(
+            "CHHO",
+            positions=[[8, 0, 0], [9.09, 0, 0], [0.15, 0, 0], [1.11, 0, 0]],
+            cell=[10] * 3,
+            pbc=True,
+        )
+        atoms.set_array("molecule_index", np.zeros(4, dtype=int))
+        overlap = check_intramolecular_overlap(atoms)
+        pairs = overlap.details["contacts"]
+        assert [(p["pair"], p["distance_A"]) for p in pairs] == [
+            ((1, 2), pytest.approx(1.06))
+        ]
+        assert check_covalent_degree(atoms).details["violations"] == []
+
+        h2 = Atoms("H2", positions=[[9.69, 0, 0], [0.43, 0, 0]], cell=[10] * 3, pbc=True)
+        h2.set_array("molecule_index", np.zeros(2, dtype=int))
+        assert check_intramolecular_overlap(h2).passed
+        assert check_covalent_degree(h2).passed
+        assert check_bond_distances(h2).passed
+
+    def test_non_hydrogen_shared_contact_overlap(self):
+        """Crowded F···F contact that is not an isolated diatomic still flags."""
+        atoms = Atoms(
+            "CFF",
+            positions=[[0.0, 0.0, 0.0], [1.35, 0.0, 0.0], [1.35, 0.90, 0.0]],
+            cell=[10.0, 10.0, 10.0],
+            pbc=True,
+        )
+        atoms.set_array("molecule_index", np.zeros(3, dtype=int))
+        overlap = check_intramolecular_overlap(atoms)
+        assert overlap.passed is False
+        assert any(set(c["pair"]) == {1, 2} for c in overlap.details["contacts"])
+        assert all(c["symbols"] == ("F", "F") for c in overlap.details["contacts"])
+
+    def test_non_hydrogen_degree_violation_and_oxonium_passes(self):
+        """Pentavalent carbon fails; oxonium oxygen (degree 3) stays within policy."""
+        assert expected_covalent_degree_bounds("C") == ("max", None, 4)
+        assert expected_covalent_degree_bounds("O") == ("max", None, 4)
+
+        # Approximate CH5: carbon with five hydrogens at bonding distance.
+        c_pos = np.array([5.0, 5.0, 5.0])
+        h_dirs = np.array(
+            [
+                [1.0, 1.0, 1.0],
+                [1.0, -1.0, -1.0],
+                [-1.0, 1.0, -1.0],
+                [-1.0, -1.0, 1.0],
+                [1.0, -1.0, 1.0],
+            ],
+            dtype=float,
+        )
+        h_dirs /= np.linalg.norm(h_dirs, axis=1)[:, None]
+        positions = np.vstack([c_pos, c_pos + 1.09 * h_dirs])
+        atoms = Atoms(
+            "CHHHHH",
+            positions=positions,
+            cell=[12.0, 12.0, 12.0],
+            pbc=True,
+        )
+        atoms.set_array("molecule_index", np.zeros(6, dtype=int))
+        degree = check_covalent_degree(atoms)
+        assert degree.passed is False
+        carbon = [v for v in degree.details["violations"] if v["symbol"] == "C"]
+        assert len(carbon) == 1
+        assert carbon[0]["degree"] == 5
+        assert carbon[0]["expected"] == {"mode": "max", "value": 4}
+
+        from molcrys_kit.io.cif import read_mol_crystal
+
+        oxonium = read_mol_crystal("tests/data/cif/synthetic_crowded_oxonium.cif")
+        ox = check_covalent_degree(oxonium)
+        assert ox.passed is True
+        assert all(v["symbol"] != "O" for v in ox.details["violations"])
 
 
 class TestCheckTopologyPreservation:
@@ -309,7 +379,7 @@ class TestCheckTopologyPreservation:
 class TestSanityCheck:
     def test_default_all_checks(self, simple_crystal):
         report = sanity_check(simple_crystal)
-        assert len(report) == 6  # All single-crystal checks
+        assert len(report) == 8  # All single-crystal checks
         assert report.passed is True
 
     def test_select_checks(self, simple_crystal):
@@ -403,7 +473,7 @@ class TestRealStructureSmoke:
         report = sanity_check(cif_crystal)
         # We don't assert pass/fail — just that it doesn't crash and returns valid report
         assert isinstance(report, SanityReport)
-        assert len(report) == 6
+        assert len(report) == 8
         for r in report:
             assert isinstance(r, CheckResult)
             assert isinstance(r.passed, bool)
@@ -420,4 +490,8 @@ class TestRealStructureSmoke:
         result = check_hydrogen_presence(cif_crystal)
         assert isinstance(result, CheckResult)
         result = check_bond_distances(cif_crystal)
+        assert isinstance(result, CheckResult)
+        result = check_intramolecular_overlap(cif_crystal)
+        assert isinstance(result, CheckResult)
+        result = check_covalent_degree(cif_crystal)
         assert isinstance(result, CheckResult)
