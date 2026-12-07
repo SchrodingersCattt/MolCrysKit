@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from ase import Atoms
-from ase.io import write
+from ase.io import read, write
 from click.testing import CliRunner
 
 from molcrys_kit.cli import main
@@ -2013,6 +2013,68 @@ def test_interpolate_rejects_zero_images(tmp_path: Path) -> None:
     )
     assert result.exit_code != 0
     assert "--n-images must be >= 1." in result.output
+
+
+@pytest.mark.parametrize(
+    "generation_count, export_count, extra_args, indices",
+    [
+        (1000, 10, [], list(range(0, 1000, 111))),
+        (4, 3, ["--exclude-endpoints"], [0, 2, 3]),
+    ],
+)
+def test_interpolate_samples_original_frames(
+    tmp_path: Path, generation_count, export_count, extra_args, indices,
+) -> None:
+    start, end = tmp_path / "start.cif", tmp_path / "end.cif"
+    atoms = Atoms("CO", positions=[(1, 1, 1), (2.2, 1, 1)], cell=[12, 12, 12], pbc=True)
+    write(start, atoms)
+    atoms.translate([4, 0, 0])
+    write(end, atoms)
+    full, sampled = tmp_path / "full.extxyz", tmp_path / "sampled.extxyz"
+    command = ["operate", "interpolate", str(start), str(end), "--n-images", str(generation_count), *extra_args]
+    runner = CliRunner()
+    unsampled = runner.invoke(main, [*command, "-o", str(full)])
+    assert unsampled.exit_code == 0, unsampled.output
+    sampling_args = ["--sampling", "uniform-index"] if extra_args else []
+    result = runner.invoke(main, [*command, "-o", str(sampled), "--n-output-images", str(export_count), *sampling_args])
+    assert result.exit_code == 0, result.output
+
+    original = read(full, index=":")
+    exports = read(sampled, index=":")
+    assert len(original) == generation_count
+    assert all("path_sampling" not in frame.info for frame in original)
+    assert len(exports) == export_count
+    for ordinal, (index, frame) in enumerate(zip(indices, exports, strict=True)):
+        assert (frame.positions == original[index].positions).all()
+        assert (frame.cell.array == original[index].cell.array).all()
+        provenance = frame.info["path_sampling"]
+        assert provenance["source_index"] == index
+        assert provenance["export_index"] == ordinal
+        assert provenance["requested_frame_count"] == generation_count
+        assert provenance["export_frame_count"] == export_count
+        assert provenance["strategy"] == "uniform-index"
+    bounds = (0.2, 0.8) if extra_args else (0., 1.)
+    assert tuple(exports[i].info["path_sampling"]["progress"] for i in (0, -1)) == pytest.approx(bounds)
+
+
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        (["--sampling", "uniform-index"], "--sampling requires --n-output-images"),
+        (["--n-output-images", "1"], "Invalid value for '--n-output-images'"),
+        (["--n-output-images", "12"], "--n-output-images cannot exceed --n-images"),
+        (["--n-output-images", "3", "--sampling", "uniform-progress"], "uniform-progress"),
+        (["--n-output-images", "3", "--sampling", "arc-length"], "arc-length"),
+    ],
+)
+def test_interpolate_rejects_invalid_sampling(tmp_path: Path, args, message) -> None:
+    output = tmp_path / "sampled.extxyz"
+    result = CliRunner().invoke(
+        main, ["operate", "interpolate", str(DAP4), str(DAP4), "-o", str(output), *args]
+    )
+    assert result.exit_code == 2
+    assert message in result.output
+    assert not output.exists()
 
 
 def test_analyze_bfdh() -> None:

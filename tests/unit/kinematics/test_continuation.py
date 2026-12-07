@@ -17,8 +17,9 @@ from molcrys_kit.kinematics.continuation import (
 from molcrys_kit.kinematics.observables import AtomPosition
 from molcrys_kit.kinematics.errors import KinematicError
 from molcrys_kit.kinematics.schedules import ObservableSchedule
-from molcrys_kit.kinematics.solver import IKProblem, solve_kinematic_ik
+from molcrys_kit.kinematics.solver import IKProblem, IKStatus, solve_kinematic_ik
 from molcrys_kit.kinematics.tasks import ObservableTarget
+from molcrys_kit.operations import ArcLengthSchedule, UniformProgressSampling, path_to_ase_images
 from molcrys_kit.operations.kinematic_path import (
     optimize_kinematic_path,
     resample_kinematic_path,
@@ -39,6 +40,27 @@ def position_problem(*, frozen=False):
         observable, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], method="arc"
     )
     return problem, schedule
+
+
+def test_exports_correct_off_grid_samples_and_propagate_typed_ik_failure(monkeypatch):
+    problem, schedule = position_problem()
+    path = plan_kinematic_continuation(problem, schedule, n_images=2).path
+    assert path is not None
+    arc = ArcLengthSchedule((0., 0.25, 0.5, 0.75, 1.), np.pi / 2, 0., 0.)
+    for sampling in (UniformProgressSampling(5), arc):
+        images = path_to_ase_images(path, sampling=sampling)
+        assert [image.info["path_sampling"]["source_index"] for image in images] == [0, None, None, None, 1]
+        assert [image.info.get("kinematic_node_role") for image in images] == ["output", None, None, None, "output"]
+        for image, progress in zip(images, arc.s_grid, strict=True):
+            np.testing.assert_allclose(image.positions[0], schedule.value(progress), atol=1e-8)
+
+    failed = replace(path.reports[0], status=IKStatus.TARGET_NOT_REACHED)
+    monkeypatch.setattr("molcrys_kit.kinematics.solver.solve_kinematic_ik", lambda problem: failed)
+    for sampling in (UniformProgressSampling(5), arc):
+        with pytest.raises(ContinuationError) as caught:
+            path_to_ase_images(path, sampling=sampling)
+        assert caught.value.progress == 0.25
+        assert caught.value.result is failed
 
 
 def test_predictor_corrector_and_queries_reach_each_scheduled_target():

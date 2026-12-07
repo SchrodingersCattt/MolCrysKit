@@ -94,9 +94,26 @@ see [Mercury import limitations](mryx.md). `--resolve-disorder` is rejected for 
 | `mck operate disorder-supercell INPUT` | Assemble selected disorder replicas into translated cells | `-o/--output OUTPUT`, `--scale A B C`, `--replica-index INT` (repeat once per cell), `--method {optimal,random,enumerate}`, `--seed INT`, `--coupled`, `--symmetry-consistent`, `--strict-formula`, `--independent-assemblies`, `--allow-lossy-occupancy` |
 | `mck operate vacancy INPUT` | Generate vacancy defects | `-o/--output OUTPUT`, `--species SPECIES_ID COUNT` (repeatable), `--seed-index INT`, `--method STR`, `--random-seed INT` |
 | `mck operate desolvate INPUT` | Remove solvent molecules | `-o/--output OUTPUT`, `--targets STR` (repeatable, required), `--allow-unmatched`, `--allow-lossy-occupancy` |
-| `mck operate interpolate START END` | Interpolate between structures | `-o/--output OUTPUT`, `--method {se3_screw,com_so3,slerp}`, `--n-images INT`, `--include-endpoints/--exclude-endpoints` |
+| `mck operate interpolate START END` | Interpolate between structures | `-o/--output OUTPUT`, `--method {se3_screw,com_so3,slerp}`, `--n-images INT`, `--n-output-images INT`, `--sampling uniform-index`, `--include-endpoints/--exclude-endpoints` |
 | `mck operate transform-cell INPUT` | Change the periodic cell while keeping molecules intact | `-o/--output OUTPUT`, `--lattice` (9 values) or `--matrix` (9 values), `--position-mode {rigid_molecule,affine}`, `--wrap-mode {centroid,atom,none}`, `--json` |
 | `mck operate reorient INPUT` | Reorient crystal for axis-aligned simulations | `-o/--output OUTPUT`, `--direction H K L`, `--target-axis {x,y,z}` (default: z), `--no-reduce` |
+
+```bash
+mck operate interpolate start.cif end.cif --n-images 1000 --n-output-images 10 -o path.extxyz
+```
+
+`--n-images` sets the number of generated frames (default 11). With
+`--exclude-endpoints`, all of those frames are interior. With no export count,
+the command writes every generated frame. `--n-output-images` selects between
+2 and `--n-images` existing frames, including the first and last generated
+frames. `--sampling` requires an export count and defaults to `uniform-index`.
+Ordinary crystal interpolation returns a discrete sequence and supports only
+this strategy. Use the [native kinematic API](kinematics.md#path-output-sampling)
+for uniform-progress or arc-length sampling.
+
+ExtXYZ keeps the `path_sampling` metadata on each sampled frame, including the
+generation and export counts, original zero-based index, progress, and
+interpolation method. Numbered output files use the export order in their names.
 
 ### `mck analyze` — Analyze crystals and print reports
 
