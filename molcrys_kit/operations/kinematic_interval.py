@@ -873,7 +873,8 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
             phases.append(coarse)
             probe_phases.append({
                 "stride": stride, "cycles": coarse.cycles, "evaluations": scanner.evaluations,
-                "loss_A2": coarse.history, "reserved_full_scan_evaluations": reserve,
+                "loss_A2": coarse.history, "objective_regime": "coarse_probes",
+                "reserved_full_scan_evaluations": reserve,
             })
             scanner.begin_probe_phase(1, scanner.options.max_evaluations)
 
@@ -884,7 +885,7 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
         probe_phases.append({
             "stride": 1, "cycles": full.cycles,
             "evaluations": scanner.evaluations - probe_phases[0]["evaluations"],
-            "loss_A2": full.history,
+            "loss_A2": full.history, "objective_regime": "full_probes",
         })
     current, reports = full.path, full.reports
     history = []

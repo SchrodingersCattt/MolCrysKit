@@ -520,6 +520,12 @@ KINEMATICS_FRAME_CONTACT_POLICY = "kinematic_contact_policy"
 KINEMATICS_FRAME_CONTACT_POLICY_ORIGIN = "kinematic_contact_policy_origin"
 KINEMATICS_FRAME_CONTACT_POLICY_SCOPE = "kinematic_contact_policy_scope"
 
+# Arc-export chord-contact diagnostics shared by ASE and crystal adapters.
+KINEMATICS_FRAME_CHORD_CONTACT_STATUS = "kinematic_chord_contact_status"
+KINEMATICS_FRAME_CHORD_CONTACT_LOSS = "kinematic_chord_contact_loss_A2"
+KINEMATICS_FRAME_CHORD_CONTACT_EVALUATIONS = "kinematic_chord_contact_evaluations"
+KINEMATICS_FRAME_CHORD_CV = "kinematic_chord_cv"
+
 # Trust region and regularization for a linearized interval-restoration step.
 KINEMATICS_RESTORATION_TANGENT_LIMIT = 0.12
 KINEMATICS_RESTORATION_REGULARIZATION = 0.01

@@ -27,6 +27,10 @@ from ..constants.config import (
     KEY_FRAC_Y,
     KEY_FRAC_Z,
     KEY_IMAGE_SHIFT,
+    KINEMATICS_FRAME_CHORD_CONTACT_EVALUATIONS as _FRAME_INFO_CHORD_CONTACT_EVALUATIONS,
+    KINEMATICS_FRAME_CHORD_CONTACT_LOSS as _FRAME_INFO_CHORD_CONTACT_LOSS,
+    KINEMATICS_FRAME_CHORD_CONTACT_STATUS as _FRAME_INFO_CHORD_CONTACT_STATUS,
+    KINEMATICS_FRAME_CHORD_CV as _FRAME_INFO_CHORD_CV,
     KINEMATICS_FRAME_CONTACT_POLICY as _FRAME_INFO_CONTACT_POLICY,
     KINEMATICS_FRAME_CONTACT_POLICY_ORIGIN as _FRAME_INFO_CONTACT_POLICY_ORIGIN,
     KINEMATICS_FRAME_CONTACT_POLICY_SCOPE as _FRAME_INFO_CONTACT_POLICY_SCOPE,
@@ -273,15 +277,39 @@ def _refresh_atom_entity(
     atoms.info["kinematic_stereochemistry_verified"] = False
 
 
+def _chord_contact_frame_info(schedule: "ArcLengthSchedule") -> dict[str, Any]:
+    """Schedule diagnostics exposed on exported trajectory frames."""
+    info = {
+        _FRAME_INFO_CHORD_CONTACT_STATUS: schedule.chord_contact_status(),
+        _FRAME_INFO_CHORD_CONTACT_EVALUATIONS: int(schedule.chord_contact_evaluations),
+        _FRAME_INFO_CHORD_CV: float(schedule.chord_cv),
+    }
+    if schedule.chord_contact_loss_A2 is not None:
+        info[_FRAME_INFO_CHORD_CONTACT_LOSS] = float(schedule.chord_contact_loss_A2)
+    return info
+
+
+def _enforce_chord_contact_strict(schedule: "ArcLengthSchedule", *, strict: bool) -> None:
+    if not strict:
+        return
+    status = schedule.chord_contact_status()
+    if status in {"incomplete", "violated"}:
+        raise KinematicError(f"export chord contacts are {status}")
+
+
 def _export_records(path: "KinematicPath", nodes: str,
-                    sampling: ArcLengthSampling | ArcLengthSchedule | None = None) -> list[tuple[int, Any, float]]:
+                    sampling: ArcLengthSampling | ArcLengthSchedule | None = None,
+                    *, strict: bool = False,
+                    ) -> tuple[list[tuple[int, Any, float]], "ArcLengthSchedule | None"]:
     """Select stored samples for export.
 
     ``output`` keeps requested samples, waypoints, and resampled knots.
     Waypoints are additional output nodes: they are not folded into
     ``n_images``. Internal correction nodes stay on the path for sampled
     validation and are omitted here. ``stored`` exports every node. A path
-    without role labels exports every state for either choice.
+    without role labels exports every state for either choice. When
+    ``sampling`` is supplied, the resolved schedule is returned alongside the
+    records so adapters can publish chord-contact diagnostics.
     """
     if nodes not in {"output", "stored"}:
         raise KinematicError("export nodes must be 'output' or 'stored'")
@@ -291,11 +319,12 @@ def _export_records(path: "KinematicPath", nodes: str,
         from .kinematic_arc import ArcLengthSchedule, _arc_schedule
 
         schedule = sampling if isinstance(sampling, ArcLengthSchedule) else _arc_schedule(path, sampling)
+        _enforce_chord_contact_strict(schedule, strict=strict)
         grid = np.asarray(schedule.s_grid, dtype=float)
         if (grid.ndim != 1 or len(grid) < 2 or not np.isfinite(grid).all() or np.any(np.diff(grid) <= 0)
                 or grid[0] != path.lambdas[0] or grid[-1] != path.lambdas[-1]):
             raise KinematicError("invalid export schedule for this path's progress interval")
-        return [(i, path.evaluate(s), float(s)) for i, s in enumerate(grid)]
+        return [(i, path.evaluate(s), float(s)) for i, s in enumerate(grid)], schedule
     states = tuple(path.states)
     lambdas = np.asarray(getattr(path, "lambdas", None), dtype=float)
     if lambdas.shape != (len(states),):
@@ -310,7 +339,7 @@ def _export_records(path: "KinematicPath", nodes: str,
         selected.append((index, state, float(lam)))
     if not selected:
         raise KinematicError("the path has no samples in the requested export")
-    return selected
+    return selected, None
 
 
 def _frame_info(
@@ -423,6 +452,7 @@ def path_to_ase_images(
     nodes: str = "output",
     sampling: ArcLengthSampling | ArcLengthSchedule | None = None,
     contact_policy_storage: Literal["frame", "trajectory"] | None = None,
+    strict: bool = False,
 ) -> list["Atoms"]:
     """Materialise stored or arc-length-sampled path states as ASE frames.
 
@@ -453,6 +483,12 @@ def path_to_ase_images(
     ``"trajectory"`` for one policy payload. Trajectory frames carry
     ``kinematic_contact_policy_scope="trajectory"``. The payload records input
     rules; reconstructing a path still requires explicit policy application.
+    Arc sampling also writes chord-contact diagnostics on every frame:
+    ``kinematic_chord_contact_status`` is one of ``not_checked``,
+    ``incomplete``, ``violated`` or ``clear``, with the matching evaluation
+    count, chord CV and residual loss when available. ``strict=True`` keeps
+    refinement best-effort until export, then refuses ``incomplete`` or
+    ``violated`` schedules.
     """
     model = _model_of(path)
     resolved = _resolve_template_atoms(model, template)
@@ -471,8 +507,9 @@ def path_to_ase_images(
         raise KinematicError("contact_policy_storage must be 'frame' or 'trajectory'")
     trajectory_policy = (contact_policy_storage == "trajectory"
                          and getattr(path, "contact_policy", None) is not None)
-    records = _export_records(path, nodes, sampling)
+    records, schedule = _export_records(path, nodes, sampling, strict=strict)
     last_index = records[-1][0]
+    chord_info = _chord_contact_frame_info(schedule) if schedule is not None else None
     images: list[Atoms] = []
     for index, state, lam in records:
         positions = np.asarray(model.forward(state), dtype=float)
@@ -481,6 +518,8 @@ def path_to_ase_images(
         )
         if trajectory_policy:
             info[_FRAME_INFO_CONTACT_POLICY_SCOPE] = "trajectory"
+        if chord_info is not None:
+            info.update(chord_info)
         frame = materialize_atoms_frame(
             resolved,
             positions,
@@ -677,6 +716,7 @@ def crystal_frames_from_path(
     template: "MolecularCrystal | None" = None,
     nodes: str = "output",
     sampling: ArcLengthSampling | ArcLengthSchedule | None = None,
+    strict: bool = False,
 ) -> list["MolecularCrystal"]:
     """Materialise stored or arc-length-sampled states as crystal frames.
 
@@ -696,7 +736,9 @@ def crystal_frames_from_path(
     template cell. A model without a lattice keeps the template cell. Each
     frame is verified against the state expectation - atom ids, molecule
     partition, positions, pbc and cell - before it is returned, and records its
-    provenance in ``metadata``.
+    provenance in ``metadata``. Arc sampling records the same chord-contact
+    diagnostics as :func:`path_to_ase_images`, and ``strict=True`` refuses an
+    ``incomplete`` or ``violated`` schedule.
     """
     from ..structures.crystal import MolecularCrystal
 
@@ -710,7 +752,9 @@ def crystal_frames_from_path(
         )
     mapping = _molecule_index_map(template, model)
     frames: list[MolecularCrystal] = []
-    for index, state, lam in _export_records(path, nodes, sampling):
+    records, schedule = _export_records(path, nodes, sampling, strict=strict)
+    chord_info = _chord_contact_frame_info(schedule) if schedule is not None else None
+    for index, state, lam in records:
         positions = np.asarray(model.forward(state), dtype=float)
         positions_by_molecule = {
             molecule_index: positions[indices]
@@ -730,7 +774,10 @@ def crystal_frames_from_path(
         frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY, None)
         frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY_ORIGIN, None)
         frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY_SCOPE, None)
-        frame.metadata.update(_frame_info(path, index, float(lam)))
+        info = _frame_info(path, index, float(lam))
+        if chord_info is not None:
+            info.update(chord_info)
+        frame.metadata.update(info)
         _verify_crystal_frame(frame, template, model, state, positions, mapping)
         frames.append(frame)
     return frames

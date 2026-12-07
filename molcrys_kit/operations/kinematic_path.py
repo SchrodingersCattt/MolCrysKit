@@ -250,22 +250,27 @@ class KinematicPath:
         template: "Atoms | None" = None,
         sampling: ArcLengthSampling | ArcLengthSchedule | None = None,
         contact_policy_storage: Literal["frame", "trajectory"] | None = None,
+        strict: bool = False,
     ) -> list["Atoms"]:
         """Optional ASE adapter; see :mod:`molcrys_kit.operations.kinematic_bridge`."""
         from .kinematic_bridge import path_to_ase_images
 
         return path_to_ase_images(
-            self, template=template, sampling=sampling, contact_policy_storage=contact_policy_storage
+            self, template=template, sampling=sampling,
+            contact_policy_storage=contact_policy_storage, strict=strict,
         )
 
     def to_crystal_frames(
         self, *, template: "MolecularCrystal | None" = None,
         sampling: ArcLengthSampling | ArcLengthSchedule | None = None,
+        strict: bool = False,
     ) -> list["MolecularCrystal"]:
         """Optional crystal adapter; preserves ids, order, cell and pbc."""
         from .kinematic_bridge import crystal_frames_from_path
 
-        return crystal_frames_from_path(self, template=template, sampling=sampling)
+        return crystal_frames_from_path(
+            self, template=template, sampling=sampling, strict=strict,
+        )
 
     def describe(self) -> str:
         """Multi-line summary of the path and its provenance."""
