@@ -5,8 +5,9 @@ from ase import Atoms
 from molcrys_kit.kinematics import (
     CellPolicy, ContactPolicy, FlexibilityPolicy, KinematicModel, apply_tangent, tangent_size, tangent_slices,
 )
-from molcrys_kit.kinematics._contact_objective import _cartesian_chord_contact_loss
-from molcrys_kit.operations import ArcLengthMetric, ArcLengthSampling, interpolate_kinematic, path_from_states
+from molcrys_kit.kinematics._contact_objective import _cartesian_chord_contact_loss, _chord_gauge
+from molcrys_kit.kinematics.errors import KinematicError
+from molcrys_kit.operations import ArcLengthMetric, ArcLengthSampling, ArcLengthSchedule, interpolate_kinematic, path_from_states
 from molcrys_kit.structures.crystal import MolecularCrystal
 
 
@@ -140,3 +141,135 @@ def test_circular_arc_and_plateau_inversion():
     report = path.arc_length_schedule(ArcLengthSampling(5))
     assert report.total_length == pytest.approx(np.sqrt(2)*.75*np.pi/2, rel=1e-5)
     assert report.s_grid == pytest.approx((0., .55, .7, .85, 1.), abs=1e-6)
+
+def _crossing_export_path():
+    a = np.array([-1.2, 0., 0.])
+    model = KinematicModel.from_structure(MolecularCrystal(
+        20*np.eye(3), [Atoms("C", positions=[[0., 0., 0.]]), Atoms("C", positions=[a])],
+        pbc=(False, False, False),
+    ))
+    root = tangent_slices(model)[f"root:{model.layout.roots[1].body_id}"]
+    states = []
+    for point in (a, (-1.2, 1.2, 0.), (.6, 1.2, 0.)):
+        step = np.zeros(tangent_size(model))
+        step[root.start+3:root.stop] = np.asarray(point)-a
+        states.append(apply_tangent(model, model.reference_state(), step))
+    return path_from_states(model, states, lambdas=(0., .4, 1.), contact_policy=ContactPolicy(1.18))
+
+
+def test_chord_geometry_rejects_wrapping_renumbering_and_unimodular_basis_changes():
+    path = _crossing_export_path()
+    sampling = ArcLengthSampling(3, chord_tolerance=.25, chord_contact_budget=8)
+
+    def wrap(frame):
+        positions, lattice = frame
+        shifted = np.asarray(positions, dtype=float).copy()
+        shifted[1] = shifted[1] + lattice[0]
+        return shifted, lattice
+
+    def renumber(frame):
+        positions, lattice = frame
+        return np.asarray(positions, dtype=float)[::-1].copy(), lattice
+
+    def unimodular(frame):
+        positions, lattice = frame
+        change = np.array([[1., 2., 0.], [0., 1., 0.], [0., 0., 1.]])
+        return np.asarray(positions, dtype=float), change @ np.asarray(lattice, dtype=float)
+
+    for gauge in (wrap, renumber, unimodular):
+        with pytest.raises(KinematicError, match="periodic image identity"):
+            path.arc_length_schedule(ArcLengthSampling(
+                3, chord_tolerance=.25, chord_contact_budget=8, chord_geometry=gauge,
+            ))
+
+
+def test_canonical_orthogonal_chord_geometry_is_accepted_and_uses_export_chord_metric():
+    left_cell = np.array([[8., 0., 0.], [2., 20., 0.], [-1., 1., 20.]])
+    model = KinematicModel.from_structure(MolecularCrystal(
+        left_cell, [Atoms("C", positions=[[0., 0., 0.]]), Atoms("C", positions=[[3., 1., 0.]])],
+        pbc=(True, True, True),
+    ), cell=CellPolicy())
+    root = tangent_slices(model)[f"root:{model.layout.roots[1].body_id}"]
+    states = []
+    for point, shear in zip(((3., 1., 0.), (3., 4., 0.), (6., 4., 0.)), (0., -.02, .03), strict=True):
+        step = np.zeros(tangent_size(model))
+        step[root.start+3:root.stop] = np.asarray(point) - np.array([3., 1., 0.])
+        step[tangent_slices(model)["cell"].start + 3] = shear
+        states.append(apply_tangent(model, model.reference_state(), step))
+    path = path_from_states(model, states, contact_policy=ContactPolicy(.5))
+    rotations = []
+    export_cells = []
+    native_cells = []
+    measured_cells = []
+
+    def canonical(frame):
+        positions, lattice = frame
+        native_cells.append(np.asarray(lattice, dtype=float).copy())
+        transformed, rotation = _chord_gauge(positions, lattice, "canonical_lower")
+        rotations.append(np.asarray(rotation, dtype=float).copy())
+        export_cells.append(np.asarray(transformed[1], dtype=float).copy())
+        return transformed
+
+    class RecordingMetric(ArcLengthMetric):
+        def __call__(self, first, second):
+            for frame in (first, second):
+                if frame[1] is not None:
+                    measured_cells.append(np.asarray(frame[1], dtype=float).copy())
+            return super().__call__(first, second)
+
+    report = path.arc_length_schedule(ArcLengthSampling(
+        3, metric=RecordingMetric(), chord_tolerance=.5, chord_contact_budget=12, chord_geometry=canonical,
+    ))
+    assert rotations and export_cells and native_cells
+    assert all(np.allclose(item.T @ item, np.eye(3), atol=1e-8) for item in rotations)
+    assert any(not np.allclose(native, exported, atol=1e-8)
+               for native, exported in zip(native_cells, export_cells, strict=True))
+    assert all(np.allclose(np.tril(cell), cell, atol=1e-8) for cell in export_cells)
+    assert any(
+        any(np.allclose(measured, exported, atol=1e-8) for exported in export_cells)
+        for measured in measured_cells
+    )
+    assert report.chord_contact_status() in {"clear", "violated", "incomplete"}
+    assert report.chord_contact_evaluations > 0
+
+
+
+def test_export_writes_chord_contact_status_and_strict_mode_refuses_incomplete_or_violated():
+    path = _crossing_export_path()
+    unchecked = path.arc_length_schedule(ArcLengthSampling(3))
+    assert unchecked.chord_contact_status() == "not_checked"
+    images = path.to_ase_images(sampling=unchecked)
+    assert {frame.info["kinematic_chord_contact_status"] for frame in images} == {"not_checked"}
+    assert all(frame.info["kinematic_chord_contact_evaluations"] == 0 for frame in images)
+    assert all("kinematic_chord_contact_loss_A2" not in frame.info for frame in images)
+
+    cleared = path.arc_length_schedule(ArcLengthSampling(3, chord_tolerance=.25, chord_contact_budget=40))
+    assert cleared.chord_contact_status() == "clear"
+    clear_images = path.to_ase_images(sampling=cleared, strict=True)
+    assert {frame.info["kinematic_chord_contact_status"] for frame in clear_images} == {"clear"}
+    assert all(frame.info["kinematic_chord_contact_loss_A2"] == pytest.approx(0.) for frame in clear_images)
+
+    incomplete = ArcLengthSchedule(
+        s_grid=cleared.s_grid, total_length=cleared.total_length,
+        integration_error=cleared.integration_error, chord_cv=cleared.chord_cv,
+        chord_contact_evaluations=2, chord_contact_loss_A2=None,
+    )
+    assert incomplete.chord_contact_status() == "incomplete"
+    with pytest.raises(KinematicError, match="incomplete"):
+        path.to_ase_images(sampling=incomplete, strict=True)
+    incomplete_images = path.to_ase_images(sampling=incomplete)
+    assert incomplete_images[0].info["kinematic_chord_contact_status"] == "incomplete"
+    assert "kinematic_chord_contact_loss_A2" not in incomplete_images[0].info
+
+    violated = ArcLengthSchedule(
+        s_grid=cleared.s_grid, total_length=cleared.total_length,
+        integration_error=cleared.integration_error, chord_cv=cleared.chord_cv,
+        chord_contact_evaluations=3, chord_contact_loss_A2=0.16,
+    )
+    assert violated.chord_contact_status() == "violated"
+    with pytest.raises(KinematicError, match="violated"):
+        path.to_ase_images(sampling=violated, strict=True)
+    crystals = path.to_crystal_frames(sampling=violated)
+    assert crystals[0].metadata["kinematic_chord_contact_status"] == "violated"
+    assert crystals[0].metadata["kinematic_chord_contact_loss_A2"] == pytest.approx(0.16)
+

@@ -31,9 +31,17 @@ order and endpoint samples, and reports the achieved CV.
 `chord_contact_budget` optionally tests chord contact distances and refines
 the export progress values within the declared `chord_tolerance`. The
 search uses exact pair/image distance minima along each Cartesian segment.
-For a custom export gauge, `chord_geometry` maps each state geometry into that
-gauge before checking its chords. The schedule reports how many chords were
-checked and their residual contact loss when available. Each selected image
+For a custom export gauge, `chord_geometry` maps each native state geometry
+into that gauge before checking its chords. The callable must preserve atom
+ordering and periodic image identity so the path's image-specific contact
+policy stays valid: a whole-body orthogonal rotation (for example a
+canonical cell orientation) is accepted, while wrapping, atom renumbering
+and unimodular basis changes are rejected. The public API stays compact, but
+internally the sampler distinguishes the native arc-length metric, the export
+chord metric (the same callable measured on export geometry) and the export
+contact geometry. The schedule reports how many chords were checked and their
+residual contact loss when available via `chord_contact_status()` as one of
+`not_checked`, `incomplete`, `violated` or `clear`. Each selected image
 remains a state of the original curve with fixed endpoint samples.
 
 Arc-sampled ASE images store the path's `kinematic_contact_policy` once, on
@@ -41,10 +49,16 @@ the last frame, and mark all frames with
 `kinematic_contact_policy_scope="trajectory"`. ASE reads the last frame by
 default. Stored-node exports keep a policy on each frame by default. Both
 modes accept the explicit `contact_policy_storage="frame"` or
-`contact_policy_storage="trajectory"` argument. The MolCrysKit `write_extxyz`
-batch writer uses the same final-frame storage for ordered frames carrying the
-same declared path policy. It also accepts `contact_policy_storage="frame"`.
-Append and single-frame writes preserve the supplied metadata.
+`contact_policy_storage="trajectory"` argument. Arc sampling also writes
+chord-contact diagnostics on every exported frame
+(`kinematic_chord_contact_status`, evaluations, chord CV and residual loss
+when available). `strict=True` on `to_ase_images` /
+`path_to_ase_images` / `to_crystal_frames` keeps refinement best-effort, then
+refuses an `incomplete` or `violated` schedule at export. The MolCrysKit
+`write_extxyz` batch writer uses the same final-frame storage for ordered
+frames carrying the same declared path policy. It also accepts
+`contact_policy_storage="frame"`. Append and single-frame writes preserve the
+supplied metadata.
 
 `FlexibilityPolicy(mode="bounded_exact")` keeps the same pair-derived local
 frames and rejects any residual beyond `max_local_displacement_A`.
@@ -182,9 +196,10 @@ pair builder.
 The intersection of the two edge sets forms the rigid bodies and joints.
 Unattached atoms, including transferable atoms, keep independent roots. Each
 retained edge has a distance constraint at its declared image, including
-edges that span periodic images. The range spans the two measured bond
-lengths with `conserved_bond_tolerance_A` padding. Bounded-exact fitting
-verifies the declared Cartesian branch at both endpoints.
+edges that span periodic images. The allowed interval is the intersection of
+the two measured lengths padded by `conserved_bond_tolerance_A` with the
+hard `max_bond_length_change_A` window about the initial length. Bounded-exact
+fitting verifies the declared Cartesian branch at both endpoints.
 If the initial bounded-exact partition exceeds its local displacement bound,
 the model can retry on retained nonterminal bridges that change to or from a
 single bond. It tries the complete eligible set first, then smaller prefixes
@@ -198,12 +213,17 @@ partition rules. The model records refused trials and the selected joints.
 the original orders and the model's integer image gauge. Explicit aromatic
 labels are canonicalized. A caller can give equivalent resonance edges the
 same `resonance_group` attribute. Unassigned orders are reported separately.
-Only named covalent and reaction images are exempted by the default path
-contact policy. Use `model.reactive_topology.contact_policy(base)` to apply
-caller thresholds in the common input representation. This preserves other
-images of the same atom pair. Severe-overlap checking remains independent
-of the contact exemptions. Pass `reactive_stereocenters` to identify marked
-centers whose handedness may change.
+Only named covalent and reaction images are exempted from ordinary nonbond
+thresholds by the default path contact policy. Use
+`model.reactive_topology.contact_policy(base)` to apply caller thresholds in
+the common input representation. This preserves other images of the same atom
+pair. The hard-clash / severe-overlap floor is never exempted and remains
+active in native interval restoration and exported chord screening as well as
+in the independent validator. Marked stereocenters are the union of both
+mapped endpoints minus `reactive_stereocenters`; a center whose coordination
+neighbors change must be declared reactive. `model.fit` on a conserved
+skeleton accepts only prepared working-frame targets (`StructureView` or an
+explicit `(atom_ids, positions)` pair), not raw original endpoint structures.
 Use `audit_observed_graph` to compare an independently perceived covalent
 graph with the declared edges. It verifies the retained images and flags
 undeclared edges. The caller controls and records the bond perception used
@@ -770,7 +790,8 @@ all-image atom-pair exclusions and explicit atom/image exclusions. An image
 shift moves the first named atom by `m @ L`; swapping atom order reverses the
 shift, and self-image `m` and `-m` are equivalent. Atom IDs and periodic axes
 are checked against the model. Thresholds may be zero, but no ordinary rule
-suppresses the independent severe-overlap check. Reversed duplicate thresholds
+suppresses the severe-overlap floor: excluded images still use that hard-clash
+limit in screening, and the independent validator remains active. Reversed duplicate thresholds
 must agree. Legacy `TrajectoryObjective` fields and validator `contact_screen`
 mappings retain their defaults; conflicting explicit legacy fields and a policy
 are rejected. A trajectory objective's cutoff must cover every policy threshold.

@@ -11,6 +11,7 @@ from molcrys_kit.analysis import validate_kinematic_path
 from molcrys_kit.kinematics import (
     CellPolicy, ContactPolicy, DecompositionPolicy, FlexibilityPolicy, KinematicError, KinematicModel, SolverBudget,
 )
+from molcrys_kit.kinematics.optimize import SolverStatus
 from molcrys_kit.operations import (
     ArcLengthSampling, IntervalContactOptions, interpolate_kinematic, optimize_kinematic_path,
 )
@@ -309,3 +310,84 @@ def test_automatic_bridge_retry_preserves_the_endpoint_local_bound():
     with pytest.raises(KinematicError, match="local displacement"):
         _model(first, final, source, target, flexibility=flex,
                decomposition=DecompositionPolicy(forbid_joints=(("a", "b"),)))
+
+
+def test_conserved_bond_bounds_intersect_hard_length_cap_under_variable_cell():
+    ids = ("a", "b")
+    left = _atoms("CC", [[.2, 0, 0], [8.8, 0, 0]], ids, [10, 10, 10])
+    right = _atoms("CC", [[.2, 0, 0], [8.8, 0, 0]], ids, [10.02, 10, 10])
+    edges = [("a", "b", (-1, 0, 0))]
+    flexibility = FlexibilityPolicy(
+        mode="bounded_exact", max_local_displacement_A=.5, max_bond_length_change_A=.03,
+    )
+    model = _model(
+        left, right, _graph(left, edges), _graph(right, edges),
+        cell=CellPolicy(max_strain=.2), flexibility=flexibility, conserved_bond_tolerance_A=.05,
+    )
+    bond = model.reactive_topology.E_keep[0]
+    assert bond.endpoint_distances_A == pytest.approx((1.4, 1.42))
+    constraint = next(item for item in model.invariants if item.name.startswith("conserved_bond:"))
+    # soft [1.35, 1.47] intersects hard [1.37, 1.43] about the initial length.
+    assert constraint.bounds == pytest.approx((1.37, 1.43))
+    path = interpolate_kinematic(model, *model.paired_endpoint_states, n_images=5)
+    from molcrys_kit.kinematics.forward import current_lattice
+    image = np.asarray(constraint.image_shift, dtype=int)
+    for progress in np.linspace(0, 1, 9):
+        state = path.evaluate(float(progress))
+        positions = path.model.forward(state)
+        cell = current_lattice(path.model, state)
+        length = float(np.linalg.norm(positions[0] - positions[1] - image @ cell))
+        assert constraint.bounds[0] - 1e-9 <= length <= constraint.bounds[1] + 1e-9
+    report = validate_kinematic_path(path, checks=("constraint_satisfaction",))
+    assert report.check("constraint_satisfaction").passed
+
+
+def test_fixed_stereocenters_use_both_mapped_endpoints_and_refuse_changed_neighbors():
+    ids = ("carbon", "n", "o", "s", "h")
+    vertices = np.asarray([[0, 0, 0], [1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]]) * .6
+    left = _atoms("CNOSH", vertices, ids)
+    right = left.copy()
+    right.set_array("stereochemistry", np.array(["R", "", "", "", ""]))
+    graph = _graph(left, [("carbon", atom, (0, 0, 0)) for atom in ids[1:]], ["Single"] * 4)
+    flexibility = FlexibilityPolicy(mode="bounded_exact", max_local_displacement_A=2.)
+    # Final-only mark must still protect the center when initial is unmarked.
+    protected = _model(left, right, graph, graph, flexibility=flexibility)
+    assert any(name.startswith("stereo_carbon") for name in (item.name for item in protected.invariants))
+    # Changing coordination neighbors without declaring the center reactive is refused.
+    reduced = _graph(right, [("carbon", atom, (0, 0, 0)) for atom in ids[1:4]], ["Single"] * 3)
+    with pytest.raises(KinematicError, match="coordination neighbors|reactive_stereocenters"):
+        _model(left, right, graph, reduced, flexibility=flexibility)
+
+
+def test_reaction_severe_overlap_feeds_restoration_and_exported_chords():
+    ids = ("donor", "acceptor", "h")
+    left = _atoms("OOH", [[0, 0, 0], [-2.8, 0, 0], [.9, 0, 0]], ids)
+    right = left.copy()
+    right.positions[-1, 0] = -1.9
+    first = _graph(left, [("donor", "h", (0, 0, 0))], ["Single"])
+    last = _graph(right, [("acceptor", "h", (0, 0, 0))], ["Single"])
+    model = _model(left, right, first, last)
+    path = interpolate_kinematic(model, *model.paired_endpoint_states, schedule=(0., .9 / 2.8, 1.))
+    bound = path.contact_policy.bind(model)
+    assert bound.excludes(0, 2, (0, 0, 0))
+    assert bound.threshold(0, 2, (0, 0, 0)) == pytest.approx(bound.severe_threshold(0, 2))
+    restored = optimize_kinematic_path(
+        path, interval_contacts=IntervalContactOptions(.1, feasibility_only=True, max_evaluations=200),
+    )
+    assert restored.solver.status is not SolverStatus.CONVERGED
+    schedule = path.arc_length_schedule(ArcLengthSampling(5, chord_tolerance=.5, chord_contact_budget=40))
+    assert schedule.chord_contact_status() == "violated"
+    with pytest.raises(KinematicError, match="violated"):
+        path.to_ase_images(sampling=schedule, strict=True)
+
+
+def test_conserved_fit_refuses_unprepared_original_endpoints():
+    left, right, first, last = _transfer()
+    model = _model(left, right, first, last)
+    expected = model.paired_endpoint_states[1]
+    with pytest.raises(KinematicError, match="working-frame"):
+        model.fit(right)
+    prepared = model.fit((model.atom_ids, model.pair_targets["final"]))
+    assert prepared.accepted
+    np.testing.assert_allclose(prepared.state.values, expected.values, atol=1e-10)
+

@@ -294,7 +294,14 @@ def test_ordinary_exemptions_never_hide_a_severe_overlap(mode):
         "threshold": {"pair_thresholds": {(first, second): 0.0}},
     }
     energy, independent, report = evaluations(model, ContactPolicy(**options[mode]))
-    assert energy == 0 and independent["violation_count"] == 0
+    # Ordinary periodic_contact can still pass under an exemption or zero
+    # threshold, but the hard-clash floor remains active for solver screening
+    # whenever an image is ordinarily exempted, and the independent severe
+    # check still rejects the frame.
+    if mode == "threshold":
+        assert energy == 0 and independent["violation_count"] == 0
+    else:
+        assert energy > 0 and independent["violation_count"] > 0
     assert report.check("periodic_contact").passed
     assert not report.check("severe_overlap").passed and not report.accepted
 
