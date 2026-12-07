@@ -22,7 +22,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass
 from fractions import Fraction
 
-from molcrys_kit.chemistry.topology import integer_translation_basis
+from molcrys_kit.periodic._translation import integer_translation_basis
 from molcrys_kit.periodic._lattice import ImageShift, add, neg, sub
 from molcrys_kit.periodic.algorithms import analyze_periodic_graph
 from molcrys_kit.periodic.graph import (

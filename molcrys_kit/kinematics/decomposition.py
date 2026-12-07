@@ -924,7 +924,7 @@ def _translation_symmetric_components(
     component that repeats along every periodic direction, or that bonds an atom
     to its own image, is refused.
     """
-    from ..chemistry.topology import integer_translation_basis
+    from ..periodic._translation import integer_translation_basis
 
     if not policy.require_finite_components:
         return {}, []

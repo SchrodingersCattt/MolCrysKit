@@ -10,6 +10,7 @@ from typing import Any, Mapping, Sequence
 import numpy as np
 
 from ..constants.config import KINEMATICS_CONTACT_MIN_SEPARATION_A
+from ..geometry.contacts import canonical_image
 from .errors import KinematicError
 
 
@@ -54,13 +55,9 @@ def _threshold(value: Any) -> float:
 def _canonical_image(first: Any, second: Any, shift: Any):
     low, high = _pair(first, second)
     image = _shift(shift)
-    if first != low:
-        image = tuple(-item for item in image)
-    elif low == high:
-        if not any(image):
-            raise KinematicError("zero-image self pairs are not contacts")
-        image = max(image, tuple(-item for item in image))
-    return low, high, image
+    if low == high and not any(image):
+        raise KinematicError("zero-image self pairs are not contacts")
+    return canonical_image(first, second, image, translate_first=True)
 
 
 @dataclass(frozen=True)
@@ -221,13 +218,7 @@ class ContactPolicy:
         }
         excluded = frozenset(index_pair(pair) for pair in self.excluded_atom_pairs)
         def index_image(first, second, shift):
-            a, b = indices[first], indices[second]
-            if a > b:
-                a, b = b, a
-                shift = tuple(-item for item in shift)
-            elif a == b:
-                shift = max(shift, tuple(-item for item in shift))
-            return a, b, shift
+            return canonical_image(indices[first], indices[second], shift, translate_first=True)
 
         images = frozenset(index_image(*key) for key in self.excluded_atom_image_pairs)
         overrides = {index_image(*key): value for key, value in self.image_pair_thresholds.items()}
@@ -258,6 +249,15 @@ class _BoundContactPolicy:
     image_thresholds: Mapping[tuple[int, int, tuple[int, int, int]], float]
     severe_radii_A: tuple[float, ...]
     severe_tolerance_A: float
+
+    @property
+    def max_threshold_A(self) -> float:
+        """Screening radius that includes the non-exempt exclusion floor."""
+        ordinary = self.policy.max_threshold_A
+        if not self.excluded_pairs and not self.excluded_images:
+            return ordinary
+        largest = max(self.severe_radii_A, default=0.)
+        return max(ordinary, 2 * largest - self.severe_tolerance_A)
 
     def severe_threshold(self, first: int, second: int) -> float:
         """Hard-clash floor that remains active under ordinary exclusions."""

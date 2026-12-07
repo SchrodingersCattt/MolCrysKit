@@ -57,7 +57,6 @@ from typing import Any
 import networkx as nx
 import numpy as np
 
-from ..chemistry.topology import integer_translation_basis
 from ..constants.config import (
     DISORDER_CONFIG,
     KEY_OCCUPANCY,
@@ -65,6 +64,9 @@ from ..constants.config import (
     PERIODIC_NEIGHBOR_TOLERANCE_A,
     SHELL_TIER_DISTANCE_TOLERANCE_A,
 )
+from ..periodic._connectivity import component_rows, cycle_translations
+from ..periodic._lattice import canonical_shift as _canonical_shift, sub as _sub
+from ..periodic._translation import distinct_cycle_translations, integer_translation_basis
 from ..utils.graph import graph_invariant
 from .disorder.policy import (
     collapse_disorder_warnings,
@@ -136,34 +138,6 @@ def _position(value) -> tuple[float, float, float]:
     if array.shape != (3,) or not np.all(np.isfinite(array)):
         raise ValueError("a position must be three finite Cartesian components.")
     return (float(array[0]), float(array[1]), float(array[2]))
-
-
-def _add(
-    left: tuple[int, int, int], right: tuple[int, int, int]
-) -> tuple[int, int, int]:
-    return (left[0] + right[0], left[1] + right[1], left[2] + right[2])
-
-
-def _sub(
-    left: tuple[int, int, int], right: tuple[int, int, int]
-) -> tuple[int, int, int]:
-    return (left[0] - right[0], left[1] - right[1], left[2] - right[2])
-
-
-def _neg(shift: tuple[int, int, int]) -> tuple[int, int, int]:
-    return (-shift[0], -shift[1], -shift[2])
-
-
-def _canonical_shift(shift: tuple[int, int, int]) -> tuple[int, int, int]:
-    first = next((component for component in shift if component), 0)
-    if first < 0:
-        return _neg(shift)
-    return shift
-
-
-def _cycle_sort_key(shift: tuple[int, int, int]) -> tuple[int, int, int, int, int]:
-    axis = next(index for index, component in enumerate(shift) if component)
-    return (sum(component * component for component in shift), axis, *shift)
 
 
 def _shift_list(shift: tuple[int, int, int]) -> list[int]:
@@ -1168,85 +1142,22 @@ def _relation_for_share(
     )
 
 
-def _component_cycles(
-    centres: Sequence[CentreId],
-    contacts: Sequence[SharedContact],
-) -> tuple[tuple[int, int, int], ...]:
-    adjacency: dict[CentreId, list[tuple[CentreId, tuple[int, int, int]]]] = {
-        centre: [] for centre in centres
-    }
-    for contact in contacts:
-        adjacency[contact.left].append((contact.right, contact.right_image_shift))
-        if contact.left != contact.right:
-            adjacency[contact.right].append(
-                (contact.left, _neg(contact.right_image_shift))
-            )
-    for centre in adjacency:
-        adjacency[centre].sort(
-            key=lambda item: (
-                item[0].molecule_index,
-                item[0].realization_index,
-                item[1],
-            )
-        )
-    potentials: dict[CentreId, tuple[int, int, int]] = {}
-    cycles: set[tuple[int, int, int]] = set()
-    for root in sorted(centres):
-        if root in potentials:
-            continue
-        potentials[root] = (0, 0, 0)
-        stack = [root]
-        while stack:
-            node = stack.pop()
-            for neighbor, shift in adjacency[node]:
-                proposed = _add(potentials[node], shift)
-                if neighbor not in potentials:
-                    potentials[neighbor] = proposed
-                    stack.append(neighbor)
-                    continue
-                canonical = _canonical_shift(_sub(proposed, potentials[neighbor]))
-                if canonical != (0, 0, 0):
-                    cycles.add(canonical)
-    return tuple(sorted(cycles, key=_cycle_sort_key))
-
-
 def _components(
     shells: Sequence[CoordinationShell],
     contacts: Sequence[SharedContact],
     *,
     include_cycle_translations: bool,
 ) -> tuple[PolyhedronComponent, ...]:
-    centres = [shell.centre for shell in shells]
-    parent = {centre: centre for centre in centres}
-
-    def find(centre: CentreId) -> CentreId:
-        while parent[centre] != centre:
-            parent[centre] = parent[parent[centre]]
-            centre = parent[centre]
-        return centre
-
-    def union(left: CentreId, right: CentreId) -> None:
-        left_root = find(left)
-        right_root = find(right)
-        if left_root != right_root:
-            parent[right_root] = left_root
-
-    for contact in contacts:
-        if contact.left != contact.right:
-            union(contact.left, contact.right)
-    groups: dict[CentreId, list[CentreId]] = defaultdict(list)
-    for centre in centres:
-        groups[find(centre)].append(centre)
+    centres = tuple(sorted(shell.centre for shell in shells))
+    rows = [(contact.left, contact.right, contact.right_image_shift) for contact in contacts]
+    groups = component_rows(centres, ((left, right) for left, right, _ in rows))
     components: list[PolyhedronComponent] = []
-    for members in groups.values():
-        member_set = set(members)
-        ordered = tuple(sorted(members))
-        incident = tuple(
-            contact
-            for contact in contacts
-            if contact.left in member_set and contact.right in member_set
+    for ordered, indices in groups:
+        cycles = distinct_cycle_translations(
+            translation for _, translation in cycle_translations(
+                ordered, [rows[i] for i in indices], neighbor_key=lambda entry: (entry[0], entry[1])
+            )
         )
-        cycles = _component_cycles(ordered, incident)
         generators = integer_translation_basis(cycles)
         components.append(
             PolyhedronComponent(

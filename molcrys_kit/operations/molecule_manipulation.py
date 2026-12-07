@@ -10,7 +10,6 @@ crystal is never mutated.
 """
 
 import copy
-import warnings
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
@@ -23,7 +22,8 @@ from ..structures.molecule import (
     _refresh_contiguous_bond_geometry,
     _strip_stale_frac_arrays,
 )
-from ..utils.geometry import get_rotation_matrix, min_distance_between_atom_sets
+from ..geometry.neighbors import minimum_cross_distance
+from ..utils.geometry import get_rotation_matrix
 
 
 # ---------------------------------------------------------------------------
@@ -430,7 +430,7 @@ class MoleculeManipulator:
                 max_rotation_attempts,
             )
             if not resolved:
-                current_min = min_distance_between_atom_sets(
+                current_min = minimum_cross_distance(
                     replacement.get_positions(), host_positions
                 )
                 raise MoleculeClashError(
@@ -484,7 +484,7 @@ class MoleculeManipulator:
         """
         if guest_positions.shape[0] == 0 or host_positions.shape[0] == 0:
             return False
-        min_dist = min_distance_between_atom_sets(guest_positions, host_positions)
+        min_dist = minimum_cross_distance(guest_positions, host_positions)
         return min_dist < threshold
 
     @staticmethod
@@ -525,7 +525,7 @@ class MoleculeManipulator:
         com = molecule.get_center_of_mass()
 
         best_molecule = molecule
-        best_min_dist = min_distance_between_atom_sets(guest_positions, host_positions)
+        best_min_dist = minimum_cross_distance(guest_positions, host_positions)
 
         for _ in range(max_attempts):
             # Random rotation axis (uniform on sphere)
@@ -544,7 +544,7 @@ class MoleculeManipulator:
             rotated = translated @ rot_mat.T
             new_positions = rotated + com
 
-            current_min = min_distance_between_atom_sets(new_positions, host_positions)
+            current_min = minimum_cross_distance(new_positions, host_positions)
 
             if current_min >= threshold:
                 # Clash resolved — update molecule and return
