@@ -26,7 +26,7 @@ from ..geometry.regions import RegionConstraint
 from ..kinematics._bond_stereo_reference import _reference_bond_cip_checks
 from ..kinematics._stereo_reference import _reference_atom_cip_checks
 from ..kinematics._feasibility import state_bound_violations
-from ..kinematics.constraints import constraints_satisfied
+from ..kinematics.constraints import ConstraintKind, constraint_jacobian, constraints_satisfied
 from ..kinematics.coordinates import KinematicState
 from ..kinematics.decomposition import DecompositionPolicy
 from ..kinematics.errors import KinematicError, UnsupportedStructureError
@@ -645,6 +645,25 @@ class _PackingGeometry:
         return loss, contact, region, directions, invalid
 
 
+def _project_direction(item, direction):
+    model = item.model
+    internal = list(item.component.internal_dofs)
+    if not internal:
+        return direction
+    equalities = [
+        constraint_jacobian(model, item.state, constraint)[:, internal]
+        for constraint in model.invariants
+        if constraint.kind == ConstraintKind.EQUALITY
+    ]
+    if equalities:
+        jacobian = np.vstack(equalities)
+        # Orthogonally project this single ring's internal coordinates into
+        # its equality tangent space before the existing IK correction.
+        normal, *_ = np.linalg.lstsq(jacobian.T, direction[internal], rcond=None)
+        direction[internal] -= jacobian.T @ normal
+    return direction
+
+
 def _retract(item, step, timeout):
     model = item.model
     state = _bounded_state(item.component, model, apply_tangent(model, item.state, step))
@@ -657,10 +676,8 @@ def _retract(item, step, timeout):
             projector, state, active_dofs=item.component.internal_dofs,
             max_iterations=32, max_wall_seconds=timeout,
         ))
-        if not result.accepted:
-            return None
         state = _bounded_state(item.component, model, result.state)
-        if not constraints_satisfied(model, state, model.invariants):
+        if state_bound_violations(model, state) or not constraints_satisfied(model, state, model.invariants):
             return None
     return replace(item, state=state)
 
@@ -726,6 +743,7 @@ def pack_molecules(problem: PackingProblem, options: PackingOptions | None = Non
                     break
                 iterations += 1
                 value, _, _, directions, _ = geometry.score(placed, remaining, differentiate=True)
+                directions = [_project_direction(item, direction) for item, direction in zip(placed, directions)]
                 largest = max(float(np.linalg.norm(direction)) for direction in directions)
                 if largest == 0.:
                     break

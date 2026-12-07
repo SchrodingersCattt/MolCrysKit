@@ -125,3 +125,62 @@ def test_self_images_cannot_be_escaped_by_translation(max_iterations):
     assert result.status is expected
     assert result.crystal is None and result.instances == ()
     assert result.max_contact_violation_A == pytest.approx(.5)
+
+
+def test_torsion_clears_a_fixed_steric_obstacle_with_the_same_inventory():
+    from dataclasses import replace
+
+    template = _butane()
+    positions = template.atoms.positions + 5.
+    domain = PackingDomain(np.eye(3) * 16., (False, False, False))
+    host = Atoms("Ne", positions=[positions[-1] + [0, .2, .1]])
+    component = PackingComponent(
+        template, 1, initial_poses=(MolecularPose(template, positions[0] / 16., anchor=0),),
+        regions=tuple(
+            PackingRegion(RegionConstraint(ImplicitShape.sphere(.08), center=point), (index,))
+            for index, point in enumerate(positions[:3])
+        ),
+    )
+    problem = PackingProblem(
+        domain, (component,), host=host, contact_policy=ContactRules(default_A=.8, tolerance_A=1e-5),
+        region_tolerance_A=1e-5,
+    )
+    options = PackingOptions(seed=4, max_attempts=1, max_iterations=240)
+    rigid = pack_molecules(problem, options)
+    flexible = pack_molecules(replace(
+        problem, components=(replace(component, conformation=ArticulatedPolicy()),),
+    ), options)
+    assert rigid.status is PackingStatus.BUDGET_EXHAUSTED
+    assert rigid.max_contact_violation_A > .05
+    assert flexible.accepted, flexible.to_dict()
+    assert flexible.max_contact_violation_A == 0.
+    assert abs(flexible.states[0].values[-1]) > .2
+
+
+def test_projected_ring_steps_change_puckering_and_keep_closure():
+    phases = np.arange(5) * (2 * np.pi / 5)
+    reference = np.column_stack((
+        1.4 * np.cos(phases), 1.4 * np.sin(phases), .16 * np.cos(2 * phases),
+    ))
+    bonds = ((0, 1, 1), (1, 2, 1), (2, 3, 1), (3, 4, 1), (4, 0, 1))
+    template = MolecularTemplate(Atoms("C5", positions=reference), bonds=bonds)
+    target = reference * [1., 1., -1.] + 5.
+    policy = RingPolicy((0, 1, 2, 3, 4), angle_policy="free")
+    component = PackingComponent(
+        template, 1, ArticulatedPolicy(ring=policy),
+        initial_poses=(MolecularPose(template, (template.anchor() + 5.) / 16.),),
+        regions=tuple(
+            PackingRegion(RegionConstraint(ImplicitShape.sphere(.08), center=point), (index,))
+            for index, point in enumerate(target)
+        ),
+    )
+    result = pack_molecules(PackingProblem(
+        PackingDomain(np.eye(3) * 16., (False, False, False)), (component,),
+        contact_policy=ContactRules(default_A=.8), region_tolerance_A=1e-5,
+    ), PackingOptions(seed=4, max_attempts=1, max_iterations=50))
+    assert result.accepted, result.to_dict()
+    final = result.to_ase().positions
+    assert np.max(np.linalg.norm(final - target, axis=1)) <= .08001
+    initial_bonds = np.linalg.norm(reference - np.roll(reference, 1, axis=0), axis=1)
+    final_bonds = np.linalg.norm(final - np.roll(final, 1, axis=0), axis=1)
+    np.testing.assert_allclose(final_bonds, initial_bonds, atol=1e-6)
