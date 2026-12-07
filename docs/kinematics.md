@@ -267,6 +267,12 @@ assembled structure. Each instance retains its own unwrapped coordinates,
 atom mapping, declared bond graph and chemical metadata.
 
 
+Ordinary exclusions retain the severe-overlap floor during contact
+optimization and chord screening. A buffered frozen list keeps excluded
+pairs as they approach that floor. Final diagnostics report ordinary
+contact violations and independent severe overlaps separately.
+
+
 ## Declared topology changes
 
 Use `KinematicModel.from_structure_pair(..., topology_mode="conserved_skeleton")`

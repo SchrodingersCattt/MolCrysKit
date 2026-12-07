@@ -522,6 +522,9 @@ def test_contact_energy_respects_explicit_excluded_pairs():
     energy, diagnostics = contact_energy(model, state_at_gap(model, 2.0), exclusion)
     assert diagnostics["pair_count"] == 0
     assert energy == 0.0
+    energy, diagnostics = contact_energy(model, state_at_gap(model, 0.5), exclusion)
+    assert diagnostics["pair_count"] == 1
+    assert energy > 0.
     with pytest.raises(KinematicError, match="unknown atom id"):
         contact_energy(
             model,

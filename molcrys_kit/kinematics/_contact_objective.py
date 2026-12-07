@@ -155,22 +155,28 @@ def _screen_pairs(
     declared: Sequence[tuple[int, int, int]],
     cache: dict[_IndexPair, bool],
     check_deadline: Callable[[], None] | None = None,
+    exclusion_skin_A: float | None = None,
 ) -> tuple[_Pair, ...]:
     """Conservative pair/image superset below ``radius`` at one configuration.
 
     ``lattice`` is the lattice of that configuration, taken from
     :func:`~molcrys_kit.kinematics.forward.current_lattice`, so the enumeration
-    never falls back to the reference lattice of the model.
+    never falls back to the reference lattice of the model. A frozen point
+    screen can limit ordinarily excluded pairs to the severe-overlap floor
+    plus its motion skin. Chord screens use the full swept radius.
     """
     pairs: list[_Pair] = []
     pbc = np.asarray(model.pbc, dtype=bool)
     if not declared and (lattice is not None or not pbc.any()):
-        for first, second, image, _ in iter_neighbor_images(
+        for first, second, image, distance in iter_neighbor_images(
             positions, lattice, pbc, radius, check_deadline=check_deadline,
         ):
             offset = tuple(-component for component in image)
-            # Keep ordinary exclusions in the screen so their severe-overlap
-            # floor remains active under the bound contact policy.
+            if (
+                exclusion_skin_A is not None and policy.excludes(first, second, offset)
+                and distance >= policy.severe_threshold(first, second) + exclusion_skin_A
+            ):
+                continue
             if not any(offset) and _graph_adjacent(
                 model, first, second, policy.policy.graph_distance_exclusion, cache
             ):
@@ -226,6 +232,10 @@ def _screen_pairs(
                 if bonded:
                     pair_iter = [offset for offset in pair_iter if any(offset)]
             for offset in pair_iter:
+                if exclusion_skin_A is not None and policy.excludes(first, second, offset):
+                    separation = np.linalg.norm(delta + _lattice_offset(lattice, offset))
+                    if separation >= policy.severe_threshold(first, second) + exclusion_skin_A:
+                        continue
                 pairs.append(_Pair(first, second, offset))
     return tuple(pairs)
 
