@@ -1,5 +1,84 @@
 # MolCrysKit Architecture
 
+## Capability ownership and dependency direction
+
+One canonical authority per mathematical/chemical capability, not necessarily
+one function or one numerical backend. Domain workflows compose the shared
+kernels and supply explicit policies. Different scientific meanings, independent
+reference checks and proven fast backends may coexist; a compatibility facade
+must not silently become a second authority.
+
+The following is the ownership map for design and implementation. **Current**
+identifies the existing owner or entry point; **Target** identifies approved
+migration work, not functionality already present. Keep the map synchronized
+when ownership changes, and document any temporary production duplication with
+a linked issue, responsible owner, rationale and exit gate.
+
+| Capability | Current / canonical owner | Target or migration contract |
+|---|---|---|
+| Exact periodic quotient topology, shifts, rank and translation subgroups | `periodic/`; legacy mathematics in `chemistry/topology.py` and domain graphs | Consolidate pure algorithms in `periodic/`; consumer-side adapters and thin compatibility facades (#216) |
+| Net equivalence, linking and duality | `nets/` | Consume the periodic graph; no second quotient topology |
+| Chemical identity, typed connectivity and perception | `chemistry/` | No re-perception from trial geometry when explicit identity/topology is supplied |
+| Structure records and symmetry algebra | `structures/`, `structures/symmetry.py` | Domain data and affine symmetry; callers use these contracts rather than shadow types |
+| Exact general-cell minimum images and lattice shells | `utils/lattice_mic.py` | Reuse exact primitives; extract only with callers and compatibility preserved (#279) |
+| Periodic contacts and neighbor search | `kinematics/contact_policy.py`, `kinematics/_contact_objective.py`, forward/edit/chain-specific paths | Shared geometry policy, index and evaluation; preserve each consumer's explicit thresholds, independent verification and measured backends (#279) |
+| Spatial region primitives | `operations/implicit_shape.py` | Shared geometry region primitives and explicit residual/derivative semantics; separate desktop/BFDH adapters (#279) |
+| Molecular templates, instances and pose semantics | `operations/forward.py` | Shared domain records under structures, reuse kinematic root charts and retain compatibility imports (#280) |
+| Molecular motion, internal coordinates, FK/JVP/VJP and constrained solvers | `kinematics/` | Canonical kinematic representation; operations are adapters/consumers (#247) |
+| Disorder resolution / inference | `analysis/disorder/` | Keep occupancy/model inference distinct from coordinate packing |
+| Coordination-shell and polyhedron analysis | `analysis/packing_shell.py`, `analysis/polyhedron_network.py` | Keep local scientific policies and provenance; delegate periodic connectivity mathematics to `periodic/` (#216) |
+| Structure construction and editing | `operations/` | Forward ASU/space-group construction, packing, periodic chain construction and supercell building are sibling workflows; packing is planned in #281/#282 |
+| Crystallographic model building / refinement | `model_building/`, `refinement/` | Consume existing chemistry, symmetry, disorder and kinematic contracts (#261) |
+| User entry points and formats | `cli/`, `io/`, public exports and skills | Adapt domain models; do not implement new scientific kernels |
+
+The intended dependency directions are from applications/operations/analysis
+to domain models and mathematical foundations. In particular:
+
+- Pure periodic mathematics must not import analysis, chemistry, structures,
+  operations, kinematics, nets, I/O or other domain/application modules.
+  Existing adapter/algorithm exceptions are tracked by #216; migrate their
+  callers before removing compatibility routes. Keep topology, embedding and
+  domain provenance distinct.
+- A shared `geometry/` package, when introduced, must be below domain
+  operations and models; domain-specific adapters stay with their consumers.
+  Do not add a mandatory desktop dependency to the lightweight installation.
+- `kinematics/` must not import `operations/`; operation-level path and
+  packing workflows use its canonical model and solvers. Not all algorithms
+  need the same optimizer; static configuration and trajectory optimization
+  have different objectives.
+- A fixed extended host is not a finite articulated molecule. Preserve its
+  explicit topology and treat it as obstacle geometry where appropriate.
+
+```mermaid
+flowchart TD
+    API["Public API / CLI / skills"]
+    OPS["operations: construct, edit, carve, transform, paths"]
+    ANA["analysis / nets"]
+    DOM["structures / chemistry / kinematics"]
+    PER["periodic: quotient topology"]
+    GEO["shared geometry: image, contact, regions (target)"]
+    API --> OPS
+    API --> ANA
+    OPS --> DOM
+    ANA --> DOM
+    OPS --> PER
+    ANA --> PER
+    OPS --> GEO
+    ANA --> GEO
+    DOM --> PER
+    DOM --> GEO
+```
+
+This is a target ownership graph, not a claim that all current imports already
+follow it. The selected static boundaries are enforced by
+`tests/unit/contracts/test_architecture_layers.py`. For each shared extraction,
+inventory consumers, compare their semantics before consolidation, migrate
+them via compatibility adapters, and remove obsolete production paths. A
+performance backend needs parity with the reference contract, not identical
+source code; independent final verification must remain independent where
+needed. Do not mark a refactor complete simply because a new abstraction exists.
+
+
 ## Composable geometry-path architecture
 
 Path construction and physical path optimization are separate concerns. The
@@ -242,7 +321,8 @@ into one immutable quotient multigraph and leaves ports, bond evidence, and
 shell contacts beside that graph. Periodic rank is the dimension of the
 cycle-translation subgroup. The cyclomatic number of the finite quotient is a
 separate count. `PeriodicGraph.winding_cycles` remains the chain builder's
-optimized path. This layer does not name nets or describe interpenetration.
+optimized path pending #216's consolidation. Preserve its measured performance,
+not a permanently independent mathematical authority. This layer does not name nets or describe interpenetration.
 The conventions and adapters are in [Periodic quotient graphs](periodic-graph.md).
 Material-agnostic subnet decomposition, isomorphism witnesses, linking, and
 tiling duality live in `molcrys_kit.nets` and are specified in
