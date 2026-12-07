@@ -1152,6 +1152,9 @@ def reorient(input: Path, output: Path, direction: tuple[int, int, int], target_
 
 
 def register_operate_commands(group: click.Group) -> None:
+    from .packing_cmd import pack
+
+    group.add_command(pack)
     group.add_command(disorder)
     group.add_command(add_h)
     group.add_command(slab)

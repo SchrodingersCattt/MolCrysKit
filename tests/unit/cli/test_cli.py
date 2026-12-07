@@ -2521,3 +2521,31 @@ def test_convert_help_documents_mercury_structure_selection():
     assert result.exit_code == 0
     assert "--structure-index" in result.output
     assert "MRYX" in result.output
+
+
+def test_operate_pack_json_spec_keeps_counts_and_stable_atom_ids(tmp_path: Path) -> None:
+    from ase.io import read
+    from molcrys_kit.constants.config import KEY_ATOM_ID
+
+    spec = REPO_ROOT / "examples" / "packing" / "skew_slab.json"
+    output = tmp_path / "packed.extxyz"
+    result = CliRunner().invoke(main, ["operate", "pack", str(spec), "-o", str(output), "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "accepted"
+    atoms = read(output)
+    assert len(atoms) == 20
+    assert tuple(atoms.pbc) == (True, True, False)
+    assert list(atoms.arrays[KEY_ATOM_ID]) == [
+        atom_id for row in payload["instances"] for atom_id in row["atom_ids"]
+    ]
+
+
+def test_operate_pack_refuses_unknown_json_fields_without_writing(tmp_path: Path) -> None:
+    spec = tmp_path / "invalid.json"
+    spec.write_text(json.dumps({"cell": [], "pbc": [], "components": [], "unknown": 1}))
+    output = tmp_path / "packed.extxyz"
+    result = CliRunner().invoke(main, ["operate", "pack", str(spec), "-o", str(output)])
+    assert result.exit_code != 0
+    assert "unexpected fields" in result.output
+    assert not output.exists()
