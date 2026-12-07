@@ -171,6 +171,7 @@ def test_coarse_probe_phase_reserves_and_checks_all_final_probes(monkeypatch):
     detail = result.solver.contact_report["interval_contacts"]
     phases = detail["restoration_probe_phases"]
     assert [phase["stride"] for phase in phases] == [3, 1]
+    assert [phase["objective_regime"] for phase in phases] == ["coarse_probes", "full_probes"]
     assert set(probes) <= set(seen)
     assert detail["coverage_complete"]
     assert detail["evaluations"] == sum(phase["evaluations"] for phase in phases) <= options.max_evaluations

@@ -31,9 +31,17 @@ order and endpoint samples, and reports the achieved CV.
 `chord_contact_budget` optionally tests chord contact distances and refines
 the export progress values within the declared `chord_tolerance`. The
 search uses exact pair/image distance minima along each Cartesian segment.
-For a custom export gauge, `chord_geometry` maps each state geometry into that
-gauge before checking its chords. The schedule reports how many chords were
-checked and their residual contact loss when available. Each selected image
+For a custom export gauge, `chord_geometry` maps each native state geometry
+into that gauge before checking its chords. The callable must preserve atom
+ordering and periodic image identity so the path's image-specific contact
+policy stays valid: a whole-body orthogonal rotation (for example a
+canonical cell orientation) is accepted, while wrapping, atom renumbering
+and unimodular basis changes are rejected. The public API stays compact, but
+internally the sampler distinguishes the native arc-length metric, the export
+chord metric (the same callable measured on export geometry) and the export
+contact geometry. The schedule reports how many chords were checked and their
+residual contact loss when available via `chord_contact_status()` as one of
+`not_checked`, `incomplete`, `violated` or `clear`. Each selected image
 remains a state of the original curve with fixed endpoint samples.
 
 Arc-sampled ASE images store the path's `kinematic_contact_policy` once, on
@@ -41,10 +49,16 @@ the last frame, and mark all frames with
 `kinematic_contact_policy_scope="trajectory"`. ASE reads the last frame by
 default. Stored-node exports keep a policy on each frame by default. Both
 modes accept the explicit `contact_policy_storage="frame"` or
-`contact_policy_storage="trajectory"` argument. The MolCrysKit `write_extxyz`
-batch writer uses the same final-frame storage for ordered frames carrying the
-same declared path policy. It also accepts `contact_policy_storage="frame"`.
-Append and single-frame writes preserve the supplied metadata.
+`contact_policy_storage="trajectory"` argument. Arc sampling also writes
+chord-contact diagnostics on every exported frame
+(`kinematic_chord_contact_status`, evaluations, chord CV and residual loss
+when available). `strict=True` on `to_ase_images` /
+`path_to_ase_images` / `to_crystal_frames` keeps refinement best-effort, then
+refuses an `incomplete` or `violated` schedule at export. The MolCrysKit
+`write_extxyz` batch writer uses the same final-frame storage for ordered
+frames carrying the same declared path policy. It also accepts
+`contact_policy_storage="frame"`. Append and single-frame writes preserve the
+supplied metadata.
 
 `FlexibilityPolicy(mode="bounded_exact")` keeps the same pair-derived local
 frames and rejects any residual beyond `max_local_displacement_A`.
