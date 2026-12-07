@@ -176,6 +176,20 @@ def test_coarse_probe_phase_reserves_and_checks_all_final_probes(monkeypatch):
     assert detail["evaluations"] == sum(phase["evaluations"] for phase in phases) <= options.max_evaluations
     assert sum(phase["cycles"] for phase in phases) <= options.max_cycles
     assert phases[0]["reserved_full_scan_evaluations"] >= len(probes)
+    coarse_loss = phases[0]["loss_A2"]
+    full_loss = phases[1]["loss_A2"]
+    expected_history = list(coarse_loss)
+    if expected_history and full_loss and expected_history[-1] == full_loss[0]:
+        expected_history.extend(full_loss[1:])
+    else:
+        expected_history.extend(full_loss)
+    assert result.solver.initial_value == pytest.approx(0.366025, abs=1e-6)
+    assert result.objective_history[0] == pytest.approx(0.366025, abs=1e-6)
+    assert result.objective_history[-1] == pytest.approx(9.56e-13, rel=1e-2)
+    assert result.iterations == 4
+    assert detail["restoration_cycles"] == 4
+    assert list(result.objective_history) == expected_history
+    assert detail["restoration_loss_A2"] == expected_history
 
 
 def test_witness_skin_keeps_nonviolating_pairs_as_linear_slack():

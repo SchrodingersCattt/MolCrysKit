@@ -886,7 +886,13 @@ def _restore_contacts(path, objective, constraints, budget, free, scanner):
             "evaluations": scanner.evaluations - probe_phases[0]["evaluations"],
             "loss_A2": full.history,
         })
-    current, reports, history = full.path, full.reports, full.history
+    current, reports = full.path, full.reports
+    history = []
+    for phase in phases:
+        series = phase.history
+        if history and series and history[-1] == series[0]:
+            series = series[1:]
+        history.extend(series)
     cycles = sum(phase.cycles for phase in phases)
     detail = _scan_detail(model, scanner, reports)
     label = detail["status"]
