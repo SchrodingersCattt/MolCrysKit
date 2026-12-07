@@ -258,7 +258,9 @@ not replace it, and a periodic rank remains a dimension rather than a net name.
 the second atom, and reverse self-images use one canonical sign. The
 cutoff is open. Rebuild the streamed search at each new configuration, or
 insert points into the incremental index when previously inserted positions
-stay fixed. NumPy's reciprocal bounds feed the exact lattice-image primitives
+stay fixed. A cached atom-pair list with a skin must rebuild upon a cell or
+periodic-axis change or a displacement above half the skin. A fixed
+pair/image list also needs rebuilding after an image-gauge change. NumPy's reciprocal bounds feed the exact lattice-image primitives
 in `utils.lattice_mic`. The optional ASE backend uses the same pair/image
 contract. Kinematics translates offsets into its established first-atom
 convention. Forward construction and chemical editing keep their distinct

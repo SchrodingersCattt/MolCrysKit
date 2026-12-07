@@ -311,24 +311,14 @@ def candidate_list_needs_rebuild(
     pbc: np.ndarray | tuple[bool, bool, bool] | None = None,
 ) -> bool:
     """Return whether cell or displacement invalidates the Verlet guarantee."""
+    from ..geometry.neighbors import candidate_list_needs_rebuild as needs_rebuild
+
     matrix = candidates.cell if cell is None else np.asarray(cell, dtype=np.float64)
     periodic = candidates.pbc if pbc is None else np.asarray(pbc, dtype=bool)
-    positions = np.asarray(positions, dtype=np.float64)
-    if positions.shape != candidates.reference_positions.shape:
-        return True
-    if matrix.shape != (3, 3) or periodic.shape != (3,):
-        return True
-    if not np.array_equal(periodic, candidates.pbc):
-        return True
-    if not np.allclose(matrix, candidates.cell, rtol=1.0e-10, atol=1.0e-12):
-        return True
-    displacement = positions - candidates.reference_positions
-    if np.any(periodic):
-        fractional = displacement @ candidates.inverse_cell
-        fractional[:, periodic] -= np.rint(fractional[:, periodic])
-        displacement = fractional @ matrix
-    maximum = float(np.linalg.norm(displacement, axis=1).max(initial=0.0))
-    return maximum > candidates.skin * 0.5
+    return needs_rebuild(
+        candidates.reference_positions, positions, matrix, periodic,
+        candidates.cell, candidates.pbc, skin=candidates.skin,
+    )
 
 
 class VerletBondTracker:

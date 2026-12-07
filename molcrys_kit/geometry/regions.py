@@ -344,6 +344,8 @@ class RegionConstraint:
     def __post_init__(self):
         if not isinstance(self.shape, ImplicitShape):
             raise ValueError("region shape must be an ImplicitShape")
+        if not isinstance(self.inside, (bool, np.bool_)):
+            raise ValueError("region inside flag must be Boolean")
         center = np.array(self.center, dtype=float, copy=True)
         if center.shape != (3,) or not np.isfinite(center).all():
             raise ValueError("region center must be three finite Cartesian coordinates")

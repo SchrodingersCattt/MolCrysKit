@@ -101,6 +101,38 @@ class NeighborIndex:
         return True
 
 
+def candidate_list_needs_rebuild(
+    reference, positions, cell, pbc, reference_cell, reference_pbc, *, skin: float,
+) -> bool:
+    """Return whether a fixed-cell pair list built with a skin is stale.
+
+    This criterion applies to lists of atom *pairs* that re-evaluate their
+    images at each frame. Rebuild a list with frozen image offsets after a
+    gauge change even if the physical motion is zero.
+    """
+    if (
+        np.shape(positions) != np.shape(reference) or np.shape(cell) != (3, 3)
+        or np.shape(pbc) != (3,) or not np.array_equal(pbc, reference_pbc)
+        or not np.array_equal(cell, reference_cell)
+    ):
+        return True
+    displacement = np.asarray(positions, dtype=float) - reference
+    if not np.isfinite(displacement).all():
+        return True
+    if np.any(pbc):
+        fraction = displacement @ np.linalg.inv(cell)
+        fraction[:, pbc] -= np.rint(fraction[:, pbc])
+        displacement = fraction @ cell
+    return float(np.linalg.norm(displacement, axis=1).max(initial=0.0)) > skin * .5
+
+
+def _all_pair_batches(size):
+    for first in range(size):
+        for start in range(first, size, KINEMATICS_CONTACT_PAIR_BATCH_SIZE):
+            second = np.arange(start, min(size, start + KINEMATICS_CONTACT_PAIR_BATCH_SIZE))
+            yield np.full_like(second, first), second
+
+
 def _candidate_batches(positions, cell, flags, radius):
     size = len(positions)
     if size <= 128 or (flags.any() and cell is None):
@@ -114,10 +146,13 @@ def _candidate_batches(positions, cell, flags, radius):
     except np.linalg.LinAlgError:
         # The exact image search also supports independent active rows of a
         # singular 3D cell. No inverse-based pruning is possible here.
-        for first in range(size):
-            for start in range(first, size, KINEMATICS_CONTACT_PAIR_BATCH_SIZE):
-                second = np.arange(start, min(size, start + KINEMATICS_CONTACT_PAIR_BATCH_SIZE))
-                yield np.full_like(second, first), second
+        yield from _all_pair_batches(size)
+        return
+    projected_size = np.max(np.abs(positions), axis=0) @ np.abs(index.inverse)
+    if np.any(projected_size * index.scale >= 2**45):
+        # Avoid assigning bins whose width is too close to fractional
+        # arithmetic error. The bounded exact pair search remains usable.
+        yield from _all_pair_batches(size)
         return
     for position in positions:
         index.insert(position)
