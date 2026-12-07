@@ -196,9 +196,10 @@ pair builder.
 The intersection of the two edge sets forms the rigid bodies and joints.
 Unattached atoms, including transferable atoms, keep independent roots. Each
 retained edge has a distance constraint at its declared image, including
-edges that span periodic images. The range spans the two measured bond
-lengths with `conserved_bond_tolerance_A` padding. Bounded-exact fitting
-verifies the declared Cartesian branch at both endpoints.
+edges that span periodic images. The allowed interval is the intersection of
+the two measured lengths padded by `conserved_bond_tolerance_A` with the
+hard `max_bond_length_change_A` window about the initial length. Bounded-exact
+fitting verifies the declared Cartesian branch at both endpoints.
 If the initial bounded-exact partition exceeds its local displacement bound,
 the model can retry on retained nonterminal bridges that change to or from a
 single bond. It tries the complete eligible set first, then smaller prefixes
@@ -212,12 +213,17 @@ partition rules. The model records refused trials and the selected joints.
 the original orders and the model's integer image gauge. Explicit aromatic
 labels are canonicalized. A caller can give equivalent resonance edges the
 same `resonance_group` attribute. Unassigned orders are reported separately.
-Only named covalent and reaction images are exempted by the default path
-contact policy. Use `model.reactive_topology.contact_policy(base)` to apply
-caller thresholds in the common input representation. This preserves other
-images of the same atom pair. Severe-overlap checking remains independent
-of the contact exemptions. Pass `reactive_stereocenters` to identify marked
-centers whose handedness may change.
+Only named covalent and reaction images are exempted from ordinary nonbond
+thresholds by the default path contact policy. Use
+`model.reactive_topology.contact_policy(base)` to apply caller thresholds in
+the common input representation. This preserves other images of the same atom
+pair. The hard-clash / severe-overlap floor is never exempted and remains
+active in native interval restoration and exported chord screening as well as
+in the independent validator. Marked stereocenters are the union of both
+mapped endpoints minus `reactive_stereocenters`; a center whose coordination
+neighbors change must be declared reactive. `model.fit` on a conserved
+skeleton accepts only prepared working-frame targets (`StructureView` or an
+explicit `(atom_ids, positions)` pair), not raw original endpoint structures.
 Use `audit_observed_graph` to compare an independently perceived covalent
 graph with the declared edges. It verifies the retained images and flags
 undeclared edges. The caller controls and records the bond perception used
@@ -784,7 +790,8 @@ all-image atom-pair exclusions and explicit atom/image exclusions. An image
 shift moves the first named atom by `m @ L`; swapping atom order reverses the
 shift, and self-image `m` and `-m` are equivalent. Atom IDs and periodic axes
 are checked against the model. Thresholds may be zero, but no ordinary rule
-suppresses the independent severe-overlap check. Reversed duplicate thresholds
+suppresses the severe-overlap floor: excluded images still use that hard-clash
+limit in screening, and the independent validator remains active. Reversed duplicate thresholds
 must agree. Legacy `TrajectoryObjective` fields and validator `contact_screen`
 mappings retain their defaults; conflicting explicit legacy fields and a policy
 are rejected. A trajectory objective's cutoff must cover every policy threshold.

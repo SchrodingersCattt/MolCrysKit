@@ -73,7 +73,9 @@ class ContactPolicy:
     ``excluded_atom_image_pairs`` excludes exactly one physical pair/image.
     An offset shifts the first atom by ``m @ lattice``; reversing the atom
     order therefore reverses the offset. Self-image ``m`` and ``-m`` are one
-    physical pair. These ordinary rules never disable severe-overlap checks.
+    physical pair. These ordinary rules never disable severe-overlap checks:
+    excluded reaction or covalent images still use the hard-clash floor during
+    native restoration and exported chord screening.
     """
 
     default_min_separation_A: float = KINEMATICS_CONTACT_MIN_SEPARATION_A
@@ -229,7 +231,22 @@ class ContactPolicy:
 
         images = frozenset(index_image(*key) for key in self.excluded_atom_image_pairs)
         overrides = {index_image(*key): value for key, value in self.image_pair_thresholds.items()}
-        return _BoundContactPolicy(self, thresholds, excluded, images, overrides)
+        from ..constants import ATOMIC_RADII
+        from ..constants.config import SANITY_CHECK_CONFIG
+
+        scale = float(SANITY_CHECK_CONFIG["hard_clash_scale"])
+        severe_tol = float(SANITY_CHECK_CONFIG["hard_clash_tolerance"])
+        symbols = getattr(model.view, "symbols", None)
+        if symbols is None:
+            count = 1 + max(indices.values())
+            severe_radii = tuple(scale * 0.7 for _ in range(count))
+        else:
+            severe_radii = tuple(
+                scale * float(ATOMIC_RADII.get(symbol, 0.7)) for symbol in symbols
+            )
+        return _BoundContactPolicy(
+            self, thresholds, excluded, images, overrides, severe_radii, severe_tol,
+        )
 
 
 @dataclass(frozen=True)
@@ -239,8 +256,16 @@ class _BoundContactPolicy:
     excluded_pairs: frozenset[tuple[int, int]]
     excluded_images: frozenset[tuple[int, int, tuple[int, int, int]]]
     image_thresholds: Mapping[tuple[int, int, tuple[int, int, int]], float]
+    severe_radii_A: tuple[float, ...]
+    severe_tolerance_A: float
+
+    def severe_threshold(self, first: int, second: int) -> float:
+        """Hard-clash floor that remains active under ordinary exclusions."""
+        return max(0.0, self.severe_radii_A[first] + self.severe_radii_A[second] - self.severe_tolerance_A)
 
     def threshold(self, first: int, second: int, shift: tuple[int, int, int] | None = None) -> float:
+        if shift is not None and self.excludes(first, second, shift):
+            return self.severe_threshold(first, second)
         if shift is not None:
             if first == second:
                 shift = max(shift, tuple(-value for value in shift))

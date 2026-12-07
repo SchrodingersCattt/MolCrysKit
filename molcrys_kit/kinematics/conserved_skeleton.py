@@ -456,16 +456,46 @@ def prepare_conserved_pair(
         raise KinematicError("reactive_stereocenters references an unknown initial atom ID")
     start_atoms = _declared_graph(view)[0]
     finish_atoms = _declared_graph(target)[0]
-    marked = set(_marked_stereocenters(view))
+    marked_start = set(_marked_stereocenters(view))
+    marked_finish_raw = set(_marked_stereocenters(target))
+    if not marked_finish_raw <= set(reversed_mapping):
+        raise KinematicError("a marked final stereocenter is missing from the atom mapping")
+    marked_finish = {reversed_mapping[atom] for atom in marked_finish_raw}
     isotopes, stereo = {}, {}
+    unknown = {"", ".", "?", "none", "nan", "unknown", "unspecified", "0"}
+
+    def stereo_label(payload):
+        label = payload.get("stereochemistry")
+        if label is None or str(label).strip().lower() in unknown:
+            return None
+        return label
+
+    def graph_neighbors(graph, atom):
+        return frozenset(
+            edge.target if edge.source == atom else edge.source
+            for edge in graph.edges
+            if atom in (edge.source, edge.target)
+        )
+
     for atom, destination in mapping.items():
         start = start_atoms.get(atom, {})
         finish = finish_atoms.get(destination, {})
         if start.get("isotope") != finish.get("isotope"):
             raise KinematicError(f"isotope mismatch for mapped atoms {atom!r} and {destination!r}")
         isotopes[atom] = start.get("isotope")
-        if atom not in variable and (atom in marked or start.get("stereochemistry")):
-            stereo[atom] = start.get("stereochemistry") or "declared"
+        start_label = stereo_label(start)
+        finish_label = stereo_label(finish)
+        fixed = atom not in variable and (
+            atom in marked_start or atom in marked_finish or start_label is not None or finish_label is not None
+        )
+        if not fixed:
+            continue
+        if graph_neighbors(left, atom) != graph_neighbors(right, atom):
+            raise KinematicError(
+                f"stereocenter {atom!r} changes coordination neighbors between endpoints; "
+                "declare it in reactive_stereocenters or keep the same observable neighbors"
+            )
+        stereo[atom] = start_label or finish_label or "declared"
 
     def record(key):
         before, after = first.get(key, (None, ())), second.get(key, (None, ()))
@@ -507,15 +537,26 @@ def conserved_invariants(view, topology, flexibility, bond_tolerance=None):
     if maximum is None:
         maximum = 2 * flexibility.max_local_displacement_A
     for bond in topology.E_keep:
-        low, high = sorted(bond.endpoint_distances_A)
-        if low <= 0. or high-low > maximum:
+        reference, final = map(float, bond.endpoint_distances_A)
+        low, high = sorted((reference, final))
+        if reference <= 0. or low <= 0. or high - low > maximum:
             raise EndpointRepresentationError(message=f"conserved bond {bond.atom_ids!r} exceeds its endpoint length bound")
+        soft = (max(0., low - tol), high + tol)
+        hard = (max(0., reference - maximum), reference + maximum)
+        lo, hi = max(soft[0], hard[0]), min(soft[1], hard[1])
+        if lo >= hi:
+            raise EndpointRepresentationError(
+                message=(
+                    f"conserved bond {bond.atom_ids!r} has an empty allowed interval "
+                    f"after intersecting the tolerance envelope with max_bond_length_change_A"
+                )
+            )
         image = topology.model_image(bond)
         name = f"conserved_bond:{bond.atom_ids[0]}:{bond.atom_ids[1]}:{image}"
-        if low == high and tol == 0.:
-            invariants.append(DistanceConstraint(*bond.atom_ids, tolerance=0., target=low, image_shift=image, name=name))
+        if lo == hi:
+            invariants.append(DistanceConstraint(*bond.atom_ids, tolerance=0., target=lo, image_shift=image, name=name))
         else:
-            invariants.append(DistanceConstraint(*bond.atom_ids, tolerance=0., bounds=(max(0.,low-tol),high+tol),
+            invariants.append(DistanceConstraint(*bond.atom_ids, tolerance=0., bounds=(lo, hi),
                                                  image_shift=image, name=name))
     return tuple(invariants)
 

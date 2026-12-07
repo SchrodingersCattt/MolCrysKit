@@ -201,8 +201,8 @@ def _periodic_pair_chunk(model, policy, lattice, positions, radius, pbc, cache, 
             shift = tuple(int(value) for value in center[row] + offset)
             if a == b and shift <= tuple(-value for value in shift):
                 continue
-            if policy.excludes(a, b, shift):
-                continue
+            # Ordinary exclusions still enter the screen: threshold() applies the
+            # severe-overlap floor so reaction images cannot pass through nuclei.
             if a != b and not any(shift) and _graph_adjacent(
                 model, a, b, policy.policy.graph_distance_exclusion, cache
             ):
@@ -284,8 +284,7 @@ def _screen_pairs(
                 if bonded:
                     pair_iter = [offset for offset in pair_iter if any(offset)]
             for offset in pair_iter:
-                if not policy.excludes(first, second, offset):
-                    pairs.append(_Pair(first, second, offset))
+                pairs.append(_Pair(first, second, offset))
     return tuple(pairs)
 
 

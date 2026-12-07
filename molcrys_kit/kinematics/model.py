@@ -874,8 +874,29 @@ class KinematicModel:
         constraints: Sequence[Any] = (),
         max_iterations: int = 200,
     ) -> "FitResult":
-        """Fit generalized coordinates to a target structure or positions."""
+        """Fit generalized coordinates to a target structure or positions.
+
+        Conserved-skeleton models are defined in the prepared working frame from
+        :meth:`from_structure_pair`. Raw original endpoint structures are refused
+        here; pass a working-frame ``StructureView`` or an explicit
+        ``(atom_ids, positions)`` pair instead.
+        """
+        from .decomposition import StructureView
+        from .errors import KinematicError
         from .inverse import fit_state
+
+        if self.reactive_topology is not None:
+            explicit_pair = (
+                isinstance(target, (tuple, list))
+                and len(target) == 2
+                and not hasattr(target, "get_positions")
+            )
+            if not explicit_pair and not isinstance(target, StructureView):
+                raise KinematicError(
+                    "conserved_skeleton models fit only prepared working-frame endpoints; "
+                    "use from_structure_pair / paired_endpoint_states or an explicit "
+                    "(atom_ids, positions) pair in the working gauge"
+                )
 
         return fit_state(
             self,
