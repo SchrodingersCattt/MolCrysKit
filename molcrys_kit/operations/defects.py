@@ -11,7 +11,6 @@ import copy
 import itertools
 import math
 import random as _random
-import warnings
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Dict, List, Optional, Tuple, Union
 
@@ -20,15 +19,12 @@ import numpy as np
 from ..analysis.stoichiometry import StoichiometryAnalyzer
 from ..constants.config import (
     DEFAULT_SHAPE_BATCH_SIZE,
-    KEY_ASSEMBLY,
-    KEY_DISORDER_GROUP,
-    KEY_OCCUPANCY,
 )
 from ..structures.crystal import MolecularCrystal
 from ..structures.molecule import CrystalMolecule
 from ..utils.geometry import minimum_image_distance
 from .disorder_input import warn_if_unresolved_disorder as _warn_if_unresolved_disorder_impl
-from .implicit_shape import (
+from ..geometry.regions import (
     ImplicitShape,
     evaluate_shape_field,
     merge_stable_topk,

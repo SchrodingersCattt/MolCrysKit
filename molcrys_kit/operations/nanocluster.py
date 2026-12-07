@@ -24,17 +24,13 @@ from typing import Optional, Sequence
 
 import numpy as np
 
-from ..analysis.disorder import UnresolvedDisorderWarning
 from ..constants.config import (
-    KEY_ASSEMBLY,
-    KEY_DISORDER_GROUP,
     KEY_IMAGE_SHIFT,
-    KEY_OCCUPANCY,
 )
 from ..structures.crystal import MolecularCrystal
 from ..structures.molecule import CrystalMolecule, _strip_stale_frac_arrays
 from ..constants.config import DEFAULT_NANOCLUSTER_BATCH_SIZE
-from .implicit_shape import (
+from ..geometry.regions import (
     ImplicitShape,
     NanoShape,
     evaluate_shape_field,

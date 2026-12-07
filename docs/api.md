@@ -91,6 +91,7 @@
 | Follow an observable schedule | `ObservableSchedule`, `plan_kinematic_continuation` | IK problem + target schedule, optional waypoints and adaptive subdivision | corrected samples, internal solve nodes, and typed failure reports; the certificate stays sampled | [Kinematics](kinematics.md) |
 | Set or interpolate ring puckering | `set_ring_conformation`, `interpolate_ring_conformation` | ring atoms + CP target or complete endpoint | independently checked structure or sampled path | [Kinematics](kinematics.md) |
 | Generate kinematic path | `interpolate_kinematic` | model + two states | `KinematicPath` | [Kinematics](kinematics.md) |
+| Compile explicit molecular instances | `MolecularTemplate`, `MolecularInstance`, `TemplateKinematics` | declared finite topology, reference geometry and poses | independent instance state, stable atom IDs and pose mapping | [Kinematics](kinematics.md) |
 | Export at equal geometric arc intervals | `KinematicPath.arc_length_schedule`, `ArcLengthSampling`, `ArcLengthMetric`, `ArcLengthSchedule` | continuous path + image count and metric | original progress, total length, an integration refinement difference and chord-length CV | [Kinematics](kinematics.md) |
 | Validate a kinematic path | `validate_kinematic_path`, `IntervalSampling` | path, tolerances, optional interval resolution and budget | `PathValidationReport` with effective contact rules and sampled interval evidence | [Kinematics](kinematics.md) |
 | Share kinematic contact rules | `ContactPolicy` | atom-ID pair and image-specific thresholds, graph and image exclusions | same rules for trajectory objectives and independent validation | [Kinematics](kinematics.md) |
@@ -101,6 +102,7 @@
 
 ### `mck.structures`
 Core crystal data model.
+- Template geometry and identity: `MolecularTemplate`, `MolecularPose`, `MolecularInstance`, `PeriodicBondRecord`.
 
 - Core: `MolAtom`, `CrystalMolecule`, `MolecularCrystal`, `CrystalTrajectory`, `Molecule`
 - Cell transforms: `MolecularCrystal.transform_cell`
@@ -256,6 +258,7 @@ Weak-interaction detection plus continuous scoring. Raw detectors return records
 
 ### `mck.kinematics`
 Geometry-only kinematic intermediate representation: how a structure is allowed to move. Conventions, tolerance classes, endpoint policies, constraint semantics and the supported scope are recorded in [kinematics contracts](kinematics.md).
+- Independent instance states from shared templates: `TemplateKinematics`, `materialize_molecular_instances`.
 
 - Body geometry and attachments: `BodyGeometry` (explicit chart kind, size, reference positions and derivatives), `RigidGeometry`, `LinearModeGeometry`, `CartesianGeometry`, `NonlinearGeometry`, `AttachmentFrame`, `FixedAttachmentFrame`, `TwoAtomAttachmentFrame`, `ThreeAtomAttachmentFrame`, `FixedJointConstraint`
 - Geometry observables: `GeometryObservable`, `GeometrySnapshot`, `GeometryTangent`, `ObservableError`, `DegenerateObservableError`, `AtomPosition`, `AtomDistance`, `BondAngle`, `DihedralAngle`, `SignedVolume`, `CremerPopleObservable`, `CompositeObservable`, `CosineObservable`, `ObservableConstraint`

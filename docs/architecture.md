@@ -241,13 +241,46 @@ own records. `molcrys_kit.periodic` copies their exact integer connectivity
 into one immutable quotient multigraph and leaves ports, bond evidence, and
 shell contacts beside that graph. Periodic rank is the dimension of the
 cycle-translation subgroup. The cyclomatic number of the finite quotient is a
-separate count. `PeriodicGraph.winding_cycles` remains the chain builder's
-optimized path. This layer does not name nets or describe interpenetration.
-The conventions and adapters are in [Periodic quotient graphs](periodic-graph.md).
+separate count. Exact cycle, component and Hermite algorithms live in
+`molcrys_kit.periodic`. The fragment-chain signed-winding traversal also lives
+there. Domain adapters in `molcrys_kit.periodic_adapters` depend on the core
+and are exposed lazily through the existing public imports. The conventions
+are in [Periodic quotient graphs](periodic-graph.md).
 Material-agnostic subnet decomposition, isomorphism witnesses, linking, and
 tiling duality live in `molcrys_kit.nets` and are specified in
 [Periodic net topology](net-topology.md). That layer reads this graph. It does
 not replace it, and a periodic rank remains a dimension rather than a net name.
+
+
+## Shared spatial geometry and molecular identity
+
+`geometry.neighbors` owns pair/image candidate screening. A shift translates
+the second atom, and reverse self-images use one canonical sign. The
+cutoff is open. Rebuild the streamed search at each new configuration, or
+insert points into the incremental index when previously inserted positions
+stay fixed. A cached atom-pair list with a skin must rebuild upon a cell or
+periodic-axis change or a displacement above half the skin. A fixed
+pair/image list also needs rebuilding after an image-gauge change. NumPy's reciprocal bounds feed the exact lattice-image primitives
+in `utils.lattice_mic`. The optional ASE backend uses the same pair/image
+contract. Kinematics translates offsets into its established first-atom
+convention. Forward construction and chemical editing keep their distinct
+radius and boundary policies through adapters. The chain builder uses the
+incremental index, and molecular replacement keeps its finite cross-distance
+policy.
+
+`geometry.contacts` evaluates radius, type, atom-pair and image-pair limits
+and their explicit exclusions. An internal zero-image exclusion does not
+suppress periodic images. Independent acceptance rebuilds from current
+coordinates. `geometry.regions` owns NumPy-only implicit shapes and boundary
+residuals used by carving and packing. BFDH constructs its field in its
+desktop adapter. A scaled custom field reports its derivative only when
+supplied, and the scale does not make it a signed distance.
+
+`structures.molecular_template` owns the shared template, instance identity,
+and pose conventions. Forward construction retains its public imports and
+chemical editing uses the shared records directly. The per-template adapter
+in `kinematics.templates` compiles declared finite connectivity before placing
+copies, so overlapping trial configurations do not influence decomposition.
 
 ## Pull request expectations
 

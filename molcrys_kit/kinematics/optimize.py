@@ -931,7 +931,7 @@ def _offsets_cover_screen(
     if not declared:
         return True, ""
     policy = _contact_policy(objective).bind(model)
-    radius = _screen_radius(objective)
+    radius = max(_screen_radius(objective), policy.max_threshold_A + objective.contact_skin_A)
     cache: dict[_IndexPair, bool] = {}
     for _index, state, positions in frames:
         frame_lattice = current_lattice(model, state)
@@ -945,6 +945,7 @@ def _offsets_cover_screen(
                 radius=radius,
                 declared=(),
                 cache=cache,
+                exclusion_skin_A=objective.contact_skin_A,
             )
         }
         declared_pairs = {
@@ -957,6 +958,7 @@ def _offsets_cover_screen(
                 radius=radius,
                 declared=declared,
                 cache=cache,
+                exclusion_skin_A=objective.contact_skin_A,
             )
         }
         missing = sorted(automatic - declared_pairs)
@@ -985,7 +987,7 @@ def _build_screen(
     an integer offset is never silently replaced by a new minimum image.
     """
     policy = _contact_policy(objective).bind(model)
-    radius = _screen_radius(objective)
+    radius = max(_screen_radius(objective), policy.max_threshold_A + objective.contact_skin_A)
     lattice, lattice_source = _screen_anchor_lattice(model, frames)
     variable_cell = model.layout.cell is not None
     anchor_strain = _anchor_strain(model, frames)
@@ -1024,6 +1026,7 @@ def _build_screen(
             declared=declared,
             cache=cache,
             check_deadline=checkpoint,
+            exclusion_skin_A=objective.contact_skin_A,
         ):
             merged.setdefault(pair.key, None)
     ordered = tuple(
@@ -1069,7 +1072,7 @@ def _contact_sum(
     separation = float(objective.contact_min_separation_A)
     policy = _contact_policy(objective).bind(model)
     atom_ids = model.atom_ids
-    radius = _screen_radius(objective)
+    radius = max(_screen_radius(objective), policy.max_threshold_A + objective.contact_skin_A)
     cache: dict[_IndexPair, bool] = {}
     total = 0.0
     minimum_distance = float("inf")
@@ -1099,6 +1102,7 @@ def _contact_sum(
                 frame_lattice,
                 positions,
                 radius=radius,
+                exclusion_skin_A=objective.contact_skin_A,
                 declared=(),
                 cache=cache,
                 check_deadline=checkpoint,
@@ -1148,7 +1152,7 @@ def _contact_sum(
                 policy,
                 frame_lattice,
                 positions,
-                radius=policy.policy.max_threshold_A,
+                radius=policy.max_threshold_A,
                 declared=(),
                 cache=cache,
                 check_deadline=checkpoint,
@@ -1248,14 +1252,14 @@ def _authoritative_screen(
     cutoff = float(objective.contact_cutoff_A)
     separation = float(objective.contact_min_separation_A)
     policy = _contact_policy(objective).bind(model)
-    radius = _screen_radius(objective)
+    radius = max(_screen_radius(objective), policy.max_threshold_A)
     cache: dict[_IndexPair, bool] = {}
     atom_ids = model.atom_ids
     violations: list[tuple[str, str]] = []
     violating_images: list[tuple[str, str, tuple[int, int, int]]] = []
     violating_thresholds: list[float] = []
     coincidences: list[tuple[str, str]] = []
-    screened = 0
+    screened = ordinary_violations = ordinary_coincidences = 0
     minimum_distance = float("inf")
     minimum_pair: tuple[str, str] | None = None
     for _index, state, positions in frames:
@@ -1263,9 +1267,12 @@ def _authoritative_screen(
             checkpoint()
         lattice = current_lattice(model, state)
         fresh = _screen_pairs(model, policy, lattice, positions, radius=radius, declared=(), cache=cache,
-                              check_deadline=checkpoint)
+                              check_deadline=checkpoint, exclusion_skin_A=0.)
         for pair in fresh:
             first, second, offset = pair.key
+            # The effective screen keeps the severe floor. Count ordinary
+            # violations separately for the legacy path status diagnostics.
+            ordinary = not policy.excludes(first, second, offset)
             distance = _pair_distance(pair, positions, lattice)
             threshold = policy.threshold(first, second, offset)
             labels = atom_ids[first], atom_ids[second]
@@ -1275,9 +1282,11 @@ def _authoritative_screen(
                 minimum_pair = labels
             if distance < threshold:
                 violations.append(labels)
+                ordinary_violations += ordinary
                 violating_thresholds.append(threshold)
                 violating_images.append((*labels, offset))
             if distance <= _COINCIDENCE_TOLERANCE_A:
+                ordinary_coincidences += ordinary
                 coincidences.append(labels)
     return {
         "evaluator": "fresh exact pair/image shell enumeration",
@@ -1288,6 +1297,8 @@ def _authoritative_screen(
         "violation_count": len(violations),
         "coincidences": tuple(coincidences),
         "coincidence_count": len(coincidences),
+        "ordinary_violation_count": ordinary_violations,
+        "ordinary_coincidence_count": ordinary_coincidences,
         "minimum_distance_A": (
             float(minimum_distance) if np.isfinite(minimum_distance) else None
         ),
@@ -2646,8 +2657,8 @@ def optimize_kinematic_states(
             message="budget_exhausted: independent final validation was not completed within the deadline",
         )
     phase_seconds["independent_validation"] = time.perf_counter() - validation_started
-    violations = int(authoritative["violation_count"])
-    coincidences = int(authoritative["coincidence_count"])
+    violations = int(authoritative["ordinary_violation_count"])
+    coincidences = int(authoritative["ordinary_coincidence_count"])
     branch_notes = _branch_notes(model, final_states)
     metric_scale = _scale_by_key(model, reference_scale)
     remaining_bounds, remaining_bound_excess = _bound_violations(
@@ -2864,7 +2875,7 @@ def _nonperiodic_contact_topology_empty(
         policy,
         None,
         np.zeros((model.view.n_atoms, 3)),
-        radius=policy.policy.max_threshold_A,
+        radius=policy.max_threshold_A,
         declared=(),
         cache={},
     )
@@ -2936,7 +2947,7 @@ def _screen_coverage(
             policy,
             lattice,
             positions,
-            radius=policy.policy.max_threshold_A,
+            radius=policy.max_threshold_A,
             declared=(),
             cache=cache,
             check_deadline=checkpoint,

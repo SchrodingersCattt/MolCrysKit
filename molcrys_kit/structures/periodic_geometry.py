@@ -1,14 +1,15 @@
 """Geometry-native data structures for periodic fragment chains.
 
-``PeriodicGraph.winding_cycles`` is the chain builder's optimized winding
-path. The domain-neutral quotient in :mod:`molcrys_kit.periodic` adapts this
-graph without replacing that path.
+``PeriodicGraph.winding_cycles`` delegates to the canonical periodic core's
+degree-two traversal and preserves the signed chain winding convention.
 """
 
 from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any, Mapping
 import numpy as np
+
+from ..periodic._connectivity import component_rows, oriented_chain_windings
 
 Vector3 = tuple[float, float, float]
 Int3 = tuple[int, int, int]
@@ -22,10 +23,15 @@ def _v(x, name):
 
 
 def _i(x, name):
-    a = np.asarray(x)
-    if a.shape != (3,) or not np.all(a == np.asarray(a, dtype=int)):
-        raise ValueError(f"{name} must be an integer length-3 vector")
-    return tuple(int(i) for i in a)
+    try:
+        raw = tuple(x)
+        if len(raw) == 3 and all(np.isscalar(value) for value in raw):
+            values = tuple(int(value) for value in raw)
+            if all(value == integer for value, integer in zip(raw, values)):
+                return values
+    except (TypeError, ValueError, OverflowError):
+        pass
+    raise ValueError(f"{name} must be an integer length-3 vector")
 
 
 @dataclass(frozen=True)
@@ -167,105 +173,17 @@ class PeriodicGraph:
         return len(self.edges) - len(self.nodes) + len(self._components())
 
     def _components(self):
-        adj = {n: set() for n in self.nodes}
-        for e in self.edges:
-            adj[e.left_node].add(e.right_node)
-            adj[e.right_node].add(e.left_node)
-        out = []
-        unseen = set(self.nodes)
-        while unseen:
-            root = min(unseen)
-            stack = [root]
-            c = set()
-            while stack:
-                n = stack.pop()
-                if n not in unseen:
-                    continue
-                unseen.remove(n)
-                c.add(n)
-                stack.extend(adj[n] & unseen)
-            out.append(c)
-        return out
+        groups = component_rows(
+            sorted(self.nodes), ((edge.left_node, edge.right_node) for edge in self.edges)
+        )
+        return [set(nodes) for nodes, _ in groups]
 
     def winding_cycles(self):
-        # The builder emits disjoint simple cycles.  Traverse that common case
-        # directly; constructing/sorting a full adjacency payload for every
-        # atom is unnecessarily expensive at the 1e5-atom target.
-        if self.nodes and len(self.edges) == len(self.nodes):
-            adjacency = {n: [] for n in self.nodes}
-            for index, edge in enumerate(self.edges):
-                adjacency[edge.left_node].append(
-                    (
-                        edge.right_node,
-                        np.asarray(edge.right_image_shift, dtype=int),
-                        index,
-                    )
-                )
-                adjacency[edge.right_node].append(
-                    (
-                        edge.left_node,
-                        -np.asarray(edge.right_image_shift, dtype=int),
-                        index,
-                    )
-                )
-            if all(len(value) == 2 for value in adjacency.values()):
-                cycles = []
-                unseen = set(self.nodes)
-                while unseen:
-                    start = min(unseen)
-                    current = start
-                    previous_edge = None
-                    total = np.zeros(3, dtype=int)
-                    while True:
-                        unseen.discard(current)
-                        choices = [
-                            item
-                            for item in adjacency[current]
-                            if item[2] != previous_edge
-                        ]
-                        if not choices:
-                            break
-                        nxt, shift, edge_index = sorted(
-                            choices, key=lambda item: (item[0], item[2])
-                        )[0]
-                        total += shift
-                        previous_edge = edge_index
-                        current = nxt
-                        if current == start:
-                            break
-                    cycles.append(tuple(int(x) for x in total))
-                return tuple(cycles)
-        adj = {n: [] for n in self.nodes}
-        for k, e in enumerate(self.edges):
-            s = e.right_image_shift
-            adj[e.left_node].append((e.right_node, s, str(k)))
-            adj[e.right_node].append((e.left_node, tuple(-x for x in s), str(k)))
-        pot = {}
-        tree = set()
-        for root in sorted(self.nodes):
-            if root in pot:
-                continue
-            pot[root] = np.zeros(3, dtype=int)
-            q = [root]
-            while q:
-                n = q.pop(0)
-                for other, s, k in sorted(adj[n], key=lambda x: (x[0], x[2])):
-                    if other not in pot:
-                        pot[other] = pot[n] + np.asarray(s)
-                        tree.add(k)
-                        q.append(other)
-        result = []
-        for k, e in enumerate(self.edges):
-            if str(k) not in tree:
-                result.append(
-                    tuple(
-                        int(x)
-                        for x in pot[e.left_node]
-                        + np.asarray(e.right_image_shift)
-                        - pot[e.right_node]
-                    )
-                )
-        return tuple(result)
+        rows = [
+            (edge.left_node, edge.right_node, edge.right_image_shift)
+            for edge in self.edges
+        ]
+        return oriented_chain_windings(self.nodes, rows)
 
     @property
     def winding(self) -> Int3 | None:

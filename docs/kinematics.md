@@ -246,6 +246,33 @@ hinge cannot supply a separating direction there.
 
 ---
 
+
+## Compiling a finite molecular template
+
+`molcrys_kit.structures.MolecularTemplate` and `MolecularPose` use the same
+constructors and orientation convention as `molcrys_kit.operations.forward`.
+`TemplateKinematics.compile(template)` snapshots the input and builds a rigid
+model from the declared connected bond graph. Pass a `DecompositionPolicy` or a
+supported `RingPolicy` to compile internal motion. Template bond image offsets
+must be zero and coordinates contiguous. An overlapping initial placement
+never participates in bond perception.
+
+`compiled.state_for_pose(pose, lattice)` maps the template anchor and proper
+rotation to the model's Cartesian root charts. Reuse one compiled template for
+multiple poses. `MolecularInstance` binds an instance ID and a template; its atom
+IDs have the form `<instance_id>:a<local_index>`. A collection of
+`(instance, compiled, state)` rows can be assembled by
+`materialize_molecular_instances`. The lattice and periodic flags belong to the
+assembled structure. Each instance retains its own unwrapped coordinates,
+atom mapping, declared bond graph and chemical metadata.
+
+
+Ordinary exclusions retain the severe-overlap floor during contact
+optimization and chord screening. A buffered frozen list keeps excluded
+pairs as they approach that floor. Final diagnostics report ordinary
+contact violations and independent severe overlaps separately.
+
+
 ## Declared topology changes
 
 Use `KinematicModel.from_structure_pair(..., topology_mode="conserved_skeleton")`

@@ -354,7 +354,7 @@ class _IntervalScan:
                 return observed[s]
             shared = shared_nodes.get(s) if s == left or s == right else None
             witness_margin = self.options.clearance_A + self.options.witness_skin_A
-            radius = self.policy.policy.max_threshold_A + max(witness_margin, bound or 0.)
+            radius = self.policy.max_threshold_A + max(witness_margin, bound or 0.)
             if shared is None:
                 self.evaluations += 1
                 state = path.evaluate(s)
@@ -372,7 +372,7 @@ class _IntervalScan:
             else:
                 positions, lattice, pairs, violation = shared
             distance_violation = distance_violation or violation
-            separation = radius - self.policy.policy.max_threshold_A
+            separation = radius - self.policy.max_threshold_A
             for pair in pairs:
                 if time.monotonic() >= self.deadline:
                     return None

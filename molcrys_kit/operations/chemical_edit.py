@@ -26,8 +26,6 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from ase import Atoms
-from ase.neighborlist import neighbor_list
 from scipy.spatial.transform import Rotation
 
 from ..chemistry.models import ChemicalBond, Embedding
@@ -42,13 +40,14 @@ from ..constants.config import (
     MIN_PERIODIC_CELL_VOLUME_A3,
     PARTIAL_OCCUPANCY_TOLERANCE,
 )
+from ..geometry.contacts import ContactRules, iter_contact_violations
 from ..structures.crystal import MolecularCrystal
 from ..structures.molecule import (
     CrystalMolecule,
     _refresh_contiguous_bond_geometry,
     _strip_stale_frac_arrays,
 )
-from .forward import MolecularTemplate
+from ..structures.molecular_template import MolecularTemplate
 
 __all__ = [
     "ChemicalAtomMapping",
@@ -568,32 +567,28 @@ def periodic_clash_diagnostics(
         local.extend(range(len(m)))
     if not symbols:
         return ()
-    atoms = Atoms(symbols, positions=positions, cell=crystal.lattice, pbc=crystal.pbc)
     missing = sorted({s for s in symbols if not has_atomic_radius(s)})
     if missing:
         raise ValueError(f"clash radii unavailable for elements: {missing}")
-    radii = np.asarray([get_atomic_radius(s) for s in symbols]) * scale
-    left, right, shifts, distances = neighbor_list(
-        "ijSd", atoms, radii, self_interaction=False
+    radii = {symbol: get_atomic_radius(symbol) * scale for symbol in set(symbols)}
+    neighbors = iter_contact_violations(
+        positions, crystal.lattice, crystal.pbc,
+        atom_ids=tuple(map(str, range(len(symbols)))), atom_types=symbols, owners=owners,
+        rules=ContactRules(radii_A=radii, exclude_same_instance_zero=True),
+        backend="ase",
     )
-    contacts = []
-    for i, j, shift, distance in zip(left, right, shifts, distances):
-        # Keep one of each reverse pair, including same-atom image pairs.
-        key = (int(i), int(j), *map(int, shift))
-        reverse = (int(j), int(i), *map(int, -shift))
-        if key > reverse or (owners[i] == owners[j] and not np.any(shift)):
-            continue
-        contacts.append(
-            {
-                "left_molecule": owners[i],
-                "right_molecule": owners[j],
-                "left_atom": local[i],
-                "right_atom": local[j],
-                "image_shift": shift.tolist(),
-                "distance_A": float(distance),
-                "limit_A": float(radii[i] + radii[j]),
-            }
-        )
+    contacts = [
+        {
+            "left_molecule": owners[i],
+            "right_molecule": owners[j],
+            "left_atom": local[i],
+            "right_atom": local[j],
+            "image_shift": list(shift),
+            "distance_A": distance,
+            "limit_A": limit,
+        }
+        for i, j, shift, distance, limit in neighbors
+    ]
     return tuple(
         sorted(
             contacts,
