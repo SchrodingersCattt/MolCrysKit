@@ -237,8 +237,9 @@ stored bond records first.
   a resolved replica, or no partial occupancy and no disorder group or assembly
   label.
 - Bond records are checked before anything moves: a malformed or non-finite
-  record, an endpoint outside the molecule, or image shifts that disagree with
-  the vectors around a ring or between two contacts of one atom pair are
+  record, an endpoint outside the molecule, image shifts that disagree with the
+  vectors around a ring or between two contacts of one atom pair, or a vector
+  longer than a bond while a closer periodic image of the pair exists are
   refused. A bond that is in no ring may carry any integer shift, because
   geometry edits such as `translate_molecule` keep the producer's image.
 - `wrap_mode="centroid"` may add one lattice translation per molecule along

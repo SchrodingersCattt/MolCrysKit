@@ -263,6 +263,23 @@ def test_record_images_from_an_earlier_embedding_are_accepted(move):
     assert check_cell_integrity(target, reference=source).passed
 
 
+def test_record_pointing_at_a_distant_image_is_refused():
+    # Input outside the primary cell, then translate_molecule: the record vector
+    # becomes -8.9 A for a 1.1 A bond while staying equal modulo the lattice.
+    atoms = Atoms("CO", positions=[[0.5, 5.0, 5.0], [11.6, 5.0, 5.0]], cell=CUBIC, pbc=True)
+    loaded = MolecularCrystal.from_ase(atoms)
+    loaded.transform_cell(matrix=np.eye(3), position_mode=MODE)
+    moved = translate_molecule(loaded, 0, np.array([0.1, 0.0, 0.0]))
+
+    with pytest.raises(ValueError, match="closer|periodic image"):
+        moved.transform_cell(matrix=np.eye(3), position_mode=MODE)
+
+    clean = loaded.transform_cell(matrix=np.eye(3), position_mode=MODE)
+    report = check_cell_integrity(clean, reference=moved)
+    assert not report.checks["topology"]
+    assert not report.checks["fractional_com"]
+
+
 def test_identical_copies_keep_their_atom_identities():
     source = _crystal(CUBIC, CO).get_supercell(2, 2, 1)
     target = source.transform_cell(matrix=1.1 * np.eye(3), position_mode=MODE)

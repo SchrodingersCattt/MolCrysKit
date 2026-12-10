@@ -19,7 +19,10 @@ from dataclasses import replace
 
 import networkx as nx
 import numpy as np
+from ase.geometry import find_mic
 
+from ..analysis.interactions.bonding import get_bonding_threshold
+from ..constants import get_atomic_radius, has_atomic_radius, is_metal_element
 from ..constants.config import CELL_TRANSFORM_RIGID_TOLERANCE_A, KEY_ATOM_ID
 from ..periodic import PeriodicQuotientGraph, analyze_periodic_graph
 
@@ -130,6 +133,46 @@ def _analyze(size: int, edges: list[tuple], periodic: np.ndarray):
     )
 
 
+def _require_plausible_images(
+    molecule, positions, lattice, periodic, bonds, label: str
+) -> None:
+    """Refuse a record too long to be a bond when a closer image exists.
+
+    Such a record agrees with the coordinates modulo the lattice but points at
+    the wrong image, so walking it would stretch the molecule.  Geometry edits
+    can produce one from input that lay outside the primary cell.
+    """
+    recorded = [
+        (left, right, vector)
+        for left, right, vector, declared, _ in bonds
+        if declared is not None and left != right
+    ]
+    if not recorded:
+        return
+    _, closest = find_mic(
+        np.array([positions[right] - positions[left] for left, right, _ in recorded]),
+        lattice,
+        periodic,
+    )
+    symbols = molecule.get_chemical_symbols()
+    for (left, right, vector), nearest in zip(recorded, closest):
+        length = float(np.linalg.norm(vector))
+        pair = (symbols[left], symbols[right])
+        if length <= nearest + CELL_TRANSFORM_RIGID_TOLERANCE_A or not all(
+            has_atomic_radius(symbol) for symbol in pair
+        ):
+            continue
+        if length >= get_bonding_threshold(
+            *(get_atomic_radius(symbol) for symbol in pair),
+            *(is_metal_element(symbol) for symbol in pair),
+        ):
+            raise ValueError(
+                f"Cannot recover an intact {label}: a bond record spans "
+                f"{length:.2f} angstrom although a periodic image of the pair is "
+                f"{nearest:.2f} angstrom apart."
+            )
+
+
 def finite_embedding(
     molecule, lattice: np.ndarray, pbc
 ) -> tuple[np.ndarray, list[tuple]]:
@@ -186,6 +229,7 @@ def finite_embedding(
             f"Cannot recover an intact {label}: the image shifts of its bond "
             "records contradict their vectors."
         )
+    _require_plausible_images(molecule, positions, lattice, periodic, bonds, label)
 
     adjacency: list[list[tuple[int, np.ndarray]]] = [[] for _ in range(len(molecule))]
     for left, right, shift in edges:

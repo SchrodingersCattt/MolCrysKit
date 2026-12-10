@@ -190,7 +190,10 @@ def _rigid_com_drift(reference, crystal, *, wrapped: bool) -> dict[str, float] |
             continue
         target_ids = by_identity(target)
         order = [target_ids[atom_id] for atom_id in source_ids]
-        before, _ = finite_embedding(source.copy(), source_lattice, reference.pbc)
+        try:
+            before, _ = finite_embedding(source.copy(), source_lattice, reference.pbc)
+        except ValueError:
+            return None
         after = np.asarray(target.get_positions(), dtype=float)[order]
         masses = np.asarray(source.get_masses(), dtype=float)
 
