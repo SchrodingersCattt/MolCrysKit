@@ -20,6 +20,10 @@
   in the molecule graph and in the bond records. Before, they had no bonds. The
   result also keeps the input's bonds instead of perceiving them again from
   geometry, which gave periodic components spurious contacts.
+- `add_hydrogens` no longer over-hydrogenates periodic components. H counts and
+  directions now include the contacts across cell boundaries, taken from the
+  bond records. In these components, cycles longer than 8 atoms are not treated
+  as rings, and `optimize_torsion` leaves the placed H alone.
 - ASE/ExtXYZ chemistry metadata records how image shifts are counted. Graphs
   saved by earlier releases are recounted from the coordinates, or rejected
   when a bond could mean more than one periodic contact. Supercell replication

@@ -178,6 +178,11 @@ CASES: list[CifCase] = [
         "synthetic-face-crossing-methanol", "synthetic_face_crossing_methanol.cif", 2,
         expected_element_totals={"C": 1, "O": 1}, minimum_random_replicas=1,
     ),
+    CifCase(
+        "synthetic-periodic-methylene-chain",
+        "synthetic_periodic_methylene_chain.cif", 2,
+        expected_element_totals={"C": 2}, minimum_random_replicas=1,
+    ),
     # --- locked baseline (currently green on main) ---
     CifCase(
         "olex2-embedded-fcf", "olex2_embedded_fcf.cif", 1,
@@ -881,6 +886,23 @@ def test_synthetic_face_crossing_methanol_topology(cif_data_dir: str):
     assert molecule.graph.number_of_edges() == 5
     assert [molecule.graph.degree(i) for i, s in enumerate(symbols) if s == "H"] == [1] * 4
     assert len(completed.get_bond_records()) == 5
+
+
+def test_synthetic_periodic_methylene_chain_topology(cif_data_dir: str):
+    """A bond across a cell face counts towards both carbons' coordination."""
+    from molcrys_kit.operations import add_hydrogens
+
+    path = os.path.join(cif_data_dir, "synthetic_periodic_methylene_chain.cif")
+    crystal, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 2
+    assert formulas == Counter({"C2": 1})
+
+    completed = add_hydrogens(crystal)
+
+    (molecule,) = completed.molecules
+    assert Counter(molecule.get_chemical_symbols()) == Counter({"C": 2, "H": 4})
+    # Two C-C contacts (one in the cell, one across it) and four C-H.
+    assert len(completed.get_bond_records()) == 6
 
 
 def test_olex2_embedded_fcf_topology(cif_data_dir: str):

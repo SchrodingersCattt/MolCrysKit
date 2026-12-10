@@ -13,6 +13,11 @@ BFDH_GEOMETRY_TOLERANCE = 1e-10
 # Cartesian tolerance passed to periodic neighbor searches, in Angstrom.
 PERIODIC_NEIGHBOR_TOLERANCE_A = 1e-8
 
+# Largest cycle treated as a chemical ring in a periodic component, in atoms.
+# Longer cycles there are pores of the net. Hydrogen completion also follows
+# periodic images far enough to close a ring of this size.
+PERIODIC_COMPONENT_MAX_RING_SIZE = 8
+
 # Exact minimum-image lattice search (Fincke–Pohst shell enumeration).
 LATTICE_MIC_CELL_DET_EPS = 1e-12
 LATTICE_MIC_ROW_NORM_EPS = 1e-12

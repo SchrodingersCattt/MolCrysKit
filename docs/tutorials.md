@@ -302,6 +302,7 @@ MolCrysKit provides functionality to add hydrogen atoms to molecular crystals ba
 - Configurable bond lengths for different atom pairs
 - Preservation of molecular topology during hydrogen completion
 - CIF `_chemical_formula_moiety` support: when a parseable moiety formula matches a molecular fragment, its H count is used to correct the heuristic plan before H atoms are placed
+- Periodic chains, layers and frameworks: neighbours across a cell boundary count towards each atom's coordination (`optimize_torsion` leaves these components as placed)
 
 ### Best Practices:
 - Verify that the crystal structure is of sufficient quality for hydrogen addition
