@@ -2,7 +2,9 @@
 
 from dataclasses import FrozenInstanceError
 
+import numpy as np
 import pytest
+from ase import Atoms
 
 from molcrys_kit.chemistry import (
     ChemicalAtom,
@@ -10,6 +12,99 @@ from molcrys_kit.chemistry import (
     InferenceStatus,
     annotate_chemistry,
 )
+from molcrys_kit.structures import MolecularCrystal
+
+_CUBIC = np.diag([10.0, 10.0, 10.0])
+_TRICLINIC = np.array([[10.0, 0.0, 0.0], [3.0, 9.0, 0.0], [2.0, 1.5, 8.0]])
+
+
+def _co(first, second, cell=_CUBIC, pbc=True):
+    """C and O at fractional coordinates ``first`` and ``second``."""
+    return Atoms("CO", scaled_positions=[first, second], cell=cell, pbc=pbc)
+
+
+@pytest.mark.parametrize(
+    "atoms, rank",
+    [
+        pytest.param(
+            _co([0.96, 0.5, 0.5], [0.07, 0.5, 0.5]), 0, id="finite-face-crossing"
+        ),
+        pytest.param(
+            _co([0.96, 0.5, 0.5], [1.07, 0.5, 0.5]), 0, id="finite-source-outside-cell"
+        ),
+        pytest.param(
+            _co([-0.04, 0.5, 0.5], [0.07, 0.5, 0.5]), 0, id="finite-negative-source"
+        ),
+        pytest.param(
+            _co([0.97, 0.98, 0.99], [0.03, 0.04, 0.02], cell=_TRICLINIC),
+            0,
+            id="finite-triclinic-corner",
+        ),
+        pytest.param(
+            _co(
+                [0.96, 0.5, 0.5],
+                [0.07, 0.5, 0.5],
+                pbc=(True, False, False),
+            ),
+            0,
+            id="finite-one-periodic-axis",
+        ),
+        pytest.param(
+            Atoms(
+                "C2",
+                positions=[[0.2, 5.0, 5.0], [1.6, 5.0, 5.0]],
+                cell=[2.8, 10.0, 10.0],
+                pbc=True,
+            ),
+            1,
+            id="chain-two-atoms",
+        ),
+        pytest.param(
+            Atoms("C", positions=[[0.0, 5.0, 5.0]], cell=[1.45, 10.0, 10.0], pbc=True),
+            1,
+            id="chain-self-image",
+        ),
+        pytest.param(
+            Atoms(
+                "C4",
+                scaled_positions=[
+                    [0.875, 0.5, 0.5],
+                    [0.125, 0.5, 0.5],
+                    [0.375, 0.5, 0.5],
+                    [0.625, 0.5, 0.5],
+                ],
+                cell=[5.6, 10.0, 10.0],
+                pbc=True,
+            ),
+            1,
+            id="chain-face-crossing",
+        ),
+    ],
+)
+def test_annotated_bond_images_reproduce_record_vectors(atoms, rank) -> None:
+    crystal = MolecularCrystal.from_ase(atoms)
+    (entity,) = annotate_chemistry(crystal).components
+    records = crystal.get_bond_records()
+    site_ids = {s.global_index: s.site_id for s in crystal.get_site_records()}
+
+    assert entity.dimension == rank
+    assert crystal.get_connectivity_report().max_rank == rank
+    assert records and len(entity.bonds) == len(records)
+    for record, bond in zip(records, entity.bonds):
+        assert (bond.atom1_id, bond.atom2_id) == (
+            site_ids[record.left_global_index],
+            site_ids[record.right_global_index],
+        )
+        np.testing.assert_allclose(
+            entity.embedding.vector(
+                bond.atom1_id, bond.atom2_id, bond.atom2_image_shift
+            ),
+            record.vector_A,
+            atol=1e-8,
+            rtol=0,
+        )
+        if rank == 0:
+            assert bond.atom2_image_shift == (0, 0, 0)
 
 
 def test_chemical_atom_is_immutable() -> None:
@@ -47,11 +142,8 @@ def test_strict_annotation_rejects_unresolved_connectivity(crystal_single_water)
 
 
 def test_repeated_input_atom_ids_are_disambiguated(cubic_lattice_10) -> None:
-    import numpy as np
-    from ase import Atoms
-
     from molcrys_kit.constants.config import KEY_ATOM_ID
-    from molcrys_kit.structures import CrystalMolecule, MolecularCrystal
+    from molcrys_kit.structures import CrystalMolecule
 
     first = CrystalMolecule(Atoms("H", positions=[[0.0, 0.0, 0.0]]), check_pbc=False)
     second = CrystalMolecule(Atoms("H", positions=[[2.0, 0.0, 0.0]]), check_pbc=False)

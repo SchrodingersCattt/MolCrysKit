@@ -13,8 +13,10 @@ from .models import (
     Evidence,
     EvidenceSource,
     FiniteChemicalEntity,
+    ImageShift,
     InferenceStatus,
     PeriodicChemicalEntity,
+    Vector3,
 )
 from .source import apply_published_bond_types
 from .topology import analyze_periodic_topology
@@ -22,6 +24,31 @@ from .topology import analyze_periodic_topology
 
 class ChemistryIndeterminateError(ValueError):
     """Raised when strict annotation encounters unresolved chemistry."""
+
+
+def _embedding_image_shift(
+    embedding: Embedding,
+    atom1_id: str,
+    atom2_id: str,
+    vector_A: Vector3,
+    periodic_axes: tuple[bool, bool, bool],
+) -> ImageShift:
+    """Return the image of ``atom2`` that realises ``vector_A`` in ``embedding``.
+
+    A bond record counts its image shift from the source sites, while the
+    embedding holds the unwrapped molecule. The shift is therefore read from
+    the contact vector, whichever source image each site was recorded in.
+    """
+    if embedding.cell_A is None:
+        return (0, 0, 0)
+    lattice_part = np.subtract(vector_A, embedding.vector(atom1_id, atom2_id))
+    images = np.rint(
+        np.linalg.solve(np.asarray(embedding.cell_A, dtype=float).T, lattice_part)
+    )
+    return tuple(
+        int(image) if periodic else 0
+        for image, periodic in zip(images, periodic_axes)
+    )
 
 
 def annotate_chemistry(structure, *, strict: bool = False) -> CrystalChemistry:
@@ -55,6 +82,7 @@ def annotate_chemistry(structure, *, strict: bool = False) -> CrystalChemistry:
     if strict and (sites or bonds):
         raise ChemistryIndeterminateError(warning)
 
+    periodic_axes = tuple(bool(value) for value in structure.pbc)
     components = []
     bond_type_notes: list[str] = []
     for molecule_index, molecule in enumerate(structure.molecules):
@@ -80,24 +108,6 @@ def annotate_chemistry(structure, *, strict: bool = False) -> CrystalChemistry:
             )
             for site in molecule_sites
         )
-        entity_bonds = tuple(
-            ChemicalBond(
-                atom1_id=site_by_global[bond.left_global_index].site_id,
-                atom2_id=site_by_global[bond.right_global_index].site_id,
-                order=None,
-                kind=BondKind.UNKNOWN,
-                atom2_image_shift=bond.right_image_shift,
-                evidence=(evidence,),
-            )
-            for bond in bonds_by_molecule.get(molecule_index, ())
-        )
-        published = (getattr(structure, "metadata", {}) or {}).get("cif_chemistry", {})
-        entity_bonds, bond_type_warnings = apply_published_bond_types(
-            atoms,
-            entity_bonds,
-            published.get("published_bonds") if isinstance(published, dict) else None,
-        )
-        bond_type_notes.extend(bond_type_warnings)
         embedding = Embedding(
             coordinates_A=tuple(
                 (site.site_id, site.cartesian_position_A) for site in molecule_sites
@@ -111,6 +121,29 @@ def annotate_chemistry(structure, *, strict: bool = False) -> CrystalChemistry:
             else None,
             evidence=(evidence,),
         )
+        entity_bonds = []
+        for bond in bonds_by_molecule.get(molecule_index, ()):
+            atom1_id = site_by_global[bond.left_global_index].site_id
+            atom2_id = site_by_global[bond.right_global_index].site_id
+            entity_bonds.append(
+                ChemicalBond(
+                    atom1_id=atom1_id,
+                    atom2_id=atom2_id,
+                    order=None,
+                    kind=BondKind.UNKNOWN,
+                    atom2_image_shift=_embedding_image_shift(
+                        embedding, atom1_id, atom2_id, bond.vector_A, periodic_axes
+                    ),
+                    evidence=(evidence,),
+                )
+            )
+        published = (getattr(structure, "metadata", {}) or {}).get("cif_chemistry", {})
+        entity_bonds, bond_type_warnings = apply_published_bond_types(
+            atoms,
+            entity_bonds,
+            published.get("published_bonds") if isinstance(published, dict) else None,
+        )
+        bond_type_notes.extend(bond_type_warnings)
         net_charge = (
             sum(atom.formal_charge for atom in atoms if atom.formal_charge is not None)
             if atoms and all(atom.formal_charge is not None for atom in atoms)
@@ -119,7 +152,7 @@ def annotate_chemistry(structure, *, strict: bool = False) -> CrystalChemistry:
         topology = analyze_periodic_topology(
             tuple(atom.atom_id for atom in atoms),
             entity_bonds,
-            periodic_axes=tuple(bool(value) for value in structure.pbc),
+            periodic_axes=periodic_axes,
         )
         entity_warnings = (warning, *bond_type_warnings)
         if topology.rank:

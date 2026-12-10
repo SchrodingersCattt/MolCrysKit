@@ -363,6 +363,13 @@ CASES: list[CifCase] = [
         expected_element_totals={"C": 2},
         minimum_random_replicas=1,
     ),
+    CifCase(
+        "synthetic-face-crossing-formaldehyde",
+        "synthetic_face_crossing_formaldehyde.cif",
+        4,
+        expected_element_totals={"C": 1, "H": 2, "O": 1},
+        minimum_random_replicas=1,  # Ordered input has exactly one state.
+    ),
 ]
 
 
@@ -1083,6 +1090,38 @@ def test_synthetic_analytic_unsaturated_ring_topology(cif_data_dir: str):
         atol=1e-10,
         rtol=0,
     )
+
+
+def test_synthetic_face_crossing_formaldehyde_topology(cif_data_dir: str):
+    """Annotated bond images do not count a cell-face crossing twice."""
+    from molcrys_kit.io.cif import read_mol_crystal
+
+    filename = os.path.join(
+        cif_data_dir, "synthetic_face_crossing_formaldehyde.cif"
+    )
+    _, n_atoms, defects, formulas = _resolve(filename)
+    assert n_atoms == 4 and defects == 0
+    assert formulas == Counter({"C1H2O1": 1})
+
+    reference = read_mol_crystal(filename)
+    records = reference.get_bond_records()
+    assert any(record.right_image_shift != (0, 0, 0) for record in records)
+    site_ids = {s.global_index: s.site_id for s in reference.get_site_records()}
+    recorded = {
+        (site_ids[r.left_global_index], site_ids[r.right_global_index]): r.vector_A
+        for r in records
+    }
+    entity = reference.molecules[0].chemical_entity
+    assert sorted(bond.order for bond in entity.bonds) == [1.0, 1.0, 2.0]
+    for bond in entity.bonds:
+        np.testing.assert_allclose(
+            entity.embedding.vector(
+                bond.atom1_id, bond.atom2_id, bond.atom2_image_shift
+            ),
+            recorded[bond.atom1_id, bond.atom2_id],
+            atol=1e-8,
+            rtol=0,
+        )
 
 
 def test_synthetic_ez_reference_topology(cif_data_dir: str):

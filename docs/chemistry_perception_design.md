@@ -49,7 +49,10 @@ candidate remains, the result is ``INDETERMINATE``, strict mode raises, and
 applied when both the argument and the entity net charge are omitted.
 
 Periodic vectors use the row-vector convention
-`r_j + image_shift @ cell_A - r_i`, including triclinic cells. A periodic
+`r_j + image_shift @ cell_A - r_i`, including triclinic cells. `r_i` and `r_j`
+are the entity's embedding coordinates, so the shift of a graph attached to a
+crystal is counted from the unwrapped molecule, not from the source sites that
+`BondRecord.right_image_shift` refers to. A periodic
 self-edge contributes twice to the valence of its sole atom. Coordinates and
 topology are never mutated by pure perception. Strict legacy calls restore all
 existing chemistry and molecule attachments before raising on unresolved

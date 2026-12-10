@@ -11,6 +11,7 @@ from ase import Atoms
 from ase.calculators.singlepoint import SinglePointCalculator
 from ase.io import read, write
 
+from molcrys_kit.chemistry.annotation import annotate_chemistry
 from molcrys_kit.chemistry.models import (
     BondKind,
     ChemicalAtom,
@@ -490,6 +491,34 @@ def test_supercell_rebases_wrapped_source_bond_images_using_provenance():
     )
 
 
+@pytest.mark.parametrize("round_trip", [False, True], ids=["memory", "extxyz"])
+def test_supercell_transfers_annotated_face_crossing_chemistry(round_trip):
+    crystal = MolecularCrystal.from_ase(
+        Atoms(
+            "CO",
+            positions=[[9.6, 5.0, 5.0], [0.7, 5.0, 5.0]],
+            cell=np.diag([10.0, 10.0, 10.0]),
+            pbc=True,
+        )
+    )
+    annotate_chemistry(crystal)
+    if round_trip:
+        crystal = MolecularCrystal.from_ase_atoms(_extxyz(crystal.to_ase()))
+    assert crystal.get_bond_records()[0].right_image_shift == (1, 0, 0)
+
+    supercell = crystal.get_supercell(2, 1, 1)
+
+    assert (
+        supercell.metadata["molcrys_supercell_chemistry"]["finite_graphs"] == "complete"
+    )
+    for entity in supercell.chemistry.components:
+        (bond,) = entity.bonds
+        assert bond.atom2_image_shift == (0, 0, 0)
+        assert np.linalg.norm(
+            entity.embedding.vector(bond.atom1_id, bond.atom2_id)
+        ) == pytest.approx(1.1)
+
+
 def test_supercell_preserves_representable_nonzero_bond_image_vector():
     crystal = _crossing_typed_crystal(source_records=False, image_shift=2)
     source_entity = crystal.molecules[0].chemical_entity
@@ -543,15 +572,24 @@ def test_disorder_cif_supercell_keeps_finite_typed_graphs_and_images():
 
     path = Path(__file__).resolve().parents[2] / "data/cif/DAP-4.cif"
     crystal = read_mol_crystal(str(path))
+    # Molecules cross cell faces in the source, but their unwrapped chemical
+    # graphs must not count those lattice vectors a second time.
     assert any(
-        any(bond.atom2_image_shift != (0, 0, 0) for bond in mol.chemical_entity.bonds)
-        for mol in crystal.molecules
+        record.right_image_shift != (0, 0, 0) for record in crystal.get_bond_records()
     )
     supercell = crystal.get_supercell(2, 1, 1)
     assert (
         supercell.metadata["molcrys_supercell_chemistry"]["finite_graphs"] == "complete"
     )
     assert len(supercell.chemistry.components) == len(supercell.molecules)
+    for source in (crystal, supercell):
+        for molecule in source.molecules:
+            entity = molecule.chemical_entity
+            for bond in entity.bonds:
+                assert bond.atom2_image_shift == (0, 0, 0)
+                assert np.linalg.norm(
+                    entity.embedding.vector(bond.atom1_id, bond.atom2_id)
+                ) < 2.0
     rebuilt = MolecularCrystal.from_ase_atoms(_extxyz(supercell.to_ase()))
     assert len(rebuilt.chemistry.components) == len(supercell.molecules)
 
