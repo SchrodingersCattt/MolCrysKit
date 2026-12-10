@@ -233,7 +233,14 @@ stored bond records first.
 
 - The mode needs an ordered structure of finite molecules and ions. Periodic
   covalent or coordination components, unresolved disorder, and molecules whose
-  bonds cannot be reconciled with their coordinates are refused.
+  bonds cannot be reconciled with their coordinates are refused. "Ordered" means
+  a resolved replica, or no partial occupancy and no disorder group or assembly
+  label.
+- Bond records are checked before anything moves: a malformed or non-finite
+  record, an endpoint outside the molecule, or image shifts that disagree with
+  the vectors around a ring or between two contacts of one atom pair are
+  refused. A bond that is in no ring may carry any integer shift, because
+  geometry edits such as `translate_molecule` keep the producer's image.
 - `wrap_mode="centroid"` may add one lattice translation per molecule along
   periodic axes. `wrap_mode="none"` keeps the centres of mass exact without
   that translation. `wrap_mode="atom"` is refused.
@@ -242,7 +249,30 @@ stored bond records first.
 - This is a geometric construction. It does not relax the structure, resolve
   overlaps, or imply mechanical stability. `report.details["contacts"]` lists
   atom pairs closer than their summed covalent radii, including periodic
-  self-images; they do not fail the audit.
+  self-images; they do not fail the audit. `available: false` means the contacts
+  are unknown, not that there are none.
+
+### Writing the result
+
+`check_cell_integrity(target, reference=source)` states exact invariants of the
+in-memory result (tolerance 1e-8 Å). What survives a file depends on its format:
+
+| | Extended XYZ | CIF |
+| --- | --- | --- |
+| Coordinate precision | 8 decimals, Cartesian | 6 decimals, fractional |
+| Cartesian frame | kept | rebuilt from lengths and angles, so a sheared cell comes back rotated |
+| Unwrapped centres (`wrap_mode="none"`) | kept | lost: every atom is written inside the cell |
+| Molecule partition | kept | kept (see below) |
+
+Use Extended XYZ when absolute coordinates matter. After a CIF round trip, a
+strict comparison with the source can fail for the reasons above even though
+nothing physical changed.
+
+A CIF written from a `rigid_fractional_com` result is read back with its own
+bond table as the complete connectivity, so contacts created by compression do
+not become bonds. If the table does not reproduce the declared molecules, the
+reader warns and perceives bonds from distances, as it does for any other CIF
+and whenever `bond_scale` or `bond_thresholds` is passed.
 
 The same operation from the command line:
 

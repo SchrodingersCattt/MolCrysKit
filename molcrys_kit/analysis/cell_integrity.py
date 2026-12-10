@@ -9,7 +9,8 @@ import numpy as np
 import networkx as nx
 from ase.neighborlist import neighbor_list
 
-from ..structures._rigid_com import contiguous_positions
+from ..structures._rigid_com import finite_embedding
+from ..structures.connectivity import resolve_bond_role
 from ..structures.crystal import _structure_hash
 from ..constants.config import (
     CELL_TRANSFORM_RIGID_TOLERANCE_A,
@@ -78,6 +79,43 @@ def _topology_matches(before, after) -> bool:
             return False
         remaining.pop(match_index)
     return not remaining
+
+
+def _identity_topology(crystal) -> dict:
+    """Return each molecule's bonds and roles, keyed by stable atom identity.
+
+    The bonds come from the same records and graph that the rigid transform
+    walks, not from a graph perceived from the coordinates.
+    """
+    lattice = np.asarray(crystal.lattice, dtype=float)
+    topology = {}
+    for molecule in crystal.molecules:
+        working = molecule.copy()
+        positions, bonds = finite_embedding(working, lattice, crystal.pbc)
+        ids = [str(value) for value in working.arrays[KEY_ATOM_ID]]
+        symbols = working.get_chemical_symbols()
+        topology[frozenset(ids)] = {
+            (
+                frozenset((ids[left], ids[right])),
+                resolve_bond_role(
+                    None if record is None else record.get("role"),
+                    symbols[left],
+                    symbols[right],
+                    float(np.linalg.norm(positions[right] - positions[left])),
+                ),
+            )
+            for left, right, record in bonds
+        }
+    return topology
+
+
+def _identity_topology_matches(before, after) -> bool:
+    if len(before.molecules) != len(after.molecules):
+        return False
+    try:
+        return _identity_topology(before) == _identity_topology(after)
+    except ValueError:
+        return False
 
 
 def _metadata_array_equal(before, after) -> bool:
@@ -152,7 +190,7 @@ def _rigid_com_drift(reference, crystal, *, wrapped: bool) -> dict[str, float] |
             continue
         target_ids = by_identity(target)
         order = [target_ids[atom_id] for atom_id in source_ids]
-        before = contiguous_positions(source.copy(), source_lattice, reference.pbc)
+        before, _ = finite_embedding(source.copy(), source_lattice, reference.pbc)
         after = np.asarray(target.get_positions(), dtype=float)[order]
         masses = np.asarray(source.get_masses(), dtype=float)
 
@@ -276,17 +314,19 @@ def check_cell_integrity(crystal, reference=None, *, centroid_tolerance: float =
             checks["input_provenance"] = transform["source_hash"] == _structure_hash(reference)
         details["cell_transform"] = transform
 
-    if reference is not None:
-        checks["molecular_inventory"] = _inventory(reference) == details["molecule_inventory"]
-        checks["topology"] = _topology_matches(reference, crystal)
-        checks["per_atom_metadata"] = _metadata_arrays_match(reference, crystal)
-        details["input_hash"] = _structure_hash(reference)
-
-    if (
+    rigid_com = (
         isinstance(transform, dict)
         and transform.get("position_mode") == "rigid_fractional_com"
         and nonsingular
-    ):
+    )
+    if reference is not None:
+        checks["molecular_inventory"] = _inventory(reference) == details["molecule_inventory"]
+        matches = _identity_topology_matches if rigid_com else _topology_matches
+        checks["topology"] = matches(reference, crystal)
+        checks["per_atom_metadata"] = _metadata_arrays_match(reference, crystal)
+        details["input_hash"] = _structure_hash(reference)
+
+    if rigid_com:
         details["contacts"] = _contact_report(crystal)
         if reference is not None:
             drift = _rigid_com_drift(

@@ -7,9 +7,12 @@
 - `MolecularCrystal.transform_cell` and `mck operate transform-cell` accept
   `position_mode="rigid_fractional_com"`: each finite molecule or ion keeps its
   intramolecular Cartesian vectors and its mass-weighted fractional centre of
-  mass. Periodic components and unresolved disorder are refused.
+  mass. Periodic components, unresolved disorder, and malformed or
+  contradictory bond records are refused.
   `check_cell_integrity` reports centre-of-mass drift, intramolecular change,
-  and short contacts for this mode. The two existing modes are unchanged.
+  and short contacts for this mode. A CIF written from such a result is read
+  back with its bond table as the complete connectivity, so new contacts do not
+  merge molecules. The two existing modes are unchanged.
 - Disorder policy for site-centred ligand shells and, when requested, for
   molecule identification. `disorder_realizations` exposes the same rules.
   `find_polyhedra` records `disorder_policy` and `disorder_component_ids`.

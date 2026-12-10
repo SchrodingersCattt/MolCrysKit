@@ -1083,6 +1083,32 @@ def test_operate_transform_cell_rigid_fractional_com(tmp_path: Path) -> None:
     assert "Error:" in refused.output
 
 
+def test_operate_transform_cell_says_when_contacts_are_unknown(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from ase import Atoms
+    from molcrys_kit.io import write_extxyz
+    from molcrys_kit.operations import chemical_edit
+    from molcrys_kit.structures.crystal import MolecularCrystal
+
+    def unavailable(crystal):
+        raise ValueError("no radius")
+
+    monkeypatch.setattr(chemical_edit, "periodic_clash_diagnostics", unavailable)
+    source = tmp_path / "source.extxyz"
+    atoms = Atoms("CO", positions=[[2, 3, 4], [3.2, 3, 4]], cell=[8, 8, 8], pbc=True)
+    write_extxyz(MolecularCrystal.from_ase(atoms), str(source))
+
+    result = CliRunner().invoke(main, [
+        "operate", "transform-cell", str(source), "-o", str(tmp_path / "out.extxyz"),
+        "--matrix", "1.1", "0", "0", "0", "1.1", "0", "0", "0", "1.1",
+        "--position-mode", "rigid_fractional_com",
+    ])
+
+    assert result.exit_code == 0, result.output
+    assert "short contacts: unknown" in result.output
+
+
 def test_analyze_summary_rejects_non_positive_symprec() -> None:
     result = CliRunner().invoke(
         main, ["analyze", "summary", str(PETN), "--symprec", "0"]

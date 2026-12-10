@@ -8,7 +8,8 @@ from ase import Atoms
 
 from molcrys_kit.analysis import check_cell_integrity
 from molcrys_kit.constants.config import KEY_ATOM_ID
-from molcrys_kit.io import read_mol_crystal, write_cif, write_extxyz
+from molcrys_kit.io import read_extxyz, read_mol_crystal, write_cif, write_extxyz
+from molcrys_kit.operations import translate_molecule
 from molcrys_kit.structures.crystal import MolecularCrystal
 from molcrys_kit.structures.molecule import CrystalMolecule
 
@@ -186,6 +187,170 @@ def test_split_coordinates_are_made_contiguous_from_bond_records():
     np.testing.assert_allclose(_com(moved), 1.2 * (masses @ intact) / masses.sum())
     _assert_bond_contract(target)
     assert target.molecules[0].graph.number_of_edges() == 1
+    # The source graph, perceived from the split coordinates, has no edge; the
+    # audit must follow the records like the transform does.
+    report = check_cell_integrity(target, reference=source)
+    assert report.passed, report.checks
+
+    target.molecules[0].info["bond_records"] = []
+    target.molecules[0].graph.remove_edges_from([(0, 1)])
+    assert not check_cell_integrity(target, reference=source).checks["topology"]
+
+
+def _record(left, right, vector, shift=(0, 0, 0)):
+    return {
+        "left": left,
+        "right": right,
+        "right_image_shift": list(shift),
+        "vector": list(vector),
+    }
+
+
+@pytest.mark.parametrize(
+    "record",
+    [
+        _record(0, 1, [np.nan, 0.0, 0.0]),
+        _record(0, 1, [1.1, 0.2]),
+        _record(0, 1, [1.1, 0.2, 0.1], shift=(0.5, 0, 0)),
+        _record(0, 1, [1.1, 0.2, 0.1], shift=(np.inf, 0, 0)),
+        _record(0, 7, [1.1, 0.2, 0.1]),
+        {"left": 0, "right": 1, "vector": [1.1, 0.2, 0.1]},
+        "not a record",
+    ],
+)
+def test_malformed_bond_records_are_refused(record):
+    source = _crystal(CUBIC, CO)
+    source.molecules[0].info["bond_records"] = [record]
+    with pytest.raises(ValueError, match="record 0 is malformed"):
+        source.transform_cell(matrix=np.eye(3), position_mode=MODE)
+
+
+@pytest.mark.parametrize("case", ["ring", "parallel", "nonperiodic"])
+def test_image_shifts_that_contradict_the_vectors_are_refused(case):
+    ring = np.array([[2.0, 2.0, 2.0], [3.5, 2.0, 2.0], [2.75, 3.3, 2.0]])
+    pbc = (True, True, case != "nonperiodic")
+    if case == "ring":
+        source = _crystal(CUBIC, ("C3", ring))
+        records = [
+            _record(0, 1, ring[1] - ring[0]),
+            _record(1, 2, ring[2] - ring[1]),
+            _record(0, 2, ring[2] - ring[0], shift=(1, 0, 0)),
+        ]
+    else:
+        source = _crystal(CUBIC, CO, pbc=pbc)
+        bond = source.molecules[0].positions[1] - source.molecules[0].positions[0]
+        shift = (1, 0, 0) if case == "parallel" else (0, 0, 1)
+        records = [_record(0, 1, bond), _record(0, 1, bond, shift=shift)]
+    source.molecules[0].info["bond_records"] = records
+
+    with pytest.raises(ValueError, match="contradict"):
+        source.transform_cell(matrix=np.eye(3), position_mode=MODE)
+
+
+@pytest.mark.parametrize("move", [0.15, -0.1])
+def test_record_images_from_an_earlier_embedding_are_accepted(move):
+    # translate_molecule keeps each record's image while the atoms change cell,
+    # so a lone bond may carry any integer shift.
+    atoms = Atoms("CO", positions=[[9.6, 5.0, 5.0], [0.7, 5.0, 5.0]], cell=CUBIC, pbc=True)
+    source = translate_molecule(
+        MolecularCrystal.from_ase(atoms), 0, np.array([move, 0.0, 0.0]), fractional=True
+    )
+
+    target = source.transform_cell(matrix=1.1 * np.eye(3), position_mode=MODE)
+
+    _assert_rigid_transport(source, target, wrapped=True)
+    _assert_bond_contract(target)
+    assert check_cell_integrity(target, reference=source).passed
+
+
+def test_identical_copies_keep_their_atom_identities():
+    source = _crystal(CUBIC, CO).get_supercell(2, 2, 1)
+    target = source.transform_cell(matrix=1.1 * np.eye(3), position_mode=MODE)
+
+    ids = [m.arrays[KEY_ATOM_ID].tolist() for m in source.molecules]
+    assert len({value for molecule in ids for value in molecule}) == 8
+    assert [m.arrays[KEY_ATOM_ID].tolist() for m in target.molecules] == ids
+    assert check_cell_integrity(target, reference=source).passed
+
+
+def _membership(crystal):
+    return sorted(sorted(m.arrays[KEY_ATOM_ID].tolist()) for m in crystal.molecules)
+
+
+def _squeezed_cif(tmp_path):
+    source = _crystal(CUBIC, CO, ("CO", [[7.0, 3.0, 4.0], [8.1, 3.2, 4.1]]))
+    target = source.transform_cell(
+        matrix=np.diag([0.27, 1.0, 1.0]), position_mode=MODE
+    )
+    assert check_cell_integrity(target).details["contacts"]["count"] > 0
+    path = tmp_path / "squeezed.cif"
+    write_cif(target, str(path))
+    return target, path
+
+
+def test_reading_a_squeezed_cif_does_not_turn_contacts_into_bonds(tmp_path):
+    target, path = _squeezed_cif(tmp_path)
+
+    loaded = read_mol_crystal(str(path))
+
+    assert _membership(loaded) == _membership(target)
+    assert [m.graph.number_of_edges() for m in loaded.molecules] == [1, 1]
+    assert len(loaded.get_bond_records()) == 2
+    assert check_cell_integrity(loaded).passed
+    # A caller who asks for a different perception still gets it.
+    assert len(read_mol_crystal(str(path), bond_scale=1.01).molecules) == 1
+
+
+def test_incomplete_bond_table_is_reported_not_trusted(tmp_path):
+    _, path = _squeezed_cif(tmp_path)
+    lines = path.read_text().splitlines()
+    del lines[lines.index("  _molcrys_bond_kind") + 1]
+    path.write_text("\n".join(lines) + "\n")
+
+    with pytest.warns(UserWarning, match="bond table does not reproduce"):
+        read_mol_crystal(str(path))
+
+
+def test_sheared_cif_differs_only_by_one_common_cartesian_frame(tmp_path):
+    source = _crystal(TRICLINIC, CO, WATER)
+    target = source.transform_cell(matrix=SHEAR, position_mode=MODE)
+    path = tmp_path / "sheared.cif"
+    write_cif(target, str(path))
+
+    loaded = read_mol_crystal(str(path))
+
+    # One rotation, taken from the two cells, must map every molecule.
+    frame = np.linalg.inv(target.lattice) @ loaded.lattice
+    np.testing.assert_allclose(frame @ frame.T, np.eye(3), atol=1e-6)
+    assert not np.allclose(frame, np.eye(3), atol=1e-3)
+    assert _membership(loaded) == _membership(target)
+    for written, read_back in zip(target.molecules, loaded.molecules):
+        np.testing.assert_allclose(
+            _pairs(read_back.positions), _pairs(written.positions) @ frame, atol=1e-4
+        )
+        delta = _com(read_back) @ np.linalg.inv(loaded.lattice) - _com(
+            written
+        ) @ np.linalg.inv(target.lattice)
+        np.testing.assert_allclose(delta - np.rint(delta), 0.0, atol=1e-5)
+
+
+def test_extxyz_keeps_the_unwrapped_centre_of_mass(tmp_path):
+    source = _crystal(CUBIC, ("CO", [[12.0, 3.0, 4.0], [13.1, 3.2, 4.1]]))
+    target = source.transform_cell(
+        matrix=1.1 * np.eye(3), position_mode=MODE, wrap_mode="none"
+    )
+    path = tmp_path / "unwrapped.extxyz"
+    write_extxyz(target, str(path))
+
+    loaded = read_extxyz(str(path))
+
+    assert (_com(loaded.molecules[0]) @ np.linalg.inv(loaded.lattice))[0] > 1.0
+    np.testing.assert_allclose(
+        _com(loaded.molecules[0]), _com(target.molecules[0]), atol=1e-7
+    )
+    assert _membership(loaded) == _membership(source)
+    report = check_cell_integrity(loaded, reference=source)
+    assert report.checks["fractional_com"] and report.checks["intramolecular_vectors"]
 
 
 def test_nonperiodic_axis_is_never_wrapped():

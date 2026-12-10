@@ -7,104 +7,153 @@ stored bond and image records; chemistry is never re-perceived from the target
 geometry and atoms are never wrapped independently.
 
 Cells use row vectors.  A bond vector is ``r_right + shift @ cell - r_left``.
+A record's ``right_image_shift`` is expressed in the images its producer used,
+which geometry edits do not rewrite.  It is therefore compared with the vectors
+only through quantities that do not depend on that choice: around every closed
+walk the two must agree.
 """
 
 from __future__ import annotations
 
 from dataclasses import replace
 
+import networkx as nx
 import numpy as np
 
-from ..constants.config import (
-    CELL_TRANSFORM_RIGID_TOLERANCE_A,
-    KEY_ATOM_ID,
-    KEY_DISORDER_GROUP,
-    KEY_OCCUPANCY,
-    PARTIAL_OCCUPANCY_TOLERANCE,
-)
+from ..constants.config import CELL_TRANSFORM_RIGID_TOLERANCE_A, KEY_ATOM_ID
 from ..periodic import PeriodicQuotientGraph, analyze_periodic_graph
 
 _ZERO_SHIFT = np.zeros(3, dtype=int)
+_EDGE_ANNOTATIONS = (
+    "bond_type",
+    "bond_type_known",
+    "order",
+    "order_known",
+    "kind",
+)
 
 
 def require_ordered_sites(crystal) -> None:
     """Refuse a structure whose site disorder has not been resolved.
 
-    An ordered replica carries ``disorder_provenance`` and may keep the refined
-    occupancies and PART labels of the sites it selected, so it is accepted.
+    "Ordered" has the meaning of :func:`disorder_input_stats`: an ordered
+    replica carries ``disorder_provenance`` and may keep the refined
+    occupancies and PART labels of the sites it selected.
     """
-    if crystal.disorder_provenance is not None:
-        return
-    for index, molecule in enumerate(crystal.molecules):
-        occupancy = np.asarray(
-            molecule.arrays.get(KEY_OCCUPANCY, np.ones(len(molecule))), dtype=float
+    from ..operations.disorder_input import disorder_input_stats
+
+    stats = disorder_input_stats(crystal)
+    if not stats["all_atom_ordered"]:
+        raise ValueError(
+            "position_mode='rigid_fractional_com' requires an ordered structure; "
+            f"found {stats['nonunit_occupancy_count']} non-unit occupancies, "
+            f"{stats['retained_disorder_group_label_count']} disorder-group labels "
+            f"and {stats['retained_disorder_assembly_label_count']} assembly labels. "
+            "Generate ordered replicas first."
         )
-        groups = np.asarray(
-            molecule.arrays.get(KEY_DISORDER_GROUP, np.zeros(len(molecule), dtype=int))
-        )
-        if np.any(occupancy < 1.0 - PARTIAL_OCCUPANCY_TOLERANCE) or any(
-            str(group).strip() not in {"", ".", "0"} for group in groups
-        ):
-            raise ValueError(
-                "position_mode='rigid_fractional_com' requires an ordered structure; "
-                f"molecule {index} has unresolved disorder. Generate ordered replicas "
-                "first."
-            )
 
 
-def _stored_bonds(molecule, positions, lattice) -> list[tuple[int, int, np.ndarray]]:
-    """Return ``(left, right, vector)`` in local indices from the source records.
-
-    Explicit ``bond_records`` are authoritative.  Graph edges supply pairs that
-    have no record.  A geometry-inferred graph is consulted only when the
-    molecule carries no records at all.
-    """
+def _local_indices(molecule) -> dict[int, int]:
     global_indices = molecule.info.get("atom_indices")
     if global_indices is None:
         global_indices = range(len(molecule))
-    local = {int(value): index for index, value in enumerate(global_indices)}
+    return {int(value): index for index, value in enumerate(global_indices)}
 
+
+def _record_bonds(molecule, label: str) -> list[tuple]:
+    """Parse ``bond_records`` into ``(left, right, vector, shift, record)``.
+
+    Records are authoritative, so a malformed one is an error rather than a
+    contact to skip.
+    """
+    local = _local_indices(molecule)
     bonds = []
-    for raw in molecule.info.get("bond_records") or ():
+    for number, record in enumerate(molecule.info.get("bond_records") or ()):
         try:
-            left = local[int(raw["left"])]
-            right = local[int(raw["right"])]
-            vector = np.asarray(raw["vector"], dtype=float)
+            left = local.get(record["left"])
+            right = local.get(record["right"])
+            vector = np.asarray(record["vector"], dtype=float)
+            shift = np.asarray(record["right_image_shift"], dtype=float)
         except (KeyError, TypeError, ValueError):
-            continue
-        if vector.shape == (3,):
-            bonds.append((left, right, vector))
+            left = right = None
+        if (
+            left is None
+            or right is None
+            or vector.shape != (3,)
+            or shift.shape != (3,)
+            or not np.isfinite(vector).all()
+            or not np.isfinite(shift).all()
+            or np.any(shift != np.rint(shift))
+        ):
+            raise ValueError(
+                f"Cannot recover an intact {label}: bond record {number} is "
+                "malformed or names an atom outside the molecule."
+            )
+        bonds.append((left, right, vector, shift.astype(int), record))
+    return bonds
 
+
+def _stored_bonds(molecule, positions, lattice, label: str) -> list[tuple]:
+    """Return ``(left, right, vector, shift, record)`` in local indices.
+
+    Explicit ``bond_records`` are authoritative.  Graph edges supply pairs that
+    have no record, with ``shift`` and ``record`` set to ``None``.  A
+    geometry-inferred graph is consulted only when the molecule carries no
+    records at all.
+    """
+    bonds = _record_bonds(molecule, label)
     graph = molecule._graph
     if bonds and (graph is None or graph.graph.get("_molcrys_geometry_inferred")):
         return bonds
 
-    recorded = {frozenset((left, right)) for left, right, _ in bonds}
+    recorded = {frozenset(bond[:2]) for bond in bonds}
     for first, second, data in molecule.graph.edges(data=True):
         left, right = sorted((int(first), int(second)))
         if frozenset((left, right)) in recorded:
             continue
         shift = np.asarray(data.get("image_shift", _ZERO_SHIFT), dtype=int)
-        bonds.append((left, right, positions[right] - positions[left] + shift @ lattice))
+        vector = positions[right] - positions[left] + shift @ lattice
+        bonds.append((left, right, vector, None, None))
     return bonds
 
 
-def contiguous_positions(molecule, lattice: np.ndarray, pbc) -> np.ndarray:
-    """Return Cartesian positions with every stored bond of ``molecule`` intact.
+def _analyze(size: int, edges: list[tuple], periodic: np.ndarray):
+    return analyze_periodic_graph(
+        PeriodicQuotientGraph.from_edges(
+            tuple(str(index) for index in range(size)),
+            [
+                (str(left), str(right), tuple(int(value) for value in shift))
+                for left, right, shift in edges
+            ],
+            pbc=tuple(bool(value) for value in periodic),
+        )
+    )
+
+
+def finite_embedding(
+    molecule, lattice: np.ndarray, pbc
+) -> tuple[np.ndarray, list[tuple]]:
+    """Return intact Cartesian positions and the bonds that define them.
+
+    The bonds are ``(left, right, record)`` in local indices; ``record`` is
+    ``None`` for a pair known only from the molecule graph.
 
     Raises ``ValueError`` when the molecule is a periodic (rank > 0) component,
-    when its records disagree with its coordinates, or when its atoms are not all
-    connected, because no unique finite centre of mass exists in those cases.
+    when its records are malformed or contradict each other or the coordinates,
+    or when its atoms are not all connected, because no unique finite centre of
+    mass exists in those cases.
     """
     positions = np.array(molecule.get_positions(), dtype=float)
     if len(molecule) == 0:
-        return positions
+        return positions, []
     periodic = np.asarray(pbc, dtype=bool)
     inverse = np.linalg.inv(lattice)
     label = f"molecule {molecule.get_chemical_formula()}"
 
-    edges = []
-    for left, right, vector in _stored_bonds(molecule, positions, lattice):
+    bonds = _stored_bonds(molecule, positions, lattice, label)
+    edges = []  # images that place the bonded atoms
+    disagreements = []  # record images relative to those
+    for left, right, vector, declared, _ in bonds:
         residual = vector - (positions[right] - positions[left])
         shift = np.rint(residual @ inverse).astype(int)
         shift[~periodic] = 0
@@ -113,14 +162,11 @@ def contiguous_positions(molecule, lattice: np.ndarray, pbc) -> np.ndarray:
                 f"Cannot recover an intact {label}: a bond record is inconsistent "
                 "with the atom coordinates."
             )
-        edges.append((str(left), str(right), tuple(int(value) for value in shift)))
+        edges.append((left, right, shift))
+        if declared is not None:
+            disagreements.append((left, right, declared - shift))
 
-    graph = PeriodicQuotientGraph.from_edges(
-        tuple(str(index) for index in range(len(molecule))),
-        edges,
-        pbc=tuple(bool(value) for value in periodic),
-    )
-    analysis = analyze_periodic_graph(graph)
+    analysis = _analyze(len(molecule), edges, periodic)
     if analysis.periodic_rank:
         raise ValueError(
             f"{label} is a periodic (rank {analysis.periodic_rank}) covalent or "
@@ -133,11 +179,18 @@ def contiguous_positions(molecule, lattice: np.ndarray, pbc) -> np.ndarray:
             f"Cannot recover an intact {label}: its atoms are not all connected by "
             "the stored bonds."
         )
+    if any(np.any(shift[~periodic]) for _, _, shift in disagreements) or (
+        _analyze(len(molecule), disagreements, periodic).periodic_rank
+    ):
+        raise ValueError(
+            f"Cannot recover an intact {label}: the image shifts of its bond "
+            "records contradict their vectors."
+        )
 
     adjacency: list[list[tuple[int, np.ndarray]]] = [[] for _ in range(len(molecule))]
     for left, right, shift in edges:
-        adjacency[int(left)].append((int(right), np.asarray(shift)))
-        adjacency[int(right)].append((int(left), -np.asarray(shift)))
+        adjacency[left].append((right, shift))
+        adjacency[right].append((left, -shift))
     offsets = np.zeros((len(molecule), 3), dtype=int)
     visited = {0}
     queue = [0]
@@ -148,7 +201,10 @@ def contiguous_positions(molecule, lattice: np.ndarray, pbc) -> np.ndarray:
                 offsets[neighbour] = offsets[current] + shift
                 visited.add(neighbour)
                 queue.append(neighbour)
-    return positions + offsets @ lattice
+    return (
+        positions + offsets @ lattice,
+        [(left, right, record) for left, right, _, _, record in bonds],
+    )
 
 
 def translate_to_fractional_com(
@@ -171,47 +227,60 @@ def translate_to_fractional_com(
 
 
 def refresh_rigid_geometry(
-    molecule, positions: np.ndarray, image_shifts: np.ndarray, *, reimaged: bool
+    molecule, positions: np.ndarray, image_shifts: np.ndarray, bonds: list[tuple]
 ) -> None:
-    """Make record images and cached graph vectors match the new embedding.
+    """Make record images and the molecule graph match the new embedding.
 
     ``positions`` are contiguous, so each record image is the difference of the
-    coordinate-derived atom images.  The caller refreshes record vectors.
+    coordinate-derived atom images; the caller refreshes record vectors.  The
+    graph is rebuilt from ``bonds`` so that writers and the integrity audit see
+    the same topology as the transform.
     """
-    global_indices = molecule.info.get("atom_indices")
-    if global_indices is None:
-        global_indices = range(len(molecule))
-    local = {int(value): index for index, value in enumerate(global_indices)}
     records = molecule.info.get("bond_records")
     if records:
+        local = _local_indices(molecule)
         rebased = []
         for raw in records:
             record = dict(raw)
-            try:
-                left = local[int(record["left"])]
-                right = local[int(record["right"])]
-            except (KeyError, TypeError, ValueError):
-                rebased.append(record)
-                continue
+            left, right = local[record["left"]], local[record["right"]]
             record["right_image_shift"] = [
                 int(value) for value in image_shifts[right] - image_shifts[left]
             ]
             rebased.append(record)
         molecule.info["bond_records"] = rebased
 
-    graph = molecule._graph
-    if graph is None:
-        return
-    if reimaged and graph.graph.get("_molcrys_geometry_inferred"):
-        # Inferred from coordinates that split the molecule; rebuild on demand.
-        molecule._graph = None
-        return
-    for first, second, data in graph.edges(data=True):
-        left, right = sorted((int(first), int(second)))
+    graph = nx.Graph() if molecule._graph is None else molecule._graph.copy()
+    if records:
+        graph.graph.pop("_molcrys_geometry_inferred", None)
+    for index, symbol in enumerate(molecule.get_chemical_symbols()):
+        graph.add_node(index, symbol=symbol)
+    pairs = {
+        (min(left, right), max(left, right)): record
+        for left, right, record in bonds
+        if left != right
+    }
+    graph.remove_edges_from(
+        [edge for edge in graph.edges if tuple(sorted(edge)) not in pairs]
+    )
+    for (left, right), record in pairs.items():
+        if not graph.has_edge(left, right):
+            graph.add_edge(
+                left,
+                right,
+                **{
+                    key: record[key]
+                    for key in _EDGE_ANNOTATIONS
+                    if record is not None and key in record
+                },
+            )
         vector = positions[right] - positions[left]
-        data["vector"] = vector.copy()
-        data["distance"] = float(np.linalg.norm(vector))
-        data["image_shift"] = _ZERO_SHIFT.copy()
+        graph.edges[left, right].update(
+            vector=vector.copy(),
+            distance=float(np.linalg.norm(vector)),
+            image_shift=_ZERO_SHIFT.copy(),
+        )
+    molecule._graph = graph
+    molecule._topo_signature = None
 
 
 def reembed_chemical_entity(molecule, lattice: np.ndarray):

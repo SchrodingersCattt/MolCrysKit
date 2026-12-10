@@ -1133,6 +1133,8 @@ def transform_cell(
         overlap = (
             f"  |  short contacts: {contacts['count']}" if contacts.get("count") else ""
         )
+        if contacts.get("available") is False:
+            overlap = "  |  short contacts: unknown"
         click.echo(f"Wrote {output}  |  cell integrity: PASS{overlap}")
 
 

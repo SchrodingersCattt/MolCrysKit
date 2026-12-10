@@ -716,7 +716,7 @@ class MolecularCrystal:
                 fractional = original @ inverse_old
                 transformed = fractional @ target_lattice
             elif rigid_com:
-                intact = _rigid_com.contiguous_positions(
+                intact, bonds = _rigid_com.finite_embedding(
                     molecule, old_lattice, periodic
                 )
                 transformed = _rigid_com.translate_to_fractional_com(
@@ -766,10 +766,7 @@ class MolecularCrystal:
                 # rigid body; assign the coordinates directly.
                 molecule.positions = transformed
                 _rigid_com.refresh_rigid_geometry(
-                    molecule,
-                    transformed,
-                    image_shifts,
-                    reimaged=not np.allclose(intact, original),
+                    molecule, transformed, image_shifts, bonds
                 )
                 _refresh_legacy_bond_records(molecule, image_shifts, transformed)
                 molecule.chemical_entity = _rigid_com.reembed_chemical_entity(
