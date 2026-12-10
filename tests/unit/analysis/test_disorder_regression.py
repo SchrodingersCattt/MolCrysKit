@@ -174,6 +174,10 @@ CASES: list[CifCase] = [
         "synthetic-face-crossing-water", "synthetic_face_crossing_water.cif", 3,
         expected_element_totals={"H": 2, "O": 1}, minimum_random_replicas=1,
     ),
+    CifCase(
+        "synthetic-face-crossing-methanol", "synthetic_face_crossing_methanol.cif", 2,
+        expected_element_totals={"C": 1, "O": 1}, minimum_random_replicas=1,
+    ),
     # --- locked baseline (currently green on main) ---
     CifCase(
         "olex2-embedded-fcf", "olex2_embedded_fcf.cif", 1,
@@ -858,6 +862,25 @@ def test_synthetic_face_crossing_water_topology(cif_data_dir: str):
             atol=1e-8,
         )
         assert record.distance_A < 1.0
+
+
+def test_synthetic_face_crossing_methanol_topology(cif_data_dir: str):
+    """Hydrogens added to a molecule are bonded to the atoms they sit on."""
+    from molcrys_kit.operations import add_hydrogens
+
+    path = os.path.join(cif_data_dir, "synthetic_face_crossing_methanol.cif")
+    crystal, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 2
+    assert formulas == Counter({"C1O1": 1})
+
+    completed = add_hydrogens(crystal)
+
+    (molecule,) = completed.molecules
+    symbols = molecule.get_chemical_symbols()
+    assert Counter(symbols) == Counter({"C": 1, "H": 4, "O": 1})
+    assert molecule.graph.number_of_edges() == 5
+    assert [molecule.graph.degree(i) for i, s in enumerate(symbols) if s == "H"] == [1] * 4
+    assert len(completed.get_bond_records()) == 5
 
 
 def test_olex2_embedded_fcf_topology(cif_data_dir: str):

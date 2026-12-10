@@ -6,12 +6,16 @@ It builds a heuristic per-atom H plan, optionally corrects fragment H counts
 from CIF `_chemical_formula_moiety`, and then places hydrogens geometrically.
 """
 
+import copy
 import numpy as np
 import warnings
 from typing import Dict, List, Optional
 from ase import Atoms
+from ..constants.config import KEY_IMAGE_SHIFT
+from ..structures.connectivity import classify_bond_role
 from ..structures.crystal import MolecularCrystal
 from ..structures.molecule import (
+    _refresh_contiguous_bond_geometry,
     _set_positions_carrying_bonds,
     _strip_stale_frac_arrays,
 )
@@ -45,6 +49,9 @@ def add_hydrogens(
     is used as a per-fragment hydrogen-count correction before placement.  If
     the moiety value is absent, unknown (``?``), unparseable, or ambiguous, the
     function falls back to the heuristic result for the affected molecule.
+
+    Each added H is bonded to the atom it was placed on, in the molecule graph
+    and in the bond records. The input's bonds are kept.
 
     Parameters
     ----------
@@ -318,6 +325,7 @@ class HydrogenCompleter:
 
         # Create new molecules with hydrogen atoms added
         new_molecules = []
+        added_parents = []  # per molecule, the parent atom of each new H
         anion_positions = self._collect_anion_positions()
         cation_positions = self._collect_cation_positions()
         moiety_fragments = None
@@ -416,6 +424,7 @@ class HydrogenCompleter:
             # metadata arrays to avoid ASE zero-padding custom arrays (e.g.
             # occupancy) when concatenating Atoms objects that lack them.
             h_positions = []
+            h_parents = []
             if moiety_fragments is not None and matched_fragment is None:
                 # A formula-constrained run must not fall back to heuristics
                 # for unrelated fragments (for example a Cd-thiocyanate
@@ -476,6 +485,7 @@ class HydrogenCompleter:
                 for i in range(placement_count):
                     h_pos = center_pos + missing_vectors[i]
                     h_positions.append(h_pos)
+                    h_parents.append(atom_idx)
 
             # Batch-append all new hydrogens with proper custom arrays
             if h_positions:
@@ -491,6 +501,9 @@ class HydrogenCompleter:
                     shape = (n_h, *arr.shape[1:])
                     if key == "occupancy":
                         h_atoms.set_array(key, np.full(shape, 1.0))
+                    elif key == KEY_IMAGE_SHIFT:
+                        # An H lies in the same lattice image as its parent.
+                        h_atoms.set_array(key, np.array(arr[h_parents]))
                     elif key in (KEY_UISO, KEY_U_CART):
                         h_atoms.set_array(key, np.full(shape, np.nan, dtype=float))
                     elif arr.dtype.kind == 'f':  # float arrays
@@ -504,6 +517,7 @@ class HydrogenCompleter:
 
             # Add the modified molecule to the new molecules list
             new_molecules.append(new_atoms)
+            added_parents.append(h_parents)
 
         # Create a new crystal with the modified molecules
         new_crystal = MolecularCrystal(
@@ -527,8 +541,78 @@ class HydrogenCompleter:
             pbc=self.crystal.pbc,
             formula_moiety=getattr(self.crystal, "formula_moiety", None),
         )
+        self._restore_topology(final_crystal, added_parents)
 
         return final_crystal
+
+    def _restore_topology(
+        self, crystal: MolecularCrystal, parents_by_molecule: List[List[int]]
+    ) -> None:
+        """Give the result the input's bonds, plus one bond per new hydrogen.
+
+        Placement works on unwrapped copies whose neighbours are perceived from
+        geometry, which cannot describe a periodic component. The result keeps
+        the input's graph instead. The new hydrogens of a molecule follow its
+        original atoms, in the order of its ``parents``.
+        """
+        for molecule, indices, original, unwrapped, parents in zip(
+            crystal.molecules,
+            crystal._molecule_global_indices(),
+            self.crystal.molecules,
+            self.unwrapped_molecules,
+            parents_by_molecule,
+        ):
+            molecule.info["atom_indices"] = list(indices)
+            known = original._graph
+            if known is None:
+                if not parents:
+                    continue
+                known = unwrapped.graph
+            graph = molecule._graph = copy.deepcopy(known)
+            symbols = molecule.get_chemical_symbols()
+            positions = molecule.get_positions()
+            for first, second, edge_data in graph.edges(data=True):
+                left, right = sorted((first, second))
+                edge_data["vector"] = positions[right] - positions[left]
+                edge_data["distance"] = float(np.linalg.norm(edge_data["vector"]))
+            if not parents:
+                continue
+
+            h_records = []
+            for hydrogen, parent in enumerate(parents, start=len(original)):
+                vector = positions[hydrogen] - positions[parent]
+                distance = float(np.linalg.norm(vector))
+                graph.add_node(hydrogen, symbol="H")
+                graph.add_edge(
+                    parent,
+                    hydrogen,
+                    vector=vector,
+                    distance=distance,
+                    image_shift=np.zeros(3, dtype=int),
+                )
+                h_records.append(
+                    {
+                        "left": indices[parent],
+                        "right": indices[hydrogen],
+                        "right_image_shift": [0, 0, 0],
+                        "vector": vector.tolist(),
+                        "role": classify_bond_role(symbols[parent], "H", distance),
+                    }
+                )
+            molecule._topo_signature = None
+            records = list(molecule.info.get("bond_records") or ())
+            if records:
+                molecule.info["bond_records"] = records + h_records
+            else:
+                # No records yet: all of them come from the graph.
+                _refresh_contiguous_bond_geometry(molecule)
+            molecule.info["bond_pairs"] = sorted(
+                {
+                    (record["left"], record["right"])
+                    for record in molecule.info["bond_records"]
+                    if record["left"] != record["right"]
+                }
+            )
 
     @staticmethod
     def _plan_h_count(h_plan: List[Dict]) -> int:

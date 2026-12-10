@@ -16,6 +16,10 @@
 - Stored bond records are re-pointed when atoms are added or molecules dropped.
   After `add_hydrogens` they could attach a contact vector to the wrong pair of
   atoms.
+- Hydrogens added by `add_hydrogens` are bonded to the atom they were placed on,
+  in the molecule graph and in the bond records. Before, they had no bonds. The
+  result also keeps the input's bonds instead of perceiving them again from
+  geometry, which gave periodic components spurious contacts.
 - ASE/ExtXYZ chemistry metadata records how image shifts are counted. Graphs
   saved by earlier releases are recounted from the coordinates, or rejected
   when a bond could mean more than one periodic contact. Supercell replication
