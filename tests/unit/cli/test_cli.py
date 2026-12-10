@@ -1040,6 +1040,49 @@ def test_operate_transform_cell_and_integrity(tmp_path: Path) -> None:
     assert json.loads(audited.output)["frames"][0]["passed"] is True
 
 
+def test_operate_transform_cell_rigid_fractional_com(tmp_path: Path) -> None:
+    import numpy as np
+    from ase import Atoms
+    from ase.io import read
+    from molcrys_kit.io import write_extxyz
+    from molcrys_kit.structures.crystal import MolecularCrystal
+
+    source = tmp_path / "source.extxyz"
+    output = tmp_path / "expanded.extxyz"
+    positions = np.array([[2.0, 3.0, 4.0], [3.2, 3.0, 4.0]])
+    atoms = Atoms("CO", positions=positions, cell=np.diag([8.0, 8.0, 8.0]), pbc=True)
+    atoms.set_array("molecule_index", np.array([0, 0]))
+    write_extxyz(MolecularCrystal.from_ase_atoms(atoms), str(source))
+    arguments = [
+        "operate", "transform-cell", str(source), "-o", str(output),
+        "--matrix", "1.5", "0", "0", "0", "1.5", "0", "0", "0", "1.5",
+        "--position-mode", "rigid_fractional_com",
+    ]
+
+    result = CliRunner().invoke(main, [*arguments, "--wrap-mode", "centroid", "--json"])
+
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["passed"] is True
+    assert report["checks"]["fractional_com"] is True
+    assert report["checks"]["intramolecular_vectors"] is True
+    assert report["details"]["contacts"]["count"] == 0
+    written = read(output)
+    masses = written.get_masses()
+    np.testing.assert_allclose(
+        masses @ written.positions / masses.sum(),
+        1.5 * (masses @ positions) / masses.sum(),
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        written.positions[1] - written.positions[0], positions[1] - positions[0], atol=1e-6
+    )
+
+    refused = CliRunner().invoke(main, [*arguments, "--wrap-mode", "atom"])
+    assert refused.exit_code != 0
+    assert "Error:" in refused.output
+
+
 def test_analyze_summary_rejects_non_positive_symprec() -> None:
     result = CliRunner().invoke(
         main, ["analyze", "summary", str(PETN), "--symprec", "0"]

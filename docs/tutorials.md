@@ -193,6 +193,65 @@ endpoints, interpolates, validates and prints the report, and
 workflow, printing the measured closure sensitivity, the honest refusal of a
 closure-violating path, a closure-preserving path and the infeasible-target
 report.
+## Cell Deformation with Rigid Molecules
+
+`MolecularCrystal.transform_cell` changes the cell metric. `position_mode` says
+what happens to the atoms:
+
+| `position_mode` | Molecular geometry | Molecular centres |
+| --- | --- | --- |
+| `rigid_molecule` (default) | unchanged | stay at their Cartesian positions (whole-molecule wrapping only) |
+| `affine` | strained with the cell | follow the cell |
+| `rigid_fractional_com` | unchanged, including orientation | mass-weighted fractional coordinates unchanged |
+
+Use `rigid_fractional_com` for packing-distance, rigid-unit strain, or density
+scans. Build every target from the original structure, not from the previous
+target.
+
+```python
+import numpy as np
+from molcrys_kit.analysis import check_cell_integrity
+from molcrys_kit.io import read_mol_crystal
+
+source = read_mol_crystal("input.cif")
+for scale in (0.98, 1.00, 1.02, 1.05):
+    target = source.transform_cell(
+        matrix=scale * np.eye(3),  # or new_lattice=...
+        position_mode="rigid_fractional_com",
+        wrap_mode="centroid",
+    )
+    report = check_cell_integrity(target, reference=source)
+    print(scale, report.passed, report.details["contacts"].get("count"))
+```
+
+For each finite molecule or ion `m` with atomic masses `m_i`, the centre
+`c_m = sum(m_i r_i) / sum(m_i)` keeps its fractional coordinate
+`f_m = c_m A^-1`, and every atom moves by the same translation
+`f_m A' - c_m`. Masses come from `get_masses()`, so isotope masses stored on the
+atoms are used. Molecules that cross a cell face are made contiguous from their
+stored bond records first.
+
+- The mode needs an ordered structure of finite molecules and ions. Periodic
+  covalent or coordination components, unresolved disorder, and molecules whose
+  bonds cannot be reconciled with their coordinates are refused.
+- `wrap_mode="centroid"` may add one lattice translation per molecule along
+  periodic axes. `wrap_mode="none"` keeps the centres of mass exact without
+  that translation. `wrap_mode="atom"` is refused.
+- A uniform scale `s` multiplies the volume by `s**3`. An anisotropic strain or
+  shear need not keep the parent space group.
+- This is a geometric construction. It does not relax the structure, resolve
+  overlaps, or imply mechanical stability. `report.details["contacts"]` lists
+  atom pairs closer than their summed covalent radii, including periodic
+  self-images; they do not fail the audit.
+
+The same operation from the command line:
+
+```bash
+mck operate transform-cell input.cif -o expanded.cif \
+  --matrix 1.05 0 0 0 1.05 0 0 0 1.05 \
+  --position-mode rigid_fractional_com --wrap-mode centroid --json
+```
+
 ## Extended XYZ Dataset Bundles
 
 MolCrysKit can write molecular-crystal datasets as multi-frame ASE Extended XYZ

@@ -4,6 +4,12 @@
 
 ### Added
 
+- `MolecularCrystal.transform_cell` and `mck operate transform-cell` accept
+  `position_mode="rigid_fractional_com"`: each finite molecule or ion keeps its
+  intramolecular Cartesian vectors and its mass-weighted fractional centre of
+  mass. Periodic components and unresolved disorder are refused.
+  `check_cell_integrity` reports centre-of-mass drift, intramolecular change,
+  and short contacts for this mode. The two existing modes are unchanged.
 - Disorder policy for site-centred ligand shells and, when requested, for
   molecule identification. `disorder_realizations` exposes the same rules.
   `find_polyhedra` records `disorder_policy` and `disorder_component_ids`.
