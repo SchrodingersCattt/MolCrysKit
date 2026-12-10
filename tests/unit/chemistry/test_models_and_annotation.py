@@ -107,6 +107,114 @@ def test_annotated_bond_images_reproduce_record_vectors(atoms, rank) -> None:
             assert bond.atom2_image_shift == (0, 0, 0)
 
 
+def test_annotation_rejects_stale_records_without_partial_attachment() -> None:
+    crystal = MolecularCrystal.from_ase(
+        Atoms(
+            "COCO",
+            positions=[[1, 1, 1], [2.1, 1, 1], [5, 5, 5], [6.1, 5, 5]],
+            cell=_CUBIC,
+            pbc=True,
+        )
+    )
+    crystal.molecules[1].positions[1, 0] += 0.2  # direct edit: the record stays
+
+    with pytest.raises(ValueError, match="does not match the current coordinates"):
+        annotate_chemistry(crystal)
+
+    assert crystal.chemistry is None
+    assert all(molecule.chemical_entity is None for molecule in crystal.molecules)
+
+
+def test_annotation_rejects_a_translation_along_a_non_periodic_axis() -> None:
+    crystal = MolecularCrystal.from_ase(
+        Atoms(
+            "CO",
+            positions=[[5, 5, 5], [5, 5, 6.1]],
+            cell=_CUBIC,
+            pbc=(True, True, False),
+        )
+    )
+    (record,) = crystal.molecules[0].info["bond_records"]
+    record["vector"] = [0.0, 0.0, 1.1 - 10.0]
+
+    with pytest.raises(ValueError, match="does not match the current coordinates"):
+        annotate_chemistry(crystal)
+
+
+def _contact_network(contacts):
+    """Two atoms per cell, bonded through each of the listed periodic images."""
+    crystal = MolecularCrystal.from_ase(
+        Atoms("CC", positions=[[4, 5, 5], [5.2, 5, 5]], cell=_TRICLINIC, pbc=True)
+    )
+    molecule = crystal.molecules[0]
+    left, right = molecule.info["atom_indices"]
+    separation = molecule.positions[1] - molecule.positions[0]
+    molecule.info["bond_records"] = [
+        {
+            "left": left,
+            "right": right,
+            "right_image_shift": list(image),
+            "vector": (separation + np.array(image) @ _TRICLINIC).tolist(),
+        }
+        for image in contacts
+    ]
+    return crystal
+
+
+def _cycle_translations(entity):
+    """Generators of the translation lattice: every contact against the first."""
+    first, *others = [np.array(bond.atom2_image_shift) for bond in entity.bonds]
+    return [tuple(int(value) for value in other - first) for other in others]
+
+
+@pytest.mark.parametrize(
+    "contacts, rank, generators",
+    [
+        pytest.param(
+            [(-1, 0, 0), (1, 0, 0)], 1, [(2, 0, 0)], id="rank1-non-primitive"
+        ),
+        pytest.param(
+            [(0, 0, 0), (0, 1, 0), (1, 0, 0)],
+            2,
+            [(0, 1, 0), (1, 0, 0)],
+            id="rank2",
+        ),
+        pytest.param(
+            [(0, 0, 0), (1, -1, 0), (1, 1, 0)],
+            2,
+            [(1, -1, 0), (1, 1, 0)],
+            id="rank2-non-primitive",
+        ),
+        pytest.param(
+            [(0, 0, 0), (0, 0, 1), (0, 1, 0), (1, 0, 0)],
+            3,
+            [(0, 0, 1), (0, 1, 0), (1, 0, 0)],
+            id="rank3",
+        ),
+    ],
+)
+@pytest.mark.parametrize("seed", range(5))
+def test_per_atom_lattice_translations_only_relabel_images(
+    contacts, rank, generators, seed
+) -> None:
+    crystal = _contact_network(contacts)
+    images = np.random.default_rng(seed).integers(-2, 3, size=(2, 3))
+    crystal.molecules[0].positions += images @ _TRICLINIC
+
+    (entity,) = annotate_chemistry(crystal).components
+
+    for record, bond in zip(crystal.get_bond_records(), entity.bonds):
+        np.testing.assert_allclose(
+            entity.embedding.vector(
+                bond.atom1_id, bond.atom2_id, bond.atom2_image_shift
+            ),
+            record.vector_A,
+            atol=1e-8,
+            rtol=0,
+        )
+    assert entity.periodic_rank == rank
+    assert _cycle_translations(entity) == generators
+
 def test_chemical_atom_is_immutable() -> None:
     atom = ChemicalAtom(atom_id="m0:a0", element="C")
     with pytest.raises(FrozenInstanceError):

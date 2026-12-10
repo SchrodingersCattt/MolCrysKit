@@ -1036,7 +1036,9 @@ guards these rules.
   graph-only representation does not retain source evidence, alternatives or
   embeddings. Partial or non-finite chemistry is explicitly marked as
   unsupported for graph reconstruction instead of being silently treated as a
-  complete typed graph.
+  complete typed graph. Bond image shifts are counted from the exported
+  coordinates and the payload says so; payloads without that mark are recounted,
+  or rejected when a bond could mean more than one periodic contact.
 * Kinematic edges are parameterisations, not chemical assertions. The chemical
   graph stays authoritative.
 

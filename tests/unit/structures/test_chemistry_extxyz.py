@@ -428,6 +428,135 @@ def _crossing_typed_crystal(*, source_records, image_shift=1, has_embedding=True
     return crystal
 
 
+def _one_bond_crystal(symbols, positions, cell, image_shift=None):
+    """A bonded pair with a hand-attached finite graph naming one contact.
+
+    ``image_shift=None`` copies the record's source-site label, which is what
+    releases without a shift convention stored.
+    """
+    crystal = MolecularCrystal.from_ase(
+        Atoms(symbols, positions=positions, cell=np.diag(cell), pbc=True)
+    )
+    molecule = crystal.molecules[0]
+    ids = tuple(map(str, molecule.arrays[KEY_ATOM_ID]))
+    if image_shift is None:
+        (record,) = crystal.get_bond_records()
+        image_shift = record.right_image_shift
+    molecule.chemical_entity = FiniteChemicalEntity(
+        entity_id="one-bond",
+        atoms=tuple(
+            ChemicalAtom(atom_id=atom_id, element=element)
+            for atom_id, element in zip(ids, molecule.get_chemical_symbols())
+        ),
+        bonds=(
+            ChemicalBond(
+                ids[0],
+                ids[1],
+                order=1.0,
+                kind=BondKind.COVALENT,
+                atom2_image_shift=image_shift,
+            ),
+        ),
+        status=InferenceStatus.CONFIRMED,
+    )
+    return crystal
+
+
+def _parallel_contact_crystal(image_shift):
+    """Two contacts, -1.4 A (record label 0) and +1.4 A (record label +1)."""
+    return _one_bond_crystal(
+        "CC", [[2.1, 5, 5], [0.7, 5, 5]], (2.8, 10, 10), image_shift
+    )
+
+
+def _without_convention(atoms):
+    payload = _payload(atoms)
+    del payload["image_shift_convention"]
+    _store(atoms, payload)
+    return atoms
+
+
+def _restored_shift(atoms):
+    entity = MolecularCrystal.from_ase_atoms(atoms).molecules[0].chemical_entity
+    return entity.bonds[0].atom2_image_shift
+
+
+def test_payload_records_the_image_shift_convention():
+    atoms = _parallel_contact_crystal((-1, 0, 0)).to_ase()
+
+    assert _payload(atoms)["image_shift_convention"] == "embedding"
+    assert _restored_shift(_extxyz(atoms)) == (-1, 0, 0)
+
+
+def test_payload_without_convention_is_recounted_from_coordinates():
+    crystal = _one_bond_crystal("CO", [[9.6, 5, 5], [0.7, 5, 5]], (10, 10, 10))
+    assert crystal.molecules[0].chemical_entity.bonds[0].atom2_image_shift == (1, 0, 0)
+
+    atoms = _extxyz(_without_convention(crystal.to_ase()))
+
+    assert _restored_shift(atoms) == (0, 0, 0)
+
+
+def test_payload_without_convention_converts_a_uniquely_named_contact():
+    atoms = _without_convention(_parallel_contact_crystal((1, 0, 0)).to_ase())
+
+    assert _restored_shift(_extxyz(atoms)) == (0, 0, 0)
+
+
+def test_payload_without_convention_rejects_an_ambiguous_contact():
+    # Label 0 names the -1.4 A contact; counted from the atoms it is +1.4 A.
+    atoms = _without_convention(_parallel_contact_crystal((0, 0, 0)).to_ase())
+
+    with pytest.raises(ValueError, match="which periodic contact"):
+        MolecularCrystal.from_ase_atoms(_extxyz(atoms))
+
+
+def test_payload_without_convention_ignores_a_stale_record_of_a_single_bond():
+    # A second, doubly bonded pair makes ``to_ase`` serialise every record.
+    crystal = _one_bond_crystal("CO", [[9.6, 5, 5], [0.7, 5, 5]], (10, 10, 10))
+    atoms = _without_convention(crystal.to_ase())
+    atoms.info["_molcrys_bond_records"] = [
+        {
+            "molecule_index": 0,
+            "left": 0,
+            "right": 1,
+            "right_image_shift": [1, 0, 0],
+            "vector": [0.4, 0.9, 0.0],
+            "role": "covalent",
+        }
+    ]
+
+    entity = MolecularCrystal.from_ase_atoms(atoms).molecules[0].chemical_entity
+
+    assert entity.bonds[0].atom2_image_shift == (0, 0, 0)
+
+
+def test_unknown_image_shift_convention_is_rejected():
+    atoms = _parallel_contact_crystal((-1, 0, 0)).to_ase()
+    payload = _payload(atoms)
+    payload["image_shift_convention"] = "source"
+    _store(atoms, payload)
+
+    with pytest.raises(ValueError, match="unsupported image shift convention"):
+        MolecularCrystal.from_ase_atoms(atoms)
+
+
+@pytest.mark.parametrize(
+    "image_shift, transferred", [((-1, 0, 0), True), ((0, 0, 0), False)]
+)
+def test_supercell_refuses_a_shift_that_names_two_contacts(image_shift, transferred):
+    supercell = _parallel_contact_crystal(image_shift).get_supercell(1, 2, 1)
+
+    entities = [molecule.chemical_entity for molecule in supercell.molecules]
+    if transferred:
+        assert [e.bonds[0].atom2_image_shift for e in entities] == [(-1, 0, 0)] * 2
+    else:
+        assert entities == [None, None]
+        reasons = supercell.metadata["molcrys_supercell_chemistry"]["unavailable"]
+        assert {item["reason"] for item in reasons} == {
+            "bond image is ambiguous in source records"
+        }
+
 def test_typed_supercell_remaps_every_graph_and_rebuilds_embedding():
     crystal = _typed_crystal()
     supercell = crystal.get_supercell(2, 1, 1)

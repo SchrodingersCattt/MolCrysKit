@@ -7,9 +7,19 @@
 - `annotate_chemistry` no longer counts a lattice vector twice for a bond that
   crosses a cell face. `ChemicalBond.atom2_image_shift` is now counted from the
   unwrapped `Embedding` instead of copied from `BondRecord.right_image_shift`,
-  which also corrects the bond lengths seen by `infer_chemistry`.
-  Graphs saved by earlier releases keep their stored shifts; supercell
-  replication accepts both.
+  which also corrects the bond lengths seen by `infer_chemistry`. A bond record
+  that does not match the coordinates now raises `ValueError`.
+- Stored bond vectors follow the atoms through perturbation, rotation,
+  translation, bond rotation, path interpolation, hydrogen conformer rotation,
+  replacement clash rotation, `reorient_crystal` and `transform_cell`, including
+  molecules whose coordinates lie outside the home cell.
+- Stored bond records are re-pointed when atoms are added or molecules dropped.
+  After `add_hydrogens` they could attach a contact vector to the wrong pair of
+  atoms.
+- ASE/ExtXYZ chemistry metadata records how image shifts are counted. Graphs
+  saved by earlier releases are recounted from the coordinates, or rejected
+  when a bond could mean more than one periodic contact. Supercell replication
+  refuses the same ambiguity.
 
 ### Added
 

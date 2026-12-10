@@ -26,11 +26,9 @@ from ..constants import (
     has_atomic_radius,
     is_metal_element,
 )
+from ..constants.config import KEY_BOND_RECORDS_INFO
 from ..utils.geometry import unwrap_positions_along_bonds
 import itertools
-
-
-_BOND_RECORDS_INFO_KEY = "_molcrys_bond_records"
 
 
 _HASH_DECIMALS = 4
@@ -95,16 +93,21 @@ def _structure_hash(crystal: "MolecularCrystal") -> str:
 
 def _refresh_legacy_bond_records(
     molecule: "CrystalMolecule",
-    image_shifts: np.ndarray,
-    positions: np.ndarray,
+    old_positions: np.ndarray,
+    translation_map: np.ndarray,
 ) -> None:
     """Update legacy bond vectors while retaining each contact's image.
 
+    A record vector is the separation of its endpoints plus a lattice
+    translation. The separation follows the molecule's new coordinates and the
+    translation becomes ``translation @ translation_map``: the identity when
+    the lattice itself is unchanged, otherwise the old-to-new lattice map,
+    which keeps the translation's integer coefficients.
+
     ``bond_records`` is intentionally richer than the molecule graph: a
     simple graph can contain only one edge per atom pair, while a periodic
-    pair may have several contacts to different images.  The image stored on
-    each record is therefore authoritative and must not be replaced by the
-    per-atom image difference of the transformed coordinates.
+    pair may have several contacts to different images.  Each record keeps
+    its own translation and its ``right_image_shift`` as written.
     """
     records = molecule.info.get("bond_records")
     if not records:
@@ -117,40 +120,28 @@ def _refresh_legacy_bond_records(
         for local_index, global_index in enumerate(np.asarray(global_indices).tolist())
     }
 
-    coordinates = np.asarray(positions, dtype=float)
-    shifts_by_atom = np.asarray(image_shifts, dtype=int)
-    cell = np.asarray(molecule.get_cell(), dtype=float)
-    has_cell = cell.shape == (3, 3) and abs(float(np.linalg.det(cell))) > 1e-12
-    if shifts_by_atom.shape != (len(molecule), 3):
-        raise ValueError("image_shifts must have shape (n_atoms, 3)")
+    old = np.asarray(old_positions, dtype=float)
+    new = np.asarray(molecule.get_positions(), dtype=float)
 
     refreshed = []
     for raw in records:
         try:
-            left = int(raw["left"])
-            right = int(raw["right"])
+            left = global_to_local[int(raw["left"])]
+            right = global_to_local[int(raw["right"])]
             record_shift = np.asarray(raw["right_image_shift"], dtype=int)
-            if record_shift.shape != (3,):
+            old_vector = np.asarray(raw["vector"], dtype=float)
+            if record_shift.shape != (3,) or old_vector.shape != (3,):
                 continue
-            left_local = global_to_local[left]
-            right_local = global_to_local[right]
         except (KeyError, TypeError, ValueError, IndexError):
             continue
-        vector = coordinates[right_local] - coordinates[left_local]
-        if has_cell:
-            current_shift = shifts_by_atom[right_local] - shifts_by_atom[left_local]
-            # Coordinates may be in arbitrary contiguous images.  Rebase the
-            # right endpoint to the image carried by this individual record;
-            # this keeps parallel periodic contacts distinct after an identity
-            # or affine cell transform.
-            vector = vector + (record_shift - current_shift) @ cell
+        translation = old_vector - (old[right] - old[left])
+        vector = new[right] - new[left] + translation @ translation_map
 
         refreshed_record = dict(raw)
         refreshed_record["right_image_shift"] = [int(value) for value in record_shift]
         refreshed_record["vector"] = [float(value) for value in vector]
         refreshed.append(refreshed_record)
     molecule.info["bond_records"] = refreshed
-
 
 class MolecularCrystal:
     """
@@ -251,6 +242,40 @@ class MolecularCrystal:
                 self.molecules.append(CrystalMolecule(mol, self))
 
         self._deduplicate_atom_ids()
+        self._renumber_bond_records()
+
+    def _renumber_bond_records(self) -> None:
+        """Re-point ``bond_records`` when the flat atom numbering changes.
+
+        Records name atoms by their position in the crystal's flat order, which
+        a molecule remembers in ``info['atom_indices']``. Once atoms are
+        appended, or molecules dropped or combined, :meth:`_molecule_global_indices`
+        numbers the atoms afresh. Atoms a molecule already had keep their local
+        order.
+        """
+        for molecule, indices in zip(self.molecules, self._molecule_global_indices()):
+            saved = molecule.info.get("atom_indices")
+            records = molecule.info.get("bond_records")
+            # With fewer atoms than before, which ones are gone is unknown.
+            if saved is None or not records or len(saved) > len(indices):
+                continue
+            saved = [int(index) for index in saved]
+            if saved == indices:
+                continue
+            new_index = dict(zip(saved, indices))
+            kept = []
+            for record in records:
+                try:
+                    left = new_index[int(record["left"])]
+                    right = new_index[int(record["right"])]
+                except (KeyError, TypeError, ValueError):
+                    continue
+                kept.append({**record, "left": left, "right": right})
+            molecule.info["atom_indices"] = list(indices)
+            molecule.info["bond_records"] = kept
+            molecule.info["bond_pairs"] = sorted(
+                {(r["left"], r["right"]) for r in kept if r["left"] != r["right"]}
+            )
 
     def _ensure_disorder_metadata(self, atoms_obj):
         """
@@ -661,11 +686,24 @@ class MolecularCrystal:
         if target_det <= 0:
             raise ValueError("The target lattice must be right-handed (positive determinant).")
 
-        from ..constants.config import KEY_IMAGE_SHIFT
+        from ..constants.config import CIF_SYMMETRY_TOLERANCE, KEY_IMAGE_SHIFT
         from .molecule import _strip_stale_frac_arrays
 
         source_hash = _structure_hash(self)
         inverse_old = np.linalg.inv(old_lattice)
+        # A rigid-molecule change of basis leaves every bond's lattice
+        # translation where it is; any other cell change maps it with the cell.
+        same_lattice = (
+            position_mode == "rigid_molecule"
+            and np.allclose(
+                basis_matrix,
+                np.rint(basis_matrix),
+                atol=CIF_SYMMETRY_TOLERANCE,
+                rtol=0,
+            )
+            and abs(abs(np.linalg.det(basis_matrix)) - 1.0) <= CIF_SYMMETRY_TOLERANCE
+        )
+        translation_map = np.eye(3) if same_lattice else inverse_old @ target_lattice
         inverse_new = np.linalg.inv(target_lattice)
         periodic = np.asarray(self.pbc, dtype=bool)
         result = self.copy()
@@ -726,7 +764,7 @@ class MolecularCrystal:
             # reuse the authoritative per-contact vector.  A graph is simple
             # and may contain only one of several periodic contacts, while
             # ``bond_records`` retains each image-specific contact.
-            _refresh_legacy_bond_records(molecule, image_shifts, transformed)
+            _refresh_legacy_bond_records(molecule, original, translation_map)
 
             # Refresh cached graph geometry while retaining graph topology.
             if getattr(molecule, "_graph", None) is not None:
@@ -1571,7 +1609,7 @@ class MolecularCrystal:
                 break
         if has_non_simple_bonds:
             bond_records = self.get_bond_records()
-            atoms.info[_BOND_RECORDS_INFO_KEY] = [
+            atoms.info[KEY_BOND_RECORDS_INFO] = [
                 {
                     "molecule_index": record.molecule_index,
                     "left": record.left_global_index,
@@ -1659,7 +1697,7 @@ class MolecularCrystal:
 
         info = dict(atoms.info)
         info.pop(CHEMISTRY_INFO_KEY, None)
-        serialized_bonds = info.pop(_BOND_RECORDS_INFO_KEY, ())
+        serialized_bonds = info.pop(KEY_BOND_RECORDS_INFO, ())
         valid_globals = [
             set(int(index) for index in molecule.info["atom_indices"])
             for molecule in molecules

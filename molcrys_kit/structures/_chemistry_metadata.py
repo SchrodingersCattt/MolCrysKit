@@ -22,10 +22,19 @@ from ..chemistry.models import (
     FiniteChemicalEntity,
     InferenceStatus,
 )
-from ..constants.config import KEY_ATOM_ID
+from ..constants.config import (
+    KEY_ATOM_ID,
+    KEY_BOND_RECORDS_INFO,
+    PERIODIC_NEIGHBOR_TOLERANCE_A,
+)
+from ..utils.lattice_mic import minimum_image_cartesian
 
 CHEMISTRY_INFO_KEY = "_molcrys_finite_chemistry_v1"
 CHEMISTRY_RETENTION_KEY = "molcrys_chemistry_retention"
+# How ``atom2_image_shift`` was counted in a payload. Payloads without the key
+# come from releases that copied the bond record's source-site image.
+_SHIFT_CONVENTION_KEY = "image_shift_convention"
+_EMBEDDING_SHIFTS = "embedding"
 _NOT_PRESERVED = (
     "embedding",
     "source_evidence",
@@ -221,7 +230,7 @@ def encode_finite_chemistry(crystal: Any, atoms: Any) -> str | None:
     records = []
     for index, entity in enumerate(components):
         graph = _graph_only(entity)
-        ids = tuple(atom.atom_id for atom in graph.atoms)
+        ids =tuple(atom.atom_id for atom in graph.atoms)
         # MCK-LN1 uses '~' as an atom-field delimiter but its current writer
         # does not escape '~' in arbitrary stable IDs. Use local aliases only
         # inside the notation and retain the original IDs in the JSON record.
@@ -236,6 +245,7 @@ def encode_finite_chemistry(crystal: Any, atoms: Any) -> str | None:
             "version": 1,
             "status": "complete_finite_graphs",
             "format": "MCK-LN1",
+            _SHIFT_CONVENTION_KEY: _EMBEDDING_SHIFTS,
             "crystal_status": chemistry.status.value if chemistry is not None else None,
             "components": records,
             "not_preserved": list(_NOT_PRESERVED),
@@ -307,7 +317,92 @@ def decode_finite_chemistry(atoms: Any, raw: Any) -> tuple:
         entities[index] = entity
     if any(entity is None for entity in entities):
         _fail("components must cover every molecule")
+    convention = payload.get(_SHIFT_CONVENTION_KEY)
+    if convention is None:
+        entities = _count_from_coordinates(atoms, flat_ids, entities)
+    elif convention != _EMBEDDING_SHIFTS:
+        _fail("unsupported image shift convention")
     return flat_ids, tuple(entities), crystal_status
+
+
+def _recorded_contacts(atoms: Any) -> dict[tuple[int, int], list[tuple]]:
+    """Read serialized ``(label, vector)`` contacts, ordered low to high index."""
+    contacts: dict[tuple[int, int], list[tuple]] = {}
+    for raw in atoms.info.get(KEY_BOND_RECORDS_INFO, ()):
+        try:
+            left, right = int(raw["left"]), int(raw["right"])
+            label = np.asarray(raw["right_image_shift"], dtype=int).reshape(3)
+            vector = np.asarray(raw["vector"], dtype=float).reshape(3)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if right < left:
+            left, right, label, vector = right, left, -label, -vector
+        contacts.setdefault((left, right), []).append((label, vector))
+    return contacts
+
+
+def _count_from_coordinates(
+    atoms: Any, flat_ids: tuple[str, ...], entities: list
+) -> list:
+    """Move shifts from a payload without a convention onto the coordinates.
+
+    A pair with several recorded contacts is converted only when the stored
+    shift names exactly one of them under both readings. Any other pair has one
+    bonded contact (``to_ase`` writes the records whenever a pair has more):
+    its recorded vector if that fits the coordinates, else the minimum image.
+    A self-image shift is the same under both readings.
+    """
+    cell = np.asarray(atoms.cell, dtype=float)
+    if abs(float(np.linalg.det(cell))) <= 1e-12:
+        return entities
+    positions = atoms.get_positions()
+    index_of = {atom_id: index for index, atom_id in enumerate(flat_ids)}
+    contacts = _recorded_contacts(atoms)
+
+    def same(left, right) -> bool:
+        return np.allclose(left, right, atol=PERIODIC_NEIGHBOR_TOLERANCE_A, rtol=0)
+
+    def images_of(vector, separation):
+        """Shift that turns ``separation`` into ``vector``, if any does."""
+        images = np.rint(np.linalg.solve(cell.T, vector - separation)).astype(int)
+        images[~atoms.pbc] = 0
+        if not same(separation + images @ cell, vector):
+            return None
+        return tuple(int(value) for value in images)
+
+    def converted(bond):
+        first, second = index_of[bond.atom1_id], index_of[bond.atom2_id]
+        if first == second:
+            return bond
+        sign = -1 if second < first else 1
+        pair = (min(first, second), max(first, second))
+        shift = np.asarray(bond.atom2_image_shift, dtype=int)
+        separation = positions[second] - positions[first]
+        recorded = [(sign * label, sign * v) for label, v in contacts.get(pair, ())]
+        if len(recorded) > 1:
+            meant = [
+                vector
+                for label, vector in recorded
+                if np.array_equal(label, shift)
+                or same(separation + shift @ cell, vector)
+            ]
+            images = images_of(meant[0], separation) if len(meant) == 1 else None
+            if images is None:
+                _fail(
+                    f"cannot tell which periodic contact bond "
+                    f"{bond.atom1_id}-{bond.atom2_id} means"
+                )
+        else:
+            images = images_of(recorded[0][1], separation) if recorded else None
+            if images is None:
+                nearest = minimum_image_cartesian(separation, cell, atoms.pbc)
+                images = images_of(nearest, separation)
+        return replace(bond, atom2_image_shift=images)
+
+    return [
+        replace(entity, bonds=tuple(converted(bond) for bond in entity.bonds))
+        for entity in entities
+    ]
 
 
 def attach_finite_chemistry(crystal: Any, decoded: tuple) -> None:

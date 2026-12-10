@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from ..constants.config import PERIODIC_NEIGHBOR_TOLERANCE_A
 from .models import (
     BondKind,
     ChemicalAtom,
@@ -38,17 +39,25 @@ def _embedding_image_shift(
     A bond record counts its image shift from the source sites, while the
     embedding holds the unwrapped molecule. The shift is therefore read from
     the contact vector, whichever source image each site was recorded in.
+
+    Raises ``ValueError`` when no lattice translation on the periodic axes
+    turns the embedded separation into ``vector_A``: the record then describes
+    other coordinates.
     """
-    if embedding.cell_A is None:
-        return (0, 0, 0)
-    lattice_part = np.subtract(vector_A, embedding.vector(atom1_id, atom2_id))
-    images = np.rint(
-        np.linalg.solve(np.asarray(embedding.cell_A, dtype=float).T, lattice_part)
-    )
-    return tuple(
-        int(image) if periodic else 0
-        for image, periodic in zip(images, periodic_axes)
-    )
+    remainder = np.subtract(vector_A, embedding.vector(atom1_id, atom2_id))
+    images = np.zeros(3, dtype=int)
+    if embedding.cell_A is not None:
+        cell = np.asarray(embedding.cell_A, dtype=float)
+        images = np.rint(np.linalg.solve(cell.T, remainder)).astype(int)
+        images[~np.asarray(periodic_axes, dtype=bool)] = 0
+        remainder = remainder - images @ cell
+    if not np.allclose(remainder, 0.0, atol=PERIODIC_NEIGHBOR_TOLERANCE_A, rtol=0):
+        raise ValueError(
+            f"Bond record {atom1_id}-{atom2_id} does not match the current "
+            f"coordinates (off by {np.linalg.norm(remainder):.3g} A). Rebuild the "
+            "crystal from its coordinates after editing positions directly."
+        )
+    return tuple(int(image) for image in images)
 
 
 def annotate_chemistry(structure, *, strict: bool = False) -> CrystalChemistry:
@@ -179,8 +188,11 @@ def annotate_chemistry(structure, *, strict: bool = False) -> CrystalChemistry:
                 evidence=(evidence,),
                 warnings=entity_warnings,
             )
-        molecule.chemical_entity = entity
         components.append(entity)
+
+    # Attach only once every molecule has been accepted.
+    for molecule, entity in zip(structure.molecules, components):
+        molecule.chemical_entity = entity
 
     ordered_atom_ids = tuple(
         site.site_id for site in sorted(sites, key=lambda site: site.global_index)

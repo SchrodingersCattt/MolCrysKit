@@ -170,6 +170,10 @@ CASES: list[CifCase] = [
         "synthetic-conserved-carbonyl-pair", "synthetic_conserved_carbonyl_pair.cif", 4,
         expected_element_totals={"C": 2, "O": 2}, minimum_random_replicas=1,
     ),
+    CifCase(
+        "synthetic-face-crossing-water", "synthetic_face_crossing_water.cif", 3,
+        expected_element_totals={"H": 2, "O": 1}, minimum_random_replicas=1,
+    ),
     # --- locked baseline (currently green on main) ---
     CifCase(
         "olex2-embedded-fcf", "olex2_embedded_fcf.cif", 1,
@@ -828,6 +832,32 @@ def test_synthetic_conserved_carbonyl_pair_topology(cif_data_dir):
     assert count == 4
     assert formulas == Counter({"C1O1": 2})
     assert Counter(mol.get_chemical_formula() for mol in crystal.molecules) == Counter({"CO": 2})
+
+
+def test_synthetic_face_crossing_water_topology(cif_data_dir: str):
+    """Rotating a face-crossing molecule keeps its bond records on the atoms."""
+    from molcrys_kit.operations import rotate_molecule_at_com
+
+    path = os.path.join(cif_data_dir, "synthetic_face_crossing_water.cif")
+    crystal, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 3
+    assert formulas == Counter({"H2O1": 1})
+    assert any(
+        record.right_image_shift != (0, 0, 0) for record in crystal.get_bond_records()
+    )
+
+    rotate_molecule_at_com(crystal.molecules[0], np.array([0.0, 0.0, 1.0]), 120.0)
+
+    positions = crystal.molecules[0].get_positions()
+    records = crystal.get_bond_records()
+    assert len(records) == 2
+    for record in records:
+        np.testing.assert_allclose(
+            record.vector_A,
+            positions[record.right_local_index] - positions[record.left_local_index],
+            atol=1e-8,
+        )
+        assert record.distance_A < 1.0
 
 
 def test_olex2_embedded_fcf_topology(cif_data_dir: str):

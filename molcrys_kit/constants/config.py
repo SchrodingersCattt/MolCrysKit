@@ -62,6 +62,7 @@ KEY_FRAC_Z = "frac_z"  # CIF fractional z-coordinate
 KEY_IMAGE_SHIFT = "image_shift"  # Integer lattice image, shape (n, 3)
 KEY_UISO = "uiso"  # Isotropic displacement U, Angstrom^2
 KEY_U_CART = "u_cart"  # Cartesian U tensor, flattened shape (n, 9)
+KEY_BOND_RECORDS_INFO = "_molcrys_bond_records"  # ASE info: serialized contacts
 # Expansion bookkeeping for authoritative CIF bond images. These arrays are
 # derived while reading; they are not crystallographic site labels.
 KEY_SOURCE_ASU_INDEX = "mck_source_asu_index"

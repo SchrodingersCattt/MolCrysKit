@@ -11,7 +11,10 @@ import warnings
 from typing import Dict, List, Optional
 from ase import Atoms
 from ..structures.crystal import MolecularCrystal
-from ..structures.molecule import _strip_stale_frac_arrays
+from ..structures.molecule import (
+    _set_positions_carrying_bonds,
+    _strip_stale_frac_arrays,
+)
 from ..analysis.chemical_env import ChemicalEnvironment
 from ..analysis.formula_moiety import match_molecule_to_fragment, parse_moiety_string
 from ..utils.geometry import (
@@ -913,5 +916,4 @@ class HydrogenCompleter:
             # Update the hydrogen position
             new_positions[h_idx] = positions[atom1_idx] + rotated_h_vector
 
-        mol.set_positions(new_positions)
-        _strip_stale_frac_arrays(mol)
+        _set_positions_carrying_bonds(mol, new_positions)

@@ -181,13 +181,18 @@ def _effective_bonds(
             oriented_records = pair_records
         displacement = molecule.positions[second] - molecule.positions[first]
         effective = shift
+        embedded = displacement + shift @ lattice
         if not pair_records:
             if np.any(shift) and not matches_embedding:
                 raise _UnsafeChemistry("bond image lacks a matching source embedding")
-        elif not any(
-            _same_vector(displacement + shift @ lattice, vector)
-            for _, vector in oriented_records
-        ):
+        elif any(_same_vector(embedded, vector) for _, vector in oriented_records):
+            # The same shift must not also name another contact in the records.
+            if any(
+                np.array_equal(label, shift) and not _same_vector(embedded, vector)
+                for label, vector in oriented_records
+            ):
+                raise _UnsafeChemistry("bond image is ambiguous in source records")
+        else:
             # Not counted from these coordinates. Graphs saved by earlier
             # releases repeat the source-site image of their bond record.
             matching = [
