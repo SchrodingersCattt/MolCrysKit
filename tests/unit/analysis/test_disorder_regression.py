@@ -371,6 +371,14 @@ CASES: list[CifCase] = [
         14,
         expected_element_totals={"C": 4, "N": 4, "O": 6},
     ),
+    # Orientational disorder of one ring: the nitrogen sits on either of two
+    # para positions. The two positions are one choice, not two.
+    CifCase(
+        "orientation-pyridine-labelled",
+        "orientation_pyridine_labelled.cif",
+        22,
+        expected_element_totals={"C": 10, "H": 10, "N": 2},
+    ),
 ]
 
 
@@ -1245,3 +1253,53 @@ def test_decision_model_two_orbits_topology(cif_data_dir: str):
                 Counter(m.get_chemical_formula() for m in crystal.molecules)
                 == expected
             )
+
+
+def _molecule_formulas(crystal) -> list[str]:
+    formulas = []
+    for molecule in crystal.molecules:
+        counts = Counter(molecule.get_chemical_symbols())
+        formulas.append("".join(f"{element}{counts[element]}" for element in sorted(counts)))
+    return sorted(formulas)
+
+
+@pytest.mark.parametrize("coupled", (False, True))
+def test_orientation_pyridine_labelled_topology(coupled: bool) -> None:
+    """Every replica keeps two pyridines; no ring becomes benzene or a diazine.
+
+    With PART labels the nitrogen at one position and the CH at the other
+    belong to one alternative, so a ring cannot take carbon at both positions
+    or nitrogen at both.
+    """
+    path = os.path.join(CIF_DATA_DIR, "orientation_pyridine_labelled.cif")
+    replicas = generate_ordered_replicas_from_disordered_sites(
+        filepath=path, generate_count=0, method="enumerate", coupled=coupled
+    )
+    assert len(replicas) == (2 if coupled else 4)
+    for replica in replicas:
+        assert _molecule_formulas(replica) == ["C5H5N1", "C5H5N1"]
+    optimal = generate_ordered_replicas_from_disordered_sites(
+        filepath=path, generate_count=1, method="optimal"
+    )
+    assert _molecule_formulas(optimal[0]) == ["C5H5N1", "C5H5N1"]
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Without disorder labels the two ring positions are solved as independent "
+        "choices and the hydrogens do not follow their carbon, so replicas contain "
+        "benzene plus a diazine or rings with a wrong hydrogen count. The cell-level "
+        "composition check passes because the element totals are unchanged. "
+        "Tracked in #98."
+    ),
+)
+def test_orientation_pyridine_unlabelled_topology() -> None:
+    """Label-free target: the same input without PART labels must give the same rings."""
+    path = os.path.join(CIF_DATA_DIR, "orientation_pyridine_unlabelled.cif")
+    replicas = generate_ordered_replicas_from_disordered_sites(
+        filepath=path, generate_count=0, method="enumerate"
+    )
+    assert replicas
+    for replica in replicas:
+        assert _molecule_formulas(replica) == ["C5H5N1", "C5H5N1"]
