@@ -13,6 +13,10 @@ BFDH_GEOMETRY_TOLERANCE = 1e-10
 # Cartesian tolerance passed to periodic neighbor searches, in Angstrom.
 PERIODIC_NEIGHBOR_TOLERANCE_A = 1e-8
 
+# Cartesian tolerance, in Angstrom, for rigid-molecule cell transforms: bond
+# records versus coordinates, intramolecular vectors, and centre-of-mass drift.
+CELL_TRANSFORM_RIGID_TOLERANCE_A = 1e-8
+
 # Exact minimum-image lattice search (Fincke–Pohst shell enumeration).
 LATTICE_MIC_CELL_DET_EPS = 1e-12
 LATTICE_MIC_ROW_NORM_EPS = 1e-12
