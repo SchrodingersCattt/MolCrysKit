@@ -8,6 +8,7 @@ for molecular crystals.
 import numpy as np
 import networkx as nx
 import hashlib
+import warnings
 
 from typing import List, Optional, Tuple
 
@@ -1640,6 +1641,8 @@ class MolecularCrystal:
 
         # Ordinary simple graphs are reconstructed on import. Preserve full
         # provenance only when graph topology cannot express every contact.
+        from ._supercell_periodic import crossing_contacts
+
         has_non_simple_bonds = False
         for molecule in self.molecules:
             seen_pairs = set()
@@ -1656,7 +1659,13 @@ class MolecularCrystal:
                 seen_pairs.add(pair)
             if has_non_simple_bonds:
                 break
-        if has_non_simple_bonds:
+        # A contact across a cell boundary is not a short distance either.
+        if has_non_simple_bonds or any(
+            crossing_contacts(molecule, global_indices, self.lattice)
+            for molecule, global_indices in zip(
+                self.molecules, self._molecule_global_indices()
+            )
+        ):
             bond_records = self.get_bond_records()
             atoms.info[KEY_BOND_RECORDS_INFO] = [
                 {
@@ -1775,6 +1784,9 @@ class MolecularCrystal:
             if isinstance(raw_role, str) and raw_role in BOND_ROLES:
                 restored["role"] = raw_role
             records_by_molecule[molecule_index].append(restored)
+        from ._supercell_periodic import restore_contacts
+
+        stale = 0
         for molecule, records in zip(molecules, records_by_molecule):
             if not records:
                 continue
@@ -1785,13 +1797,16 @@ class MolecularCrystal:
                     tuple(record["right_image_shift"]),
                 )
             )
-            molecule.info["bond_records"] = records
-            molecule.info["bond_pairs"] = sorted(
-                {
-                    (record["left"], record["right"])
-                    for record in records
-                    if record["left"] != record["right"]
-                }
+            if not restore_contacts(
+                molecule, records, atoms.get_cell().array, atoms.get_pbc()
+            ):
+                stale += 1
+        if stale:
+            warnings.warn(
+                f"Stored bond records of {stale} molecule(s) no longer match the "
+                "coordinates; their bonds are perceived from geometry.",
+                UserWarning,
+                stacklevel=2,
             )
         formula_moiety = info.pop("formula_moiety", None)
         disorder_provenance = info.pop("disorder_provenance", None)

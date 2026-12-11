@@ -17,7 +17,7 @@ from typing import Optional, Sequence
 
 import numpy as np
 
-from ..constants.config import PERIODIC_NEIGHBOR_TOLERANCE_A
+from ..structures._supercell_periodic import crossing_contacts
 from ..structures.crystal import MolecularCrystal
 from ..structures.molecule import CrystalMolecule
 
@@ -73,36 +73,6 @@ def _p1_bond_symmetry_code(left, right, left_fractional, right_fractional, latti
     if np.any(np.abs(shift) > 4):
         raise ValueError("bond symmetry image is outside CIF code range")
     return "1_" + "".join(str(int(value) + 5) for value in shift)
-
-
-def _periodic_contact_vectors(molecule, global_indices, lattice) -> dict:
-    """Contact vectors of the atom pairs whose edge misses a periodic image.
-
-    A graph edge only knows the separation of its two atoms. In a periodic
-    component the bonded image can be another one, which the bond records
-    hold. Pairs whose records all equal that separation are left out, as are
-    records that are not a lattice image of it.
-    """
-    local = {int(value): i for i, value in enumerate(global_indices)}
-    positions = molecule.get_positions()
-    inverse = np.linalg.inv(lattice)
-    vectors, crossing = {}, set()
-    for raw in molecule.info.get("bond_records", ()):
-        try:
-            left, right = local[int(raw["left"])], local[int(raw["right"])]
-            vector = np.asarray(raw["vector"], dtype=float)
-        except (KeyError, TypeError, ValueError):
-            continue
-        if left > right:
-            left, right, vector = right, left, -vector
-        remainder = vector - (positions[right] - positions[left])
-        images = np.rint(remainder @ inverse)
-        if np.linalg.norm(remainder - images @ lattice) > PERIODIC_NEIGHBOR_TOLERANCE_A:
-            continue
-        vectors.setdefault((left, right), []).append(vector)
-        if np.any(images):
-            crossing.add((left, right))
-    return {pair: vectors[pair] for pair in crossing}
 
 
 def describe_structure_export(fmt: str) -> dict[str, object]:
@@ -806,7 +776,7 @@ def write_cif(
         # explicit template connectivity is the source of truth here.
         graph = getattr(mol, "_graph", None)
         if graph is not None:
-            periodic_vectors = _periodic_contact_vectors(
+            periodic_vectors = crossing_contacts(
                 mol, global_indices[molecule_index], crystal.lattice
             )
             for left, right, edge_data in graph.edges(data=True):

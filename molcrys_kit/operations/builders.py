@@ -128,6 +128,15 @@ def assemble_replica_supercell(
     coordinates are removed after translation and ``image_shift`` is reset to
     zero in the contiguous output coordinate frame.
 
+    Chains, layers and frameworks keep their contacts, and the cells a contact
+    joins form one molecule; atom indices keep the order above. Where replicas
+    unwrap a component differently, its atoms take one lattice image per site.
+    A contact that leaves a cell is kept when the atom it reaches records it
+    too, or when the replica there lacks the atom it came from. Contacts the
+    replicas do not determine, such as between two atoms that both differ, are
+    left out with a ``UserWarning``, and
+    ``metadata["replica_supercell"]["contacts_left_out"]`` counts them.
+
     Parameters
     ----------
     replicas : Sequence[MolecularCrystal]
@@ -230,12 +239,22 @@ def assemble_replica_supercell(
         dtype=float,
     )
     from ..constants.config import KEY_IMAGE_SHIFT
+    from ..structures._supercell_periodic import assemble_contacts, periodic_contacts
 
+    replica_contacts = {
+        index: periodic_contacts(replica_list[index])
+        for index in dict.fromkeys(selected_indices)
+    }
     new_molecules = []
+    copy_contacts = {}
     provenance_cells = []
     for translation, replica_index in zip(translations, selected_indices):
         replica = replica_list[replica_index]
         for source_molecule_index, molecule in enumerate(replica.molecules):
+            if source_molecule_index in replica_contacts[replica_index]:
+                copy_contacts[len(new_molecules)] = replica_contacts[replica_index][
+                    source_molecule_index
+                ]
             new_atoms = molecule.copy()
             new_atoms.info.pop("atom_indices", None)
             new_atoms.info.pop("bond_records", None)
@@ -299,6 +318,22 @@ def assemble_replica_supercell(
         "translation_order": mapping_order,
         "cells": copy.deepcopy(provenance_cells),
     }
+    if copy_contacts:
+        new_molecules, left_out = assemble_contacts(
+            new_molecules,
+            copy_contacts,
+            reference_lattice,
+            new_lattice,
+            reference_pbc,
+        )
+        if left_out:
+            metadata["replica_supercell"]["contacts_left_out"] = left_out
+            warnings.warn(
+                f"{left_out} contacts between cells are left out: the selected "
+                "replicas do not determine them.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     return MolecularCrystal(
         new_lattice,

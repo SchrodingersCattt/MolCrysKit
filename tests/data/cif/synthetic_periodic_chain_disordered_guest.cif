@@ -1,0 +1,21 @@
+# Synthetic: a carbon chain along a with a chloride split over two sites.
+data_synthetic_periodic_chain_disordered_guest
+_symmetry_space_group_name_H-M 'P 1'
+_cell_length_a 2.55
+_cell_length_b 10.0
+_cell_length_c 10.0
+_cell_angle_alpha 90.0
+_cell_angle_beta 90.0
+_cell_angle_gamma 90.0
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+_atom_site_disorder_group
+C1 C 0.00 0.50 0.50 1.0 .
+C2 C 0.50 0.58 0.50 1.0 .
+Cl1 Cl 0.20 0.10 0.30 0.5 1
+Cl2 Cl 0.20 0.10 0.40 0.5 2

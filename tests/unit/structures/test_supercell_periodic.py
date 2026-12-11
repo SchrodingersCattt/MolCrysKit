@@ -1,15 +1,22 @@
-"""``get_supercell`` of chains, layers and frameworks keeps every contact."""
+"""Supercells, replica assembly, CIF and ASE keep the periodic contacts."""
 
+import warnings
 from collections import Counter
 
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.io import read, write
 
 from molcrys_kit.chemistry.annotation import annotate_chemistry
-from molcrys_kit.constants.config import KEY_ATOM_ID, KEY_LABEL
+from molcrys_kit.constants.config import (
+    KEY_ATOM_ID,
+    KEY_BOND_RECORDS_INFO,
+    KEY_LABEL,
+)
 from molcrys_kit.io.cif import read_mol_crystal
 from molcrys_kit.io.output import write_cif
+from molcrys_kit.operations import assemble_replica_supercell
 from molcrys_kit.operations.hydrogen_completion import add_hydrogens
 from molcrys_kit.structures import MolecularCrystal
 
@@ -197,3 +204,141 @@ def test_records_that_miss_the_coordinates_are_not_carried():
         supercell = crystal.get_supercell(2, 1, 1)
 
     assert all("bond_records" not in m.info for m in supercell.molecules)
+
+
+def _assert_same_contacts(crystal, expected):
+    assert _contacts(crystal) == _contacts(expected)
+    assert sorted(map(len, crystal.molecules)) == sorted(map(len, expected.molecules))
+    _assert_records_match_atoms(crystal)
+    for molecule, global_indices in zip(
+        crystal.molecules, crystal._molecule_global_indices()
+    ):
+        local = {value: i for i, value in enumerate(global_indices)}
+        for left, right in molecule.info.get("bond_pairs", ()):
+            assert molecule.graph.has_edge(local[left], local[right])
+
+
+@pytest.mark.parametrize("repeats", [(1, 1, 1), (3, 1, 1), (2, 3, 1)])
+@pytest.mark.parametrize("net", NETS)
+def test_assembled_replicas_equal_the_cell_written_directly(net, repeats):
+    unit = _build(*NETS[net])
+    count = int(np.prod(repeats))
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        assembled = assemble_replica_supercell([unit], repeats, [0] * count)
+
+    _assert_same_contacts(assembled, _build(*NETS[net], repeats=repeats))
+
+
+@pytest.mark.parametrize("net", ["chain", "layer"])
+def test_replicas_may_list_their_atoms_in_another_order(net):
+    symbols, fractional, cell = NETS[net]
+    replicas = [
+        _build(symbols, fractional, cell),
+        _build(symbols[::-1], fractional[::-1], cell),
+    ]
+
+    assembled = assemble_replica_supercell(replicas, (2, 2, 1), [0, 1, 1, 0])
+
+    _assert_same_contacts(assembled, _build(*NETS[net], repeats=(2, 2, 1)))
+
+
+def test_extra_arrays_follow_their_atoms_into_a_joined_molecule():
+    unit = _build(*NETS["chain"])
+    unit.extra_arrays = {"site": np.array([10, 11])}
+
+    flat = assemble_replica_supercell([unit], (3, 1, 1), [0, 0, 0]).to_ase()
+
+    assert flat.arrays["site"].tolist() == [10, 11] * 3
+    # The first site sits on even multiples of half the repeat, the second on odd.
+    halves = np.rint(flat.positions[:, 0] / 1.275).astype(int)
+    assert (10 + halves % 2).tolist() == flat.arrays["site"].tolist()
+
+
+def test_a_replica_lacking_an_atom_does_not_veto_its_contacts():
+    symbols, fractional, cell = NETS["chain"]
+    replicas = [
+        _build(symbols, fractional, cell),
+        _build(symbols, [fractional[0], [0.5, 0.56, 0.5]], cell),
+    ]
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        assembled = assemble_replica_supercell(replicas, (2, 1, 1), [0, 1])
+
+    # One zigzag whose second carbon alternates between the two choices. The
+    # unit stores that carbon in the cell to the left, so the first replica
+    # fills the later half of the doubled cell.
+    written = _build(
+        "CCCC",
+        [[0.0, 0.5, 0.5], [0.25, 0.56, 0.5], [0.5, 0.5, 0.5], [0.75, 0.58, 0.5]],
+        np.diag([5.1, 10.0, 10.0]),
+    )
+    _assert_same_contacts(assembled, written)
+
+
+def test_contacts_between_two_differing_atoms_are_reported_as_left_out():
+    symbols, fractional, cell = NETS["chain"]
+    replicas = [
+        _build(symbols, fractional, cell),
+        _build(symbols, [[0.0, 0.48, 0.5], [0.5, 0.56, 0.5]], cell),
+    ]
+
+    with pytest.warns(UserWarning, match="4 contacts between cells are left out"):
+        assembled = assemble_replica_supercell(replicas, (2, 1, 1), [0, 1])
+
+    assert assembled.metadata["replica_supercell"]["contacts_left_out"] == 4
+    # Only the contact inside each cell is certain.
+    assert [len(m) for m in assembled.molecules] == [2, 2]
+    assert len(assembled.get_bond_records()) == 2
+    _assert_records_match_atoms(assembled)
+
+
+@pytest.mark.parametrize("repeats", [(1, 1, 1), (3, 1, 1), (2, 2, 1)])
+@pytest.mark.parametrize("net", NETS)
+def test_ase_round_trip_keeps_the_periodic_contacts(net, repeats):
+    crystal = _build(*NETS[net]).get_supercell(*repeats)
+
+    restored = MolecularCrystal.from_ase_atoms(crystal.to_ase())
+
+    _assert_same_contacts(restored, crystal)
+
+
+@pytest.mark.parametrize("net", NETS)
+def test_extxyz_round_trip_keeps_the_periodic_contacts(net, tmp_path):
+    crystal = _build(*NETS[net]).get_supercell(3, 2, 1)
+    path = str(tmp_path / "round.extxyz")
+    write(path, crystal.to_ase(), format="extxyz")
+
+    restored = MolecularCrystal.from_ase_atoms(read(path, format="extxyz"))
+
+    assert _contacts(restored, 3) == _contacts(crystal, 3)
+    # Coordinates keep eight decimals in the file; the records still fit them.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        grown = restored.get_supercell(2, 1, 1)
+    assert _contacts(grown, 3) == _contacts(crystal.get_supercell(2, 1, 1), 3)
+
+
+def test_atoms_edited_after_to_ase_are_perceived_from_geometry():
+    atoms = _build(*NETS["chain"]).get_supercell(3, 1, 1).to_ase()
+    atoms.positions[1, 1] += 0.05
+
+    with pytest.warns(UserWarning, match="no longer match the coordinates"):
+        restored = MolecularCrystal.from_ase_atoms(atoms)
+
+    assert all("bond_records" not in m.info for m in restored.molecules)
+
+
+def test_finite_crystal_serialises_no_bond_records():
+    crystal = MolecularCrystal.from_ase(
+        Atoms(
+            "CO",
+            positions=[[4.0, 5.0, 5.0], [5.1, 5.0, 5.0]],
+            cell=np.diag([10.0, 10.0, 10.0]),
+            pbc=True,
+        )
+    )
+
+    assert KEY_BOND_RECORDS_INFO not in crystal.to_ase().info

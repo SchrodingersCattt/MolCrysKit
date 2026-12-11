@@ -47,6 +47,7 @@ from ase.neighborlist import neighbor_list
 from molcrys_kit.analysis.disorder.process import (
     generate_ordered_replicas_from_disordered_sites,
 )
+from molcrys_kit.operations import assemble_replica_supercell
 
 
 CIF_DATA_DIR = os.path.normpath(
@@ -187,6 +188,11 @@ CASES: list[CifCase] = [
         "synthetic-periodic-carbon-layer",
         "synthetic_periodic_carbon_layer.cif", 2,
         expected_element_totals={"C": 2}, minimum_random_replicas=1,
+    ),
+    CifCase(
+        "synthetic-periodic-chain-disordered-guest",
+        "synthetic_periodic_chain_disordered_guest.cif", 3,
+        expected_element_totals={"C": 2, "Cl": 1}, minimum_random_replicas=1,
     ),
     # --- locked baseline (currently green on main) ---
     CifCase(
@@ -923,6 +929,26 @@ def test_synthetic_periodic_carbon_layer_topology(cif_data_dir: str):
     assert sheet.get_chemical_formula() == "C8"
     assert len(supercell.get_bond_records()) == 12
     assert [sheet.graph.degree(i) for i in range(8)] == [3] * 8
+
+
+def test_synthetic_periodic_chain_disordered_guest_topology(cif_data_dir: str):
+    """Replicas that differ only in a guest still make one chain."""
+    path = os.path.join(
+        cif_data_dir, "synthetic_periodic_chain_disordered_guest.cif"
+    )
+    _, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 3
+    assert formulas == Counter({"C2": 1, "Cl1": 1})
+
+    replicas = generate_ordered_replicas_from_disordered_sites(
+        path, generate_count=2, method="random", random_seed=0
+    )
+    replicas = [r[0] if isinstance(r, tuple) else r for r in replicas]
+    supercell = assemble_replica_supercell(replicas, (2, 1, 1), [0, 1])
+
+    formulas = Counter(m.get_chemical_formula() for m in supercell.molecules)
+    assert formulas == Counter({"C4": 1, "Cl": 2})
+    assert len(supercell.get_bond_records()) == 4
 
 
 def test_olex2_embedded_fcf_topology(cif_data_dir: str):

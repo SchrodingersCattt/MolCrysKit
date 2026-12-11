@@ -27,6 +27,12 @@
 - `get_supercell` keeps the contacts of periodic components. Their replicas that
   a contact joins now form one molecule, instead of one molecule per cell with
   the bonds between cells missing.
+- `assemble_replica_supercell` keeps the contacts of periodic components in the
+  same way. A contact between two cells that the selected replicas do not
+  determine is left out with a warning. Replicas which unwrap a periodic
+  component differently no longer place two atoms on one site.
+- `to_ase` and `from_ase_atoms` keep the contacts that cross a cell boundary.
+  They were kept only for molecules that also had a self or parallel contact.
 - `write_cif` names the bonded periodic image in the `_geom_bond` rows of
   periodic components. It used to point at the image nearest in the stored
   molecule, so reading the file back added bonds many angstroms long.

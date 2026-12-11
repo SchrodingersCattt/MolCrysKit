@@ -1,9 +1,11 @@
-"""Carry the contacts of periodic components into a supercell.
+"""Keep the contacts of periodic components, which leave their coordinates.
 
 A chain, layer or framework reaches neighbouring cells through its bond
-records. Copying its molecule cell by cell would drop those contacts, so each
-one is re-targeted to the replica it now lands in, and replicas joined by a
-contact become one molecule. Finite molecules never reach this code.
+records. Its molecule's coordinates alone cannot express those contacts, so
+supercells, replica assembly, CIF export and the ASE round trip all take them
+from the records. In a supercell each contact is re-targeted to the copy it now
+lands in, and copies joined by a contact become one molecule. Finite molecules
+are copied one by one.
 """
 
 from __future__ import annotations
@@ -14,8 +16,64 @@ from typing import Any
 import networkx as nx
 import numpy as np
 
-from ..constants.config import PERIODIC_NEIGHBOR_TOLERANCE_A
+try:
+    from ase import Atoms
+except ImportError:  # phone / minimal install
+    from ..compat.atoms import Atoms
+
+from ..constants.config import (
+    CIF_LEGACY_COINCIDENCE_TOLERANCE_A,
+    PERIODIC_NEIGHBOR_TOLERANCE_A,
+)
 from .connectivity import _translational_rank
+from .molecule import CrystalMolecule
+
+
+def _record_offset(positions, left, right, vector, lattice, inverse, pbc):
+    """Lattice images between ``vector`` and the separation of its two atoms.
+
+    ``None`` when no translation on the periodic axes reconciles the two: the
+    record then describes other coordinates.
+    """
+    remainder = np.asarray(vector, dtype=float) - (positions[right] - positions[left])
+    images = np.where(pbc, np.rint(remainder @ inverse), 0).astype(int)
+    if np.abs(remainder - images @ lattice).max() > PERIODIC_NEIGHBOR_TOLERANCE_A:
+        return None
+    return tuple(int(value) for value in images)
+
+
+def crossing_contacts(molecule: Any, global_indices: list, lattice: Any) -> dict:
+    """Contact vectors of the atom pairs bonded to another periodic image.
+
+    Keys are local ``(left, right)`` pairs with ``left <= right``; the values
+    are all stored contact vectors of that pair. Pairs whose records only join
+    the two stored atoms are left out, as are records of other coordinates.
+    """
+    records = molecule.info.get("bond_records")
+    if not records:
+        return {}
+    local = {int(value): i for i, value in enumerate(global_indices)}
+    lattice = np.asarray(lattice, dtype=float)
+    inverse = np.linalg.pinv(lattice)
+    positions = molecule.get_positions()
+    vectors, crossing = {}, set()
+    for raw in records:
+        try:
+            left, right = local[int(raw["left"])], local[int(raw["right"])]
+            vector = np.asarray(raw["vector"], dtype=float)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if left > right:
+            left, right, vector = right, left, -vector
+        offset = _record_offset(
+            positions, left, right, vector, lattice, inverse, True
+        )
+        if offset is None:
+            continue
+        vectors.setdefault((left, right), []).append(vector)
+        if any(offset):
+            crossing.add((left, right))
+    return {pair: vectors[pair] for pair in crossing}
 
 
 def periodic_contacts(crystal: Any) -> dict[int, list[tuple]]:
@@ -26,18 +84,13 @@ def periodic_contacts(crystal: Any) -> dict[int, list[tuple]]:
     A molecule is listed when its contacts wind around a periodic axis.
     """
     lattice = np.asarray(crystal.lattice, dtype=float)
-    inverse = np.linalg.inv(lattice)
+    inverse = np.linalg.pinv(lattice)
     pbc = np.asarray(crystal.pbc, dtype=bool)
 
     def offset(molecule, left, right, vector):
-        positions = molecule.positions
-        remainder = np.asarray(vector, dtype=float) - (
-            positions[right] - positions[left]
+        return _record_offset(
+            molecule.positions, left, right, vector, lattice, inverse, pbc
         )
-        images = np.where(pbc, np.rint(remainder @ inverse), 0).astype(int)
-        if np.linalg.norm(remainder - images @ lattice) > PERIODIC_NEIGHBOR_TOLERANCE_A:
-            return None
-        return tuple(int(value) for value in images)
 
     # Only a stored record can leave its molecule's own coordinates, so look
     # at those before asking for the full records of the crystal.
@@ -133,6 +186,78 @@ def join_replicas(
     return parts
 
 
+def _store_contacts(target: Any, atom_indices: list, rows: list) -> list[tuple]:
+    """Write ``(left, right, shift, vector, role)`` rows as bond records.
+
+    ``left`` and ``right`` are local to ``target``, whose crystal-wide atom
+    indices are ``atom_indices``. Returns the local pairs in record order.
+    """
+    records = {}
+    for left, right, shift, vector, role in rows:
+        shift = np.asarray(shift, dtype=int)
+        vector = np.asarray(vector, dtype=float)
+        # Same orientation as CIF identification: the lower crystal-wide index
+        # is on the left, and a self-image shift starts with a negative value.
+        if atom_indices[left] > atom_indices[right]:
+            left, right, shift, vector = right, left, -shift, -vector
+        elif left == right and next((v for v in shift if v), 0) > 0:
+            shift, vector = -shift, -vector
+        key = (
+            atom_indices[left],
+            atom_indices[right],
+            tuple(int(value) for value in shift),
+        )
+        records.setdefault(
+            key,
+            (
+                (left, right),
+                {
+                    "left": key[0],
+                    "right": key[1],
+                    "right_image_shift": list(key[2]),
+                    "vector": [float(value) for value in vector],
+                    "role": role,
+                },
+            ),
+        )
+    ordered = [records[key] for key in sorted(records)]
+    target.info["atom_indices"] = list(atom_indices)
+    target.info["bond_records"] = [record for _, record in ordered]
+    target.info["bond_pairs"] = sorted(
+        {(first, second) for first, second, _ in records if first != second}
+    )
+    return [pair for pair, _ in ordered]
+
+
+def _contact_graph(
+    graph_attributes: dict, nodes: list, positions: np.ndarray, edges: list
+) -> nx.Graph:
+    """Build a molecule graph whose edges are contacts, not short distances.
+
+    ``edges`` are ``(left, right, attributes)``. Edge vectors follow CIF
+    identification: position differences, also across a cell boundary.
+    """
+    graph = nx.Graph()
+    graph.graph.update(graph_attributes)
+    for atom, data in enumerate(nodes):
+        graph.add_node(atom, **data)
+    for left, right, data in edges:
+        if left == right or graph.has_edge(left, right):
+            continue
+        vector = positions[right] - positions[left]
+        graph.add_edge(
+            left,
+            right,
+            **{
+                **data,
+                "vector": vector,
+                "distance": float(np.linalg.norm(vector)),
+                "image_shift": np.zeros(3, dtype=int),
+            },
+        )
+    return graph
+
+
 def attach_contacts(
     target: Any,
     source: Any,
@@ -146,53 +271,321 @@ def attach_contacts(
     ``images`` are the lattice images of the atoms of ``target`` in the
     supercell and ``offset`` is the crystal-wide index of its first atom.
     """
-    records = {}
-    for left, right, cell_shift, record in bonds:
-        # ``right_image_shift`` counts from the atoms' own lattice images.
-        shift = cell_shift + images[right] - images[left]
-        vector = np.asarray(record.vector_A, dtype=float)
-        # Same orientation as CIF identification: left < right, and a
-        # self-image shift starts with a negative component.
-        if left > right:
-            left, right, shift, vector = right, left, -shift, -vector
-        elif left == right and next((v for v in shift if v), 0) > 0:
-            shift, vector = -shift, -vector
-        key = (left, right, tuple(int(value) for value in shift))
-        records.setdefault(
-            key,
-            {
-                "left": offset + left,
-                "right": offset + right,
-                "right_image_shift": list(key[2]),
-                "vector": [float(value) for value in vector],
-                "role": record.role,
-            },
-        )
-    target.info["atom_indices"] = list(range(offset, offset + len(target)))
-    target.info["bond_records"] = [records[key] for key in sorted(records)]
-    target.info["bond_pairs"] = sorted(
-        {(offset + left, offset + right) for left, right, _ in records if left != right}
+    pairs = _store_contacts(
+        target,
+        list(range(offset, offset + len(target))),
+        [
+            # ``right_image_shift`` counts from the atoms' own lattice images.
+            (
+                left,
+                right,
+                cell_shift + images[right] - images[left],
+                record.vector_A,
+                record.role,
+            )
+            for left, right, cell_shift, record in bonds
+        ],
+    )
+    # The geometry of ``target`` is not periodic, so its graph comes from the
+    # contacts.
+    original = source.graph
+    target._graph = _contact_graph(
+        original.graph,
+        [original.nodes.get(atom, {}) for _, atom in members],
+        target.get_positions(),
+        [
+            (
+                left,
+                right,
+                original.get_edge_data(members[left][1], members[right][1]) or {},
+            )
+            for left, right in pairs
+        ],
     )
 
-    # The geometry of ``target`` is not periodic, so its graph comes from the
-    # contacts. Edge vectors follow CIF identification: position differences.
-    original = source.graph
-    graph = nx.Graph()
-    graph.graph.update(original.graph)
-    for atom, (_, source_atom) in enumerate(members):
-        graph.add_node(atom, **original.nodes.get(source_atom, {}))
-    positions = target.get_positions()
-    for left, right, _ in sorted(records):
-        if left == right or graph.has_edge(left, right):
+
+def _atoms_with_images(positions, symbols, lattice, pbc):
+    """Return a lookup of the atoms of ``symbol`` found at a point of the cell."""
+    from scipy.spatial import cKDTree  # optional in minimal installs
+
+    inverse = np.linalg.inv(lattice)
+
+    def wrapped(points):
+        fractional = (points @ inverse) % 1.0
+        fractional[fractional >= 1.0] = 0.0
+        return fractional
+
+    tree = cKDTree(wrapped(positions), boxsize=1.0)
+    # Generous in fractional space; each hit is checked in angstrom below.
+    radius = 2.0 * CIF_LEGACY_COINCIDENCE_TOLERANCE_A * np.linalg.norm(inverse)
+
+    def find(point, symbol):
+        hits = []
+        for index in tree.query_ball_point(wrapped(point), radius):
+            delta = (point - positions[index]) @ inverse
+            delta -= np.where(pbc, np.rint(delta), 0)
+            if (
+                symbols[index] == symbol
+                and np.linalg.norm(delta @ lattice)
+                <= CIF_LEGACY_COINCIDENCE_TOLERANCE_A
+            ):
+                hits.append(index)
+        return hits
+
+    return find
+
+
+def _gather(copies: list, sources: list) -> CrystalMolecule:
+    """One molecule from ``(copy, atom)`` pairs taken across several copies."""
+    arrays = {}
+    for key in {key for index, _ in sources for key in copies[index].arrays}:
+        sample = next(
+            copies[index].arrays[key]
+            for index, _ in sources
+            if key in copies[index].arrays
+        )
+        # ``concatenate`` keeps the longest string type among the copies.
+        arrays[key] = np.concatenate(
+            [
+                copies[index].arrays[key][[atom]]
+                if key in copies[index].arrays
+                else np.zeros_like(sample[:1])
+                for index, atom in sources
+            ]
+        )
+    first = copies[sources[0][0]]
+    atoms = Atoms(
+        numbers=arrays.pop("numbers"),
+        positions=arrays.pop("positions"),
+        cell=first.cell,
+        pbc=first.pbc,
+    )
+    atoms.arrays.update(arrays)
+    molecule = CrystalMolecule(atoms, check_pbc=False)
+    # Keep the molecule information that all the copies agree on.
+    others = [copies[index].info for index in dict.fromkeys(i for i, _ in sources)]
+    molecule.info.update(
+        {
+            key: value
+            for key, value in first.info.items()
+            if all(key in info and repr(info[key]) == repr(value) for info in others)
+        }
+    )
+    return molecule
+
+
+def _align_periodic_images(
+    copies: list, periodic: dict, unit_lattice: np.ndarray, pbc: np.ndarray
+) -> None:
+    """Store each site at one lattice image in every periodic copy.
+
+    Replicas may unwrap a component differently, which would put two atoms on
+    one site and leave another empty. A finite molecule cannot be re-imaged
+    atom by atom, so its sites take precedence.
+    """
+    inverse = np.linalg.inv(unit_lattice)
+    # An atom within the site tolerance of a face belongs to the upper cell.
+    margin = CIF_LEGACY_COINCIDENCE_TOLERANCE_A / np.linalg.norm(unit_lattice, axis=1)
+    order = sorted(range(len(copies)), key=lambda index: index in periodic)
+    positions, images, symbols, owners = [], [], [], []
+    for index in order:
+        copy = copies[index]
+        fractional = copy.get_positions() @ inverse - np.asarray(
+            copy.info["unit_cell_translation"], dtype=float
+        )
+        image = np.where(pbc, np.floor(fractional + margin), 0.0)
+        positions.extend((fractional - image) @ unit_lattice)
+        images.extend(image)
+        symbols.extend(copy.get_chemical_symbols())
+        owners.extend((index, atom) for atom in range(len(copy)))
+
+    find = _atoms_with_images(np.array(positions), symbols, unit_lattice, pbc)
+    for point, image, symbol, (index, atom) in zip(positions, images, symbols, owners):
+        if index not in periodic:
             continue
-        data = dict(
-            original.get_edge_data(members[left][1], members[right][1]) or {}
+        shift = images[min(find(point, symbol))] - image
+        if np.any(shift):
+            copies[index].positions[atom] += shift @ unit_lattice
+
+
+def assemble_contacts(
+    copies: list,
+    contacts: dict,
+    unit_lattice: np.ndarray,
+    lattice: np.ndarray,
+    pbc: Any,
+) -> tuple[list, int]:
+    """Join the periodic copies of an assembled supercell.
+
+    ``copies`` are the translated molecules in output order, and ``contacts``
+    maps the position of each periodic copy to its :func:`periodic_contacts`
+    rows. Copies may come from different replicas, so a contact that leaves a
+    cell is checked against the atoms placed there: it is kept when the atom it
+    reaches records it too, or when the replica there lacks the atom it came
+    from and so cannot say otherwise. A pair that no replica holds, because
+    both atoms differ, is left out.
+
+    Returns the molecules and the number of contacts left out. Atoms keep their
+    crystal-wide indices, listed in ``info['atom_indices']``.
+    """
+    pbc = np.asarray(pbc, dtype=bool)
+    _align_periodic_images(copies, contacts, unit_lattice, pbc)
+    unit_inverse = np.linalg.inv(unit_lattice)
+    starts = np.cumsum([0] + [len(copy) for copy in copies])
+    owners = [(index, atom) for index, c in enumerate(copies) for atom in range(len(c))]
+    positions = np.concatenate([copy.get_positions() for copy in copies])
+    symbols = [symbol for copy in copies for symbol in copy.get_chemical_symbols()]
+
+    bonds = []  # (left, right, vector, role)
+    claims = []  # (atom, partner symbol, vector, cells crossed, role)
+    for index, rows in contacts.items():
+        for left, right, _, record in rows:
+            left, right = int(starts[index]) + left, int(starts[index]) + right
+            vector = np.asarray(record.vector_A, dtype=float)
+            offset = np.rint(
+                (vector - (positions[right] - positions[left])) @ unit_inverse
+            )
+            if not np.any(offset):
+                bonds.append((left, right, vector, record.role))
+                continue
+            claims.append((left, symbols[right], vector, offset, record.role))
+            claims.append((right, symbols[left], -vector, -offset, record.role))
+
+    find = _atoms_with_images(positions, symbols, lattice, pbc)
+    reached = []
+    claimed = {}
+    for atom, symbol, vector, offset, role in claims:
+        hits = find(positions[atom] + vector, symbol)
+        # Does the replica in the cell reached also have this atom's site?
+        witnessed = bool(
+            find(positions[atom] + offset @ unit_lattice, symbols[atom])
         )
-        vector = positions[right] - positions[left]
-        data.update(
-            vector=vector,
-            distance=float(np.linalg.norm(vector)),
-            image_shift=np.zeros(3, dtype=int),
+        reached.append((atom, hits, witnessed, vector, role))
+        if len(hits) == 1:
+            claimed.setdefault((atom, hits[0]), []).append(vector)
+
+    left_out = 0
+    for atom, hits, witnessed, vector, role in reached:
+        if not hits and witnessed:
+            continue  # That replica holds this site and bonds it its own way.
+        if len(hits) == 1 and (
+            not witnessed
+            or any(
+                np.linalg.norm(vector + back) <= CIF_LEGACY_COINCIDENCE_TOLERANCE_A
+                for back in claimed.get((hits[0], atom), ())
+            )
+        ):
+            bonds.append((atom, hits[0], vector, role))
+        else:
+            left_out += 1
+
+    graph = nx.Graph()
+    graph.add_nodes_from(
+        atom for index in contacts for atom in range(starts[index], starts[index + 1])
+    )
+    graph.add_edges_from((left, right) for left, right, _, _ in bonds)
+    components = sorted(sorted(group) for group in nx.connected_components(graph))
+    component_of = {atom: i for i, group in enumerate(components) for atom in group}
+    component_bonds = [[] for _ in components]
+    for bond in bonds:
+        component_bonds[component_of[bond[0]]].append(bond)
+
+    inverse = np.linalg.inv(lattice)
+    molecules = []  # (first atom index, molecule)
+    for index, copy in enumerate(copies):
+        if index not in contacts:
+            copy.info["atom_indices"] = list(range(starts[index], starts[index + 1]))
+            molecules.append((starts[index], copy))
+    for members, rows in zip(components, component_bonds):
+        index = owners[members[0]][0]
+        whole = list(range(starts[index], starts[index + 1]))
+        sources = [owners[atom] for atom in members]
+        target = copies[index] if members == whole else _gather(copies, sources)
+        local = {atom: i for i, atom in enumerate(members)}
+        stored = []
+        for left, right, vector, role in rows:
+            shift = (positions[left] + vector - positions[right]) @ inverse
+            stored.append(
+                (
+                    local[left],
+                    local[right],
+                    np.where(pbc, np.rint(shift), 0).astype(int),
+                    vector,
+                    role,
+                )
+            )
+        pairs = _store_contacts(target, [int(atom) for atom in members], stored)
+
+        def edge_data(left, right):
+            (first, a), (second, b) = sources[left], sources[right]
+            # A contact between two copies is the edge of one source molecule.
+            return copies[first].graph.get_edge_data(a, b) or (
+                copies[second].graph.get_edge_data(a, b) or {}
+            )
+
+        edges = [(left, right, edge_data(left, right)) for left, right in pairs]
+        nodes = [copies[i].graph.nodes.get(atom, {}) for i, atom in sources]
+        attributes = copies[index].graph.graph
+        target._graph = _contact_graph(
+            attributes, nodes, target.get_positions(), edges
         )
-        graph.add_edge(left, right, **data)
-    target._graph = graph
+        molecules.append((members[0], target))
+    return [molecule for _, molecule in sorted(molecules, key=lambda m: m[0])], left_out
+
+
+def restore_contacts(
+    molecule: Any, records: list, lattice: Any, pbc: Any
+) -> bool:
+    """Attach serialised bond records to a molecule rebuilt from ASE atoms.
+
+    Returns ``False``, and leaves the molecule on its geometric bonds, when
+    records between distinct pairs no longer match its coordinates: the atoms
+    were edited after serialisation.
+    """
+    local = {int(value): i for i, value in enumerate(molecule.info["atom_indices"])}
+    pairs = [(local[record["left"]], local[record["right"]]) for record in records]
+    lattice = np.asarray(lattice, dtype=float)
+    inverse = np.linalg.pinv(lattice)
+    positions = molecule.get_positions()
+    offsets = [
+        _record_offset(
+            positions,
+            left,
+            right,
+            record["vector"],
+            lattice,
+            inverse,
+            np.asarray(pbc, dtype=bool),
+        )
+        for (left, right), record in zip(pairs, records)
+    ]
+    # Self and parallel contacts cannot be perceived from geometry again.
+    distinct = all(left != right for left, right in pairs) and len(
+        {frozenset(pair) for pair in pairs}
+    ) == len(pairs)
+    stale = any(offset is None for offset in offsets)
+    if stale and distinct:
+        return False
+
+    molecule.info["bond_records"] = records
+    molecule.info["bond_pairs"] = sorted(
+        {
+            (record["left"], record["right"])
+            for record in records
+            if record["left"] != record["right"]
+        }
+    )
+    if not stale and any(any(offset) for offset in offsets):
+        original = molecule.graph
+        attributes = dict(original.graph)
+        attributes.pop("_molcrys_geometry_inferred", None)
+        molecule._graph = _contact_graph(
+            attributes,
+            [original.nodes[atom] for atom in range(len(molecule))],
+            positions,
+            [
+                (left, right, original.get_edge_data(left, right) or {})
+                for left, right in pairs
+            ],
+        )
+    return True
