@@ -21,6 +21,7 @@ try:
 except ImportError:  # phone / minimal install
     from ..compat.atoms import Atoms
 
+from ..constants import DEFAULT_NEIGHBOR_CUTOFF
 from ..constants.config import (
     CIF_LEGACY_COINCIDENCE_TOLERANCE_A,
     KEY_BOND_RECORDS_INFO,
@@ -632,6 +633,101 @@ def _follow_atoms(positions, pairs, records, lattice, inverse, pbc, short_bonds)
         moved.append({**record, "vector": [float(value) for value in vector]})
         offsets.append(tuple(int(value) for value in offset))
     return moved, offsets
+
+
+def link_split_molecules(
+    atoms: Any, molecule_index: np.ndarray, molecules: list, perceived: list
+) -> None:
+    """Keep the bonds that cross a cell face in molecules bonded by distance.
+
+    A molecule's geometric graph looks only at its stored coordinates, so a face
+    that splits it, as ``atoms.wrap()`` does, cuts the bonds across it. Those
+    bonds are added to the graph of each ``perceived`` molecule as edges with the
+    lattice image shift of their contact. Coordinates are not changed.
+
+    Only a bond that would be direct once the pieces of the molecule are moved
+    together is added. A contact that winds around a period (the one that closes
+    a chain) is not: it is given up, as when the stored records are deleted.
+    """
+    pbc = np.asarray(atoms.pbc, dtype=bool)
+    lattice = np.asarray(atoms.cell, dtype=float)
+    inverse = np.linalg.pinv(lattice)
+    positions = atoms.get_positions()
+    selected = np.flatnonzero(np.isin(molecule_index, perceived))
+    if not selected.size or not pbc.any():
+        return
+
+    # No bond of a molecule crosses a face when it is narrower than the spacing
+    # of the lattice planes less a bond length; those need no neighbor search.
+    _, group = np.unique(molecule_index[selected], return_inverse=True)
+    fractional = positions[selected] @ inverse
+    lower = np.full((group.max() + 1, 3), np.inf)
+    upper = -lower
+    np.minimum.at(lower, group, fractional)
+    np.maximum.at(upper, group, fractional)
+    reach = DEFAULT_NEIGHBOR_CUTOFF * np.linalg.norm(inverse, axis=0)
+    wide = np.any((upper - lower + reach >= 1.0)[:, pbc], axis=1)
+    selected = selected[wide[group]]
+    if not selected.size:
+        return
+
+    from ..io.cif import _build_molecule_graph  # io imports this package
+
+    joined = nx.Graph()
+    joined.add_nodes_from(range(selected.size))
+    crossing = []
+    for contact in _build_molecule_graph(atoms[selected]).graph["bond_records"]:
+        left, right = contact["left"], contact["right"]
+        if molecule_index[selected[left]] != molecule_index[selected[right]]:
+            continue
+        if any(contact["right_image_shift"]):
+            crossing.append((left, right, np.array(contact["right_image_shift"])))
+        else:
+            joined.add_edge(left, right)
+    if not crossing:
+        return
+
+    # Atoms bonded to each other directly form a piece. Placing the pieces next
+    # to each other along the contacts gives each a lattice image; a contact
+    # that agrees with those images is a bond of the whole molecule.
+    pieces = sorted(sorted(piece) for piece in nx.connected_components(joined))
+    piece_of = np.empty(selected.size, dtype=int)
+    for number, piece in enumerate(pieces):
+        piece_of[piece] = number
+    links = nx.Graph()
+    links.add_nodes_from(range(len(pieces)))
+    for left, right, shift in crossing:
+        first, second = int(piece_of[left]), int(piece_of[right])
+        if first != second:
+            links.add_edge(first, second, image={second: shift, first: -shift})
+    images = np.zeros((len(pieces), 3), dtype=int)
+    for component in nx.connected_components(links):
+        for source, target in nx.bfs_edges(links, min(component)):
+            images[target] = images[source] + links[source][target]["image"][target]
+
+    local = {}
+    for left, right, shift in crossing:
+        if not np.array_equal(images[piece_of[right]] - images[piece_of[left]], shift):
+            continue
+        first, second = int(selected[left]), int(selected[right])
+        molecule = molecules[int(molecule_index[first])]
+        if id(molecule) not in local:
+            local[id(molecule)] = {
+                int(value): index
+                for index, value in enumerate(molecule.info["atom_indices"])
+            }
+        graph = molecule.graph
+        a, b = local[id(molecule)][first], local[id(molecule)][second]
+        if graph.has_edge(a, b):
+            continue
+        vector = positions[second] + shift @ lattice - positions[first]
+        graph.add_edge(
+            a,
+            b,
+            vector=vector,
+            distance=float(np.linalg.norm(vector)),
+            image_shift=shift,
+        )
 
 
 def restore_contacts(

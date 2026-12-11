@@ -214,6 +214,11 @@ CASES: list[CifCase] = [
         "synthetic_face_split_pair.cif", 4,
         expected_element_totals={"C": 1, "O": 1, "N": 2}, minimum_random_replicas=1,
     ),
+    CifCase(
+        "synthetic-face-split-water",
+        "synthetic_face_split_water.cif", 3,
+        expected_element_totals={"O": 1, "H": 2}, minimum_random_replicas=1,
+    ),
     # --- locked baseline (currently green on main) ---
     CifCase(
         "olex2-embedded-fcf", "olex2_embedded_fcf.cif", 1,
@@ -1030,6 +1035,38 @@ def test_synthetic_face_split_pair_topology(cif_data_dir: str):
         {"CO": 2, "N2": 2}
     )
     assert [round(r.distance_A, 3) for r in supercell.get_bond_records()] == [1.1] * 4
+
+
+def test_synthetic_face_split_water_topology(cif_data_dir: str):
+    """A water that ASE wraps across a face keeps both bonds."""
+    from ase import Atoms
+
+    from molcrys_kit.constants.config import KEY_BOND_RECORDS_INFO
+    from molcrys_kit.io.cif import read_mol_crystal
+    from molcrys_kit.structures import MolecularCrystal
+
+    path = os.path.join(cif_data_dir, "synthetic_face_split_water.cif")
+    _, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 3
+    assert formulas == Counter({"H2O1": 1})
+
+    # Bonds perceived from geometry, as for any structure that is not a CIF.
+    flat = read_mol_crystal(path).to_ase()
+    crystal = MolecularCrystal.from_ase(
+        Atoms(flat.get_chemical_symbols(), flat.positions, cell=flat.cell, pbc=True)
+    )
+    atoms = crystal.to_ase()
+    assert KEY_BOND_RECORDS_INFO not in atoms.info
+    contiguous = atoms.positions.copy()
+    atoms.wrap()
+    assert not np.allclose(atoms.positions, contiguous)
+    restored = MolecularCrystal.from_ase_atoms(atoms)
+
+    assert Counter(m.get_chemical_formula() for m in restored.molecules) == Counter(
+        {"H2O": 1}
+    )
+    lengths = sorted(round(r.distance_A, 3) for r in restored.get_bond_records())
+    assert lengths == [0.854, 0.943]
 
 
 def test_synthetic_self_image_ladder_topology(cif_data_dir: str):
