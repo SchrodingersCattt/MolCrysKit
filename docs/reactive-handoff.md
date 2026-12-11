@@ -195,6 +195,23 @@ What an external driver may assume:
 - the payload is authoritative. ASE `.traj` files keep `info` and drop custom
   arrays; the arrays only repeat the mapping for formats that keep them.
 
+Some facts are stored more than once so that a plain ASE consumer finds them
+without decoding JSON. The copies and their authority:
+
+| Fact | Authoritative copy | Other copies the reader compares |
+| --- | --- | --- |
+| total charge, multiplicity | payload `charge`, `multiplicity` | `info['charge']`, `info['multiplicity']` on every image; payload `electronic_state.charge`, `electronic_state.multiplicity` |
+| image count | number of images read | payload `image_count`; `info['path_image_count']` on every image |
+| image index | position in the sequence | `info['path_image_index']`; `image_index` in `mck_handoff_image` |
+| path parameter | `info['path_lambda']` | `lambda` in `mck_handoff_image` |
+| atom mapping, image shifts | payload `atom_mapping` | payload `path.product_index_by_reactant`, `path.product_image_shifts`; arrays `reactant_index`, `product_index`, `product_image_shift` when present |
+| bond changes, bond scale | payload `bond_changes`, `bond_scale` | payload `path.bond_changes`, `path.bond_scale` |
+| schema, version, path kind | payload `schema`, `version` | `info['mck_handoff_schema']`, `info['mck_handoff_version']`, `info['path_kind']` on every image |
+| payload itself | image 0 | the payload of every other image |
+
+Any disagreement raises `ReactiveHandoffFormatError` and the message names the
+field and the image.
+
 What it may not assume: that the images are relaxed, that the endpoints are
 minima, that the declared state is the ground state, or that bonds outside
 the declared list stay intact during an optimization. Check the last point
@@ -207,9 +224,9 @@ A reader refuses another schema name or major version with
 `ReactiveHandoffVersionError`. A higher minor version only adds keys and stays
 readable. A missing or undecodable payload, a missing payload key, mixed
 payloads, a wrong image order, a non-increasing `path_lambda`, a changed cell,
-an incomplete mapping, an array that disagrees with the payload, or an
-impossible charge and multiplicity raise `ReactiveHandoffFormatError`. Nothing
-is repaired.
+an incomplete mapping, any duplicated field that disagrees with its
+authoritative copy, or an impossible charge and multiplicity raise
+`ReactiveHandoffFormatError`. Nothing is repaired.
 
 `write_reactive_path` (extxyz plus a JSON sidecar) is unchanged and is not
 part of this contract.
@@ -227,21 +244,57 @@ python examples/reactive_neb_driver.py --synthetic-example --workdir neb_demo
 `run_neb(source, calculator=..., workdir=..., settings=NEBSettings(...))`
 reads contract images, attaches one calculator per image, and runs
 `ase.mep.NEB` (climbing image by default) with an ASE optimizer at fixed cell.
-The calculator is a registered name or a factory
-`factory(charge=..., multiplicity=..., **parameters)`, so the declared state
-reaches the calculator. `emt` and `lj` are registered for tests; both ignore
-the electronic state and carry no chemical meaning. Register a machine-learned
-potential or an electronic-structure calculator with `register_calculator`.
+The calculator is a registered name or a factory `factory(state, **parameters)`.
+
+**Electronic state.** `state` is one `DeclaredElectronicState`: `charge`,
+`multiplicity`, `unrestricted`, `n_electrons`, formal charges and radical
+sites of the reactant and of the product, and `record`, the unmodified
+`electronic_state` object of the payload. The driver also sets initial charges
+and initial magnetic moments on the images where the declaration determines
+them. An endpoint image gets the formal charges of its side; an interior image
+gets them only on atoms where both sides agree, and the atoms that change are
+listed in the report. Moments are set to one per radical site only when the
+radical count equals `multiplicity - 1` at both endpoints. Any other coupling,
+such as an open-shell singlet, is not fixed by the declaration; nothing is
+set, and the report says so. `emt` and `lj` are registered for tests and
+cannot represent an electronic state. A handoff that is charged, has a
+multiplicity other than one or is marked unrestricted is refused with
+`unsupported_electronic_state` unless the calculator declares support:
+`register_calculator(name, factory, supports_electronic_state=True)`, or a
+`supports_electronic_state = True` attribute on a factory passed directly.
+
+**Endpoints.** Barriers are energy differences to the first and the last
+image. They are reported only when those images are the declared endpoints
+(`path_lambda` 0 and 1). A band exported with `include_endpoints=False`, or
+any other band without them, ends as `missing_endpoints` and is not
+optimized. Endpoint energies are single points of the supplied endpoint
+geometries. The driver does not relax endpoints, and the report states this
+next to the barrier.
+
+**Constraints.** `FixAtoms` constraints already on the images are kept and
+combined with `NEBSettings.fixed_atoms`. The report lists the combined set and
+the part carried by the images, and the stored band keeps the constraints the
+images came with. Images that carry different constraints, another constraint
+type, or constraints that leave no atom free end as `constraint_conflict`.
 
 Each run writes three files to `workdir`:
 
-- `neb_log.json`: settings, calculator name, charge, multiplicity, image
-  count, criterion, the SHA-256 of the exported path, and for every optimizer
-  step the energy and the largest atomic force of every image and the band
-  force. It has no time stamp.
-- `neb_band.extxyz`: the current band as contract images, written on every
-  outcome. `restart=True` continues from it and appends to the step log.
+- `neb_log.json`: settings, the report, a `binding` record (SHA-256 of the
+  exported path, calculator name, a fingerprint of the calculator name and
+  parameters, charge, multiplicity, the electronic-state record and the fixed
+  atoms), and for every optimizer step the energy and the largest atomic force
+  of every image and the band force. It has no time stamp.
+- `neb_band.extxyz`: the current band as contract images.
 - `neb_report.txt`: the convergence report.
+
+**Restart.** `restart=True` continues from the stored band and appends to the
+step log. It is bound to the stored run: the `binding` record of the new call
+must equal the stored one field by field. A different path, calculator name,
+calculator parameters, charge, multiplicity, electronic-state record or set of
+fixed atoms ends as `restart_mismatch`; the message names the fields and the
+stored log and band are left untouched. The calculator fingerprint covers the
+name and the parameters given to the factory. It cannot see changes inside a
+factory that keeps its name.
 
 `NEBReport.status` is one of:
 
@@ -251,6 +304,10 @@ Each run writes three files to `workdir`:
 | `unconverged` | the step budget ran out; no barrier is reported | `NEBUnconvergedError` |
 | `broken_constraint` | an undeclared bond formed or broke in the input or the optimized band, the cell changed, or a fixed atom moved | `NEBConstraintError` |
 | `calculator_error` | the calculator raised | `NEBCalculatorError` |
+| `missing_endpoints` | first and last image are not at `path_lambda` 0 and 1; not optimized, no barrier | `NEBMissingEndpointsError` |
+| `unsupported_electronic_state` | charged or open-shell handoff and a calculator without declared support; not run | `NEBElectronicStateError` |
+| `restart_mismatch` | restart with another path, calculator, parameters, state or fixed atoms; nothing written | `NEBRestartMismatchError` |
+| `constraint_conflict` | image constraints differ between images, are not `FixAtoms`, or leave no atom free | `NEBConstraintConflictError` |
 
 ## Input decks for other engines
 

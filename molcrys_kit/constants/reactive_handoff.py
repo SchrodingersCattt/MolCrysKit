@@ -37,6 +37,8 @@ HANDOFF_ARRAY_PRODUCT_IMAGE_SHIFT = "product_image_shift"
 REACTIVE_FIXED_CELL_TOLERANCE_A = 1.0e-6
 #: Images must advance along the path parameter by more than this amount.
 REACTIVE_HANDOFF_LAMBDA_TOLERANCE = 1.0e-12
+#: Largest difference between two stored copies of one image's path parameter.
+REACTIVE_HANDOFF_LAMBDA_MATCH_TOLERANCE = 1.0e-9
 #: Decimal places kept when hashing coordinates for deterministic provenance.
 REACTIVE_PROVENANCE_DIGEST_DECIMALS = 8
 #: Shortest anchor-to-target separation that still defines a placement

@@ -633,6 +633,9 @@ def _build_molecule_graph(
     # additive within each symmetry image, while a long or unusual template
     # bond cannot disappear merely because it exceeds the heuristic cutoff.
     if explicit_bonds:
+        # The simple graph holds the first published contact of each pair; the
+        # records keep them all.
+        published_edges: set[Tuple[int, int]] = set()
         for raw_edge in explicit_bonds:
             try:
                 left, right = int(raw_edge[0]), int(raw_edge[1])
@@ -646,9 +649,10 @@ def _build_molecule_graph(
             if not (
                 0 <= left < len(atoms)
                 and 0 <= right < len(atoms)
-                and left != right
                 and left not in excluded
                 and right not in excluded
+                # An atom bonds itself only through another image.
+                and (left != right or np.any(edge_attributes.get("image_shift", 0)))
             ):
                 continue
             if left > right:
@@ -699,7 +703,9 @@ def _build_molecule_graph(
                 "order_known": bool(edge_attributes.get("order_known")),
                 "kind": edge_attributes.get("kind"),
             }
-            crystal_graph.add_edge(left, right, **edge_payload)
+            if left != right and (left, right) not in published_edges:
+                published_edges.add((left, right))
+                crystal_graph.add_edge(left, right, **edge_payload)
             key = (
                 min(left, right),
                 max(left, right),
@@ -2743,6 +2749,8 @@ def read_mol_crystal(
             return not (left_group and right_group and left_group != right_group)
 
         pairs: list[tuple] = []
+        # One entry per contact: two atoms may meet through several images.
+        seen_contacts: set[tuple] = set()
 
         def _append_image_pair(left, right, expected_left, expected_right, attributes):
             # Retained sites may be wrapped independently by expansion, but the
@@ -2754,9 +2762,18 @@ def read_mol_crystal(
             ).astype(int)
             if left > right:
                 left, right, shift = right, left, -shift
-            pair = (int(left), int(right))
-            if pair not in {(item[0], item[1]) for item in pairs}:
-                pairs.append((*pair, {**attributes, "image_shift": shift}))
+            elif left == right:
+                # An atom bonded to its own image. Of ``s`` and ``-s``, the one
+                # whose first non-zero component is negative is kept.
+                first = next((value for value in shift if value), 0)
+                if first == 0:
+                    return
+                if first > 0:
+                    shift = -shift
+            key = (int(left), int(right), tuple(int(value) for value in shift))
+            if key not in seen_contacts:
+                seen_contacts.add(key)
+                pairs.append((key[0], key[1], {**attributes, "image_shift": shift}))
 
         for record in records:
             bond_attributes = _bond_attributes_from_record(record)
@@ -2817,8 +2834,6 @@ def read_mol_crystal(
                                         for right in _matching_candidates(
                                             expected_right, right_images
                                         ):
-                                            if left == right:
-                                                continue
                                             _append_image_pair(
                                                 left,
                                                 right,
@@ -2867,8 +2882,6 @@ def read_mol_crystal(
                                     for right in _matching_candidates(
                                         expected_right, right_candidates
                                     ):
-                                        if left == right:
-                                            continue
                                         _append_image_pair(
                                             left,
                                             right,

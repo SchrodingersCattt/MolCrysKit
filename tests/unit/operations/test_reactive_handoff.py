@@ -69,7 +69,7 @@ def example_writer(clean_writer_registry):
     return module
 
 
-def _path_result(n_images=5):
+def _path_result(n_images=5, include_endpoints=True):
     """Plain interpolator result: a permuted product and a face-crossing atom."""
     symbols = ["N", "C", "F", "H", "O", "S", "Cl"]
     start = np.array(
@@ -100,7 +100,7 @@ def _path_result(n_images=5):
         rigid_groups=[RigidGroup((0, 1, 2), "donor"), RigidGroup((4, 5, 6), "acceptor")],
         product_index_by_reactant=inverse,
         bond_changes=[BondChange(0, 3, True, False), BondChange(3, 4, False, True)],
-        config=ReactivePathConfig(n_images=n_images),
+        config=ReactivePathConfig(n_images=n_images, include_endpoints=include_endpoints),
     )
 
 
@@ -252,9 +252,9 @@ def _bare(images):
         (_strip_mapping, "atom_mapping"),
         (_reorder, "path_image_index"),
         (_change_cell, "fixed-cell"),
-        (_change_charge, "another charge"),
+        (_change_charge, r"info\['charge'\] = 2 disagrees"),
         (_drop_image, "declares 5 images"),
-        (_break_array, "disagrees with the payload"),
+        (_break_array, r"arrays\['product_index'\] disagrees"),
         (_bare, "no reactive handoff schema"),
     ],
 )
@@ -262,6 +262,80 @@ def test_reader_refuses_malformed_payloads(damage, message):
     images = _images()
     damage(images)
     with pytest.raises(ReactiveHandoffFormatError, match=message):
+        reactive_path_from_ase_images(images)
+
+
+def _edit_payload(images, edit):
+    from urllib.parse import quote, unquote
+
+    payload = json.loads(unquote(images[0].info["mck_handoff_payload"]))
+    edit(payload)
+    for image in images:
+        image.info["mck_handoff_payload"] = quote(json.dumps(payload), safe="")
+
+
+def _edit_image_record(image, **changes):
+    from urllib.parse import quote, unquote
+
+    record = json.loads(unquote(image.info["mck_handoff_image"]))
+    record.update(changes)
+    image.info["mck_handoff_image"] = quote(json.dumps(record), safe="")
+
+
+def _set_info(index, key, value):
+    def damage(images):
+        images[index].info[key] = value
+
+    return damage
+
+
+def _set_array(index, key, row, value):
+    def damage(images):
+        images[index].arrays[key][row] = value
+
+    return damage
+
+
+def _set_path(key, value):
+    return lambda images: _edit_payload(images, lambda payload: payload["path"].update({key: value}))
+
+
+@pytest.mark.parametrize(
+    "damage, field",
+    [
+        (_set_info(2, "charge", 1), r"image 2: info\['charge'\]"),
+        (_set_info(4, "multiplicity", 3), r"image 4: info\['multiplicity'\]"),
+        (_set_info(1, "path_image_index", 3), r"image 1: info\['path_image_index'\]"),
+        (_set_info(0, "path_image_count", 6), r"image 0: info\['path_image_count'\]"),
+        (_set_info(3, "path_kind", "kinematic"), r"image 3: info\['path_kind'\]"),
+        (_set_info(2, "path_lambda", 0.55), r"image 2: mck_handoff_image lambda"),
+        (_set_array(1, "reactant_index", 0, 5), r"image 1: arrays\['reactant_index'\]"),
+        (_set_array(3, "product_index", 0, 0), r"image 3: arrays\['product_index'\]"),
+        (_set_array(4, "product_image_shift", 2, 1), r"image 4: arrays\['product_image_shift'\]"),
+        (lambda images: _edit_image_record(images[2], image_index=1), "image 2: mck_handoff_image image_index"),
+        (
+            lambda images: _edit_payload(
+                images, lambda payload: payload["electronic_state"].update(charge=1)
+            ),
+            r"electronic_state\.charge",
+        ),
+        (
+            lambda images: _edit_payload(
+                images, lambda payload: payload["electronic_state"].update(multiplicity=3)
+            ),
+            r"electronic_state\.multiplicity",
+        ),
+        (_set_path("product_index_by_reactant", list(range(7))), r"path\.product_index_by_reactant"),
+        (_set_path("product_image_shifts", [[0, 0, 0]] * 7), r"path\.product_image_shifts"),
+        (_set_path("bond_changes", []), r"path\.bond_changes"),
+        (_set_path("bond_scale", 1.3), r"path\.bond_scale"),
+    ],
+)
+def test_reader_names_every_contradicting_duplicate(damage, field):
+    images = _images()
+    reactive_path_from_ase_images(images)
+    damage(images)
+    with pytest.raises(ReactiveHandoffFormatError, match=field):
         reactive_path_from_ase_images(images)
 
 
@@ -427,8 +501,8 @@ def test_driver_names_a_calculator_error(tmp_path, driver):
 
     seen = []
 
-    def factory(charge, multiplicity, **parameters):
-        seen.append((charge, multiplicity))
+    def factory(state, **parameters):
+        seen.append((state.charge, state.multiplicity))
         return Failing()
 
     images, settings = driver.build_synthetic_example()
@@ -441,3 +515,202 @@ def test_driver_names_a_calculator_error(tmp_path, driver):
     assert json.loads(Path(report.log_path).read_text(encoding="utf-8"))["report"]["status"] == (
         "calculator_error"
     )
+
+
+# -- review findings ---------------------------------------------------------
+
+
+def test_driver_reports_no_barrier_without_declared_endpoints(tmp_path, driver):
+    interior = reactive_path_to_ase_images(
+        _path_result(n_images=3, include_endpoints=False), charge=0, multiplicity=1
+    )
+    assert [image.info["path_lambda"] for image in interior] == [0.25, 0.5, 0.75]
+    report = driver.run_neb(interior, calculator="lj", workdir=tmp_path)
+    assert report.status == "missing_endpoints"
+    assert (report.first_lambda, report.last_lambda) == (0.25, 0.75)
+    assert report.barrier_forward_eV is None and report.barrier_reverse_eV is None
+    assert report.steps == 0 and "no barrier is reported" in report.summary()
+    with pytest.raises(driver.NEBMissingEndpointsError):
+        report.raise_for_status()
+
+    images, settings = driver.build_synthetic_example()
+    full = driver.run_neb(images, calculator="lj", workdir=tmp_path / "full", settings=settings)
+    assert full.converged and (full.first_lambda, full.last_lambda) == (0.0, 1.0)
+    assert "single-point energies of the supplied endpoint geometries" in full.summary()
+    assert "not relaxed" in full.endpoint_energy_note
+
+
+def _doublet_images():
+    from molcrys_kit.operations import (
+        DeclaredReaction,
+        ReactiveElectronicState,
+        build_reactive_endpoints,
+        interpolate_reactive_endpoints,
+    )
+
+    frame = Atoms(
+        "BFCN",
+        positions=[[2.0, 2.0, 2.0], [3.4, 2.0, 2.0], [6.0, 2.0, 2.0], [6.0, 3.4, 2.0]],
+        cell=CELL,
+        pbc=True,
+    )
+    endpoints = build_reactive_endpoints(
+        frame,
+        DeclaredReaction.atom_transfer(0, 1, 2, transferred_charge=-1),
+        electronic_state=ReactiveElectronicState(0, 2, {0: -1, 2: 1}, radical_sites=(3,)),
+    )
+    return reactive_path_to_ase_images(
+        interpolate_reactive_endpoints(endpoints, config=ReactivePathConfig(n_images=5))
+    )
+
+
+def test_driver_refuses_open_shell_state_for_a_state_blind_calculator(tmp_path, driver):
+    images = _doublet_images()
+    settings = driver.NEBSettings(max_steps=1, fixed_atoms=(0, 2, 3))
+    report = driver.run_neb(images, calculator="lj", workdir=tmp_path, settings=settings)
+    assert report.status == "unsupported_electronic_state"
+    assert "multiplicity 2" in report.message and report.steps == 0
+    with pytest.raises(driver.NEBElectronicStateError):
+        report.raise_for_status()
+
+    def blind(state, **parameters):
+        raise AssertionError("must not be called")
+
+    assert (
+        driver.run_neb(images, calculator=blind, workdir=tmp_path / "blind", settings=settings).status
+        == "unsupported_electronic_state"
+    )
+
+
+def test_driver_passes_the_full_declared_state_and_sets_it_on_images(tmp_path, driver):
+    from ase.calculators.lj import LennardJones
+
+    images = _doublet_images()
+    seen = []
+
+    def factory(state, **parameters):
+        seen.append(state)
+        return LennardJones(**parameters)
+
+    driver.register_calculator("state-aware-test", factory, supports_electronic_state=True)
+    try:
+        settings = driver.NEBSettings(
+            max_steps=1, fixed_atoms=(0, 2, 3), calculator_parameters={"sigma": 0.95}
+        )
+        report = driver.run_neb(
+            images, calculator="state-aware-test", workdir=tmp_path, settings=settings
+        )
+    finally:
+        driver.CALCULATORS.pop("state-aware-test")
+        driver.STATE_AWARE_CALCULATORS.discard("state-aware-test")
+    assert report.status in {"converged", "unconverged"}
+    state = seen[0]
+    assert len(seen) == 5 and isinstance(state, driver.DeclaredElectronicState)
+    assert (state.charge, state.multiplicity, state.unrestricted) == (0, 2, True)
+    assert state.reactant_formal_charges == ((0, -1), (2, 1))
+    assert state.product_formal_charges == ()
+    assert state.reactant_radical_sites == state.product_radical_sites == (3,)
+    assert state.record["n_electrons"] == 27
+    assert report.electronic_state["unrestricted"] is True
+    assert report.state_on_images["initial_magnetic_moments"] == "one per radical site"
+    assert report.state_on_images["atoms_changing_formal_charge"] == [0, 2]
+
+    stored = read_reactive_path_trajectory(report.band_path).images
+    for image in stored:
+        np.testing.assert_array_equal(image.get_initial_magnetic_moments(), [0, 0, 0, 1])
+    np.testing.assert_array_equal(stored[0].get_initial_charges(), [-1, 0, 1, 0])
+    np.testing.assert_array_equal(stored[2].get_initial_charges(), [0, 0, 0, 0])
+    np.testing.assert_array_equal(stored[-1].get_initial_charges(), [0, 0, 0, 0])
+
+
+def test_driver_binds_a_restart_to_path_calculator_and_state(tmp_path, driver):
+    from ase.calculators.lj import LennardJones
+
+    def factory(state, **parameters):
+        return LennardJones(**parameters)
+
+    factory.supports_electronic_state = True
+    result = _path_result()
+    neutral = reactive_path_to_ase_images(result, charge=0, multiplicity=1)
+    cation = reactive_path_to_ase_images(result, charge=1, multiplicity=2)
+    other_path = reactive_path_to_ase_images(_path_result(n_images=7), charge=0, multiplicity=1)
+    settings = driver.NEBSettings(
+        max_steps=1, fixed_atoms=(0, 1, 2, 4, 5, 6), calculator_parameters={"sigma": 0.9}
+    )
+    first = driver.run_neb(neutral, calculator=factory, workdir=tmp_path, settings=settings)
+    assert first.status in {"converged", "unconverged"}
+    log_before = Path(first.log_path).read_text(encoding="utf-8")
+    band_before = Path(first.band_path).read_bytes()
+
+    def restart(images, calculator=factory, changed=settings):
+        report = driver.run_neb(
+            images, calculator=calculator, workdir=tmp_path, settings=changed, restart=True
+        )
+        assert Path(first.log_path).read_text(encoding="utf-8") == log_before
+        assert Path(first.band_path).read_bytes() == band_before
+        return report
+
+    for report, field in (
+        (restart(neutral, calculator="lj"), "'calculator'"),
+        (
+            restart(
+                neutral,
+                changed=dataclasses.replace(settings, calculator_parameters={"sigma": 1.0}),
+            ),
+            "'calculator_fingerprint'",
+        ),
+        (restart(cation), "'charge'"),
+        (restart(other_path), "'path_sha256'"),
+        (restart(neutral, changed=dataclasses.replace(settings, fixed_atoms=(0, 1))), "'fixed_atoms'"),
+    ):
+        assert report.status == "restart_mismatch", report.message
+        assert field in report.message and report.barrier_forward_eV is None
+        with pytest.raises(driver.NEBRestartMismatchError):
+            report.raise_for_status()
+    assert "'multiplicity'" in restart(cation).message
+
+    same = driver.run_neb(
+        neutral, calculator=factory, workdir=tmp_path, settings=settings, restart=True
+    )
+    assert same.status in {"converged", "unconverged"} and same.restarts == 1
+    assert json.loads(Path(same.log_path).read_text(encoding="utf-8"))["binding"]["charge"] == 0
+
+
+def test_driver_keeps_constraints_carried_by_the_images(tmp_path, driver):
+    from ase.constraints import FixAtoms
+
+    images, settings = driver.build_synthetic_example()
+    for image in images:
+        image.set_constraint(FixAtoms(indices=[0, 1]))
+    partial = dataclasses.replace(settings, fixed_atoms=(3, 4, 5, 6))
+    report = driver.run_neb(images, calculator="lj", workdir=tmp_path, settings=partial)
+    assert report.converged
+    assert report.fixed_atoms == [0, 1, 3, 4, 5, 6]
+    assert report.fixed_atoms_from_images == [0, 1]
+    assert "carried by the images: [0, 1]" in report.summary()
+    stored = read_reactive_path_trajectory(report.band_path).images
+    for image, original in zip(stored, images):
+        assert [list(c.get_indices()) for c in image.constraints] == [[0, 1]]
+        np.testing.assert_allclose(image.positions[[0, 1]], original.positions[[0, 1]], atol=1e-7)
+    assert [list(c.get_indices()) for c in images[0].constraints] == [[0, 1]]
+
+    # Without settings.fixed_atoms the carried constraint still applies alone.
+    alone = driver.run_neb(
+        images,
+        calculator="lj",
+        workdir=tmp_path / "alone",
+        settings=dataclasses.replace(settings, fixed_atoms=(), max_steps=1),
+    )
+    assert alone.fixed_atoms == [0, 1]
+
+    uneven = [image.copy() for image in images]
+    uneven[2].set_constraint(FixAtoms(indices=[0, 1, 5]))
+    conflict = driver.run_neb(uneven, calculator="lj", workdir=tmp_path / "uneven", settings=partial)
+    assert conflict.status == "constraint_conflict" and "different FixAtoms" in conflict.message
+    frozen = [image.copy() for image in images]
+    for image in frozen:
+        image.set_constraint(FixAtoms(indices=[0, 1, 2]))
+    blocked = driver.run_neb(frozen, calculator="lj", workdir=tmp_path / "frozen", settings=partial)
+    assert blocked.status == "constraint_conflict" and "no atom free" in blocked.message
+    with pytest.raises(driver.NEBConstraintConflictError):
+        blocked.raise_for_status()

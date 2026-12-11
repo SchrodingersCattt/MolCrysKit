@@ -27,7 +27,13 @@ Contract, version ``1.0`` (see ``docs/reactive-handoff.md``):
 * ``info['mck_handoff_image']`` holds the generator diagnostics of that image;
 * ``arrays['reactant_index']``, ``arrays['product_index']`` and
   ``arrays['product_image_shift']`` repeat the mapping per atom for formats
-  that keep custom arrays. The payload is authoritative.
+  that keep custom arrays.
+
+Several facts are stored more than once so that a plain ASE consumer finds
+them without decoding JSON. The payload is authoritative. The reader compares
+every copy on every image (``info`` scalars, per-atom arrays, the per-image
+diagnostics and the payload's own sections) and raises
+:class:`ReactiveHandoffFormatError` naming the field that disagrees.
 """
 
 from __future__ import annotations
@@ -57,6 +63,7 @@ from ..constants.reactive_handoff import (
     HANDOFF_INFO_SCHEMA,
     HANDOFF_INFO_VERSION,
     REACTIVE_FIXED_CELL_TOLERANCE_A,
+    REACTIVE_HANDOFF_LAMBDA_MATCH_TOLERANCE,
     REACTIVE_HANDOFF_LAMBDA_TOLERANCE,
     REACTIVE_HANDOFF_SCHEMA,
     REACTIVE_HANDOFF_VERSION,
@@ -473,25 +480,57 @@ def reactive_path_from_ase_images(images: Sequence[Atoms]) -> ReactiveHandoff:
     if not np.isfinite(bond_scale) or bond_scale <= 0:
         raise ReactiveHandoffFormatError("bond_scale must be positive and finite")
 
+    # The payload repeats some facts in its own sections. Each copy must agree
+    # with the top-level payload value, which is the authoritative one.
+    for name, expected in (("charge", charge), ("multiplicity", multiplicity)):
+        if name not in state or _as_int(state[name], f"electronic_state.{name}") != expected:
+            raise ReactiveHandoffFormatError(
+                f"payload electronic_state.{name} = {state.get(name)!r} disagrees "
+                f"with payload {name} = {expected}"
+            )
+    duplicated_in_path = (
+        ("product_index_by_reactant", [int(value) for value in mapping]),
+        ("product_image_shifts", [list(row) for row in shifts]),
+        ("bond_changes", payload["bond_changes"]),
+        ("bond_scale", payload["bond_scale"]),
+    )
+    for name, expected in duplicated_in_path:
+        if name in path_metadata and path_metadata[name] != expected:
+            raise ReactiveHandoffFormatError(
+                f"payload path.{name} disagrees with the payload's own {name}"
+            )
+
     lambdas: list[float] = []
     diagnostics: list[dict[str, Any]] = []
     copies: list[Atoms] = []
     for index, frame in enumerate(frames):
         info = frame.info
-        for key in (HANDOFF_INFO_IMAGE_INDEX, HANDOFF_INFO_LAMBDA, HANDOFF_INFO_CHARGE, HANDOFF_INFO_MULTIPLICITY):
+        for key in (
+            HANDOFF_INFO_IMAGE_INDEX,
+            HANDOFF_INFO_IMAGE_COUNT,
+            HANDOFF_INFO_LAMBDA,
+            HANDOFF_INFO_CHARGE,
+            HANDOFF_INFO_MULTIPLICITY,
+            HANDOFF_INFO_KIND,
+        ):
             if key not in info:
                 raise ReactiveHandoffFormatError(f"image {index} lacks info[{key!r}]")
-        if _as_int(info[HANDOFF_INFO_IMAGE_INDEX], HANDOFF_INFO_IMAGE_INDEX) != index:
+        if str(info[HANDOFF_INFO_KIND]) != "reactive":
             raise ReactiveHandoffFormatError(
-                f"image {index} declares path_image_index {info[HANDOFF_INFO_IMAGE_INDEX]}"
+                f"image {index}: info[{HANDOFF_INFO_KIND!r}] = {info[HANDOFF_INFO_KIND]!r} "
+                "disagrees with the reactive handoff schema"
             )
-        if (
-            _as_int(info[HANDOFF_INFO_CHARGE], "charge") != charge
-            or _as_int(info[HANDOFF_INFO_MULTIPLICITY], "multiplicity") != multiplicity
+        for key, expected in (
+            (HANDOFF_INFO_IMAGE_INDEX, index),
+            (HANDOFF_INFO_IMAGE_COUNT, len(frames)),
+            (HANDOFF_INFO_CHARGE, charge),
+            (HANDOFF_INFO_MULTIPLICITY, multiplicity),
         ):
-            raise ReactiveHandoffFormatError(
-                f"image {index} declares another charge or multiplicity than the payload"
-            )
+            if _as_int(info[key], key) != expected:
+                raise ReactiveHandoffFormatError(
+                    f"image {index}: info[{key!r}] = {info[key]} disagrees with "
+                    f"the payload and image order ({expected})"
+                )
         try:
             lam = float(info[HANDOFF_INFO_LAMBDA])
         except (TypeError, ValueError):
@@ -502,17 +541,32 @@ def reactive_path_from_ase_images(images: Sequence[Atoms]) -> ReactiveHandoff:
             raise ReactiveHandoffFormatError("path_lambda must increase from image to image")
         lambdas.append(lam)
         for key, expected in (
+            (HANDOFF_ARRAY_REACTANT_INDEX, np.arange(count, dtype=int)),
             (HANDOFF_ARRAY_PRODUCT_INDEX, np.asarray(mapping, dtype=int)),
             (HANDOFF_ARRAY_PRODUCT_IMAGE_SHIFT, np.asarray(shifts, dtype=int).reshape(count, 3)),
         ):
             stored = frame.arrays.get(key)
             if stored is not None and not np.array_equal(np.asarray(stored), expected):
                 raise ReactiveHandoffFormatError(
-                    f"image {index} array {key!r} disagrees with the payload mapping"
+                    f"image {index}: arrays[{key!r}] disagrees with the payload mapping"
                 )
-        diagnostics.append(
-            _decode(info.get(HANDOFF_INFO_IMAGE, "%7B%7D"), label="image diagnostics")
-        )
+        record = _decode(info.get(HANDOFF_INFO_IMAGE, "%7B%7D"), label="image diagnostics")
+        if "image_index" in record and record["image_index"] != index:
+            raise ReactiveHandoffFormatError(
+                f"image {index}: {HANDOFF_INFO_IMAGE} image_index = "
+                f"{record['image_index']!r} disagrees with info[{HANDOFF_INFO_IMAGE_INDEX!r}]"
+            )
+        if "lambda" in record:
+            try:
+                recorded = float(record["lambda"])
+            except (TypeError, ValueError):
+                recorded = float("nan")
+            if not abs(recorded - lam) <= REACTIVE_HANDOFF_LAMBDA_MATCH_TOLERANCE:
+                raise ReactiveHandoffFormatError(
+                    f"image {index}: {HANDOFF_INFO_IMAGE} lambda = {record['lambda']!r} "
+                    f"disagrees with info[{HANDOFF_INFO_LAMBDA!r}] = {lam}"
+                )
+        diagnostics.append(record)
         copies.append(frame.copy())
 
     metadata = dict(path_metadata)
