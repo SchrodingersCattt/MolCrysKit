@@ -205,6 +205,11 @@ CASES: list[CifCase] = [
         expected_element_totals={"C": 2}, minimum_random_replicas=1,
     ),
     CifCase(
+        "synthetic-zigzag-chain",
+        "synthetic_zigzag_chain.cif", 2,
+        expected_element_totals={"C": 2}, minimum_random_replicas=1,
+    ),
+    CifCase(
         "synthetic-face-split-pair",
         "synthetic_face_split_pair.cif", 4,
         expected_element_totals={"C": 1, "O": 1, "N": 2}, minimum_random_replicas=1,
@@ -1055,6 +1060,39 @@ def test_synthetic_self_image_ladder_topology(cif_data_dir: str):
     )
     lengths = Counter(round(r.distance_A, 3) for r in supercell.get_bond_records())
     assert lengths == Counter({1.45: 6, 1.5: 3})
+
+def test_synthetic_zigzag_chain_topology(cif_data_dir: str):
+    """Chemistry of a chain follows a change of basis made by transform_cell."""
+    from molcrys_kit.chemistry.annotation import annotate_chemistry
+    from molcrys_kit.constants.config import KEY_ATOM_ID
+    from molcrys_kit.io.cif import read_mol_crystal
+
+    path = os.path.join(cif_data_dir, "synthetic_zigzag_chain.cif")
+    _, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 2
+    assert formulas == Counter({"C2": 1})
+
+    crystal = read_mol_crystal(path)
+    annotate_chemistry(crystal)
+    result = crystal.transform_cell(matrix=[[0, 1, 0], [0, 0, 1], [1, 0, 0]])
+
+    (molecule,) = result.molecules
+    entity = molecule.chemical_entity
+    assert np.abs(entity.translation_generators).tolist() == [[0, 0, 1]]
+    ids = [str(value) for value in molecule.arrays[KEY_ATOM_ID]]
+    lengths = []
+    for bond in entity.bonds:
+        first, second = ids.index(bond.atom1_id), ids.index(bond.atom2_id)
+        vector = molecule.positions[second] - molecule.positions[first]
+        vector = vector + np.asarray(bond.atom2_image_shift) @ result.lattice
+        lengths.append(round(float(np.linalg.norm(vector)), 3))
+    expected = sorted(round(r.distance_A, 3) for r in result.get_bond_records())
+    assert sorted(lengths) == expected
+    supercell = result.get_supercell(1, 1, 3)
+    assert Counter(m.get_chemical_formula() for m in supercell.molecules) == Counter(
+        {"C6": 1}
+    )
+
 
 def test_olex2_embedded_fcf_topology(cif_data_dir: str):
     """An embedded FCF data block must not hide the structural CIF block."""
