@@ -908,6 +908,13 @@ def test_synthetic_periodic_methylene_chain_topology(cif_data_dir: str):
     assert n_atoms == 2
     assert formulas == Counter({"C2": 1})
 
+    # An identity cell transform leaves the cached bond vector alone.
+    (source,) = crystal.molecules
+    (same,) = crystal.transform_cell(matrix=np.eye(3)).molecules
+    np.testing.assert_allclose(
+        same.graph.edges[0, 1]["vector"], source.graph.edges[0, 1]["vector"], atol=1e-8
+    )
+
     completed = add_hydrogens(crystal)
 
     (molecule,) = completed.molecules

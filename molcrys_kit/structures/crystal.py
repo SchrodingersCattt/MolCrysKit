@@ -755,6 +755,9 @@ class MolecularCrystal:
         )
         translation_map = np.eye(3) if same_lattice else inverse_old @ target_lattice
         inverse_new = np.linalg.inv(target_lattice)
+        # Recovers a translation's integer coefficients in the source cell from
+        # its Cartesian form after the change.
+        source_count_basis = inverse_old if same_lattice else inverse_new
         periodic = np.asarray(self.pbc, dtype=bool)
         result = self.copy()
         # Positions and cell change, so cached energies/forces/stress no
@@ -827,24 +830,28 @@ class MolecularCrystal:
                     for local_index, global_index in enumerate(global_indices)
                 }
 
-                # Match a graph edge to its same-image legacy record when
-                # available.  This keeps the two public geometry views in
-                # agreement even when the cached graph vector was stale.
+                # Match a graph edge to the legacy record of the same contact
+                # when available.  This keeps the two public geometry views in
+                # agreement even when the cached graph vector was stale.  An
+                # edge's ``image_shift`` counts translations from the stored
+                # coordinates, while ``right_image_shift`` counts them from the
+                # producer's atom images, so records are keyed the edge's way.
                 record_vectors = {}
                 for raw in molecule.info.get("bond_records", ()):
                     try:
                         raw_left = int(raw["left"])
                         raw_right = int(raw["right"])
-                        raw_shift = np.asarray(
-                            raw["right_image_shift"], dtype=int
-                        )
                         raw_vector = np.asarray(raw["vector"], dtype=float)
-                        if raw_shift.shape != (3,) or raw_vector.shape != (3,):
+                        if raw_vector.shape != (3,):
                             continue
                         raw_left_local = global_to_local[raw_left]
                         raw_right_local = global_to_local[raw_right]
                     except (KeyError, TypeError, ValueError, IndexError):
                         continue
+                    translation = raw_vector - (
+                        transformed[raw_right_local] - transformed[raw_left_local]
+                    )
+                    raw_shift = np.rint(translation @ source_count_basis).astype(int)
                     if raw_left_local <= raw_right_local:
                         key = (
                             raw_left_local,
@@ -860,58 +867,30 @@ class MolecularCrystal:
                         )
                         record_vectors[key] = -raw_vector
 
-                for left, right, edge_data in molecule._graph.edges(data=True):
-                    left = int(left)
-                    right = int(right)
+                for first, second, edge_data in molecule._graph.edges(data=True):
+                    # A cached vector and shift run from the lower local index
+                    # to the higher one, however the edge is iterated.
+                    left, right = sorted((int(first), int(second)))
                     edge_shift = np.asarray(
                         edge_data.get("image_shift", np.zeros(3, dtype=int)),
                         dtype=int,
                     )
                     if edge_shift.shape != (3,):
                         edge_shift = np.zeros(3, dtype=int)
-                    edge_key = (
-                        min(left, right),
-                        max(left, right),
-                        tuple(
-                            int(value)
-                            for value in (
-                                edge_shift if left <= right else -edge_shift
-                            )
-                        ),
+                    # An edge's own translation follows the cell as a record's
+                    # does, and its integer shift is rewritten in the new basis.
+                    translation = edge_shift @ old_lattice @ translation_map
+                    vector = record_vectors.get(
+                        (left, right, tuple(int(value) for value in edge_shift))
                     )
-                    recorded_vector = record_vectors.get(edge_key)
-                    if recorded_vector is not None:
-                        vector = (
-                            recorded_vector
-                            if left <= right
-                            else -recorded_vector
-                        )
-                    elif position_mode == "affine":
-                        # In affine mode the endpoint fractional coordinates
-                        # and the periodic image both transform with the new
-                        # cell.  Keep the image contribution in the graph
-                        # vector; omitting it makes graph geometry disagree
-                        # with the public bond-record contract.
-                        vector = (
-                            transformed[right]
-                            - transformed[left]
-                            + edge_shift @ target_lattice
-                        )
-                    elif np.any(edge_shift):
-                        # Graph-only periodic edges have no legacy record to
-                        # supply an authoritative contact vector.  Recompute
-                        # their image contribution in the target cell even in
-                        # rigid mode; retaining the source vector would leave
-                        # cached graph geometry stale after a lattice change.
-                        vector = (
-                            transformed[right]
-                            - transformed[left]
-                            + edge_shift @ target_lattice
-                        )
-                    else:
-                        vector = transformed[right] - transformed[left]
+                    if vector is None:
+                        vector = transformed[right] - transformed[left] + translation
                     edge_data["vector"] = np.asarray(vector, dtype=float).copy()
                     edge_data["distance"] = float(np.linalg.norm(vector))
+                    if "image_shift" in edge_data:
+                        edge_data["image_shift"] = np.rint(
+                            translation @ inverse_new
+                        ).astype(int)
 
         result.metadata["cell_transform"] = {
             "source_hash": source_hash,

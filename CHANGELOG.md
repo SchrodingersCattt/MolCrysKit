@@ -36,6 +36,11 @@
 - `write_cif` names the bonded periodic image in the `_geom_bond` rows of
   periodic components. It used to point at the image nearest in the stored
   molecule, so reading the file back added bonds many angstroms long.
+- `transform_cell` no longer moves a cached bond vector onto another periodic
+  contact of the same atom pair, as an identity transform could. A graph-only
+  bond across a cell boundary also keeps its vector and gets a re-counted
+  `image_shift` when the basis vectors are exchanged or sheared. Cached vectors
+  stay oriented from the lower atom index to the higher; some were reversed.
 - ASE/ExtXYZ chemistry metadata records how image shifts are counted. Graphs
   saved by earlier releases are recounted from the coordinates, or rejected
   when a bond could mean more than one periodic contact. Supercell replication

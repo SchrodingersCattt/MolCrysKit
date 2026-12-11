@@ -1,5 +1,6 @@
 """``get_bond_records`` follows the atoms through in-place coordinate edits."""
 
+import networkx as nx
 import numpy as np
 import pytest
 from ase import Atoms
@@ -26,6 +27,7 @@ from molcrys_kit.operations.rotation import (
     rotate_molecule_at_com,
 )
 from molcrys_kit.structures.crystal import MolecularCrystal
+from molcrys_kit.structures.molecule import CrystalMolecule
 
 Z_AXIS = np.array([0.0, 0.0, 1.0])
 
@@ -257,6 +259,55 @@ def test_cell_change_keeps_each_periodic_contact(operation):
     ) == pytest.approx([1.4, 2.8 * scale - 1.4])
     assert edited.get_connectivity_report().max_rank == 1
     _assert_annotates(edited)
+
+
+@pytest.mark.parametrize("second_x", [1.0, -1.0, 3.0])
+@pytest.mark.parametrize("operation", ["cell-identity", "cell-swap"])
+def test_cell_change_keeps_a_graph_edge_on_its_own_contact(operation, second_x):
+    """Record labels and edge shifts count from different atom images."""
+    crystal = _crystal("CC", [[0, 5, 5], [second_x, 5, 5]], cell=(2.0, 10, 10))
+    (molecule,) = crystal.molecules
+    source = np.array(molecule.graph.edges[0, 1]["vector"])
+
+    (edited,) = COPIES[operation](crystal).molecules
+
+    np.testing.assert_allclose(
+        edited.graph.edges[0, 1]["vector"], source, atol=1e-8, rtol=0
+    )
+
+
+def test_cell_change_keeps_vectors_of_edges_iterated_backwards():
+    crystal = _crystal("CO", [[5, 5, 5], [6.1, 5, 5]])
+    (molecule,) = crystal.molecules
+    molecule._graph = nx.Graph()
+    molecule._graph.add_nodes_from([1, 0])
+    molecule._graph.add_edge(1, 0, vector=molecule.positions[1] - molecule.positions[0])
+    source = molecule._graph.edges[0, 1]["vector"].copy()
+
+    (edited,) = crystal.transform_cell(matrix=np.eye(3)).molecules
+
+    np.testing.assert_allclose(edited.graph.edges[0, 1]["vector"], source, atol=1e-8)
+
+
+def test_change_of_basis_rewrites_a_graph_only_edge_shift():
+    lattice = np.diag([2.0, 10.0, 11.0])
+    molecule = CrystalMolecule(
+        Atoms("CC", positions=[[0, 0, 0], [0.5, 0, 0]], cell=lattice, pbc=True),
+        check_pbc=False,
+    )
+    molecule._graph = nx.Graph()
+    molecule._graph.add_edge(
+        0, 1, vector=np.array([-1.5, 0, 0]), image_shift=np.array([-1, 0, 0])
+    )
+    crystal = MolecularCrystal(lattice, [molecule])
+
+    (edited,) = crystal.transform_cell(
+        matrix=np.array([[0, 1, 0], [0, 0, 1], [1, 0, 0]])
+    ).molecules
+
+    edge = edited.graph.edges[0, 1]
+    np.testing.assert_allclose(edge["vector"], [-1.5, 0, 0], atol=1e-8)
+    assert edge["image_shift"].tolist() == [0, 0, -1]
 
 
 def _interleaved_pairs() -> MolecularCrystal:
