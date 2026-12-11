@@ -27,9 +27,7 @@ from ..constants.config import (
 from ..structures.crystal import MolecularCrystal
 from ..structures.molecule import (
     CrystalMolecule,
-    _embedded_image_shifts,
-    _refresh_contiguous_bond_geometry,
-    _strip_stale_frac_arrays,
+    _move_contiguous_atoms,
 )
 from ..utils.geometry import get_rotation_matrix
 
@@ -196,16 +194,12 @@ def _resolved_moving_atoms(
 
 
 def _set_positions_clean(molecule: CrystalMolecule, positions: np.ndarray) -> None:
-    """Apply coordinates and refresh bond geometry on the pre-edit lattice images.
+    """Apply coordinates and keep each contact on its pre-edit lattice image.
 
-    ``molecule`` still carries the pre-edit Cartesian embedding. Flooring the
-    coordinates after the fragment moves can assign an atom that crossed a
-    cell face to a different image and rebase an explicit periodic contact.
+    ``molecule`` still carries the pre-edit Cartesian embedding, from which the
+    lattice translation of every explicit contact is read.
     """
-    image_shifts = _embedded_image_shifts(molecule)
-    molecule.set_positions(np.asarray(positions, dtype=float))
-    _strip_stale_frac_arrays(molecule)
-    _refresh_contiguous_bond_geometry(molecule, image_shifts=image_shifts)
+    _move_contiguous_atoms(molecule, positions)
 
 
 def rotate_fragment_about_bond(

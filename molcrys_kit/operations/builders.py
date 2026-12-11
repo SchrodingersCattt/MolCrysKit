@@ -13,7 +13,12 @@ from typing import Sequence, Tuple
 
 import numpy as np
 
-from ..constants.config import KEY_ASSEMBLY, KEY_DISORDER_GROUP, KEY_OCCUPANCY
+from ..constants.config import (
+    KEY_ASSEMBLY,
+    KEY_DISORDER_GROUP,
+    KEY_OCCUPANCY,
+    REPLICA_SITE_MATCH_TOLERANCE_A,
+)
 from ..structures.crystal import MolecularCrystal
 from ..structures.molecule import _strip_stale_frac_arrays
 from .disorder_input import warn_if_unresolved_disorder
@@ -99,6 +104,42 @@ def _replica_schema(crystal: MolecularCrystal, replica_index: int) -> tuple:
     return tuple(sorted(molecule_schema)), tuple(sorted(extra_array_schema))
 
 
+def _site_images(replica, reference, lattice: np.ndarray) -> list:
+    """Lattice image of each molecule of ``replica`` relative to ``reference``.
+
+    Unwrapping may start from a different atom in each replica and store one
+    molecule a lattice vector away. A molecule is matched to the reference
+    molecule of the same composition whose centre is nearest on the periodic
+    axes; the image is zero when none is within
+    :data:`REPLICA_SITE_MATCH_TOLERANCE_A`.
+    """
+    inverse = np.linalg.inv(lattice)
+    periodic = np.asarray(reference.pbc, dtype=bool)
+
+    def centres(crystal):
+        return [
+            (
+                tuple(sorted(molecule.get_chemical_symbols())),
+                molecule.get_positions().mean(axis=0) @ inverse,
+            )
+            for molecule in crystal.molecules
+        ]
+
+    sites = centres(reference)
+    images = []
+    for composition, centre in centres(replica):
+        best, image = REPLICA_SITE_MATCH_TOLERANCE_A, np.zeros(3, dtype=int)
+        for other, site in sites:
+            if other != composition:
+                continue
+            shift = np.where(periodic, np.rint(centre - site), 0).astype(int)
+            distance = float(np.linalg.norm((centre - site - shift) @ lattice))
+            if distance < best:
+                best, image = distance, shift
+        images.append(image)
+    return images
+
+
 def _serialise_provenance(provenance):
     if provenance is None:
         return None
@@ -127,6 +168,15 @@ def assemble_replica_supercell(
     follows the selected replica's molecule and atom order. Stored fractional
     coordinates are removed after translation and ``image_shift`` is reset to
     zero in the contiguous output coordinate frame.
+
+    Chains, layers and frameworks keep their contacts, and the cells a contact
+    joins form one molecule; atom indices keep the order above. Where replicas
+    unwrap a component differently, its atoms take one lattice image per site.
+    A contact that leaves a cell is kept when the atom it reaches records it
+    too, or when the replica there lacks the atom it came from. Contacts the
+    replicas do not determine, such as between two atoms that both differ, are
+    left out with a ``UserWarning``, and
+    ``metadata["replica_supercell"]["contacts_left_out"]`` counts them.
 
     Parameters
     ----------
@@ -230,12 +280,27 @@ def assemble_replica_supercell(
         dtype=float,
     )
     from ..constants.config import KEY_IMAGE_SHIFT
+    from ..structures._supercell_periodic import assemble_contacts, periodic_contacts
 
+    replica_contacts = {
+        index: periodic_contacts(replica_list[index])
+        for index in dict.fromkeys(selected_indices)
+    }
+    # Periodic components are aligned atom by atom when they are joined.
+    images = {
+        index: _site_images(replica_list[index], reference, reference_lattice)
+        for index in replica_contacts
+    }
     new_molecules = []
+    copy_contacts = {}
     provenance_cells = []
     for translation, replica_index in zip(translations, selected_indices):
         replica = replica_list[replica_index]
         for source_molecule_index, molecule in enumerate(replica.molecules):
+            if source_molecule_index in replica_contacts[replica_index]:
+                copy_contacts[len(new_molecules)] = replica_contacts[replica_index][
+                    source_molecule_index
+                ]
             new_atoms = molecule.copy()
             new_atoms.info.pop("atom_indices", None)
             new_atoms.info.pop("bond_records", None)
@@ -244,6 +309,10 @@ def assemble_replica_supercell(
             new_atoms.info["source_molecule_index"] = source_molecule_index
             new_atoms.info["unit_cell_translation"] = list(translation)
             new_atoms.positions += np.dot(np.asarray(translation), reference_lattice)
+            if source_molecule_index not in replica_contacts[replica_index]:
+                new_atoms.positions -= np.dot(
+                    images[replica_index][source_molecule_index], reference_lattice
+                )
             new_atoms.set_array(
                 KEY_IMAGE_SHIFT,
                 np.zeros((len(new_atoms), 3), dtype=int),
@@ -299,6 +368,22 @@ def assemble_replica_supercell(
         "translation_order": mapping_order,
         "cells": copy.deepcopy(provenance_cells),
     }
+    if copy_contacts:
+        new_molecules, left_out = assemble_contacts(
+            new_molecules,
+            copy_contacts,
+            reference_lattice,
+            new_lattice,
+            reference_pbc,
+        )
+        if left_out:
+            metadata["replica_supercell"]["contacts_left_out"] = left_out
+            warnings.warn(
+                f"{left_out} contacts between cells are left out: the selected "
+                "replicas do not determine them.",
+                UserWarning,
+                stacklevel=2,
+            )
 
     return MolecularCrystal(
         new_lattice,
