@@ -10,6 +10,7 @@ import networkx as nx
 import hashlib
 import warnings
 
+from dataclasses import replace
 from typing import List, Optional, Tuple
 
 try:
@@ -684,13 +685,23 @@ class MolecularCrystal:
             Optional row-basis transform.  ``new_lattice = matrix @ lattice``;
             pass either this or ``new_lattice``, but not both.
         position_mode:
-            ``"rigid_molecule"`` keeps each molecule's Cartesian geometry and
-            translates it as one unit.  ``"affine"`` maps every atom through
+            ``"rigid_molecule"`` keeps each molecule's Cartesian positions;
+            molecular centres do not follow the lattice (only whole-molecule
+            wrapping can translate them).  ``"affine"`` maps every atom through
             the new lattice and is an explicit homogeneous-strain mode.
+            ``"rigid_fractional_com"`` keeps each finite molecule's internal
+            Cartesian vectors (geometry and orientation) and keeps its
+            mass-weighted fractional centre of mass, so the centre moves
+            affinely with the lattice.  Molecules are first made contiguous
+            from their stored bond records.  It requires an ordered structure
+            made of finite molecules and ions, uses ``get_masses()``, and does
+            not accept ``wrap_mode="atom"``.  Contacts created by the new
+            packing are reported by ``check_cell_integrity``, never repaired.
         wrap_mode:
             ``"centroid"`` (the safe default) wraps a whole molecule by one
-            lattice translation, ``"atom"`` wraps atoms independently, and
-            ``"none"`` leaves the chosen coordinates unwrapped.
+            lattice translation along periodic axes, ``"atom"`` wraps atoms
+            independently, and ``"none"`` leaves the chosen coordinates
+            unwrapped.
 
         The source crystal is never mutated.  Molecule partitioning, graph
         topology, and all per-atom arrays are copied.  A serialisable
@@ -699,8 +710,11 @@ class MolecularCrystal:
         """
         if (new_lattice is None) == (matrix is None):
             raise ValueError("Provide exactly one of new_lattice or matrix.")
-        if position_mode not in {"rigid_molecule", "affine"}:
-            raise ValueError("position_mode must be 'rigid_molecule' or 'affine'.")
+        if position_mode not in {"rigid_molecule", "affine", "rigid_fractional_com"}:
+            raise ValueError(
+                "position_mode must be 'rigid_molecule', 'affine', or "
+                "'rigid_fractional_com'."
+            )
         if wrap_mode not in {"centroid", "atom", "none"}:
             raise ValueError("wrap_mode must be 'centroid', 'atom', or 'none'.")
         if wrap_mode == "atom" and any(
@@ -738,6 +752,17 @@ class MolecularCrystal:
 
         from ..constants.config import CIF_SYMMETRY_TOLERANCE, KEY_IMAGE_SHIFT
         from .molecule import _strip_stale_frac_arrays
+
+        rigid_com = position_mode == "rigid_fractional_com"
+        if rigid_com:
+            from . import _rigid_com
+
+            if wrap_mode == "atom":
+                raise ValueError(
+                    "wrap_mode='atom' breaks rigid molecules; with "
+                    "position_mode='rigid_fractional_com' use 'centroid' or 'none'."
+                )
+            _rigid_com.require_ordered_sites(self)
 
         source_hash = _structure_hash(self)
         inverse_old = np.linalg.inv(old_lattice)
@@ -781,6 +806,13 @@ class MolecularCrystal:
             if position_mode == "affine":
                 fractional = original @ inverse_old
                 transformed = fractional @ target_lattice
+            elif rigid_com:
+                intact, bonds = _rigid_com.finite_embedding(
+                    molecule, old_lattice, periodic
+                )
+                transformed = _rigid_com.translate_to_fractional_com(
+                    molecule, intact, inverse_old, target_lattice
+                )
             else:
                 transformed = original.copy()
             wrap_shifts = np.zeros((len(molecule), 3), dtype=int)
@@ -811,7 +843,29 @@ class MolecularCrystal:
             # atoms to different images even for ``wrap_mode='none'``.
             image_shifts = original_image_shifts - wrap_shifts
             image_shifts[:, ~periodic] = 0
+            if rigid_com:
+                # Molecules cross faces as a whole, so source images no longer
+                # describe the atoms: derive them from the new coordinates.
+                image_shifts = np.zeros((len(molecule), 3), dtype=int)
+                image_shifts[:, periodic] = np.floor(
+                    (transformed @ inverse_new)[:, periodic] + 1e-12
+                ).astype(int)
             molecule.set_array(KEY_IMAGE_SHIFT, image_shifts)
+
+            if rigid_com:
+                # set_positions honours ASE constraints, which would distort a
+                # rigid body; assign the coordinates directly.
+                molecule.positions = transformed
+                _rigid_com.refresh_rigid_geometry(
+                    molecule, transformed, image_shifts, bonds
+                )
+                # The body is contiguous, so no contact keeps a lattice
+                # translation: the zero map leaves the new separations.
+                _refresh_legacy_bond_records(molecule, original, np.zeros((3, 3)))
+                molecule.chemical_entity = _rigid_com.reembed_chemical_entity(
+                    molecule, target_lattice
+                )
+                continue
 
             # Refresh legacy records before graph geometry so a graph edge can
             # reuse the authoritative per-contact vector.  A graph is simple
@@ -891,6 +945,29 @@ class MolecularCrystal:
                         edge_data["image_shift"] = np.rint(
                             translation @ inverse_new
                         ).astype(int)
+
+        if rigid_com and result.chemistry is not None:
+            # Components are matched by atom identity: entity ids need not be
+            # unique across identical molecules.
+            entities = {
+                frozenset(atom.atom_id for atom in entity.atoms): entity
+                for entity in (m.chemical_entity for m in result.molecules)
+                if entity is not None
+            }
+            result._set_chemistry(
+                replace(
+                    result.chemistry,
+                    components=tuple(
+                        entities.get(
+                            frozenset(
+                                atom.atom_id for atom in getattr(component, "atoms", ())
+                            ),
+                            component,
+                        )
+                        for component in result.chemistry.components
+                    ),
+                )
+            )
 
         result.metadata["cell_transform"] = {
             "source_hash": source_hash,

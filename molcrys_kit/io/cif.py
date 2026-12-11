@@ -451,6 +451,7 @@ def _build_molecule_graph(
     exclude_indices: Optional[set[int]] = None,
     bond_scale: float = 1.0,
     explicit_bonds: Optional[List[Tuple[int, int]]] = None,
+    explicit_bonds_only: bool = False,
 ) -> nx.Graph:
     """Build molecule membership and periodic-image bond provenance.
 
@@ -558,6 +559,8 @@ def _build_molecule_graph(
         compatible &= sym_op_indices[i_list].astype(int, copy=False) == sym_op_indices[
             j_list
         ].astype(int, copy=False)
+    if explicit_bonds_only:
+        compatible[:] = False
 
     i_list = i_list[compatible]
     j_list = j_list[compatible]
@@ -805,6 +808,7 @@ def identify_molecules(
     explicit_bonds: Optional[List[Tuple[int, int]]] = None,
     *,
     disorder_policy: str = "as_refined",
+    explicit_bonds_only: bool = False,
 ) -> List[CrystalMolecule]:
     """
     Identify discrete molecular units using robust vector-based unwrapping.
@@ -831,6 +835,9 @@ def identify_molecules(
     orientation, copying ordered atoms into each. Shell construction applies
     ``"major"`` itself; pass it here only when the molecules should already
     be occupied states. See :mod:`molcrys_kit.analysis.disorder.policy`.
+
+    ``explicit_bonds_only=True`` skips distance-based perception, so only
+    ``explicit_bonds`` connect atoms.
     """
     from ..constants.config import (
         KEY_ASSEMBLY,
@@ -847,6 +854,7 @@ def identify_molecules(
         exclude_indices=exclude_indices,
         bond_scale=bond_scale,
         explicit_bonds=explicit_bonds,
+        explicit_bonds_only=explicit_bonds_only,
     )
     components = _component_atom_indices(
         crystal_graph,
@@ -2564,6 +2572,11 @@ def read_mol_crystal(
         Path to the CIF file.
     bond_thresholds : dict, optional
         Custom dictionary with atom pairs as keys and bonding thresholds as values.
+        A CIF written from a ``rigid_fractional_com`` transform is normally read
+        with its own bond table; passing a dictionary, even an empty one, or a
+        ``bond_scale`` other than 1 perceives bonds from distances instead.
+        Without either, such a file is refused when its table does not reproduce
+        the molecules it declares.
     max_atoms : int, optional
         Optional maximum molecule size passed to molecule identification.
     bond_scale : float
@@ -3044,14 +3057,43 @@ def read_mol_crystal(
         else (),
         lattice_matrix=disorder_info.lattice_matrix,
     )
-    molecules = identify_molecules(
-        atoms,
-        bond_thresholds=bond_thresholds,
-        max_atoms=max_atoms,
-        bond_scale=bond_scale,
-        explicit_bonds=explicit_bonds,
-        disorder_policy=disorder_policy,
+    perception = {
+        "bond_thresholds": bond_thresholds,
+        "max_atoms": max_atoms,
+        "bond_scale": bond_scale,
+        "explicit_bonds": explicit_bonds,
+        "disorder_policy": disorder_policy,
+    }
+    # A rigid cell transform keeps the molecules it was given however close the
+    # new cell packs them, and writes their full bond table.  Perceiving bonds
+    # from distances again would turn those contacts into chemistry, so a table
+    # that does not reproduce the declared molecules is refused.  Files without
+    # that record, and callers who ask for their own perception, keep the
+    # ordinary path.
+    transform = disorder_info.cif_chemistry.get("cell_transform") or {}
+    declared = list(disorder_info.molecule_ids)
+    authoritative = (
+        transform.get("position_mode") == "rigid_fractional_com"
+        and bool(disorder_info.cif_chemistry.get("molcrys_provenance"))
+        and bond_thresholds is None
+        and bond_scale == 1.0
+        and len(declared) == len(atoms)
+        and all(value >= 0 for value in declared)
     )
+    if authoritative:
+        molecules = identify_molecules(atoms, explicit_bonds_only=True, **perception)
+        found = [
+            {declared[index] for index in molecule.info["atom_indices"]}
+            for molecule in molecules
+        ]
+        if len(found) != len(set(declared)) or any(len(ids) != 1 for ids in found):
+            raise ValueError(
+                "The CIF bond table does not reproduce the molecules the file "
+                "declares. To perceive bonds from distances instead, pass "
+                "bond_thresholds={} to read_mol_crystal."
+            )
+    else:
+        molecules = identify_molecules(atoms, **perception)
 
     pbc = (True, True, True)
     cif_chemistry = dict(disorder_info.cif_chemistry)
@@ -3329,6 +3371,9 @@ def _parse_cif_asu(
     atoms.set_array(KEY_SITE_SYMMETRY_ORDER, np.array(site_sym_orders, dtype=int))
     atoms.set_array(KEY_UISO, asu_uiso)
     atoms.set_array(KEY_U_CART, asu_u_cart)
+    transform = _extract_cif_chemistry(data_block).get("cell_transform")
+    if transform:
+        atoms.info["cell_transform"] = transform
 
     return atoms, sym_ops, lattice
 
@@ -3382,6 +3427,18 @@ def _identify_molecules_asu_first(
 
     # Parse CIF to get only the asymmetric unit atoms
     asu_atoms, sym_ops, lattice = _parse_cif_asu(filepath, cif_text=cif_text)
+
+    transform = asu_atoms.info.get("cell_transform") or {}
+    if transform.get("position_mode") == "rigid_fractional_com":
+        # Only the standard reader applies the bond table such a file carries.
+        return read_mol_crystal(
+            filepath,
+            cif_text=cif_text,
+            bond_thresholds=bond_thresholds,
+            max_atoms=max_atoms,
+            bond_scale=bond_scale,
+            disorder_policy=disorder_policy,
+        )
 
     # Identify molecules on the asymmetric unit
     asu_molecules = identify_molecules(
