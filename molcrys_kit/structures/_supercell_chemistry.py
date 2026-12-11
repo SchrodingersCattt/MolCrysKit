@@ -216,7 +216,7 @@ def _effective_bonds(
 def attach_supercell_chemistry(
     source: Any,
     target: Any,
-    copies: list[tuple[int, np.ndarray]],
+    copies: list[tuple[int, np.ndarray | None]],
     repeats: tuple[int, int, int],
 ) -> None:
     """Rebuild finite graphs for every replica, recording any refused copies."""
@@ -284,6 +284,8 @@ def attach_supercell_chemistry(
     ):
         original = source.molecules[source_index]
         entity, bonds, reason = prepared[source_index]
+        if entity is not None and translation is None:
+            entity, reason = None, "contacts join the replicas of this molecule"
         if entity is not None:
             try:
                 old_ids = tuple(map(str, original.arrays[KEY_ATOM_ID]))

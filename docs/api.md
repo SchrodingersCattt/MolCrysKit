@@ -107,6 +107,7 @@ Core crystal data model.
 
 - Core: `MolAtom`, `CrystalMolecule`, `MolecularCrystal`, `CrystalTrajectory`, `Molecule`
 - Cell transforms: `MolecularCrystal.transform_cell`
+- Supercells: `MolecularCrystal.get_supercell` keeps every contact of a periodic chain, layer or framework. Replicas joined by a contact become one molecule, so the molecule count can be less than the number of cells times the original count. Finite molecules are copied one per cell. Finite chemical graphs are not transferred to joined molecules; `metadata['molcrys_supercell_chemistry']` says so.
 - Bonds: `BondPairs`, `BondCandidates`, `VerletBondTracker`, `build_bond_candidates`, `candidate_list_needs_rebuild`, `evaluate_bond_candidates`, `infer_bond_pairs`; see [Bond inference](bonds.md)
 - Renderer contracts: `SiteRecord`, `BondRecord`, `ComponentConnectivity`, `ConnectivityReport`; use `MolecularCrystal.get_site_records()`, `MolecularCrystal.get_bond_records()`, and `MolecularCrystal.get_connectivity_report()` instead of private ASE metadata or element whitelists.
   - `SiteRecord` identifies one atom by global, molecule-local, and ASU-source indices and carries label/symmetry provenance, Cartesian and fractional coordinates, occupancy/disorder metadata, lattice image shift, uiso_A2, and Cartesian u_cart_A2.
@@ -151,6 +152,7 @@ Read/write interfaces.
   - It preserves CIF chemical names, published bond rows, isotopes/site charges, and absolute-structure values with standard uncertainties in `MolecularCrystal.metadata["cif_chemistry"]`, then attaches a provisional chemistry snapshot automatically. Geometry-only callers can pass `attach_chemistry=False` to skip the perception pass.
 - Write: `write_cif`, `write_cif_p1`, `write_cif_asu`, `write_disorder_cif`, `write_disorder_cif_asu`, `write_forward_cif`, `write_cif_sequence`, `write_poscar`, `write_poscar_sequence`, `write_xyz`, `write_xyz_with_freeze`, `write_trajectory`, `write_extxyz`, `describe_structure_export`
   - Ordered P1 and true-ASU CIF keep known bond order/type, isotope (`2H` for deuterium), explicit formal charge, and atomic mass. Unknown bond type is `.`, and unknown charge is distinct from explicit zero.
+  - Where two atoms are bonded across a cell boundary, `write_cif` takes the image and the distance of each bond row from the bond records, one row per contact.
   - `write_forward_cif(..., representation="asu")` on a statistical model writes one source-group ASU of the marginal sites. `representation="p1"` remains the materialized average and is not expanded a second time.
   - `describe_structure_export` states which of XYZ, POSCAR, ASE, ExtXYZ, CIF, and the JSON companion keep symmetry, occupancy, and whole-molecule alternatives. XYZ and POSCAR warn; they do not convert an average into a microstate.
 - Disorder: `scan_cif_disorder`, `DisorderInfo`, `DisorderInfo.from_crystal`

@@ -24,6 +24,12 @@
   directions now include the contacts across cell boundaries, taken from the
   bond records. In these components, cycles longer than 8 atoms are not treated
   as rings, and `optimize_torsion` leaves the placed H alone.
+- `get_supercell` keeps the contacts of periodic components. Their replicas that
+  a contact joins now form one molecule, instead of one molecule per cell with
+  the bonds between cells missing.
+- `write_cif` names the bonded periodic image in the `_geom_bond` rows of
+  periodic components. It used to point at the image nearest in the stored
+  molecule, so reading the file back added bonds many angstroms long.
 - ASE/ExtXYZ chemistry metadata records how image shifts are counted. Graphs
   saved by earlier releases are recounted from the coordinates, or rejected
   when a bond could mean more than one periodic contact. Supercell replication

@@ -531,6 +531,10 @@ class MolecularCrystal:
             New crystal representing the supercell.  The raw CIF
             `formula_moiety` metadata is not propagated because the repeated
             cell no longer has the same asymmetric-unit formula context.
+            A chain, layer or framework keeps every contact in its bond
+            records, and replicas that a contact joins become one molecule,
+            so the molecule count can be less than ``n1 * n2 * n3`` times the
+            original.
             Finite chemical graphs are copied with remapped atom IDs and
             embeddings when their bond-image geometry can be verified. Graphs
             that cannot be transferred without guessing are removed and
@@ -544,39 +548,84 @@ class MolecularCrystal:
 
         # Generate new molecules by replicating in all directions
         from .molecule import _strip_stale_frac_arrays
+        from ._supercell_periodic import (
+            attach_contacts,
+            join_replicas,
+            periodic_contacts,
+        )
         from ..constants.config import KEY_IMAGE_SHIFT
 
         inverse_new_lattice = np.linalg.inv(new_lattice)
         periodic = np.asarray(self.pbc, dtype=bool)
 
+        cells = np.array(
+            list(itertools.product(range(n1), range(n2), range(n3))), dtype=int
+        ).reshape(-1, 3)
+        # Chains, layers and frameworks keep their contacts, which can join
+        # replicas into one molecule. Finite molecules are copied one by one.
+        joined = {
+            index: join_replicas(
+                len(self.molecules[index]), contacts, cells, (n1, n2, n3)
+            )
+            for index, contacts in periodic_contacts(self).items()
+        }
+
         new_molecules = []
         chemistry_copies = []
-        for i, j, k in itertools.product(range(n1), range(n2), range(n3)):
+        offset = 0
+        for cell_index, cell in enumerate(cells):
             # Translation vector for this cell
-            translation = np.array([float(i), float(j), float(k)])
+            translation = np.array(cell, dtype=float)
 
             # Copy all molecules and translate them
             for molecule_index, molecule in enumerate(self.molecules):
-                # Create a copy of the ASE Atoms object
-                new_atoms = molecule.copy()
-                new_atoms.info.pop("atom_indices", None)
-                new_atoms.info.pop("bond_records", None)
-                new_atoms.info.pop("bond_pairs", None)
-                # Apply translation
-                new_atoms.positions += np.dot(translation, self.lattice)
-                new_atoms.set_cell(new_lattice, scale_atoms=False)
-                supercell_fractional = new_atoms.positions @ inverse_new_lattice
-                image_shifts = np.zeros((len(new_atoms), 3), dtype=int)
-                image_shifts[:, periodic] = np.floor(
-                    supercell_fractional[:, periodic] + 1e-10
-                ).astype(int)
-                new_atoms.set_array(KEY_IMAGE_SHIFT, image_shifts)
-                # Supercell lattice differs from the original; frac coords are stale.
-                _strip_stale_frac_arrays(new_atoms)
-                new_molecules.append(new_atoms)
-                chemistry_copies.append(
-                    (molecule_index, np.dot(translation, self.lattice))
-                )
+                if molecule_index not in joined:
+                    parts = [(None, None)]
+                else:
+                    # A joined molecule appears at its first replica.
+                    parts = [
+                        (members, bonds)
+                        for members, bonds in joined[molecule_index]
+                        if members[0][0] == cell_index
+                    ]
+                for members, bonds in parts:
+                    copy_translation = np.dot(translation, self.lattice)
+                    if members is None:
+                        # Create a copy of the ASE Atoms object
+                        new_atoms = molecule.copy()
+                        displacement = copy_translation
+                    else:
+                        new_atoms = CrystalMolecule(
+                            molecule[[atom for _, atom in members]], check_pbc=False
+                        )
+                        displacement = (
+                            cells[[index for index, _ in members]] @ self.lattice
+                        )
+                        # Only a lone, whole replica can keep its chemistry.
+                        if members != [(cell_index, i) for i in range(len(molecule))]:
+                            copy_translation = None
+                    new_atoms.info.pop("atom_indices", None)
+                    new_atoms.info.pop("bond_records", None)
+                    new_atoms.info.pop("bond_pairs", None)
+                    # Apply translation
+                    new_atoms.positions += displacement
+                    new_atoms.set_cell(new_lattice, scale_atoms=False)
+                    supercell_fractional = new_atoms.positions @ inverse_new_lattice
+                    image_shifts = np.zeros((len(new_atoms), 3), dtype=int)
+                    image_shifts[:, periodic] = np.floor(
+                        supercell_fractional[:, periodic] + 1e-10
+                    ).astype(int)
+                    new_atoms.set_array(KEY_IMAGE_SHIFT, image_shifts)
+                    # Supercell lattice differs from the original; frac coords
+                    # are stale.
+                    _strip_stale_frac_arrays(new_atoms)
+                    if members is not None:
+                        attach_contacts(
+                            new_atoms, molecule, members, bonds, image_shifts, offset
+                        )
+                    offset += len(new_atoms)
+                    new_molecules.append(new_atoms)
+                    chemistry_copies.append((molecule_index, copy_translation))
 
         result = MolecularCrystal(new_lattice, new_molecules, self.pbc)
         from ._supercell_chemistry import attach_supercell_chemistry

@@ -183,6 +183,11 @@ CASES: list[CifCase] = [
         "synthetic_periodic_methylene_chain.cif", 2,
         expected_element_totals={"C": 2}, minimum_random_replicas=1,
     ),
+    CifCase(
+        "synthetic-periodic-carbon-layer",
+        "synthetic_periodic_carbon_layer.cif", 2,
+        expected_element_totals={"C": 2}, minimum_random_replicas=1,
+    ),
     # --- locked baseline (currently green on main) ---
     CifCase(
         "olex2-embedded-fcf", "olex2_embedded_fcf.cif", 1,
@@ -903,6 +908,21 @@ def test_synthetic_periodic_methylene_chain_topology(cif_data_dir: str):
     assert Counter(molecule.get_chemical_symbols()) == Counter({"C": 2, "H": 4})
     # Two C-C contacts (one in the cell, one across it) and four C-H.
     assert len(completed.get_bond_records()) == 6
+
+
+def test_synthetic_periodic_carbon_layer_topology(cif_data_dir: str):
+    """A supercell of a sheet stays one sheet, with three contacts per atom."""
+    path = os.path.join(cif_data_dir, "synthetic_periodic_carbon_layer.cif")
+    crystal, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 2
+    assert formulas == Counter({"C2": 1})
+
+    supercell = crystal.get_supercell(2, 2, 1)
+
+    (sheet,) = supercell.molecules
+    assert sheet.get_chemical_formula() == "C8"
+    assert len(supercell.get_bond_records()) == 12
+    assert [sheet.graph.degree(i) for i in range(8)] == [3] * 8
 
 
 def test_olex2_embedded_fcf_topology(cif_data_dir: str):
