@@ -39,7 +39,6 @@ _EXPORTS = {
     "available_neb_input_writers": (".neb_input", "available_neb_input_writers"),
     "register_neb_input_writer": (".neb_input", "register_neb_input_writer"),
     "write_neb_input": (".neb_input", "write_neb_input"),
-    "read_cp2k_band_input": (".cp2k_band", "read_cp2k_band_input"),
 }
 
 __all__ = list(_EXPORTS)

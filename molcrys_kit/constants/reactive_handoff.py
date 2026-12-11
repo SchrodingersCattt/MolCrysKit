@@ -42,17 +42,3 @@ REACTIVE_PROVENANCE_DIGEST_DECIMALS = 8
 #: Shortest anchor-to-target separation that still defines a placement
 #: direction. Angstrom.
 REACTIVE_PLACEMENT_MIN_DIRECTION_A = 1.0e-8
-
-# -- Example plane-wave/GPW input writer defaults ----------------------------
-#: Starting values only. Convergence with respect to them is the caller's task.
-CP2K_BAND_DEFAULT_CUTOFF_RY = 400.0
-CP2K_BAND_DEFAULT_REL_CUTOFF_RY = 60.0
-CP2K_BAND_DEFAULT_BASIS_SET = "DZVP-MOLOPT-SR-GTH"
-CP2K_BAND_DEFAULT_POTENTIAL = "GTH-PBE"
-#: Data files of the CP2K distribution that hold the default basis set and
-#: potential. The MOLOPT basis sets are not in CP2K's default ``BASIS_SET``
-#: file, so the deck names the file explicitly.
-CP2K_BAND_DEFAULT_BASIS_SET_FILE = "BASIS_MOLOPT"
-CP2K_BAND_DEFAULT_POTENTIAL_FILE = "GTH_POTENTIALS"
-CP2K_BAND_DEFAULT_XC_FUNCTIONAL = "PBE"
-CP2K_BAND_COORDINATE_DECIMALS = 10

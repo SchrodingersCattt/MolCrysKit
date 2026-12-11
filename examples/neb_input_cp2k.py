@@ -1,11 +1,19 @@
-"""Example input writer: a CP2K ``BAND`` deck from reactive handoff images.
+"""Example engine writer: a CP2K ``BAND`` deck from reactive handoff images.
 
-This is a pure text writer behind the interface of
-:mod:`molcrys_kit.io.neb_input`. It needs no CP2K installation and starts no
-calculation. The deck is deliberately small: the cell, the declared charge
-and multiplicity, one ``&REPLICA`` per image and a GPW ``&DFT`` block whose
-numerical settings are starting values. Converging the electronic-structure
-settings is the caller's task.
+This file is an example, not part of the ``molcrys_kit`` package. It shows how
+to add an input writer for one external code behind the engine-neutral
+interface of :mod:`molcrys_kit.io.neb_input`:
+
+    writer(handoff, directory, **options) -> list[pathlib.Path]
+
+Call :func:`register_cp2k_writer` once, then use
+``molcrys_kit.io.write_neb_input(images, directory, engine="cp2k")``. The
+writer needs no CP2K installation and starts no calculation.
+
+The deck is deliberately small: the cell, the declared charge and
+multiplicity, one ``&REPLICA`` per image and a GPW ``&DFT`` block whose
+numerical settings are starting values. It has not been run through CP2K;
+check the keywords against your CP2K version before relying on it.
 
 Replica coordinates are written to plain XYZ files next to the deck and are
 referenced by ``COORD_FILE_NAME``. Images are written as they are: they share
@@ -21,16 +29,21 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from ..constants.reactive_handoff import (
-    CP2K_BAND_COORDINATE_DECIMALS,
-    CP2K_BAND_DEFAULT_BASIS_SET,
-    CP2K_BAND_DEFAULT_BASIS_SET_FILE,
-    CP2K_BAND_DEFAULT_CUTOFF_RY,
-    CP2K_BAND_DEFAULT_POTENTIAL,
-    CP2K_BAND_DEFAULT_POTENTIAL_FILE,
-    CP2K_BAND_DEFAULT_REL_CUTOFF_RY,
-    CP2K_BAND_DEFAULT_XC_FUNCTIONAL,
-)
+from molcrys_kit.io import register_neb_input_writer
+
+ENGINE_NAME = "cp2k"
+# Starting values only. Convergence with respect to them is the caller's task.
+CP2K_BAND_DEFAULT_CUTOFF_RY = 400.0
+CP2K_BAND_DEFAULT_REL_CUTOFF_RY = 60.0
+CP2K_BAND_DEFAULT_BASIS_SET = "DZVP-MOLOPT-SR-GTH"
+CP2K_BAND_DEFAULT_POTENTIAL = "GTH-PBE"
+# Data files of the CP2K distribution that hold the defaults above. The MOLOPT
+# basis sets are not in CP2K's default ``BASIS_SET`` file, so the deck names
+# the file explicitly.
+CP2K_BAND_DEFAULT_BASIS_SET_FILE = "BASIS_MOLOPT"
+CP2K_BAND_DEFAULT_POTENTIAL_FILE = "GTH_POTENTIALS"
+CP2K_BAND_DEFAULT_XC_FUNCTIONAL = "PBE"
+CP2K_BAND_COORDINATE_DECIMALS = 10
 
 _BAND_TYPES = ("CI-NEB", "IT-NEB", "B-NEB", "D-NEB", "SM", "EB")
 
@@ -64,7 +77,7 @@ def write_cp2k_band_input(
 ) -> list[Path]:
     """Write ``<project>.inp`` and one XYZ file per image; return their paths.
 
-    ``handoff`` is a :class:`~molcrys_kit.operations.ReactiveHandoff`. Its
+    ``handoff`` is a ``molcrys_kit.operations.ReactiveHandoff``. Its
     charge and multiplicity are written as ``CHARGE`` and ``MULTIPLICITY``.
     ``UKS`` is switched on when the multiplicity is not one or the bookkeeping
     record marks the path as open shell; ``unrestricted`` overrides that.
@@ -245,4 +258,9 @@ def read_cp2k_band_input(path: str | Path) -> dict[str, Any]:
     }
 
 
-__all__ = ["read_cp2k_band_input", "write_cp2k_band_input"]
+def register_cp2k_writer(*, overwrite: bool = False) -> None:
+    """Make ``engine="cp2k"`` available to ``molcrys_kit.io.write_neb_input``."""
+    register_neb_input_writer(ENGINE_NAME, write_cp2k_band_input, overwrite=overwrite)
+
+
+__all__ = ["read_cp2k_band_input", "register_cp2k_writer", "write_cp2k_band_input"]

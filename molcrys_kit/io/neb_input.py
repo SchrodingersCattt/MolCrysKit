@@ -13,25 +13,24 @@ multiplicity and the bookkeeping record. A writer only writes text. It must
 not start a calculation, must not change coordinates, and must write the
 declared charge and multiplicity explicitly.
 
-MolCrysKit ships one example writer, ``"cp2k"``. Register others with
-:func:`register_neb_input_writer`.
+The package contains no writer for a particular code and no engine keywords.
+Register one with :func:`register_neb_input_writer`; the repository's
+``examples/`` directory has a worked example writer.
 """
 
 from __future__ import annotations
 
-import importlib
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
 NEBInputWriter = Callable[..., "list[Path]"]
 
-_BUILTIN_WRITERS = {"cp2k": (".cp2k_band", "write_cp2k_band_input")}
 _REGISTERED_WRITERS: dict[str, NEBInputWriter] = {}
 
 
 def available_neb_input_writers() -> tuple[str, ...]:
     """Names accepted as ``engine`` by :func:`write_neb_input`."""
-    return tuple(sorted(set(_BUILTIN_WRITERS) | set(_REGISTERED_WRITERS)))
+    return tuple(sorted(_REGISTERED_WRITERS))
 
 
 def register_neb_input_writer(
@@ -52,11 +51,9 @@ def _resolve_writer(engine: str) -> NEBInputWriter:
     key = str(engine).strip().lower()
     if key in _REGISTERED_WRITERS:
         return _REGISTERED_WRITERS[key]
-    if key in _BUILTIN_WRITERS:
-        module_name, attribute = _BUILTIN_WRITERS[key]
-        return getattr(importlib.import_module(module_name, __package__), attribute)
     raise ValueError(
-        f"no input writer named {engine!r}; available: {list(available_neb_input_writers())}"
+        f"no input writer named {engine!r}; registered: {list(available_neb_input_writers())}. "
+        "Add one with register_neb_input_writer"
     )
 
 

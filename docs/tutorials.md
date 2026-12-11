@@ -100,7 +100,8 @@ result = interpolate_reactive_endpoints(endpoints)
 write_reactive_path_trajectory(result, "band.extxyz")
 
 handoff = read_reactive_path_trajectory("band.extxyz")
-write_neb_input(handoff, "cp2k_band", engine="cp2k")  # text only
+# Input decks: register a writer for your code first; the package ships none.
+# write_neb_input(handoff, "run", engine="my-code")  # text only
 ```
 
 `examples/reactive_neb_driver.py` runs ASE's NEB over the same file with a

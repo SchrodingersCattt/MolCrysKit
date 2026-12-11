@@ -267,18 +267,27 @@ explicitly. `register_neb_input_writer(name, writer)` adds one;
 `available_neb_input_writers()` lists them. Adding a code does not change the
 contract.
 
-The shipped example is `engine="cp2k"`. It writes `<project>.inp` with
-`RUN_TYPE BAND`, the chosen `BAND_TYPE` (default `CI-NEB`), one `&REPLICA` per
-image that points to an XYZ file, `ALIGN_FRAMES` and `ROTATE_FRAMES` off, the
-cell, `CHARGE`, `MULTIPLICITY`, `UKS` for open-shell states, and a GPW block
-with one basis set and potential per element. The numerical settings are
-starting values. `read_cp2k_band_input(path)` parses the deck and its replica
-files back for a dry run; no CP2K installation is needed and no SCF is run.
+The package itself contains no writer for a particular code and no engine
+keywords: `available_neb_input_writers()` is empty until a writer is
+registered. A writer is a few dozen lines:
 
 ```python
-from molcrys_kit.io import read_cp2k_band_input, write_neb_input
+from molcrys_kit.io import register_neb_input_writer, write_neb_input
 
-deck, *replicas = write_neb_input(images, "cp2k_band", engine="cp2k", project="band")
-parsed = read_cp2k_band_input(deck)
-assert parsed["charge"] == images[0].info["charge"]
+def write_my_code(handoff, directory, *, title="band"):
+    deck = directory / f"{title}.in"
+    lines = [f"charge {handoff.charge}", f"multiplicity {handoff.multiplicity}"]
+    lines += [" ".join(f"{value:.10f}" for value in row) for row in handoff.images[0].cell]
+    deck.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return [deck]
+
+register_neb_input_writer("my-code", write_my_code)
+write_neb_input(images, "run", engine="my-code", title="band")
 ```
+
+`examples/neb_input_cp2k.py` is a complete worked example for one code. It
+lives outside the package, registers itself through `register_cp2k_writer()`,
+writes a small `BAND` deck with the cell, `CHARGE`, `MULTIPLICITY` and one
+`&REPLICA` per image, and includes a parser that reads the deck back for a dry
+run. It has not been run through that code; treat its keywords and numerical
+settings as a starting point.

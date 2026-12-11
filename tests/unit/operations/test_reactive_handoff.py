@@ -1,4 +1,4 @@
-"""Handoff contract, example input writer and reference NEB driver.
+"""Handoff contract, writer interface, and the example writer and NEB driver.
 
 All structures are synthetic test geometries. The Lennard-Jones runs check
 the workflow and its failure states; their energies have no physical meaning.
@@ -17,10 +17,10 @@ from ase.calculators.calculator import Calculator, all_changes
 
 from molcrys_kit.io import (
     available_neb_input_writers,
-    read_cp2k_band_input,
     register_neb_input_writer,
     write_neb_input,
 )
+from molcrys_kit.io import neb_input as neb_input_module
 from molcrys_kit.operations import (
     BondChange,
     ReactiveHandoffError,
@@ -37,7 +37,9 @@ from molcrys_kit.operations import (
 )
 from molcrys_kit.structures.crystal import MolecularCrystal
 
-DRIVER_PATH = Path(__file__).resolve().parents[3] / "examples" / "reactive_neb_driver.py"
+EXAMPLES = Path(__file__).resolve().parents[3] / "examples"
+DRIVER_PATH = EXAMPLES / "reactive_neb_driver.py"
+EXAMPLE_WRITER_PATH = EXAMPLES / "neb_input_cp2k.py"
 CELL = np.array([[10.0, 0.0, 0.0], [1.5, 9.0, 0.0], [0.5, 0.7, 8.0]])
 
 
@@ -49,6 +51,22 @@ def driver():
     spec.loader.exec_module(module)
     yield module
     sys.modules.pop(spec.name, None)
+
+
+@pytest.fixture
+def clean_writer_registry(monkeypatch):
+    """Each test sees an empty registry and leaves none of its writers behind."""
+    monkeypatch.setattr(neb_input_module, "_REGISTERED_WRITERS", {})
+
+
+@pytest.fixture
+def example_writer(clean_writer_registry):
+    """The engine writer under ``examples/``, loaded by path and registered."""
+    spec = importlib.util.spec_from_file_location("neb_input_cp2k", EXAMPLE_WRITER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.register_cp2k_writer()
+    return module
 
 
 def _path_result(n_images=5):
@@ -265,16 +283,49 @@ def test_bond_invariant_reports_undeclared_changes():
 # -- engine-neutral input writer --------------------------------------------
 
 
-def test_cp2k_band_deck_dry_run(tmp_path, driver):
+def _plain_writer(handoff, directory, *, tag):
+    target = directory / "deck.txt"
+    target.write_text(
+        f"{tag} q={handoff.charge} m={handoff.multiplicity} n={len(handoff.images)}\n",
+        encoding="utf-8",
+    )
+    return [target]
+
+
+def test_package_ships_no_engine_writer(tmp_path, clean_writer_registry):
+    """The core interface names no external code; a writer has to be registered."""
+    assert available_neb_input_writers() == ()
+    with pytest.raises(ValueError, match="no input writer"):
+        write_neb_input(_images(), tmp_path, engine="any-code")
+    import molcrys_kit.io as io_package
+
+    assert not [name for name in io_package.__all__ if "cp2k" in name.lower()]
+
+
+def test_writer_interface_is_engine_neutral(tmp_path, clean_writer_registry):
+    register_neb_input_writer("test-code", _plain_writer)
+    assert available_neb_input_writers() == ("test-code",)
+    (deck,) = write_neb_input(_images(), tmp_path / "other", engine="test-code", tag="x")
+    assert deck.read_text(encoding="utf-8") == "x q=0 m=1 n=5\n"
+    with pytest.raises(ValueError, match="already exists"):
+        register_neb_input_writer("test-code", _plain_writer)
+    register_neb_input_writer("test-code", _plain_writer, overwrite=True)
+    with pytest.raises(TypeError):
+        register_neb_input_writer("broken", "not callable")
+    # Images without a declared charge and multiplicity never reach a writer.
+    with pytest.raises(ReactiveHandoffFormatError):
+        write_neb_input(_path_result().images, tmp_path, engine="test-code", tag="x")
+
+
+def test_example_engine_writer_dry_run(tmp_path, driver, example_writer):
     images, _ = driver.build_synthetic_example()
     written = write_neb_input(images, tmp_path, engine="cp2k", project="band", k_spring=0.02)
     assert written[0].name == "band.inp" and len(written) == 1 + len(images)
-    deck = read_cp2k_band_input(written[0])
+    deck = example_writer.read_cp2k_band_input(written[0])
     assert deck["run_type"] == "BAND" and deck["band_type"] == "CI-NEB"
     assert deck["number_of_replica"] == len(images) == len(deck["replica_files"])
     assert deck["charge"] == 0 and deck["multiplicity"] == 1 and deck["uks"] is False
     assert deck["periodic"] == "XYZ"
-    # The MOLOPT default basis is not in CP2K's default basis file.
     assert deck["basis_set_file"] == "BASIS_MOLOPT"
     assert deck["potential_file"] == "GTH_POTENTIALS"
     np.testing.assert_allclose(deck["cell"], images[0].cell, atol=1e-9)
@@ -290,32 +341,12 @@ def test_cp2k_band_deck_dry_run(tmp_path, driver):
     assert "ALIGN_FRAMES .FALSE." in text and "K_SPRING 0.02000000" in text
 
 
-def test_cp2k_deck_carries_an_open_shell_state(tmp_path):
+def test_example_engine_writer_carries_an_open_shell_state(tmp_path, example_writer):
     images = reactive_path_to_ase_images(_path_result(), charge=-1, multiplicity=2)
-    deck = read_cp2k_band_input(write_neb_input(images, tmp_path, engine="cp2k")[0])
+    deck = example_writer.read_cp2k_band_input(
+        write_neb_input(images, tmp_path, engine="cp2k")[0]
+    )
     assert (deck["charge"], deck["multiplicity"], deck["uks"]) == (-1, 2, True)
-
-
-def test_writer_interface_is_engine_neutral(tmp_path):
-    assert "cp2k" in available_neb_input_writers()
-    with pytest.raises(ValueError, match="no input writer"):
-        write_neb_input(_images(), tmp_path, engine="unknown-code")
-    with pytest.raises(ReactiveHandoffFormatError):
-        write_neb_input(_path_result().images, tmp_path, engine="cp2k")
-
-    def writer(handoff, directory, *, tag):
-        target = directory / "deck.txt"
-        target.write_text(
-            f"{tag} q={handoff.charge} m={handoff.multiplicity} n={len(handoff.images)}\n",
-            encoding="utf-8",
-        )
-        return [target]
-
-    register_neb_input_writer("test-code", writer, overwrite=True)
-    (deck,) = write_neb_input(_images(), tmp_path / "other", engine="test-code", tag="x")
-    assert deck.read_text(encoding="utf-8") == "x q=0 m=1 n=5\n"
-    with pytest.raises(ValueError, match="already exists"):
-        register_neb_input_writer("cp2k", writer)
 
 
 # -- reference driver --------------------------------------------------------
