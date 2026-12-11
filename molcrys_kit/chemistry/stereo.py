@@ -544,14 +544,17 @@ def _explicit_double_bond_descriptor(
     """
     left_side = _senior_side(left_id, right_id, left_senior, adjacency)
     right_side = _senior_side(right_id, left_id, right_senior, adjacency)
-    if left_side is None or right_side is None:
-        return None
+    # A contradiction on one end is reported even when the other end carries
+    # no marker: the written input is inconsistent, and falling through to a
+    # geometric assignment would hide that.
     if left_side is _CONTRADICTORY_MARKERS or right_side is _CONTRADICTORY_MARKERS:
         return (
             None,
             "explicit directional bonds place two ligands of one double-bond "
             "end on the same side",
         )
+    if left_side is None or right_side is None:
+        return None
     return (
         ("E" if left_side != right_side else "Z"),
         "resolved from explicit OpenSMILES slash/backslash directional bonds "

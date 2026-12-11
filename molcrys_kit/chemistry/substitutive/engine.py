@@ -1106,6 +1106,14 @@ def _analyze_n_substituted_amide(entity, atoms, adj):
             represented.update(named[1])
         if not ok or not subs or represented != _heavy_set(atoms):
             continue
+        # The rule names closed-shell neutral amides. A charge or an unpaired
+        # electron anywhere in the acyl chain or an N-substituent is another
+        # compound class, not the same name with the state dropped.
+        if any(
+            atoms[atom_id].radical_electrons or (atoms[atom_id].formal_charge or 0)
+            for atom_id in represented
+        ):
+            return None
         parent = _amide_parent_word(acyl_count)
         if parent is None:
             continue
@@ -1263,6 +1271,13 @@ def _analyze_chain(entity, atoms, adj):
     senior = max(item[1] for item in groups) if groups else 0
     principal_kind = next(kind for kind, rank, _anchor, _extra in groups if rank == senior) if groups else "halide"
     anchors = {anchor for kind, rank, anchor, _extra in groups if rank == senior and kind == principal_kind}
+    if principal_kind != "acid" and _has_acyl_nitrogen(atoms, adj):
+        # An amide outranks aldehydes, ketones, alcohols and halides, and this
+        # chain grammar has no amide suffix. Naming the carbonyl as oxo plus
+        # amino on a lower-ranked parent would give the wrong compound class
+        # (an amide written as an amino aldehyde). Under a senior acid the
+        # oxo/amino prefixes are the standard form and stay.
+        return None
     candidates = []
     for component in trees:
         nodes = list(component)
@@ -1390,6 +1405,23 @@ def _analyze_chain(entity, atoms, adj):
         "Select the senior characteristic group and the principal chain.",
         "Number the chain by suffix locants, then unsaturation, then prefixes.",
     ))
+
+
+def _has_acyl_nitrogen(atoms, adj) -> bool:
+    """True when some carbon carries ``=O`` and a singly bonded nitrogen."""
+    for carbon, atom in atoms.items():
+        if atom.element != "C":
+            continue
+        partners = _neighbors(adj, atoms, carbon)
+        if any(
+            atoms[item].element == "O" and _is_double(_bond(adj, carbon, item))
+            for item in partners
+        ) and any(
+            atoms[item].element == "N" and _is_single(_bond(adj, carbon, item))
+            for item in partners
+        ):
+            return True
+    return False
 
 
 _ENE_ENDINGS = {2: "diene", 3: "triene", 4: "tetraene"}

@@ -580,3 +580,69 @@ def test_unsaturated_chain_is_never_named_as_the_alkane(smiles: str) -> None:
     name = smiles_to_iupac(smiles, strict=False).name
     assert not name.endswith("ane")
     assert not name.endswith("anoic acid")
+
+
+# --- review follow-up: chemical state and amide seniority ----------------------
+
+
+@pytest.mark.parametrize(
+    "smiles",
+    (
+        "O=CNC[CH2]",  # carbon radical in the N-substituent
+        "O=CNC[CH2-]",  # carbanion in the N-substituent
+        "O=CNC[CH2+]",  # carbocation in the N-substituent
+        "CNC(=O)C[CH2]",  # carbon radical in the acyl chain
+        "O=CN[CH2]",  # radical on the atom bonded to nitrogen
+    ),
+)
+def test_charged_or_radical_amides_are_not_named_as_the_neutral_amide(smiles: str) -> None:
+    """The non-strict result must not drop a charge or an unpaired electron."""
+    with pytest.raises(NamingIndeterminateError):
+        smiles_to_iupac(smiles, strict=True)
+    loose = smiles_to_iupac(smiles, strict=False)
+    assert loose.kind is NamingKind.IUPAC_COMPOSITION_DESCRIPTION
+    assert "amide" not in loose.name
+
+
+@pytest.mark.parametrize(
+    "smiles",
+    (
+        "ClCCNC=O",  # substituted N-alkyl chain
+        "C=CNC=O",  # unsaturated N-substituent
+        "NC(=O)CCl",  # primary amide with a substituted acyl chain
+        "CNC(=O)CO",  # amide with a lower-ranked hydroxy group
+    ),
+)
+def test_unsupported_amide_is_not_named_as_a_lower_ranked_class(smiles: str) -> None:
+    """An amide outside the rule is refused, not written as oxo plus amino."""
+    with pytest.raises(NamingIndeterminateError):
+        smiles_to_iupac(smiles, strict=True)
+    loose = smiles_to_iupac(smiles, strict=False)
+    assert loose.kind is NamingKind.IUPAC_COMPOSITION_DESCRIPTION
+    for wrong in ("methanal", "oxoeth", "amino]"):
+        assert wrong not in loose.name
+
+
+def test_oxo_amino_prefixes_remain_under_a_senior_acid() -> None:
+    """With a carboxylic acid as principal group the amide is a prefix, as before."""
+    assert smiles_to_iupac("CC(=O)NCC(=O)O", strict=True).name == "2-acetamidoethanoic acid"
+    assert smiles_to_iupac("NCC=O", strict=True).name == "2-aminoethanal"
+    assert smiles_to_iupac("CC(=O)CN", strict=True).name == "1-aminopropan-2-one"
+
+
+@pytest.mark.parametrize("smiles", ("C(/C)(/F)=CC", "C(/C)(/F)=C/C"))
+def test_contradictory_markers_are_reported_before_missing_markers(smiles: str) -> None:
+    """Two ligands on one side of an end is a contradiction even if the other end is bare."""
+    from molcrys_kit.chemistry.stereo import StereoKind, assign_stereochemistry
+
+    entity = complete_open_smiles_hydrogens(from_line_notation(smiles))
+    double = [
+        item
+        for item in assign_stereochemistry(entity).descriptors
+        if item.kind is StereoKind.DOUBLE_BOND
+    ]
+    assert len(double) == 1
+    assert double[0].descriptor is None
+    assert "same side" in double[0].reason
+    name = smiles_to_iupac(smiles, strict=False).name
+    assert "E)" not in name and "Z)" not in name

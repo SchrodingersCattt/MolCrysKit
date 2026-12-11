@@ -97,7 +97,13 @@ locants in alphanumerical order; identical ones take `N,N-di…`, or
 prefix instead of multiplying it, is refused as non-canonical. N-hydroxy
 amides, imides, lactams, and amides with a branched, unsaturated, or
 substituted acyl or N-alkyl chain are outside the rule and are refused; they
-are not named with the extra group dropped.
+are not named with the extra group dropped. The rule names closed-shell
+neutral amides only: a formal charge or an unpaired electron on any atom of
+the acyl chain or an N-substituent is refused in both strict and non-strict
+conversion. An amide is senior to aldehydes, ketones, alcohols, and halides,
+so a carbonyl bonded to nitrogen is never written as `oxo` plus `amino` on one
+of those parents (`ClCCNC=O` is refused, not named as an amino aldehyde).
+Under a carboxylic acid the `oxo`/`amino` and `acetamido` prefixes stay.
 
 A chain whose only characteristic groups are detachable prefixes keeps its
 double bonds in the parent (`chloroethene`, `2-fluorobut-2-ene`,
