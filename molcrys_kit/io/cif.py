@@ -2572,6 +2572,11 @@ def read_mol_crystal(
         Path to the CIF file.
     bond_thresholds : dict, optional
         Custom dictionary with atom pairs as keys and bonding thresholds as values.
+        A CIF written from a ``rigid_fractional_com`` transform is normally read
+        with its own bond table; passing a dictionary, even an empty one, or a
+        ``bond_scale`` other than 1 perceives bonds from distances instead.
+        Without either, such a file is refused when its table does not reproduce
+        the molecules it declares.
     max_atoms : int, optional
         Optional maximum molecule size passed to molecule identification.
     bond_scale : float
@@ -3061,9 +3066,10 @@ def read_mol_crystal(
     }
     # A rigid cell transform keeps the molecules it was given however close the
     # new cell packs them, and writes their full bond table.  Perceiving bonds
-    # from distances again would turn those contacts into chemistry.  Files
-    # without that record, and callers who ask for their own perception, keep
-    # the ordinary path.
+    # from distances again would turn those contacts into chemistry, so a table
+    # that does not reproduce the declared molecules is refused.  Files without
+    # that record, and callers who ask for their own perception, keep the
+    # ordinary path.
     transform = disorder_info.cif_chemistry.get("cell_transform") or {}
     declared = list(disorder_info.molecule_ids)
     authoritative = (
@@ -3081,13 +3087,12 @@ def read_mol_crystal(
             for molecule in molecules
         ]
         if len(found) != len(set(declared)) or any(len(ids) != 1 for ids in found):
-            warnings.warn(
-                "The CIF bond table does not reproduce its declared molecules; "
-                "bonds are perceived from distances instead.",
-                stacklevel=2,
+            raise ValueError(
+                "The CIF bond table does not reproduce the molecules the file "
+                "declares. To perceive bonds from distances instead, pass "
+                "bond_thresholds={} to read_mol_crystal."
             )
-            authoritative = False
-    if not authoritative:
+    else:
         molecules = identify_molecules(atoms, **perception)
 
     pbc = (True, True, True)
@@ -3366,6 +3371,9 @@ def _parse_cif_asu(
     atoms.set_array(KEY_SITE_SYMMETRY_ORDER, np.array(site_sym_orders, dtype=int))
     atoms.set_array(KEY_UISO, asu_uiso)
     atoms.set_array(KEY_U_CART, asu_u_cart)
+    transform = _extract_cif_chemistry(data_block).get("cell_transform")
+    if transform:
+        atoms.info["cell_transform"] = transform
 
     return atoms, sym_ops, lattice
 
@@ -3419,6 +3427,18 @@ def _identify_molecules_asu_first(
 
     # Parse CIF to get only the asymmetric unit atoms
     asu_atoms, sym_ops, lattice = _parse_cif_asu(filepath, cif_text=cif_text)
+
+    transform = asu_atoms.info.get("cell_transform") or {}
+    if transform.get("position_mode") == "rigid_fractional_com":
+        # Only the standard reader applies the bond table such a file carries.
+        return read_mol_crystal(
+            filepath,
+            cif_text=cif_text,
+            bond_thresholds=bond_thresholds,
+            max_atoms=max_atoms,
+            bond_scale=bond_scale,
+            disorder_policy=disorder_policy,
+        )
 
     # Identify molecules on the asymmetric unit
     asu_molecules = identify_molecules(

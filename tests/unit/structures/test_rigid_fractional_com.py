@@ -264,20 +264,37 @@ def test_record_images_from_an_earlier_embedding_are_accepted(move):
 
 
 def test_record_pointing_at_a_distant_image_is_refused():
-    # Input outside the primary cell, then translate_molecule: the record vector
-    # becomes -8.9 A for a 1.1 A bond while staying equal modulo the lattice.
-    atoms = Atoms("CO", positions=[[0.5, 5.0, 5.0], [11.6, 5.0, 5.0]], cell=CUBIC, pbc=True)
-    loaded = MolecularCrystal.from_ase(atoms)
-    loaded.transform_cell(matrix=np.eye(3), position_mode=MODE)
-    moved = translate_molecule(loaded, 0, np.array([0.1, 0.0, 0.0]))
+    # The record is one cell off: -8.9 A for a 1.1 A bond, equal modulo the
+    # lattice.
+    clean = _crystal(CUBIC, CO)
+    stale = _crystal(CUBIC, CO)
+    bond = stale.molecules[0].positions[1] - stale.molecules[0].positions[0]
+    stale.molecules[0].info["bond_records"] = [
+        _record(0, 1, bond - CUBIC[0], shift=(-1, 0, 0))
+    ]
 
-    with pytest.raises(ValueError, match="closer|periodic image"):
-        moved.transform_cell(matrix=np.eye(3), position_mode=MODE)
+    with pytest.raises(ValueError, match="stored atoms are"):
+        stale.transform_cell(matrix=np.eye(3), position_mode=MODE)
 
-    clean = loaded.transform_cell(matrix=np.eye(3), position_mode=MODE)
-    report = check_cell_integrity(clean, reference=moved)
+    target = clean.transform_cell(matrix=np.eye(3), position_mode=MODE)
+    report = check_cell_integrity(target, reference=stale)
     assert not report.checks["topology"]
     assert not report.checks["fractional_com"]
+
+
+def test_long_recorded_bond_survives_a_closer_periodic_image():
+    # Compressing a to 5 A leaves the 3 A bond with a 2 A image of the pair.
+    source = _crystal(CUBIC, ("CC", [[1.0, 5.0, 5.0], [4.0, 5.0, 5.0]]))
+    source.molecules[0].info["bond_records"] = [_record(0, 1, [3.0, 0.0, 0.0])]
+
+    target = source.transform_cell(
+        matrix=np.diag([0.5, 1.0, 1.0]), position_mode=MODE
+    )
+
+    _assert_rigid_transport(source, target, wrapped=True)
+    assert check_cell_integrity(target, reference=source).passed
+    again = target.transform_cell(matrix=np.eye(3), position_mode=MODE)
+    assert check_cell_integrity(again, reference=target).passed
 
 
 def test_identical_copies_keep_their_atom_identities():
@@ -318,14 +335,25 @@ def test_reading_a_squeezed_cif_does_not_turn_contacts_into_bonds(tmp_path):
     assert len(read_mol_crystal(str(path), bond_scale=1.01).molecules) == 1
 
 
-def test_incomplete_bond_table_is_reported_not_trusted(tmp_path):
+def test_asu_first_reading_uses_the_bond_table_too(tmp_path):
+    target, path = _squeezed_cif(tmp_path)
+
+    loaded = MolecularCrystal.from_cif(str(path), use_asu_first=True)
+
+    assert _membership(loaded) == _membership(target)
+
+
+def test_incomplete_bond_table_is_refused(tmp_path):
     _, path = _squeezed_cif(tmp_path)
     lines = path.read_text().splitlines()
     del lines[lines.index("  _molcrys_bond_kind") + 1]
     path.write_text("\n".join(lines) + "\n")
 
-    with pytest.warns(UserWarning, match="bond table does not reproduce"):
+    with pytest.raises(ValueError, match="bond table does not reproduce"):
         read_mol_crystal(str(path))
+    # Asking for perception is explicit; an empty dictionary keeps the defaults.
+    perceived = read_mol_crystal(str(path), bond_thresholds={})
+    assert len(perceived.molecules) == 1
 
 
 def test_sheared_cif_differs_only_by_one_common_cartesian_frame(tmp_path):

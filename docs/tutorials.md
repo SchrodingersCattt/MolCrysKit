@@ -271,9 +271,13 @@ nothing physical changed.
 
 A CIF written from a `rigid_fractional_com` result is read back with its own
 bond table as the complete connectivity, so contacts created by compression do
-not become bonds. If the table does not reproduce the declared molecules, the
-reader warns and perceives bonds from distances, as it does for any other CIF
-and whenever `bond_scale` or `bond_thresholds` is passed.
+not become bonds. If the table does not reproduce the molecules the file
+declares, reading fails. The check covers which atoms form each molecule, not
+every bond inside it: a ring that lost one bond still passes.
+
+To perceive bonds from distances instead, as for any other CIF, pass
+`bond_thresholds={}` (the default thresholds) or your own `bond_thresholds` or
+`bond_scale`. In a compressed cell this can join molecules that only touch.
 
 The same operation from the command line:
 

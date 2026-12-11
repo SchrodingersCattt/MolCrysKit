@@ -19,7 +19,6 @@ from dataclasses import replace
 
 import networkx as nx
 import numpy as np
-from ase.geometry import find_mic
 
 from ..analysis.interactions.bonding import get_bonding_threshold
 from ..constants import get_atomic_radius, has_atomic_radius, is_metal_element
@@ -133,32 +132,24 @@ def _analyze(size: int, edges: list[tuple], periodic: np.ndarray):
     )
 
 
-def _require_plausible_images(
-    molecule, positions, lattice, periodic, bonds, label: str
-) -> None:
-    """Refuse a record too long to be a bond when a closer image exists.
+def _require_plausible_images(molecule, positions, bonds, label: str) -> None:
+    """Refuse a record that would stretch a pair into an implausible bond.
 
-    Such a record agrees with the coordinates modulo the lattice but points at
-    the wrong image, so walking it would stretch the molecule.  Geometry edits
-    can produce one from input that lay outside the primary cell.
+    A record agrees with the coordinates only modulo the lattice, so one written
+    for the wrong image passes that check while walking it would stretch the
+    molecule.  It is refused when it is longer than the pair's separation in the
+    stored coordinates and also too long to be a bond.  A record that matches
+    those coordinates is kept whatever its length: another periodic image coming
+    closer, as it does when a cell is compressed, says nothing about the bond.
     """
-    recorded = [
-        (left, right, vector)
-        for left, right, vector, declared, _ in bonds
-        if declared is not None and left != right
-    ]
-    if not recorded:
-        return
-    _, closest = find_mic(
-        np.array([positions[right] - positions[left] for left, right, _ in recorded]),
-        lattice,
-        periodic,
-    )
     symbols = molecule.get_chemical_symbols()
-    for (left, right, vector), nearest in zip(recorded, closest):
+    for left, right, vector, declared, _ in bonds:
+        if declared is None or left == right:
+            continue
         length = float(np.linalg.norm(vector))
+        separation = float(np.linalg.norm(positions[right] - positions[left]))
         pair = (symbols[left], symbols[right])
-        if length <= nearest + CELL_TRANSFORM_RIGID_TOLERANCE_A or not all(
+        if length <= separation + CELL_TRANSFORM_RIGID_TOLERANCE_A or not all(
             has_atomic_radius(symbol) for symbol in pair
         ):
             continue
@@ -168,8 +159,8 @@ def _require_plausible_images(
         ):
             raise ValueError(
                 f"Cannot recover an intact {label}: a bond record spans "
-                f"{length:.2f} angstrom although a periodic image of the pair is "
-                f"{nearest:.2f} angstrom apart."
+                f"{length:.2f} angstrom although the stored atoms are "
+                f"{separation:.2f} angstrom apart."
             )
 
 
@@ -229,7 +220,7 @@ def finite_embedding(
             f"Cannot recover an intact {label}: the image shifts of its bond "
             "records contradict their vectors."
         )
-    _require_plausible_images(molecule, positions, lattice, periodic, bonds, label)
+    _require_plausible_images(molecule, positions, bonds, label)
 
     adjacency: list[list[tuple[int, np.ndarray]]] = [[] for _ in range(len(molecule))]
     for left, right, shift in edges:

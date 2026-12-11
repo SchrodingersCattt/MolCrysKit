@@ -12,7 +12,9 @@
   `check_cell_integrity` reports centre-of-mass drift, intramolecular change,
   and short contacts for this mode. A CIF written from such a result is read
   back with its bond table as the complete connectivity, so new contacts do not
-  merge molecules. The two existing modes are unchanged.
+  merge molecules; if that table does not reproduce the declared molecules,
+  reading fails unless bond perception is requested. The two existing modes are
+  unchanged.
 - Disorder policy for site-centred ligand shells and, when requested, for
   molecule identification. `disorder_realizations` exposes the same rules.
   `find_polyhedra` records `disorder_policy` and `disorder_component_ids`.
