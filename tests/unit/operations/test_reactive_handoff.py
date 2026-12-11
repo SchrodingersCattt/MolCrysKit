@@ -1,0 +1,412 @@
+"""Handoff contract, example input writer and reference NEB driver.
+
+All structures are synthetic test geometries. The Lennard-Jones runs check
+the workflow and its failure states; their energies have no physical meaning.
+"""
+
+import dataclasses
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+from ase import Atoms
+from ase.calculators.calculator import Calculator, all_changes
+
+from molcrys_kit.io import (
+    available_neb_input_writers,
+    read_cp2k_band_input,
+    register_neb_input_writer,
+    write_neb_input,
+)
+from molcrys_kit.operations import (
+    BondChange,
+    ReactiveHandoffError,
+    ReactiveHandoffFormatError,
+    ReactiveHandoffVersionError,
+    ReactivePathConfig,
+    RigidGroup,
+    check_reactive_bond_invariant,
+    interpolate_reactive_path,
+    reactive_path_from_ase_images,
+    reactive_path_to_ase_images,
+    read_reactive_path_trajectory,
+    write_reactive_path_trajectory,
+)
+from molcrys_kit.structures.crystal import MolecularCrystal
+
+DRIVER_PATH = Path(__file__).resolve().parents[3] / "examples" / "reactive_neb_driver.py"
+CELL = np.array([[10.0, 0.0, 0.0], [1.5, 9.0, 0.0], [0.5, 0.7, 8.0]])
+
+
+@pytest.fixture(scope="module")
+def driver():
+    spec = importlib.util.spec_from_file_location("reactive_neb_driver", DRIVER_PATH)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    yield module
+    sys.modules.pop(spec.name, None)
+
+
+def _path_result(n_images=5):
+    """Plain interpolator result: a permuted product and a face-crossing atom."""
+    symbols = ["N", "C", "F", "H", "O", "S", "Cl"]
+    start = np.array(
+        [
+            [9.0, 5.0, 5.0],
+            [9.0, 6.2, 5.0],
+            [8.2, 5.0, 5.4],
+            [9.8, 5.0, 5.0],
+            [1.8, 5.0, 5.0],
+            [1.8, 3.4, 5.0],
+            [2.8, 5.0, 5.5],
+        ]
+    )
+    target = start.copy()
+    target[3] = [0.85, 5.0, 5.0]
+    frames = []
+    for positions in (start, target):
+        atoms = Atoms(symbols, positions=positions, cell=CELL, pbc=True)
+        atoms.set_array("atom_id", np.arange(7))
+        atoms.set_array("molecule_index", np.array([0, 0, 0, 0, 1, 1, 1]))
+        frames.append(atoms)
+    permutation = np.array([4, 5, 6, 3, 0, 1, 2])
+    product = MolecularCrystal.from_ase_atoms(frames[1][permutation])
+    inverse = tuple(int(np.where(permutation == index)[0][0]) for index in range(7))
+    return interpolate_reactive_path(
+        MolecularCrystal.from_ase_atoms(frames[0]),
+        product,
+        rigid_groups=[RigidGroup((0, 1, 2), "donor"), RigidGroup((4, 5, 6), "acceptor")],
+        product_index_by_reactant=inverse,
+        bond_changes=[BondChange(0, 3, True, False), BondChange(3, 4, False, True)],
+        config=ReactivePathConfig(n_images=n_images),
+    )
+
+
+# -- export / import ---------------------------------------------------------
+
+
+@pytest.mark.parametrize("suffix", [".extxyz", ".traj"])
+def test_round_trip_keeps_mapping_bond_changes_state_and_lambda(tmp_path, suffix):
+    result = _path_result()
+    target = write_reactive_path_trajectory(
+        result,
+        tmp_path / f"band{suffix}",
+        charge=0,
+        multiplicity=1,
+        provenance={"label": "synthetic", "note": 'quotes " and = survive'},
+    )
+    handoff = read_reactive_path_trajectory(target)
+
+    assert handoff.version == "1.0"
+    assert (handoff.charge, handoff.multiplicity) == (0, 1)
+    assert handoff.electronic_state["n_electrons"] == 64
+    assert handoff.bond_changes == (
+        BondChange(0, 3, True, False),
+        BondChange(3, 4, False, True),
+    )
+    assert handoff.result.product_index_by_reactant == result.product_index_by_reactant
+    assert handoff.result.product_index_by_reactant != tuple(range(7))
+    assert handoff.result.product_image_shifts == result.product_image_shifts
+    assert handoff.result.product_image_shifts[3] == (1, 0, 0)
+    np.testing.assert_allclose(handoff.lambdas, [0.0, 0.25, 0.5, 0.75, 1.0])
+    assert handoff.provenance["user"]["note"] == 'quotes " and = survive'
+    assert handoff.provenance["generator_schema"] == "molcrys_kit.reactive_path.v2"
+    assert len(handoff.provenance["path_sha256"]) == 64
+
+    expected = json.loads(json.dumps(result.metadata))
+    restored = dict(handoff.result.metadata)
+    assert restored.pop("electronic_state")["charge"] == 0
+    assert restored == expected
+
+    for index, (frame, original) in enumerate(zip(handoff.images, result.images)):
+        np.testing.assert_allclose(frame.positions, original.positions, atol=1e-7)
+        np.testing.assert_allclose(frame.cell, CELL, atol=1e-7)
+        assert frame.get_chemical_symbols() == original.get_chemical_symbols()
+        assert frame.info["path_image_index"] == index
+        assert frame.info["path_image_count"] == 5
+        assert frame.info["charge"] == 0 and frame.info["multiplicity"] == 1
+    if suffix == ".extxyz":
+        np.testing.assert_array_equal(
+            handoff.images[0].arrays["product_index"], result.product_index_by_reactant
+        )
+        np.testing.assert_array_equal(handoff.images[0].arrays["reactant_index"], np.arange(7))
+        np.testing.assert_array_equal(handoff.images[0].arrays["atom_id"], np.arange(7))
+
+    # A written band can be written again without the generator result.
+    again = write_reactive_path_trajectory(handoff.images, tmp_path / f"again{suffix}")
+    assert read_reactive_path_trajectory(again).result.metadata == handoff.result.metadata
+
+
+def test_export_is_deterministic_and_does_not_modify_the_result():
+    result = _path_result()
+    before = json.dumps(result.metadata, sort_keys=True)
+    first = reactive_path_to_ase_images(result, charge=0, multiplicity=1)
+    second = reactive_path_to_ase_images(result, charge=0, multiplicity=1)
+    assert json.dumps(result.metadata, sort_keys=True) == before
+    assert "mck_handoff_payload" not in result.images[0].info
+    for left, right in zip(first, second):
+        assert left.info == right.info
+
+
+def test_export_needs_a_declared_and_possible_electronic_state():
+    result = _path_result()
+    with pytest.raises(ReactiveHandoffError, match="must be declared"):
+        reactive_path_to_ase_images(result)
+    with pytest.raises(ReactiveHandoffError, match="must be declared"):
+        reactive_path_to_ase_images(result, charge=0)
+    with pytest.raises(ReactiveHandoffError, match="parity"):
+        reactive_path_to_ase_images(result, charge=0, multiplicity=2)
+    assert reactive_path_to_ase_images(result, charge=1, multiplicity=2)[0].info["charge"] == 1
+    result.metadata["electronic_state"] = {"charge": 0, "multiplicity": 1}
+    with pytest.raises(ReactiveHandoffError, match="contradicts"):
+        reactive_path_to_ase_images(result, charge=2)
+
+
+def _images():
+    return reactive_path_to_ase_images(_path_result(), charge=0, multiplicity=1)
+
+
+def test_reader_refuses_unknown_versions():
+    images = _images()
+    for image in images:
+        image.info["mck_handoff_version"] = "2.0"
+    with pytest.raises(ReactiveHandoffVersionError, match="major version 1"):
+        reactive_path_from_ase_images(images)
+    images = _images()
+    for image in images:
+        image.info["mck_handoff_schema"] = "another.schema"
+    with pytest.raises(ReactiveHandoffVersionError, match="unknown handoff schema"):
+        reactive_path_from_ase_images(images)
+
+
+def _drop_payload(images):
+    del images[1].info["mck_handoff_payload"]
+
+
+def _corrupt_payload(images):
+    for image in images:
+        image.info["mck_handoff_payload"] = "%7Bnot-json"
+
+
+def _strip_mapping(images):
+    from urllib.parse import quote, unquote
+
+    payload = json.loads(unquote(images[0].info["mck_handoff_payload"]))
+    del payload["atom_mapping"]
+    for image in images:
+        image.info["mck_handoff_payload"] = quote(json.dumps(payload), safe="")
+
+
+def _reorder(images):
+    images[1], images[2] = images[2], images[1]
+
+
+def _change_cell(images):
+    images[2].set_cell(CELL * 1.02, scale_atoms=False)
+
+
+def _change_charge(images):
+    images[3].info["charge"] = 2
+
+
+def _drop_image(images):
+    del images[-1]
+
+
+def _break_array(images):
+    images[0].arrays["product_index"][:] = np.arange(7)
+
+
+def _bare(images):
+    for image in images:
+        image.info.clear()
+
+
+@pytest.mark.parametrize(
+    "damage, message",
+    [
+        (_drop_payload, "encoded JSON object"),
+        (_corrupt_payload, "not valid JSON"),
+        (_strip_mapping, "atom_mapping"),
+        (_reorder, "path_image_index"),
+        (_change_cell, "fixed-cell"),
+        (_change_charge, "another charge"),
+        (_drop_image, "declares 5 images"),
+        (_break_array, "disagrees with the payload"),
+        (_bare, "no reactive handoff schema"),
+    ],
+)
+def test_reader_refuses_malformed_payloads(damage, message):
+    images = _images()
+    damage(images)
+    with pytest.raises(ReactiveHandoffFormatError, match=message):
+        reactive_path_from_ase_images(images)
+
+
+def test_bond_invariant_reports_undeclared_changes():
+    images = _images()
+    assert check_reactive_bond_invariant(images)["satisfied"]
+    images[2].positions[1, 1] += 2.5  # atom 1 leaves both of its neighbours
+    report = check_reactive_bond_invariant(images)
+    assert not report["satisfied"]
+    assert report["images"][2]["undeclared_broken"] == [[0, 1], [1, 2]]
+    assert report["images"][1]["undeclared_broken"] == []
+    # Leaving a declared pair out of the list turns it into a violation.
+    partial = check_reactive_bond_invariant(
+        _images(), [BondChange(0, 3, True, False)], bond_scale=1.0
+    )
+    assert any("[3, 4]" in line for line in partial["violations"])
+
+
+# -- engine-neutral input writer --------------------------------------------
+
+
+def test_cp2k_band_deck_dry_run(tmp_path, driver):
+    images, _ = driver.build_synthetic_example()
+    written = write_neb_input(images, tmp_path, engine="cp2k", project="band", k_spring=0.02)
+    assert written[0].name == "band.inp" and len(written) == 1 + len(images)
+    deck = read_cp2k_band_input(written[0])
+    assert deck["run_type"] == "BAND" and deck["band_type"] == "CI-NEB"
+    assert deck["number_of_replica"] == len(images) == len(deck["replica_files"])
+    assert deck["charge"] == 0 and deck["multiplicity"] == 1 and deck["uks"] is False
+    assert deck["periodic"] == "XYZ"
+    # The MOLOPT default basis is not in CP2K's default basis file.
+    assert deck["basis_set_file"] == "BASIS_MOLOPT"
+    assert deck["potential_file"] == "GTH_POTENTIALS"
+    np.testing.assert_allclose(deck["cell"], images[0].cell, atol=1e-9)
+    assert deck["symbols"] == images[0].get_chemical_symbols()
+    assert deck["kinds"] == sorted(set(deck["symbols"]))
+    np.testing.assert_allclose(deck["positions"], images[0].positions, atol=1e-9)
+    for symbols, positions, image in zip(
+        deck["replica_symbols"], deck["replica_positions"], images
+    ):
+        assert symbols == image.get_chemical_symbols()
+        np.testing.assert_allclose(positions, image.positions, atol=1e-9)
+    text = written[0].read_text(encoding="utf-8")
+    assert "ALIGN_FRAMES .FALSE." in text and "K_SPRING 0.02000000" in text
+
+
+def test_cp2k_deck_carries_an_open_shell_state(tmp_path):
+    images = reactive_path_to_ase_images(_path_result(), charge=-1, multiplicity=2)
+    deck = read_cp2k_band_input(write_neb_input(images, tmp_path, engine="cp2k")[0])
+    assert (deck["charge"], deck["multiplicity"], deck["uks"]) == (-1, 2, True)
+
+
+def test_writer_interface_is_engine_neutral(tmp_path):
+    assert "cp2k" in available_neb_input_writers()
+    with pytest.raises(ValueError, match="no input writer"):
+        write_neb_input(_images(), tmp_path, engine="unknown-code")
+    with pytest.raises(ReactiveHandoffFormatError):
+        write_neb_input(_path_result().images, tmp_path, engine="cp2k")
+
+    def writer(handoff, directory, *, tag):
+        target = directory / "deck.txt"
+        target.write_text(
+            f"{tag} q={handoff.charge} m={handoff.multiplicity} n={len(handoff.images)}\n",
+            encoding="utf-8",
+        )
+        return [target]
+
+    register_neb_input_writer("test-code", writer, overwrite=True)
+    (deck,) = write_neb_input(_images(), tmp_path / "other", engine="test-code", tag="x")
+    assert deck.read_text(encoding="utf-8") == "x q=0 m=1 n=5\n"
+    with pytest.raises(ValueError, match="already exists"):
+        register_neb_input_writer("cp2k", writer)
+
+
+# -- reference driver --------------------------------------------------------
+
+
+def test_driver_converges_logs_and_reports(tmp_path, driver):
+    images, settings = driver.build_synthetic_example()
+    band = write_reactive_path_trajectory(images, tmp_path / "initial.extxyz")
+    report = driver.run_neb(band, calculator="lj", workdir=tmp_path / "run", settings=settings)
+    assert report.status == "converged" and report.converged
+    report.raise_for_status()
+    assert report.calculator == "lj" and (report.charge, report.multiplicity) == (0, 1)
+    assert report.n_images == 7 and report.fmax_criterion == settings.fmax
+    assert report.final_fmax <= settings.fmax
+    assert 0 < report.highest_image < 6
+    assert report.barrier_forward_eV > 0 and report.barrier_reverse_eV > 0
+    assert report.bond_invariant["satisfied"]
+    assert report.path_sha256 == reactive_path_from_ase_images(images).provenance["path_sha256"]
+
+    log = json.loads(Path(report.log_path).read_text(encoding="utf-8"))
+    assert log["report"]["status"] == "converged"
+    assert log["settings"]["calculator_parameters"] == settings.calculator_parameters
+    assert len(log["steps"]) == report.steps > 1
+    for step in log["steps"]:
+        assert len(step["energies_eV"]) == len(step["max_forces_eV_per_A"]) == 7
+    assert log["steps"][-1]["band_fmax_eV_per_A"] < log["steps"][0]["band_fmax_eV_per_A"]
+
+    stored = read_reactive_path_trajectory(report.band_path)
+    assert stored.bond_changes == reactive_path_from_ase_images(images).bond_changes
+    assert stored.images[3].info["neb_energy_eV"] == pytest.approx(report.energies_eV[3])
+    fixed = list(settings.fixed_atoms)
+    np.testing.assert_allclose(stored.images[3].positions[fixed], images[3].positions[fixed], atol=1e-7)
+    summary = (tmp_path / "run" / "neb_report.txt").read_text(encoding="utf-8")
+    assert "forward barrier" in summary and "total charge: 0" in summary
+
+    repeat = driver.run_neb(band, calculator="lj", workdir=tmp_path / "repeat", settings=settings)
+    repeated = json.loads(Path(repeat.log_path).read_text(encoding="utf-8"))
+    assert repeated["steps"] == log["steps"] and repeated["report"] == log["report"]
+
+
+def test_driver_reports_unconverged_and_restarts(tmp_path, driver):
+    images, settings = driver.build_synthetic_example()
+    short = dataclasses.replace(settings, max_steps=2)
+    first = driver.run_neb(images, calculator="lj", workdir=tmp_path, settings=short)
+    assert first.status == "unconverged" and first.barrier_forward_eV is None
+    assert "no barrier" in first.summary()
+    with pytest.raises(driver.NEBUnconvergedError):
+        first.raise_for_status()
+    resumed = driver.run_neb(
+        images, calculator="lj", workdir=tmp_path, settings=settings, restart=True
+    )
+    assert resumed.status == "converged" and resumed.restarts == 1
+    assert resumed.steps > first.steps
+    reference = driver.run_neb(
+        images, calculator="lj", workdir=tmp_path / "reference", settings=settings
+    )
+    assert resumed.barrier_forward_eV == pytest.approx(reference.barrier_forward_eV, abs=2e-3)
+
+
+def test_driver_names_a_broken_constraint(tmp_path, driver):
+    images, settings = driver.build_synthetic_example()
+    images[3].positions[6, 1] += 2.5  # the spectator bond breaks in one image
+    report = driver.run_neb(images, calculator="lj", workdir=tmp_path, settings=settings)
+    assert report.status == "broken_constraint"
+    assert not report.bond_invariant["satisfied"]
+    assert "undeclared bonds broken" in report.message
+    assert report.barrier_forward_eV is None
+    with pytest.raises(driver.NEBConstraintError):
+        report.raise_for_status()
+
+
+def test_driver_names_a_calculator_error(tmp_path, driver):
+    class Failing(Calculator):
+        implemented_properties = ["energy", "forces"]
+
+        def calculate(self, atoms=None, properties=("energy",), system_changes=all_changes):
+            raise RuntimeError("SCF did not converge")
+
+    seen = []
+
+    def factory(charge, multiplicity, **parameters):
+        seen.append((charge, multiplicity))
+        return Failing()
+
+    images, settings = driver.build_synthetic_example()
+    report = driver.run_neb(images, calculator=factory, workdir=tmp_path, settings=settings)
+    assert report.status == "calculator_error"
+    assert "SCF did not converge" in report.message
+    assert seen and set(seen) == {(0, 1)}
+    with pytest.raises(driver.NEBCalculatorError):
+        report.raise_for_status()
+    assert json.loads(Path(report.log_path).read_text(encoding="utf-8"))["report"]["status"] == (
+        "calculator_error"
+    )
