@@ -65,6 +65,9 @@
 - `transform_cell` renumbers the bond image shifts and translation generators
   of attached chemistry after a change of basis, and moves embeddings into the
   new cell. Only `rigid_fractional_com` used to update chemistry.
+- After a change of basis, `transform_cell` also renumbers
+  `BondRecord.right_image_shift` and `SiteRecord.image_shift`. Both kept the
+  old basis, so a record could name another contact than its vector.
 - `write_cif_asu` no longer drops bonds of a crystal read from a CIF. It took
   crystal-wide atom numbers for molecule-local ones.
 - `get_supercell`, `assemble_replica_supercell`, `write_cif` and `to_ase` take

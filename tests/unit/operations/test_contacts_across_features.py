@@ -55,6 +55,30 @@ def _vectors(crystal):
     return rows
 
 
+def _source_sites(crystal):
+    """Each atom's position before the translation that made it contiguous."""
+    lattice = np.asarray(crystal.lattice, dtype=float)
+    return np.array(
+        [
+            np.asarray(site.cartesian_position_A)
+            - np.asarray(site.image_shift) @ lattice
+            for site in crystal.get_site_records()
+        ]
+    )
+
+
+def _assert_records_rebuild_bonds(crystal):
+    """Public site records, bond images and the lattice give every bond vector."""
+    sites = _source_sites(crystal)
+    for record in crystal.get_bond_records():
+        rebuilt = (
+            sites[record.right_global_index]
+            + np.asarray(record.right_image_shift) @ crystal.lattice
+            - sites[record.left_global_index]
+        )
+        np.testing.assert_allclose(rebuilt, record.vector_A, atol=1e-8)
+
+
 def _chemical_vectors(crystal):
     """The same multiset decoded from the annotated chemical graphs."""
     rows = Counter()
@@ -443,3 +467,34 @@ def test_split_molecule_keeps_its_bond_through_a_change_of_basis():
     (bond,) = result.molecules[0].chemical_entity.bonds
     assert np.abs(bond.atom2_image_shift).tolist() == [0, 0, 1]
     assert _stored_chemical_vectors(result) == _vectors(result)
+
+
+@pytest.mark.parametrize(
+    "matrix",
+    [
+        [[0, 1, 0], [0, 0, 1], [1, 0, 0]],  # b, c, a
+        [[1, 1, 0], [0, 1, 0], [0, 0, 1]],  # a + b, b, c
+        [[-1, 0, 0], [0, -1, 0], [0, 0, 1]],  # -a, -b, c
+    ],
+)
+@pytest.mark.parametrize("name", ["split", "self", "parallel", "zigzag"])
+def test_change_of_basis_only_renumbers_periodic_images(name, matrix):
+    # "split" is a finite molecule whose second atom was unwrapped across a face.
+    crystal = (
+        _chain("CO", [9.6, 0.7], 10.0) if name == "split" else _annotated(name)
+    )
+    _assert_records_rebuild_bonds(crystal)
+
+    result = crystal.transform_cell(matrix=matrix)
+
+    _assert_records_rebuild_bonds(result)
+    np.testing.assert_allclose(
+        _source_sites(result), _source_sites(crystal), atol=1e-8
+    )
+    _assert_records_rebuild_bonds(MolecularCrystal.from_ase_atoms(result.to_ase()))
+    back = result.transform_cell(matrix=np.linalg.inv(matrix))
+    assert [r.right_image_shift for r in back.get_bond_records()] == [
+        r.right_image_shift for r in crystal.get_bond_records()
+    ]
+    # Wrapping may move a molecule by a lattice vector; its image moves with it.
+    np.testing.assert_allclose(_source_sites(back), _source_sites(crystal), atol=1e-8)

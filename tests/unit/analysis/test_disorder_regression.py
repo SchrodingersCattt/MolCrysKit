@@ -1088,6 +1088,18 @@ def test_synthetic_zigzag_chain_topology(cif_data_dir: str):
         lengths.append(round(float(np.linalg.norm(vector)), 3))
     expected = sorted(round(r.distance_A, 3) for r in result.get_bond_records())
     assert sorted(lengths) == expected
+    # The public records count images in the new basis as the entity does.
+    sites = [
+        np.asarray(s.cartesian_position_A) - np.asarray(s.image_shift) @ result.lattice
+        for s in result.get_site_records()
+    ]
+    for record in result.get_bond_records():
+        rebuilt = (
+            sites[record.right_global_index]
+            + np.asarray(record.right_image_shift) @ result.lattice
+            - sites[record.left_global_index]
+        )
+        np.testing.assert_allclose(rebuilt, record.vector_A, atol=1e-8)
     supercell = result.get_supercell(1, 1, 3)
     assert Counter(m.get_chemical_formula() for m in supercell.molecules) == Counter(
         {"C6": 1}
