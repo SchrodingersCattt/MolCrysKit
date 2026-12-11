@@ -100,6 +100,10 @@ def _refresh_contiguous_bond_geometry(
         symbols = molecule.get_chemical_symbols()
         from .connectivity import classify_bond_role
 
+        # New records name atoms the way ``get_bond_records`` looks them up.
+        names = molecule.info.get("atom_indices")
+        if names is None or len(names) != len(molecule):
+            names = range(len(molecule))
         records = []
         for atom_i, atom_j, edge_data in molecule._graph.edges(data=True):
             left, right = sorted((int(atom_i), int(atom_j)))
@@ -111,8 +115,8 @@ def _refresh_contiguous_bond_geometry(
             edge_data["image_shift"] = image_shift
             records.append(
                 {
-                    "left": left,
-                    "right": right,
+                    "left": int(names[left]),
+                    "right": int(names[right]),
                     "right_image_shift": [0, 0, 0],
                     "vector": [float(value) for value in vector],
                     "role": classify_bond_role(symbols[left], symbols[right], distance),
@@ -175,6 +179,108 @@ def _refresh_contiguous_bond_geometry(
         refreshed_record["vector"] = [float(value) for value in vector]
         refreshed.append(refreshed_record)
     molecule.info["bond_records"] = refreshed
+
+
+def _set_positions_carrying_bonds(
+    molecule: "CrystalMolecule",
+    positions: np.ndarray,
+    new_cell: np.ndarray | None = None,
+) -> None:
+    """Move a molecule's atoms and carry its cached bond geometry with them.
+
+    A contact vector is the separation of its endpoints in this molecule plus a
+    lattice translation. The separation follows the new positions and the
+    translation is kept, so a contact stays on its periodic image whichever
+    coordinates its ``right_image_shift`` was counted from. Topology, shifts,
+    and roles are not touched. CIF ``frac_*`` arrays are dropped.
+
+    Pass ``new_cell`` when the coordinates move into a different lattice: the
+    translation then keeps its integer coefficients. ``molecule.cell`` must
+    still be the lattice the cached vectors belong to.
+    """
+    old_positions = molecule.get_positions()
+    old_cell = np.asarray(molecule.get_cell(), dtype=float)
+    molecule.set_positions(np.asarray(positions, dtype=float))
+    _strip_stale_frac_arrays(molecule)
+    new_positions = molecule.get_positions()
+
+    def carried(vector, left: int, right: int) -> np.ndarray:
+        translation = np.asarray(vector, dtype=float) - (
+            old_positions[right] - old_positions[left]
+        )
+        if new_cell is not None and abs(float(np.linalg.det(old_cell))) > 1e-12:
+            images = np.rint(np.linalg.solve(old_cell.T, translation))
+            translation = images @ np.asarray(new_cell, dtype=float)
+        return new_positions[right] - new_positions[left] + translation
+
+    graph = getattr(molecule, "_graph", None)
+    if graph is not None:
+        for first, second, edge_data in graph.edges(data=True):
+            left, right = sorted((int(first), int(second)))
+            if "vector" in edge_data:
+                vector = carried(edge_data["vector"], left, right)
+                edge_data["vector"] = vector
+            else:
+                vector = new_positions[right] - new_positions[left]
+            edge_data["distance"] = float(np.linalg.norm(vector))
+
+    records = molecule.info.get("bond_records")
+    if not records:
+        return
+    global_indices = molecule.info.get("atom_indices")
+    if global_indices is None:
+        global_indices = range(len(molecule))
+    global_to_local = {int(index): local for local, index in enumerate(global_indices)}
+
+    # Build new records: the payload may be shared with the molecule this one
+    # was copied from.
+    carried_records = []
+    for raw in records:
+        record = dict(raw)
+        try:
+            left = global_to_local[int(raw["left"])]
+            right = global_to_local[int(raw["right"])]
+            record["vector"] = [
+                float(value) for value in carried(raw["vector"], left, right)
+            ]
+        except (KeyError, TypeError, ValueError):
+            pass  # ``get_bond_records`` cannot map these records either.
+        carried_records.append(record)
+    molecule.info["bond_records"] = carried_records
+
+
+def _move_contiguous_atoms(
+    molecule: "CrystalMolecule",
+    positions: np.ndarray,
+) -> None:
+    """:func:`_set_positions_carrying_bonds` for an edited contiguous molecule.
+
+    A molecule that has a graph but no records also gets them from the graph.
+    """
+    _set_positions_carrying_bonds(molecule, positions)
+    if not molecule.info.get("bond_records"):
+        _refresh_contiguous_bond_geometry(molecule)
+
+
+def _rotate_bond_vectors(molecule: "CrystalMolecule", matrix: np.ndarray) -> None:
+    """Rotate the cached bond vectors (``vector @ matrix``) with the molecule.
+
+    Use this when the lattice rotates with the coordinates, so every contact
+    stays on its periodic image.
+    """
+    graph = getattr(molecule, "_graph", None)
+    if graph is not None:
+        for _, _, edge_data in graph.edges(data=True):
+            if "vector" in edge_data:
+                edge_data["vector"] = np.asarray(edge_data["vector"]) @ matrix
+    records = molecule.info.get("bond_records")
+    if records:
+        molecule.info["bond_records"] = [
+            {**record, "vector": (np.asarray(record["vector"]) @ matrix).tolist()}
+            if "vector" in record
+            else dict(record)
+            for record in records
+        ]
 
 
 class CrystalMolecule(Atoms):
