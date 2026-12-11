@@ -64,6 +64,14 @@
   non-periodic lattice vector.
 - `write_cif_asu` no longer drops bonds of a crystal read from a CIF. It took
   crystal-wide atom numbers for molecule-local ones.
+- `get_supercell`, `assemble_replica_supercell`, `write_cif` and `to_ase` take
+  contacts from `get_bond_records`. A bond held only by a graph edge's
+  `image_shift`, or by a finite molecule stored on both sides of a cell face,
+  was stretched, misplaced or dropped.
+- `from_ase_atoms` counts the image of every chemical bond again from the atoms
+  it is given. After `atoms.wrap()` or any move by lattice vectors the attached
+  chemistry kept the old shifts. A bond without one clear image now raises
+  `ValueError`. `to_ase` stores the bond records of annotated structures.
 
 ### Added
 

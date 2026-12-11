@@ -30,6 +30,7 @@ from ..constants.config import (
     PERIODIC_NEIGHBOR_TOLERANCE_A,
 )
 from ..utils.lattice_mic import minimum_image_cartesian
+from ._supercell_periodic import contact_images
 
 CHEMISTRY_INFO_KEY = "_molcrys_finite_chemistry_v1"
 CHEMISTRY_RETENTION_KEY = "molcrys_chemistry_retention"
@@ -37,6 +38,9 @@ CHEMISTRY_RETENTION_KEY = "molcrys_chemistry_retention"
 # come from releases that copied the bond record's source-site image.
 _SHIFT_CONVENTION_KEY = "image_shift_convention"
 _EMBEDDING_SHIFTS = "embedding"
+# The contact each bond of a component names, so that its image can be counted
+# again from the atoms that are imported.
+_CONTACT_VECTORS_KEY = "contact_vectors_A"
 # Chains, layers and frameworks travel in the same MCK-LN1 notation.
 _GRAPHS = (FiniteChemicalEntity, PeriodicChemicalEntity)
 _FINITE_STATUS = "complete_finite_graphs"
@@ -170,6 +174,42 @@ def _unsupported(reason: str) -> str:
     return json.dumps({"version": 1, "status": "unsupported", "reason": reason})
 
 
+def _contact_vectors(entity: Any, atoms: Any, index_of: dict) -> list:
+    """The contact of each bond, as a vector from ``atom1`` to ``atom2``.
+
+    A shift counts from the entity's embedding. Atoms that left it by lattice
+    translations alone are therefore read at their embedded positions; otherwise
+    the exported positions are used.
+    """
+    cell = np.asarray(atoms.cell, dtype=float)
+    inverse = np.linalg.pinv(cell)
+    positions = atoms.get_positions()
+    embedding = entity.embedding
+    if (
+        embedding is not None
+        and embedding.coordinate_system == "cartesian"
+        # An embedding left behind by renamed atoms places none of them.
+        and dict(embedding.coordinates_A).keys() >= {a.atom_id for a in entity.atoms}
+    ):
+        counted = positions.copy()
+        for atom in entity.atoms:
+            counted[index_of[atom.atom_id]] = embedding.position(atom.atom_id)
+        moved = positions - counted
+        images = np.where(atoms.pbc, np.rint(moved @ inverse), 0)
+        if np.allclose(
+            moved, images @ cell, atol=PERIODIC_NEIGHBOR_TOLERANCE_A, rtol=0
+        ):
+            positions = counted
+    return [
+        (
+            positions[index_of[bond.atom2_id]]
+            - positions[index_of[bond.atom1_id]]
+            + np.asarray(bond.atom2_image_shift) @ cell
+        ).tolist()
+        for bond in entity.bonds
+    ]
+
+
 def encode_finite_chemistry(crystal: Any, atoms: Any) -> str | None:
     """Encode complete graphs, or an explicit non-roundtrippable marker."""
     chemistry = crystal.chemistry
@@ -233,6 +273,7 @@ def encode_finite_chemistry(crystal: Any, atoms: Any) -> str | None:
         return _unsupported("chemistry is not available for every molecule")
 
     records = []
+    index_of = {atom_id: index for index, atom_id in enumerate(flat_ids)}
     for index, entity in enumerate(components):
         graph = _graph_only(entity)
         ids =tuple(atom.atom_id for atom in graph.atoms)
@@ -244,7 +285,14 @@ def encode_finite_chemistry(crystal: Any, atoms: Any) -> str | None:
         value = to_line_notation(aliased, dialect="mck-ln").value
         if _graph_only(_decode_notation(value)) != aliased:
             _fail("the graph cannot be represented faithfully by MCK-LN1")
-        records.append({"molecule_index": index, "atom_ids": ids, "graph": value})
+        records.append(
+            {
+                "molecule_index": index,
+                "atom_ids": ids,
+                "graph": value,
+                _CONTACT_VECTORS_KEY: _contact_vectors(entity, atoms, index_of),
+            }
+        )
     return json.dumps(
         {
             "version": 1,
@@ -331,6 +379,74 @@ def decode_finite_chemistry(atoms: Any, raw: Any) -> tuple:
     elif convention != _EMBEDDING_SHIFTS:
         _fail("unsupported image shift convention")
     return flat_ids, tuple(entities), crystal_status
+
+
+def count_images_from_atoms(atoms: Any, raw: str, decoded: tuple) -> tuple:
+    """Count every bond image of ``decoded`` again from ``atoms``.
+
+    For an import that builds a new crystal: atoms may have moved, or been
+    moved by lattice vectors, since the payload was written.
+    ``decode_finite_chemistry`` itself keeps the declared shifts, for readers
+    which check them against the atoms they are given.
+    """
+    flat_ids, entities, status = decoded
+    payload = json.loads(raw)
+    if payload.get(_SHIFT_CONVENTION_KEY) != _EMBEDDING_SHIFTS:
+        return decoded  # Already counted from these atoms.
+    vectors = [None] * len(entities)
+    for record in payload["components"]:
+        vectors[record["molecule_index"]] = record.get(_CONTACT_VECTORS_KEY)
+    entities = _follow_contacts(atoms, flat_ids, entities, vectors)
+    return flat_ids, tuple(entities), status
+
+
+def _follow_contacts(
+    atoms: Any, flat_ids: tuple[str, ...], entities: tuple, vectors: list
+) -> list:
+    """Give each bond the image its stored contact has between ``atoms``.
+
+    A bond whose contact no longer has one clear image is refused.
+    """
+    cell = np.asarray(atoms.cell, dtype=float)
+    inverse = np.linalg.pinv(cell)
+    pbc = np.asarray(atoms.pbc, dtype=bool)
+    positions = atoms.get_positions()
+    index_of = {atom_id: index for index, atom_id in enumerate(flat_ids)}
+
+    def followed(bond, vector):
+        first, second = index_of[bond.atom1_id], index_of[bond.atom2_id]
+        if first == second:
+            return bond
+        images = contact_images(
+            vector, positions[second] - positions[first], cell, inverse, pbc, True
+        )
+        if images is None:
+            _fail(
+                f"cannot tell which periodic contact bond "
+                f"{bond.atom1_id}-{bond.atom2_id} means after its atoms moved; "
+                f"delete atoms.info[{CHEMISTRY_INFO_KEY!r}] to import the "
+                "structure without chemistry"
+            )
+        return replace(bond, atom2_image_shift=tuple(int(v) for v in images))
+
+    result = []
+    for entity, raw in zip(entities, vectors):
+        try:
+            values = np.asarray(raw, dtype=float).reshape(len(entity.bonds), 3)
+        except (TypeError, ValueError):
+            values = None
+        if values is None or not np.all(np.isfinite(values)):
+            _fail("missing or invalid contact vectors")
+        result.append(
+            replace(
+                entity,
+                bonds=tuple(
+                    followed(bond, vector)
+                    for bond, vector in zip(entity.bonds, values)
+                ),
+            )
+        )
+    return result
 
 
 def _recorded_contacts(atoms: Any) -> dict[tuple[int, int], list[tuple]]:

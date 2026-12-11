@@ -650,7 +650,10 @@ def write_cif(
     all_masses = []
     molecule_offsets = []
     all_bond_edges = []
-    global_indices = crystal._molecule_global_indices()
+    # Note the graphs the crystal already holds before reading its contacts,
+    # which may perceive more of them.
+    materialized = [getattr(mol, "_graph", None) for mol in crystal.molecules]
+    crossing = crossing_contacts(crystal)
 
     for molecule_index, mol in enumerate(crystal.molecules):
         molecule_offsets.append(len(all_symbols))
@@ -774,11 +777,9 @@ def write_cif(
         # Preserve an already-materialized molecular graph.  Do not trigger
         # fresh geometric bond perception for molecules that have no graph:
         # explicit template connectivity is the source of truth here.
-        graph = getattr(mol, "_graph", None)
+        graph = materialized[molecule_index]
         if graph is not None:
-            periodic_vectors = crossing_contacts(
-                mol, global_indices[molecule_index], crystal.lattice
-            )
+            periodic_vectors = crossing.get(molecule_index, {})
             # A contact with an atom's own image, or between two images of a
             # pair the graph does not join, is held by the records alone.
             record_only = [

@@ -483,9 +483,21 @@ def _parallel_contact_crystal(image_shift):
 
 
 def _without_convention(atoms):
+    """The payload as releases without a convention wrote it.
+
+    They stored bond records only for self or parallel contacts.
+    """
     payload = _payload(atoms)
     del payload["image_shift_convention"]
+    for component in payload["components"]:
+        del component["contact_vectors_A"]
     _store(atoms, payload)
+    pairs = [
+        (record["molecule_index"], record["left"], record["right"])
+        for record in atoms.info.get("_molcrys_bond_records", ())
+    ]
+    if len(set(pairs)) == len(pairs) and all(left != right for _, left, right in pairs):
+        atoms.info.pop("_molcrys_bond_records", None)
     return atoms
 
 

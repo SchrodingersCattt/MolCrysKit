@@ -5,20 +5,25 @@ in its own way; what it decodes to has to agree after one feature's output is
 handed to the next.
 """
 
+import warnings
 from collections import Counter
+from io import StringIO
 from pathlib import Path
 
 import networkx as nx
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.io import read, write
 
 from molcrys_kit.chemistry.annotation import annotate_chemistry
+from molcrys_kit.constants.config import KEY_ATOM_ID, KEY_BOND_RECORDS_INFO
 from molcrys_kit.io.cif import read_mol_crystal
 from molcrys_kit.io.output import write_cif
 from molcrys_kit.operations import assemble_replica_supercell
 from molcrys_kit.operations.hydrogen_completion import add_hydrogens
 from molcrys_kit.operations.molecule_manipulation import translate_molecule
+from molcrys_kit.structures._chemistry_metadata import CHEMISTRY_INFO_KEY
 from molcrys_kit.structures.crystal import MolecularCrystal
 from molcrys_kit.structures.molecule import CrystalMolecule
 
@@ -185,3 +190,157 @@ def test_replicas_stored_a_cell_apart_do_not_overlap():
 
     first, second = (m.positions[0, 0] for m in assembled.molecules)
     assert (second - first) % 12.0 == pytest.approx(6.0)
+
+
+def _shifted_edge_crystal(x, a):
+    """Two carbons bonded across the cell face, said by the graph edge alone."""
+    lattice = np.diag([a, 10.0, 11.0])
+    molecule = CrystalMolecule(
+        Atoms("CC", positions=[[0, 0, 0], [x, 0, 0]], cell=lattice, pbc=True),
+        check_pbc=False,
+    )
+    molecule._graph = nx.Graph()
+    molecule._graph.add_edge(
+        0, 1, vector=np.array([x - a, 0, 0]), image_shift=np.array([-1, 0, 0])
+    )
+    return MolecularCrystal(lattice, [molecule])
+
+
+@pytest.mark.parametrize("x, a", [(0.5, 2.0), (2.5, 4.0)])
+def test_graph_only_contact_survives_supercell_and_ase(x, a):
+    crystal = _shifted_edge_crystal(x, a)
+    expected = _vectors(crystal)
+
+    supercell = _shifted_edge_crystal(x, a).get_supercell(2, 1, 1)
+    restored = MolecularCrystal.from_ase_atoms(crystal.to_ase())
+
+    assert _vectors(supercell) == expected + expected
+    assert _vectors(restored) == expected
+
+
+def test_graph_only_contact_survives_cif(tmp_path):
+    # The stored atoms are 2.5 A apart, so only the written image bonds them.
+    crystal = _shifted_edge_crystal(2.5, 4.0)
+    path = str(tmp_path / "edge.cif")
+
+    write_cif(crystal, path)
+
+    assert _vectors(read_mol_crystal(path)) == _vectors(crystal)
+
+
+def _stored_chemical_vectors(crystal):
+    """The contacts of the chemistry as it is attached, without annotating again."""
+    rows = Counter()
+    lattice = np.asarray(crystal.lattice, dtype=float)
+    for molecule in crystal.molecules:
+        ids = map(str, molecule.arrays[KEY_ATOM_ID])
+        positions = dict(zip(ids, molecule.positions))
+        for bond in molecule.chemical_entity.bonds:
+            vector = (
+                positions[bond.atom2_id]
+                - positions[bond.atom1_id]
+                + np.asarray(bond.atom2_image_shift) @ lattice
+            )
+            vector = np.round(vector, 3) + 0.0
+            rows[max(tuple(vector), tuple(0.0 - vector))] += 1
+    return rows
+
+
+def _annotated(name):
+    crystals = {
+        "finite": lambda: _chain("CO", [2.0, 3.1], 10.0),
+        "zigzag": lambda: MolecularCrystal.from_ase(
+            Atoms(
+                "CC",
+                positions=[[0, 5, 5], [1.275, 5.8, 5]],
+                cell=np.diag([2.55, 10, 10]),
+                pbc=True,
+            )
+        ),
+        **{key: (lambda key=key: _periodic_chains()[key]) for key in ("self", "parallel")},
+    }
+    crystal = crystals[name]()
+    annotate_chemistry(crystal)
+    return crystal
+
+
+def _extxyz(atoms):
+    stream = StringIO()
+    write(stream, atoms, format="extxyz")
+    stream.seek(0)
+    return read(stream, format="extxyz")
+
+
+@pytest.mark.parametrize("via_extxyz", [False, True])
+@pytest.mark.parametrize("name", ["finite", "self", "parallel", "zigzag"])
+def test_chemistry_is_recounted_after_an_atom_moved_by_a_lattice_vector(
+    name, via_extxyz
+):
+    crystal = _annotated(name)
+    atoms = crystal.to_ase()
+    atoms.positions[-1] += atoms.cell[0]
+    if via_extxyz:
+        atoms = _extxyz(atoms)
+
+    restored = MolecularCrystal.from_ase_atoms(atoms)
+
+    assert _vectors(restored) == _vectors(crystal)
+    assert _stored_chemical_vectors(restored) == _vectors(crystal)
+
+
+@pytest.mark.parametrize("a", [4.0, 10.0])
+def test_chemistry_follows_a_molecule_turned_and_wrapped_after_export(a):
+    crystal = _chain("CO", [2.0, 3.1], a)
+    annotate_chemistry(crystal)
+    atoms = crystal.to_ase()
+    # Turn the molecule end over end and put it across a cell face.
+    atoms.positions[:] = [[0.4, 5, 5], [a - 0.7, 5, 5]]
+
+    with pytest.warns(UserWarning, match="moved with the atoms"):
+        restored = MolecularCrystal.from_ase_atoms(atoms)
+
+    expected = Counter({(1.1, 0.0, 0.0): 1})
+    assert _vectors(restored) == expected
+    assert _stored_chemical_vectors(restored) == expected
+
+
+def test_relaxed_annotated_molecule_keeps_its_bonds_without_a_warning():
+    atoms = _annotated("finite").to_ase()
+    atoms.positions[1, 0] += 0.05
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        restored = MolecularCrystal.from_ase_atoms(atoms)
+
+    expected = Counter({(1.15, 0.0, 0.0): 1})
+    assert _vectors(restored) == expected
+    assert _stored_chemical_vectors(restored) == expected
+
+
+def test_chemistry_is_refused_when_a_bond_was_stretched_across_the_cell():
+    atoms = _annotated("finite").to_ase()
+    # 5.1 A apart in a 10 A cell: the nearest image is 4.9 A the other way.
+    atoms.positions[1, 0] += 4.0
+
+    with pytest.raises(ValueError, match="which periodic contact"):
+        MolecularCrystal.from_ase_atoms(atoms)
+
+
+def test_atoms_wrapped_after_annotation_export_the_annotated_contact():
+    crystal = _annotated("finite")
+    crystal.molecules[0].positions[1] += crystal.lattice[0]
+
+    restored = MolecularCrystal.from_ase_atoms(crystal.to_ase())
+
+    assert _stored_chemical_vectors(restored) == Counter({(1.1, 0.0, 0.0): 1})
+
+
+def test_chemistry_is_refused_when_a_contact_has_no_clear_image():
+    # A 1.5 A bond in a 2.55 A period: after a 1 A move two images are close.
+    atoms = _annotated("zigzag").to_ase()
+    atoms.positions[1, 0] += 1.0
+
+    with pytest.raises(ValueError, match="which periodic contact"):
+        MolecularCrystal.from_ase_atoms(atoms)
+    del atoms.info[CHEMISTRY_INFO_KEY], atoms.info[KEY_BOND_RECORDS_INFO]
+    assert MolecularCrystal.from_ase_atoms(atoms).chemistry is None

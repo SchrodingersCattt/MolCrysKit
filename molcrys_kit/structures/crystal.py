@@ -1722,7 +1722,9 @@ class MolecularCrystal:
 
         # Ordinary simple graphs are reconstructed on import. Preserve full
         # provenance only when geometry cannot express every contact: it also
-        # cannot tell the alternatives of a disordered site apart.
+        # cannot tell the alternatives of a disordered site apart. Annotated
+        # structures keep it too, so that bonds and records stay in step when
+        # atoms are moved by lattice vectors.
         from ._supercell_periodic import crossing_contacts, has_disorder
 
         has_non_simple_bonds = False
@@ -1742,11 +1744,11 @@ class MolecularCrystal:
             if has_non_simple_bonds:
                 break
         # A contact across a cell boundary is not a short distance either.
-        if has_non_simple_bonds or any(map(has_disorder, self.molecules)) or any(
-            crossing_contacts(molecule, global_indices, self.lattice)
-            for molecule, global_indices in zip(
-                self.molecules, self._molecule_global_indices()
-            )
+        if (
+            has_non_simple_bonds
+            or any(map(has_disorder, self.molecules))
+            or chemistry_payload is not None
+            or crossing_contacts(self)
         ):
             bond_records = self.get_bond_records()
             # The stable IDs find the atoms again after a reorder or deletion.
@@ -1805,13 +1807,18 @@ class MolecularCrystal:
         from ._chemistry_metadata import (
             CHEMISTRY_INFO_KEY,
             attach_finite_chemistry,
+            count_images_from_atoms,
             decode_finite_chemistry,
         )
 
         chemistry_payload = atoms.info.get(CHEMISTRY_INFO_KEY)
         decoded_chemistry = None
         if CHEMISTRY_INFO_KEY in atoms.info:
-            decoded_chemistry = decode_finite_chemistry(atoms, chemistry_payload)
+            decoded_chemistry = count_images_from_atoms(
+                atoms,
+                chemistry_payload,
+                decode_finite_chemistry(atoms, chemistry_payload),
+            )
 
         mol_idx = atoms.arrays.get("molecule_index")
         if mol_idx is None:
@@ -1905,7 +1912,11 @@ class MolecularCrystal:
             )
             outcomes.append(
                 restore_contacts(
-                    molecule, records, atoms.get_cell().array, atoms.get_pbc()
+                    molecule,
+                    records,
+                    atoms.get_cell().array,
+                    atoms.get_pbc(),
+                    annotated=decoded_chemistry is not None,
                 )
             )
         for outcome, consequence in (

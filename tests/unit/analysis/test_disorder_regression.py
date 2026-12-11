@@ -199,6 +199,11 @@ CASES: list[CifCase] = [
         "synthetic_two_pairs_inversion.cif", 8,
         expected_element_totals={"C": 2, "O": 2, "N": 4}, minimum_random_replicas=1,
     ),
+    CifCase(
+        "synthetic-face-split-pair",
+        "synthetic_face_split_pair.cif", 4,
+        expected_element_totals={"C": 1, "O": 1, "N": 2}, minimum_random_replicas=1,
+    ),
     # --- locked baseline (currently green on main) ---
     CifCase(
         "olex2-embedded-fcf", "olex2_embedded_fcf.cif", 1,
@@ -980,6 +985,41 @@ def test_synthetic_two_pairs_inversion_topology(cif_data_dir: str, tmp_path):
     rows = target.read_text(encoding="utf-8")
     assert "  C1 O1 1.130000" in rows
     assert "  N1 N2 1.100000" in rows
+
+
+def test_synthetic_face_split_pair_topology(cif_data_dir: str):
+    """A molecule that ASE wraps across a face keeps its bond into a supercell."""
+    from molcrys_kit.chemistry.annotation import annotate_chemistry
+    from molcrys_kit.constants.config import KEY_ATOM_ID
+    from molcrys_kit.io.cif import read_mol_crystal
+    from molcrys_kit.structures import MolecularCrystal
+
+    path = os.path.join(cif_data_dir, "synthetic_face_split_pair.cif")
+    _, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 4
+    assert formulas == Counter({"C1O1": 1, "N2": 1})
+
+    crystal = read_mol_crystal(path)
+    annotate_chemistry(crystal)
+    atoms = crystal.to_ase()
+    contiguous = atoms.positions.copy()
+    atoms.wrap()
+    assert not np.allclose(atoms.positions, contiguous)
+    restored = MolecularCrystal.from_ase_atoms(atoms)
+    for molecule in restored.molecules:
+        (bond,) = molecule.chemical_entity.bonds
+        ids = [str(value) for value in molecule.arrays[KEY_ATOM_ID]]
+        first, second = ids.index(bond.atom1_id), ids.index(bond.atom2_id)
+        vector = molecule.positions[second] - molecule.positions[first]
+        vector = vector + np.asarray(bond.atom2_image_shift) @ restored.lattice
+        assert np.linalg.norm(vector) == pytest.approx(1.1, abs=1e-6)
+
+    supercell = restored.get_supercell(2, 1, 1)
+
+    assert Counter(m.get_chemical_formula() for m in supercell.molecules) == Counter(
+        {"CO": 2, "N2": 2}
+    )
+    assert [round(r.distance_A, 3) for r in supercell.get_bond_records()] == [1.1] * 4
 
 
 def test_olex2_embedded_fcf_topology(cif_data_dir: str):

@@ -1,11 +1,11 @@
 """Keep the contacts of periodic components, which leave their coordinates.
 
-A chain, layer or framework reaches neighbouring cells through its bond
-records. Its molecule's coordinates alone cannot express those contacts, so
-supercells, replica assembly, CIF export and the ASE round trip all take them
-from the records. In a supercell each contact is re-targeted to the copy it now
-lands in, and copies joined by a contact become one molecule. Finite molecules
-are copied one by one.
+A chain, layer or framework reaches neighbouring cells through bonds that its
+molecule's coordinates alone cannot express, and so does a finite molecule
+stored in pieces. Supercells, replica assembly, CIF export and the ASE round
+trip take those contacts from ``get_bond_records``. In a supercell each contact
+is re-targeted to the copy it now lands in, and copies joined by a contact
+become one molecule. Other molecules are copied one by one.
 """
 
 from __future__ import annotations
@@ -28,7 +28,7 @@ from ..constants.config import (
     PERIODIC_NEIGHBOR_TOLERANCE_A,
     RESTORED_CONTACT_MAX_CHANGE_A,
 )
-from .connectivity import _translational_rank
+from ..utils.lattice_mic import minimum_image_cartesian
 from .molecule import CrystalMolecule
 
 
@@ -45,92 +45,118 @@ def _record_offset(positions, left, right, vector, lattice, inverse, pbc):
     return tuple(int(value) for value in images)
 
 
-def crossing_contacts(molecule: Any, global_indices: list, lattice: Any) -> dict:
+def _stored_contacts(crystal: Any) -> dict[int, list]:
+    """Bond records of the molecules with a contact that leaves its atoms.
+
+    A geometric bond joins the stored atoms. Only a bond record or a graph edge
+    with an image shift can reach another periodic image, so the records of the
+    crystal are asked for only when a molecule has either. Everything comes from
+    ``get_bond_records``, whichever of the two holds the contact.
+    """
+    lattice = np.asarray(crystal.lattice, dtype=float)
+    inverse = np.linalg.pinv(lattice)
+
+    candidates = set()
+    for index, (molecule, global_indices) in enumerate(
+        zip(crystal.molecules, crystal._molecule_global_indices())
+    ):
+        graph = getattr(molecule, "_graph", None)
+        if graph is not None and any(
+            np.any(data.get("image_shift", 0)) for *_, data in graph.edges(data=True)
+        ):
+            candidates.add(index)
+            continue
+        local = {int(value): i for i, value in enumerate(global_indices)}
+        for raw in molecule.info.get("bond_records", ()):
+            try:
+                left, right = local[int(raw["left"])], local[int(raw["right"])]
+                offset = _record_offset(
+                    molecule.positions,
+                    left,
+                    right,
+                    raw["vector"],
+                    lattice,
+                    inverse,
+                    True,
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+            if offset != (0, 0, 0):
+                candidates.add(index)
+                break
+    if not candidates:
+        return {}
+
+    stored = {index: [] for index in sorted(candidates)}
+    for record in crystal.get_bond_records():
+        if record.molecule_index in stored:
+            stored[record.molecule_index].append(record)
+    return stored
+
+
+def crossing_contacts(crystal: Any) -> dict[int, dict]:
     """Contact vectors of the atom pairs bonded to another periodic image.
 
-    Keys are local ``(left, right)`` pairs with ``left <= right``; the values
-    are all stored contact vectors of that pair. Pairs whose records only join
-    the two stored atoms are left out, as are records of other coordinates.
+    Maps a molecule index to ``{(left, right): vectors}`` with local indices,
+    ``left <= right``, and all contact vectors of that pair. Pairs whose
+    contacts only join the two stored atoms are left out, as are records of
+    other coordinates.
     """
-    records = molecule.info.get("bond_records")
-    if not records:
-        return {}
-    local = {int(value): i for i, value in enumerate(global_indices)}
-    lattice = np.asarray(lattice, dtype=float)
+    lattice = np.asarray(crystal.lattice, dtype=float)
     inverse = np.linalg.pinv(lattice)
-    positions = molecule.get_positions()
-    vectors, crossing = {}, set()
-    for raw in records:
-        try:
-            left, right = local[int(raw["left"])], local[int(raw["right"])]
-            vector = np.asarray(raw["vector"], dtype=float)
-        except (KeyError, TypeError, ValueError):
-            continue
-        if left > right:
-            left, right, vector = right, left, -vector
-        offset = _record_offset(
-            positions, left, right, vector, lattice, inverse, True
-        )
-        if offset is None:
-            continue
-        vectors.setdefault((left, right), []).append(vector)
-        if any(offset):
-            crossing.add((left, right))
-    return {pair: vectors[pair] for pair in crossing}
+    crossing = {}
+    for index, records in _stored_contacts(crystal).items():
+        positions = crystal.molecules[index].get_positions()
+        vectors, leaving = {}, set()
+        for record in records:
+            left, right = record.left_local_index, record.right_local_index
+            vector = np.asarray(record.vector_A, dtype=float)
+            if left > right:
+                left, right, vector = right, left, -vector
+            offset = _record_offset(
+                positions, left, right, vector, lattice, inverse, True
+            )
+            if offset is None:
+                continue
+            vectors.setdefault((left, right), []).append(vector)
+            if any(offset):
+                leaving.add((left, right))
+        if leaving:
+            crossing[index] = {pair: vectors[pair] for pair in leaving}
+    return crossing
 
 
 def periodic_contacts(crystal: Any) -> dict[int, list[tuple]]:
-    """Return ``(left, right, offset, record)`` rows for periodic molecules.
+    """Return ``(left, right, offset, record)`` rows for molecules to rejoin.
 
     ``left`` and ``right`` are local atom indices and ``offset`` is the lattice
     translation from the stored position of ``right`` to the image it contacts.
-    A molecule is listed when its contacts wind around a periodic axis.
+    A molecule is listed when a contact leaves its stored atoms: that of every
+    chain, layer and framework, and of a finite molecule stored in pieces.
     """
     lattice = np.asarray(crystal.lattice, dtype=float)
     inverse = np.linalg.pinv(lattice)
     pbc = np.asarray(crystal.pbc, dtype=bool)
 
-    def offset(molecule, left, right, vector):
-        return _record_offset(
-            molecule.positions, left, right, vector, lattice, inverse, pbc
-        )
-
-    # Only a stored record can leave its molecule's own coordinates, so look
-    # at those before asking for the full records of the crystal.
-    candidates = []
-    for index, (molecule, global_indices) in enumerate(
-        zip(crystal.molecules, crystal._molecule_global_indices())
-    ):
-        local = {int(value): i for i, value in enumerate(global_indices)}
-        for raw in molecule.info.get("bond_records", ()):
-            try:
-                left, right = local[int(raw["left"])], local[int(raw["right"])]
-                if offset(molecule, left, right, raw["vector"]) != (0, 0, 0):
-                    candidates.append(index)
-                    break
-            except (KeyError, TypeError, ValueError):
-                continue
-    if not candidates:
-        return {}
-
-    records = crystal.get_bond_records()
     periodic = {}
-    for index in candidates:
+    for index, records in _stored_contacts(crystal).items():
         molecule = crystal.molecules[index]
         contacts = [
             (
                 record.left_local_index,
                 record.right_local_index,
-                offset(
-                    molecule,
+                _record_offset(
+                    molecule.positions,
                     record.left_local_index,
                     record.right_local_index,
                     record.vector_A,
+                    lattice,
+                    inverse,
+                    pbc,
                 ),
                 record,
             )
             for record in records
-            if record.molecule_index == index
         ]
         if any(shift is None for _, _, shift, _ in contacts):
             warnings.warn(
@@ -140,12 +166,7 @@ def periodic_contacts(crystal: Any) -> dict[int, list[tuple]]:
                 stacklevel=3,
             )
             continue
-        rank, _ = _translational_rank(
-            tuple(str(atom) for atom in range(len(molecule))),
-            tuple((str(left), str(right), shift) for left, right, shift, _ in contacts),
-            tuple(bool(flag) for flag in pbc),
-        )
-        if rank:
+        if any(any(shift) for _, _, shift, _ in contacts):
             periodic[index] = contacts
     return periodic
 
@@ -542,39 +563,90 @@ def has_disorder(molecule: Any) -> bool:
     return groups is not None and bool(np.any(np.asarray(groups) != 0))
 
 
-def _follow_atoms(positions, pairs, records, lattice, inverse, pbc):
+def contact_images(
+    previous: np.ndarray,
+    separation: np.ndarray,
+    lattice: np.ndarray,
+    inverse: np.ndarray,
+    pbc: np.ndarray,
+    short_bonds: bool,
+) -> np.ndarray | None:
+    """Lattice images that join two moved atoms of a known contact, or ``None``.
+
+    ``previous`` is the contact vector before the atoms moved and ``separation``
+    their stored separation now. The image nearest ``previous`` is taken while
+    the vector has changed by less than :data:`RESTORED_CONTACT_MAX_CHANGE_A`
+    and by less than half the closest spacing of a periodic lattice plane, so no
+    other image fits. With ``short_bonds``, a contact that was shorter than that
+    half spacing may have changed further, to the one image of the pair that is
+    still that short. It must also have kept its length, as a molecule that
+    turned does, or be the image nearest ``previous``.
+    """
+    with np.errstate(divide="ignore"):
+        spacings = 1.0 / np.linalg.norm(inverse, axis=0)
+    half = min([np.inf, *(0.5 * spacings[pbc])])
+
+    def images(vector):
+        return np.where(pbc, np.rint((vector - separation) @ inverse), 0).astype(int)
+
+    offset = images(previous)
+    change = np.linalg.norm(separation + offset @ lattice - previous)
+    if change < min(RESTORED_CONTACT_MAX_CHANGE_A, half):
+        return offset
+    if short_bonds and np.linalg.norm(previous) < half:
+        nearest = (
+            minimum_image_cartesian(separation, lattice, pbc)
+            if pbc.any()
+            else separation
+        )
+        length = np.linalg.norm(nearest)
+        if length < half:
+            chosen = images(nearest)
+            stretch = abs(length - np.linalg.norm(previous))
+            if stretch < RESTORED_CONTACT_MAX_CHANGE_A or np.array_equal(chosen, offset):
+                return chosen
+    return None
+
+
+def _follow_atoms(positions, pairs, records, lattice, inverse, pbc, short_bonds):
     """Records and offsets of atoms moved since serialisation, or ``None``.
 
-    A contact keeps its two atoms and the lattice image that joins them; only
-    its vector follows them. That is trusted while no vector has changed by
-    :data:`RESTORED_CONTACT_MAX_CHANGE_A` or by half the closest spacing of a
-    periodic lattice plane, whichever is less, so no other image can fit.
+    A contact keeps its two atoms; :func:`contact_images` finds the image that
+    now joins them, and every contact must have one.
     """
-    spacings = 1.0 / np.linalg.norm(inverse, axis=0)
-    limit = min([RESTORED_CONTACT_MAX_CHANGE_A, *(0.5 * spacings[pbc])])
     moved, offsets = [], []
     for (left, right), record in zip(pairs, records):
-        previous = np.asarray(record["vector"], dtype=float)
         separation = positions[right] - positions[left]
-        offset = np.where(pbc, np.rint((previous - separation) @ inverse), 0)
-        offset = offset.astype(int)
-        vector = separation + offset @ lattice
-        if np.linalg.norm(vector - previous) >= limit:
+        offset = contact_images(
+            np.asarray(record["vector"], dtype=float),
+            separation,
+            lattice,
+            inverse,
+            pbc,
+            short_bonds,
+        )
+        if offset is None:
             return None
+        vector = separation + offset @ lattice
         moved.append({**record, "vector": [float(value) for value in vector]})
         offsets.append(tuple(int(value) for value in offset))
     return moved, offsets
 
 
-def restore_contacts(molecule: Any, records: list, lattice: Any, pbc: Any) -> str:
+def restore_contacts(
+    molecule: Any, records: list, lattice: Any, pbc: Any, annotated: bool = False
+) -> str:
     """Attach serialised bond records to a molecule rebuilt from ASE atoms.
 
     The records are the molecule's topology: its graph is built from them, not
     from distances. Returns ``"kept"`` when they still describe the coordinates
-    and ``"followed"`` when atoms moved slightly and contacts that geometry
-    cannot find again (periodic ones, or those of a disordered molecule) were
-    moved with them. Otherwise returns ``"geometry"`` and leaves the molecule on
-    its geometric bonds.
+    and ``"followed"`` when atoms moved and contacts that geometry cannot find
+    again (periodic ones, or those of a disordered molecule) were moved with
+    them. Otherwise returns ``"geometry"`` and leaves the molecule on its
+    geometric bonds.
+
+    An ``annotated`` molecule keeps its records whenever they can follow, by the
+    rule that counts the images of its chemical bonds.
 
     Raises ``ValueError`` when self or parallel contacts cannot be followed.
     """
@@ -596,14 +668,17 @@ def restore_contacts(molecule: Any, records: list, lattice: Any, pbc: Any) -> st
         distinct = all(left != right for left, right in pairs) and len(
             {frozenset(pair) for pair in pairs}
         ) == len(pairs)
-        followed = _follow_atoms(positions, pairs, records, lattice, inverse, pbc)
-        if followed is not None and (
+        followed = _follow_atoms(
+            positions, pairs, records, lattice, inverse, pbc, annotated
+        )
+        beyond_geometry = followed is not None and (
             not distinct
             or has_disorder(molecule)
             or any(any(offset) for offset in followed[1])
-        ):
+        )
+        if beyond_geometry or (annotated and followed is not None):
             records, offsets = followed
-            status = "followed"
+            status = "followed" if beyond_geometry else "kept"
         elif distinct:
             return "geometry"
         else:

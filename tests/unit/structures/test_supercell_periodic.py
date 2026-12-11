@@ -163,7 +163,7 @@ def test_finite_guests_are_still_copied_one_by_one():
     _assert_records_match_atoms(supercell)
 
 
-def test_finite_molecule_stored_across_a_face_is_not_joined():
+def test_finite_molecule_stored_across_a_face_keeps_its_bond():
     crystal = MolecularCrystal.from_ase(
         Atoms(
             "CO",
@@ -180,8 +180,9 @@ def test_finite_molecule_stored_across_a_face_is_not_joined():
 
     supercell = crystal.get_supercell(2, 1, 1)
 
+    # Still two molecules, and neither reaches across the doubled cell.
     assert [len(m) for m in supercell.molecules] == [2, 2]
-    assert all("bond_records" not in m.info for m in supercell.molecules)
+    assert [round(r.distance_A, 3) for r in supercell.get_bond_records()] == [1.1, 1.1]
 
 
 def test_periodic_chemistry_is_reported_as_unavailable():
