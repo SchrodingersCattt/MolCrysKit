@@ -30,6 +30,12 @@ COFRAME_MIN_CELL_VOLUME_A3 = 1.0e-9
 # the mapped input endpoint, modulo one lattice translation per molecule.
 COFRAME_ENDPOINT_TOLERANCE_A = 1.0e-8
 
+# Largest accepted deviation (Angstrom) of a residual-policy shape from the
+# start shape at path parameter 0 and from the mapped end shape at 1, and the
+# largest accepted drift of its mass-weighted centre from the origin at any
+# evaluated path parameter.
+COFRAME_RESIDUAL_SHAPE_TOLERANCE_A = 1.0e-8
+
 # Two distinct atom mappings whose centred Kabsch RMSDs differ by no more than
 # this value (Angstrom) are treated as equally good, so the correspondence is
 # ambiguous and is not chosen automatically in the conformational mode.

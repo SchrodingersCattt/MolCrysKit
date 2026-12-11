@@ -10,10 +10,13 @@ import numpy as np
 import pytest
 from ase import Atoms
 
+import dataclasses
+
 from molcrys_kit.constants.coframe import (
     COFRAME_ENDPOINT_TOLERANCE_A,
     COFRAME_METADATA_KEY,
 )
+from molcrys_kit.structures.molecule import _refresh_contiguous_bond_geometry
 from molcrys_kit.operations import (
     CoFrameAmbiguousMappingError,
     CoFrameCellError,
@@ -23,6 +26,7 @@ from molcrys_kit.operations import (
     CoFrameError,
     CoFrameMode,
     CoFrameResidualPolicy,
+    CoFrameResidualPolicyError,
     CoFrameStereoError,
     interpolate_coframe,
     interpolate_crystal,
@@ -701,6 +705,7 @@ def test_named_errors_remain_value_errors():
         CoFrameConnectivityError,
         CoFrameCorrespondenceError,
         CoFrameEndpointError,
+        CoFrameResidualPolicyError,
         CoFrameStereoError,
     ):
         assert issubclass(error, CoFrameError)
@@ -749,14 +754,79 @@ def test_residual_policy_that_misses_the_endpoint_is_reported():
     def frozen(context):
         return lambda lam: context.reference
 
-    with pytest.raises(CoFrameEndpointError, match="deviate from the mapped inputs"):
+    with pytest.raises(CoFrameResidualPolicyError, match="misses the mapped end shape"):
         interpolate_coframe(start, end, mode="conformational", residual_policy=frozen)
+    # The contract does not depend on endpoint frames being generated.
+    with pytest.raises(CoFrameResidualPolicyError, match="molecule 0 at path parameter 1"):
+        interpolate_coframe(
+            start, end, mode="conformational", residual_policy=frozen,
+            include_endpoints=False,
+        )
+
+    def wrong_start(context):
+        return lambda lam: context.target
+
+    with pytest.raises(CoFrameResidualPolicyError, match="misses the start shape"):
+        interpolate_coframe(
+            start, end, mode="conformational", residual_policy=wrong_start,
+            include_endpoints=False,
+        )
 
     def malformed(context):
         return lambda lam: context.reference[:2]
 
-    with pytest.raises(CoFrameError, match="invalid shape"):
+    with pytest.raises(CoFrameResidualPolicyError, match="invalid shape"):
         interpolate_coframe(start, end, mode="conformational", residual_policy=malformed)
+    with pytest.raises(CoFrameResidualPolicyError, match="must return a function"):
+        interpolate_coframe(
+            start, end, mode="conformational", residual_policy=lambda context: None
+        )
+    assert issubclass(CoFrameResidualPolicyError, CoFrameError)
+    assert not issubclass(CoFrameResidualPolicyError, CoFrameEndpointError)
+
+
+def test_residual_policy_is_checked_at_every_sampled_path_parameter():
+    start, end = _flexible_pair()
+
+    def interior_nan(context):
+        residual = context.target - context.reference
+
+        def shape(lam):
+            if 0.0 < lam < 1.0:
+                return np.full_like(context.reference, np.nan)
+            return context.reference + lam * residual
+
+        return shape
+
+    for include_endpoints in (True, False):
+        with pytest.raises(
+            CoFrameResidualPolicyError, match="invalid shape for molecule 0 at path parameter 0.25"
+        ):
+            interpolate_coframe(
+                start, end, mode="conformational", residual_policy=interior_nan,
+                n_images=5 if include_endpoints else 3,
+                include_endpoints=include_endpoints,
+            )
+
+
+def test_residual_policy_must_keep_the_mass_weighted_centre():
+    start, end = _flexible_pair()
+
+    def drifting(context):
+        residual = context.target - context.reference
+
+        def shape(lam):
+            bump = np.array([0.3, 0.0, 0.0]) * lam * (1.0 - lam)
+            return context.reference + lam * residual + bump
+
+        return shape
+
+    with pytest.raises(
+        CoFrameResidualPolicyError, match="mass-weighted centre .* molecule 0 at path parameter 0.5"
+    ):
+        interpolate_coframe(
+            start, end, mode="conformational", residual_policy=drifting, n_images=3
+        )
 
 
 @pytest.mark.parametrize(
@@ -809,3 +879,190 @@ def test_metadata_survives_an_ase_round_trip_as_plain_data():
     frame = interpolate_coframe(start, end, mode="conformational", n_images=3)[1]
     record = frame.to_ase().info[COFRAME_METADATA_KEY]
     assert json.loads(json.dumps(record)) == record
+
+
+# ── caller-supplied correspondence is still validated ───────────────────────
+
+
+@pytest.mark.parametrize("mode", ["rigid", "conformational"])
+@pytest.mark.parametrize("variable_cell", [False, True])
+def test_supplied_matches_rules(mode, variable_cell):
+    start, end = _two_molecule_pair(SKEW_END if variable_cell else SKEW)
+    matcher = match_molecules_vc if variable_cell else match_molecules
+    matches = matcher(start, end)
+
+    def run(**options):
+        return interpolate_coframe(
+            start, end, mode=mode, variable_cell=variable_cell, n_images=3, **options
+        )
+
+    automatic = run()
+    complete = run(matches=matches)
+    assert _geometry_bytes(complete) == _geometry_bytes(automatic)
+    assert {
+        item["source"] for item in complete[0].metadata[COFRAME_METADATA_KEY]["correspondence"]
+    } == {"caller"}
+
+    with pytest.raises(CoFrameCorrespondenceError, match="matches is empty"):
+        run(matches=[])
+    with pytest.raises(CoFrameCorrespondenceError, match=r"do not cover molecules \[1\]"):
+        run(matches=matches[:1])
+    with pytest.raises(CoFrameCorrespondenceError, match="Unknown molecule indices"):
+        run(matches=matches[:1], molecule_indices=[1])
+    with pytest.raises(CoFrameCorrespondenceError, match="at most once"):
+        run(matches=[matches[0], matches[0]])
+
+    partial = run(matches=matches[:1], molecule_indices=[0])
+    record = partial[0].metadata[COFRAME_METADATA_KEY]
+    assert record["selected_molecules"] == [0]
+    assert [item["molecule_start"] for item in record["correspondence"]] == [0]
+
+    repeated = dataclasses.replace(matches[0], atom_mapping=np.array([0, 1, 1, 3, 4]))
+    with pytest.raises(CoFrameCorrespondenceError, match="permutation"):
+        run(matches=[repeated, matches[1]])
+    swapped = dataclasses.replace(matches[0], atom_mapping=np.array([1, 0, 2, 3, 4]))
+    with pytest.raises(CoFrameCorrespondenceError, match="different elements"):
+        run(matches=[swapped, matches[1]])
+    # A match that is not selected is validated as well.
+    with pytest.raises(CoFrameCorrespondenceError, match="different elements"):
+        run(matches=[matches[0], dataclasses.replace(matches[1], atom_mapping=swapped.atom_mapping)],
+            molecule_indices=[0])
+    with pytest.raises(CoFrameCorrespondenceError, match="different elements"):
+        run(atom_mappings={0: [1, 0, 2, 3, 4]})
+    with pytest.raises(CoFrameCorrespondenceError, match="permutation"):
+        run(atom_mappings={0: [0, 1, 2, 3]})
+
+
+# ── cached bond geometry follows the coordinates ────────────────────────────
+
+
+def _with_bond_records(positions, lattice):
+    """A molecule with a cell, edge vectors, and explicit signed bond records.
+
+    The last record is a contact to the next cell along b, which the simple
+    bond graph cannot hold.
+    """
+    molecule = CrystalMolecule(
+        Atoms(ASYMMETRIC_SYMBOLS, positions=positions, cell=lattice, pbc=True),
+        check_pbc=False,
+    )
+    molecule.get_graph()
+    _refresh_contiguous_bond_geometry(molecule)
+    images = np.floor(cart_to_frac(positions, lattice) + 1.0e-12).astype(int)
+    records = []
+    for left, right, extra in [(0, 1, 0), (0, 2, 0), (0, 3, 0), (0, 4, 0), (1, 4, 1)]:
+        shift = images[right] - images[left] + np.array([0, extra, 0])
+        vector = positions[right] - positions[left] + np.array([0, extra, 0]) @ lattice
+        records.append(
+            {
+                "left": left,
+                "right": right,
+                "right_image_shift": [int(value) for value in shift],
+                "vector": [float(value) for value in vector],
+                "role": "covalent" if not extra else "contact",
+            }
+        )
+    molecule.info["bond_records"] = records
+    for name, column in zip(("frac_x", "frac_y", "frac_z"), cart_to_frac(positions, lattice).T):
+        molecule.set_array(name, column.copy())
+    return molecule, images
+
+
+def _assert_bond_geometry_matches(frame_molecule, start_molecule, start_images, lattice):
+    positions = frame_molecule.get_positions()
+    start_graph = start_molecule.get_graph()
+    graph = frame_molecule.get_graph()
+    assert {frozenset(edge) for edge in graph.edges()} == {
+        frozenset(edge) for edge in start_graph.edges()
+    }
+    for atom_i, atom_j, data in graph.edges(data=True):
+        left, right = sorted((int(atom_i), int(atom_j)))
+        assert set(data) == set(start_graph.edges[atom_i, atom_j])
+        np.testing.assert_allclose(data["vector"], positions[right] - positions[left], atol=1e-10)
+        assert data["distance"] == pytest.approx(
+            np.linalg.norm(positions[right] - positions[left]), abs=1e-10
+        )
+        assert not np.any(data["image_shift"])
+    records = frame_molecule.info["bond_records"]
+    start_records = start_molecule.info["bond_records"]
+    assert len(records) == len(start_records)
+    for record, original in zip(records, start_records):
+        assert (record["left"], record["right"], record["role"]) == (
+            original["left"], original["right"], original["role"],
+        )
+        assert record["right_image_shift"] == original["right_image_shift"]
+        left, right = record["left"], record["right"]
+        extra = (
+            np.asarray(record["right_image_shift"])
+            - (start_images[right] - start_images[left])
+        )
+        np.testing.assert_allclose(
+            record["vector"],
+            positions[right] - positions[left] + extra @ np.asarray(lattice),
+            atol=1e-10,
+        )
+    for name in ("frac_x", "frac_y", "frac_z"):
+        assert name not in frame_molecule.arrays
+
+
+@pytest.mark.parametrize("mode", ["rigid", "conformational"])
+@pytest.mark.parametrize("variable_cell", [False, True])
+def test_cached_bond_geometry_follows_a_molecule_across_a_cell_face(mode, variable_cell):
+    lattice = np.eye(3) * 10.0
+    lattice_end = np.diag([10.6, 10.3, 9.8]) if variable_cell else lattice
+    # The molecule straddles the x = 10 face at the start and ends inside the
+    # next cell, so the per-atom lattice images change along the path.
+    start_positions = ASYMMETRIC + np.array([9.6, 5.0, 5.0])
+    end_positions = _posed(
+        _deformed() + np.array([11.9, 5.3, 5.2]), [1.0, 2.0, 3.0], 1.1, [0.0, 0.0, 0.0]
+    )
+    start_molecule, images = _with_bond_records(start_positions, lattice)
+    assert len({tuple(row) for row in images}) > 1
+    start = _crystal(lattice, start_molecule)
+    end = _crystal(lattice_end, _molecule(end_positions))
+    before = [dict(record) for record in start.molecules[0].info["bond_records"]]
+
+    frames = interpolate_coframe(
+        start, end, mode=mode, variable_cell=variable_cell, n_images=5
+    )
+    for frame in frames:
+        molecule = frame.molecules[0]
+        _assert_bond_geometry_matches(molecule, start.molecules[0], images, frame.lattice)
+        if variable_cell:
+            np.testing.assert_allclose(np.asarray(molecule.get_cell()), frame.lattice, atol=1e-12)
+    moved = frames[-1].molecules[0]
+    assert not np.allclose(
+        moved.info["bond_records"][0]["vector"], before[0]["vector"], atol=1e-3
+    )
+    final_images = np.floor(cart_to_frac(moved.get_positions(), lattice_end) + 1e-12).astype(int)
+    assert not np.array_equal(final_images, images)
+    # The start crystal is untouched.
+    assert start.molecules[0].info["bond_records"] == before
+    assert "frac_x" in start.molecules[0].arrays
+
+
+@pytest.mark.parametrize("mode", ["rigid", "conformational"])
+@pytest.mark.parametrize("variable_cell", [False, True])
+def test_bond_refresh_adds_no_records_the_start_molecule_lacks(mode, variable_cell):
+    start, end = _flexible_pair(lattice_end=SKEW_END if variable_cell else None)
+    start_graph = start.molecules[0].get_graph()
+    assert "bond_records" not in start.molecules[0].info
+    frames = interpolate_coframe(
+        start, end, mode=mode, variable_cell=variable_cell, n_images=4
+    )
+    for frame in frames:
+        molecule = frame.molecules[0]
+        positions = molecule.get_positions()
+        assert "bond_records" not in molecule.info
+        graph = molecule.get_graph()
+        assert {frozenset(edge) for edge in graph.edges()} == {
+            frozenset(edge) for edge in start_graph.edges()
+        }
+        for atom_i, atom_j, data in graph.edges(data=True):
+            assert set(data) == {"distance"}
+            assert data["distance"] == pytest.approx(
+                np.linalg.norm(positions[atom_i] - positions[atom_j]), abs=1e-10
+            )
+    if mode == "conformational":
+        stretched = frames[-1].molecules[0].get_graph().edges[0, 4]["distance"]
+        assert stretched == pytest.approx(1.05 * _ARM_LENGTHS[3], abs=1e-8)

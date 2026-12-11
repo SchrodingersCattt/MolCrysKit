@@ -46,17 +46,23 @@ from ..constants.coframe import (
     COFRAME_METADATA_KEY,
     COFRAME_METADATA_SCHEMA_VERSION,
     COFRAME_MIN_CELL_VOLUME_A3,
+    COFRAME_RESIDUAL_SHAPE_TOLERANCE_A,
     COFRAME_ROTATION_NEAR_PI_TOLERANCE_RAD,
     COFRAME_STEREO_CENTER_DEGREE,
     COFRAME_STEREO_MIN_NORMALIZED_VOLUME,
     COFRAME_VC_ALGORITHM_NAME,
 )
 from ..structures.crystal import MolecularCrystal
-from ..structures.molecule import CrystalMolecule
+from ..structures.molecule import (
+    CrystalMolecule,
+    _embedded_image_shifts,
+    _refresh_contiguous_bond_geometry,
+)
 from ..utils.geometry import cart_to_frac, frac_to_cart, lattice_deformation_logm
 from ._path_core import (
     InterpolationMethod,
     coerce_interpolation_method,
+    invalidate_path_geometry_caches,
     path_lambda_values,
 )
 from .interpolation import (
@@ -85,6 +91,7 @@ __all__ = [
     "CoFrameMode",
     "CoFrameResidualContext",
     "CoFrameResidualPolicy",
+    "CoFrameResidualPolicyError",
     "CoFrameStereoError",
     "CoFrameStereoPolicy",
     "interpolate_coframe",
@@ -139,6 +146,10 @@ class CoFrameEndpointError(CoFrameError):
     """A generated endpoint frame does not reproduce the mapped input."""
 
 
+class CoFrameResidualPolicyError(CoFrameError):
+    """A residual policy returned a shape that breaks its contract."""
+
+
 @dataclass(frozen=True)
 class CoFrameResidualContext:
     """Inputs handed to a residual policy for one selected molecule.
@@ -174,7 +185,9 @@ class CoFrameResidualContext:
 ResidualPolicy = Callable[[CoFrameResidualContext], InternalShape]
 """A residual policy returns the internal shape as a function of the path
 parameter: centre-of-mass-relative coordinates in the start molecular frame.
-It must return ``context.reference`` at 0 and ``context.target`` at 1."""
+It must return ``context.reference`` at 0 and ``context.target`` at 1, finite
+values of the reference shape at every path parameter, and a mass-weighted
+centre at the origin. Every evaluation is checked."""
 
 _Match = Union[MoleculeMatch, VCMoleculeMatch]
 
@@ -326,6 +339,10 @@ def _resolve_correspondence(
                 f"variable_cell={variable_cell}"
             )
         source = _SOURCE_CALLER
+        if not resolved:
+            raise CoFrameCorrespondenceError(
+                "matches is empty; pass None to match molecules automatically"
+            )
 
     seen_a: set[int] = set()
     seen_b: set[int] = set()
@@ -340,6 +357,19 @@ def _resolve_correspondence(
         seen_a.add(idx_a)
         seen_b.add(idx_b)
     sources = {int(match.idx_a): source for match in resolved}
+    overridden = {int(key) for key in atom_mappings} if atom_mappings else set()
+    for match in resolved:
+        # Supplying a correspondence skips the ambiguity search only. Every
+        # atom order that will be used must still be a legal element-preserving
+        # permutation, in both modes.
+        idx_a = int(match.idx_a)
+        if idx_a not in overridden:
+            _validated_atom_order(
+                match.atom_mapping,
+                start.molecules[idx_a],
+                end.molecules[int(match.idx_b)],
+                idx_a,
+            )
 
     if atom_mappings:
         builder = _build_vc_molecule_match if variable_cell else _build_molecule_match
@@ -367,15 +397,24 @@ def _resolve_correspondence(
 
 
 def _selected_indices(
-    molecule_indices: Optional[Sequence[int]], match_by_idx: Mapping[int, _Match]
+    molecule_indices: Optional[Sequence[int]],
+    match_by_idx: Mapping[int, _Match],
+    molecule_count: int,
 ) -> list[int]:
     if molecule_indices is None:
+        missing = set(range(molecule_count)) - set(match_by_idx)
+        if missing:
+            raise CoFrameCorrespondenceError(
+                f"matches do not cover molecules {sorted(missing)}; cover every "
+                "molecule or name the moving ones in molecule_indices"
+            )
         return sorted(match_by_idx)
     selected = {int(index) for index in molecule_indices}
     missing = selected - set(match_by_idx)
     if missing:
         raise CoFrameCorrespondenceError(
-            f"Unknown molecule indices requested: {sorted(missing)}"
+            f"Unknown molecule indices requested: {sorted(missing)} "
+            "(not in the crystal or not covered by the correspondence)"
         )
     return sorted(selected)
 
@@ -499,17 +538,54 @@ def _residual_context(
 def _checked_shape(
     policy: ResidualPolicy, context: CoFrameResidualContext
 ) -> InternalShape:
+    """Wrap a policy result so that every evaluation is checked.
+
+    The wrapped function is the one the frame builders call, so the checks
+    run at every sampled path parameter. Both ends are also evaluated here,
+    whether or not endpoint frames are requested.
+    """
     shape = policy(context)
+    index = context.molecule_index
     if not callable(shape):
-        raise CoFrameError("a residual policy must return a function of the path parameter")
-    for lam in (0.0, 1.0):
-        value = np.asarray(shape(lam), dtype=float)
+        raise CoFrameResidualPolicyError(
+            f"molecule {index}: a residual policy must return a function of "
+            "the path parameter"
+        )
+    # The pose path is centred with these weights (the centre of mass).
+    masses = np.asarray(context.molecule.get_masses(), dtype=float)
+
+    def checked(lam: float) -> np.ndarray:
+        where = f"molecule {index} at path parameter {float(lam):g}"
+        try:
+            value = np.asarray(shape(float(lam)), dtype=float)
+        except (TypeError, ValueError) as exc:
+            raise CoFrameResidualPolicyError(
+                f"residual policy returned an invalid shape for {where}: {exc}"
+            ) from exc
         if value.shape != context.reference.shape or not np.all(np.isfinite(value)):
-            raise CoFrameError(
-                f"residual policy returned an invalid shape for molecule "
-                f"{context.molecule_index} at path parameter {lam:g}"
+            raise CoFrameResidualPolicyError(
+                f"residual policy returned an invalid shape for {where}: expected "
+                f"finite values of shape {context.reference.shape}"
             )
-    return shape
+        drift = float(np.linalg.norm(np.average(value, axis=0, weights=masses)))
+        if drift > COFRAME_RESIDUAL_SHAPE_TOLERANCE_A:
+            raise CoFrameResidualPolicyError(
+                f"residual policy moved the mass-weighted centre by {drift:.3e} A "
+                f"for {where}; the centre belongs to the pose path"
+            )
+        return value
+
+    for lam, expected, label in (
+        (0.0, context.reference, "start"),
+        (1.0, context.target, "mapped end"),
+    ):
+        error = float(np.max(np.linalg.norm(checked(lam) - expected, axis=1)))
+        if error > COFRAME_RESIDUAL_SHAPE_TOLERANCE_A:
+            raise CoFrameResidualPolicyError(
+                f"residual policy misses the {label} shape by {error:.3e} A for "
+                f"molecule {index} at path parameter {lam:g}"
+            )
+    return checked
 
 
 def _end_frame_error(
@@ -548,6 +624,56 @@ def _start_frame_error(
         )
         worst = max(worst, float(np.max(np.linalg.norm(delta, axis=1))))
     return worst
+
+
+def _refresh_frame_bond_geometry(
+    frames: Sequence[MolecularCrystal],
+    start: MolecularCrystal,
+    indices: Sequence[int],
+    variable_cell: bool,
+) -> None:
+    """Bring cached bond geometry of moved molecules in line with coordinates.
+
+    Frame molecules are copies of the start molecules, so a copied bond graph
+    and explicit bond records still describe the start geometry. The existing
+    refresh helper recomputes edge vectors and distances and record vectors
+    from the new coordinates. Connectivity, record endpoints, and signed
+    record image shifts are kept; bonds are not perceived again. Per-atom
+    lattice images are taken from the start molecule, so a molecule that
+    crosses a cell face keeps the images its records refer to.
+
+    Only attributes the start molecule already stores are written: an edge
+    gains no new keys, and ``bond_records`` is not created. In a variable
+    cell a molecule that carries a cell receives the frame lattice first, so
+    periodic record vectors use the current lattice.
+    """
+    for index in indices:
+        source = start.molecules[index]
+        image_shifts = _embedded_image_shifts(source)
+        had_records = "bond_records" in source.info
+        edge_keys = (
+            {}
+            if source._graph is None
+            else {
+                frozenset((u, v)): set(data)
+                for u, v, data in source._graph.edges(data=True)
+            }
+        )
+        has_cell = abs(float(np.linalg.det(np.asarray(source.get_cell(), dtype=float)))) > 0.0
+        for frame in frames:
+            molecule = frame.molecules[index]
+            if variable_cell and has_cell:
+                molecule.set_cell(np.asarray(frame.lattice, dtype=float), scale_atoms=False)
+            invalidate_path_geometry_caches(molecule)
+            molecule._calc_results = None
+            _refresh_contiguous_bond_geometry(molecule, image_shifts=image_shifts)
+            if not had_records:
+                molecule.info.pop("bond_records", None)
+            if molecule._graph is not None:
+                for u, v, data in molecule._graph.edges(data=True):
+                    kept = edge_keys.get(frozenset((u, v)), set())
+                    for key in [key for key in data if key not in kept]:
+                        del data[key]
 
 
 def _correspondence_record(
@@ -621,8 +747,11 @@ def interpolate_coframe(
         structure in either mode.
     matches : sequence of MoleculeMatch or VCMoleculeMatch, optional
         Caller-supplied correspondence from ``match_molecules`` (fixed cell)
-        or ``match_molecules_vc`` (variable cell). It is used as given and is
-        not screened for ambiguity.
+        or ``match_molecules_vc`` (variable cell). It skips the ambiguity
+        search only: an empty sequence, a duplicate or out-of-range molecule,
+        and an atom order that is not an element-preserving permutation are
+        refused in both modes. It must cover every start molecule unless
+        ``molecule_indices`` names the moving ones, which must all be covered.
     atom_mappings : mapping of int to sequence of int, optional
         Explicit atom order for individual molecules: for start molecule
         ``i``, ``atom_mappings[i][k]`` is the index, in the matched end
@@ -666,6 +795,10 @@ def interpolate_coframe(
     CoFrameEndpointError
         A generated endpoint frame misses the mapped input by more than
         ``COFRAME_ENDPOINT_TOLERANCE_A``.
+    CoFrameResidualPolicyError
+        A residual policy returned a shape that is not finite, has the wrong
+        array shape, misses the start or mapped end shape, or moves the
+        mass-weighted centre, at any evaluated path parameter.
 
     Notes
     -----
@@ -697,7 +830,7 @@ def interpolate_coframe(
         max_isomorphisms=max_isomorphisms,
     )
     match_by_idx = {int(match.idx_a): match for match in resolved_matches}
-    selected = _selected_indices(molecule_indices, match_by_idx)
+    selected = _selected_indices(molecule_indices, match_by_idx, len(start.molecules))
 
     record: dict = {
         "schema_version": COFRAME_METADATA_SCHEMA_VERSION,
@@ -802,6 +935,12 @@ def interpolate_coframe(
                 )
         record["endpoint_max_error_A"] = endpoint_error
 
+    _refresh_frame_bond_geometry(
+        frames,
+        start,
+        range(len(start.molecules)) if variable_cell else selected,
+        variable_cell,
+    )
     for frame_index, (frame, lam) in enumerate(zip(frames, lambdas, strict=True)):
         frame.metadata[COFRAME_METADATA_KEY] = {
             **copy.deepcopy(record),

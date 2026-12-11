@@ -72,7 +72,9 @@ The rigid mode adds no geometry code. It resolves the correspondence, calls
 the existing function with it, and attaches metadata. Positions, lattices,
 and element order are identical, byte for byte, to the output of
 `interpolate_crystal` or `interpolate_crystal_vc` for the same arguments;
-`tests/unit/operations/test_coframe.py` compares the raw arrays.
+`tests/unit/operations/test_coframe.py` compares the raw arrays. Cached bond
+geometry is the one difference besides metadata: see "Cached bond data"
+below.
 
 The documented rigid endpoint contract of `interpolate_crystal_vc` is
 unchanged: the last frame has the end lattice, and each molecule keeps its
@@ -124,10 +126,20 @@ the path.
 a callable that receives a `CoFrameResidualContext` (the start molecule with
 its bond graph, `reference`, `target`, the atom mapping, and the fitted
 rotation) and returns a function of the path parameter that gives the
-centre-of-mass-relative shape in the start molecular frame. It must return
-`reference` at 0 and `target` at 1; the endpoint check enforces that when
-endpoint frames are generated. `CoFrameResidualPolicy.LINEAR` is the only
-built-in policy.
+centre-of-mass-relative shape in the start molecular frame. `CoFrameResidualPolicy.LINEAR` is the only built-in policy.
+
+The contract of a policy is checked at run time. Each violation raises
+`CoFrameResidualPolicyError` with the molecule index and the path parameter:
+
+- every returned array is finite and has the shape of `reference`. This is
+  checked at each path parameter that is sampled, and at 0 and 1 whether or
+  not endpoint frames are requested;
+- the shape at 0 equals `reference` and the shape at 1 equals `target` within
+  `COFRAME_RESIDUAL_SHAPE_TOLERANCE_A`;
+- the mass-weighted centre of every returned shape stays at the origin within
+  the same tolerance. The weights are the atomic masses, the ones that define
+  the centre of the pose path, so a policy cannot move the centre-of-mass
+  path.
 
 ## Behaviour for unsupported inputs
 
@@ -140,7 +152,10 @@ All refusals derive from `CoFrameError`, a `ValueError`.
 | Different lattices with `variable_cell=False` | `CoFrameCellError` | `CoFrameCellError` |
 | Lattices of opposite handedness with `variable_cell=True` | `CoFrameCellError` | `CoFrameCellError` |
 | No molecule assignment (different counts or formulas) | `CoFrameCorrespondenceError` | `CoFrameCorrespondenceError` |
-| Malformed `matches` or `atom_mappings`, unknown molecule index | `CoFrameCorrespondenceError` | `CoFrameCorrespondenceError` |
+| Empty `matches`; duplicate or out-of-range molecule; atom order that is not an element-preserving permutation, in `matches` or `atom_mappings` | `CoFrameCorrespondenceError` | `CoFrameCorrespondenceError` |
+| `matches` that omit a molecule, without `molecule_indices` | `CoFrameCorrespondenceError` | `CoFrameCorrespondenceError` |
+| A selected molecule that is unknown or not covered by `matches` | `CoFrameCorrespondenceError` | `CoFrameCorrespondenceError` |
+| Residual policy breaks its contract | not applicable | `CoFrameResidualPolicyError` |
 | Several atom mappings fit equally well | existing matcher behaviour: the first best candidate is used | `CoFrameAmbiguousMappingError` |
 | Atom-mapping search stopped at `max_isomorphisms` | existing matcher behaviour | `CoFrameAmbiguousMappingError` |
 | Mapped endpoints have different bond graphs | not checked | `CoFrameConnectivityError` |
@@ -152,7 +167,13 @@ Details:
 
 - **Correspondence.** Without `matches`, the molecule assignment and atom
   mapping come from `match_molecules` or `match_molecules_vc`. A supplied
-  `matches` sequence is used as given. `atom_mappings` overrides the atom
+  `matches` sequence skips that search and the ambiguity screen, nothing
+  else. In both modes it must be non-empty, pair each molecule at most once,
+  and give every pair an atom order that is a permutation and pairs atoms of
+  the same element; this holds for pairs that are not selected too. It must
+  cover every start molecule. The one exception is an explicit
+  `molecule_indices`: then only the listed molecules must be covered, and the
+  uncovered ones are spectators. `atom_mappings` overrides the atom
   order of single molecules and refits their pose. The periodic image of each
   end molecule is the one the matcher selects: the minimum-image
   centre-of-mass displacement in a fixed cell, and the componentwise nearest
@@ -164,13 +185,14 @@ Details:
   `max_isomorphisms`. A molecule with a symmetry that permutes equivalent
   atoms and a near-rigid end shape is therefore refused until the caller
   passes `atom_mappings` or `matches`. Mappings from the caller are not
-  screened. The molecule assignment (which end molecule pairs with which
+  screened for ambiguity; they are still checked for legality. The molecule assignment (which end molecule pairs with which
   start molecule) is the nearest-centre assignment of the matchers and is not
   screened for ambiguity; pass `matches` to fix it.
 - **Connectivity.** The bond graphs of the two molecules must be equal under
   the atom mapping. This catches the matcher fallback to index order when no
   graph isomorphism exists, and caller mappings that do not respect bonds.
-- **Stereochemistry.** The check covers atoms with exactly four bonded
+- **Signed-volume check.** This is a local geometric check, not a guarantee
+  that stereochemistry is preserved. It covers atoms with exactly four bonded
   neighbours. For each, the signed volume spanned by the three lowest-index
   neighbours is compared between the mapped endpoints, using the existing
   `SignedVolumeCoordinate`. Opposite signs mean that the labelled centre is
@@ -193,10 +215,24 @@ Details:
   and are carried with the lattice. They are not moved to the end structure
   in either mode, so the last frame equals the end structure only for the
   selected molecules.
-- **Cached bond data.** Frames are assembled by the same code as the rigid
-  functions. Molecules are copies of the start molecules with new positions;
-  a cached bond graph keeps the start topology, and cached edge lengths are
-  not recomputed.
+- **Cached bond data.** Frame molecules are copies of the start molecules
+  with new positions. `interpolate_coframe` then refreshes their cached bond
+  geometry with the helper that molecule edits already use, in both modes.
+  Bonds are not perceived again: the edge set, record endpoints, and signed
+  record image shifts are those of the start molecule. Edge `distance` and
+  `vector` values and `bond_records` vectors are recomputed from the frame
+  coordinates. Per-atom lattice images are taken from the start molecule, so
+  a molecule that crosses a cell face keeps the images its records refer to.
+  Stale fractional-coordinate arrays and calculator results are dropped. In
+  a variable cell a molecule that carries a cell receives the frame lattice.
+  Nothing is added that the start molecule does not store: edges gain no new
+  attributes and `bond_records` is not created. The refresh covers the
+  selected molecules in a fixed cell and all molecules in a variable cell.
+- **Known issue in the older functions.** `interpolate_crystal` and
+  `interpolate_crystal_vc` do not perform this refresh. Their frames keep
+  the start bond vectors (and, in a variable cell, the start molecular cell
+  and fractional arrays) after the coordinates change. Their output is left
+  unchanged here; call `interpolate_coframe` for consistent bond data.
 
 ## Metadata
 
@@ -376,7 +412,8 @@ those methods. No comparative result is stated here.
 ## Constants
 
 `molcrys_kit/constants/coframe.py` holds the thresholds named above:
-`COFRAME_ENDPOINT_TOLERANCE_A`, `COFRAME_MAPPING_DEGENERACY_RMSD_A`,
+`COFRAME_ENDPOINT_TOLERANCE_A`, `COFRAME_RESIDUAL_SHAPE_TOLERANCE_A`,
+`COFRAME_MAPPING_DEGENERACY_RMSD_A`,
 `COFRAME_ROTATION_NEAR_PI_TOLERANCE_RAD`,
 `COFRAME_STEREO_MIN_NORMALIZED_VOLUME`, `COFRAME_STEREO_CENTER_DEGREE`,
 `COFRAME_MIN_CELL_VOLUME_A3`, `COFRAME_FIXED_CELL_LATTICE_TOLERANCE_A`,
