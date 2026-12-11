@@ -1066,3 +1066,41 @@ def test_bond_refresh_adds_no_records_the_start_molecule_lacks(mode, variable_ce
     if mode == "conformational":
         stretched = frames[-1].molecules[0].get_graph().edges[0, 4]["distance"]
         assert stretched == pytest.approx(1.05 * _ARM_LENGTHS[3], abs=1e-8)
+
+
+@pytest.mark.parametrize("mode", ["rigid", "conformational"])
+@pytest.mark.parametrize("variable_cell", [False, True])
+def test_full_path_needs_a_bijection_between_start_and_end_molecules(mode, variable_cell):
+    lattice_end = SKEW_END if variable_cell else SKEW
+    start, end = _two_molecule_pair(lattice_end)
+    matcher = match_molecules_vc if variable_cell else match_molecules
+    matches = matcher(start, end)
+    extra = _molecule(ASYMMETRIC + ORIGIN + np.array([0.0, 2.5, 4.0]))
+    larger_end = _crystal(lattice_end, *end.molecules, extra)
+
+    def run(**options):
+        return interpolate_coframe(
+            start, larger_end, mode=mode, variable_cell=variable_cell, n_images=3,
+            **options,
+        )
+
+    # Caller matches cover every start molecule but leave end molecule 2 unpaired.
+    with pytest.raises(CoFrameCorrespondenceError, match=r"do not cover end molecules \[2\]"):
+        run(matches=matches)
+    # The automatic matchers require equal molecule counts, with or without a selection.
+    with pytest.raises(CoFrameCorrespondenceError, match="same number of molecules"):
+        run()
+    with pytest.raises(CoFrameCorrespondenceError, match="same number of molecules"):
+        run(molecule_indices=[0])
+    # An explicit selection allows a partial correspondence.
+    partial = run(matches=matches, molecule_indices=[0, 1])
+    reference = interpolate_coframe(
+        start, end, mode=mode, variable_cell=variable_cell, n_images=3, matches=matches
+    )
+    assert _geometry_bytes(partial) == _geometry_bytes(reference)
+    assert len(partial[0].molecules) == 2
+    # An end molecule is never paired twice, selection or not.
+    reused = [matches[0], dataclasses.replace(matches[1], idx_b=matches[0].idx_b)]
+    for options in ({}, {"molecule_indices": [0]}, {"molecule_indices": [0, 1]}):
+        with pytest.raises(CoFrameCorrespondenceError, match="at most once"):
+            run(matches=reused, **options)

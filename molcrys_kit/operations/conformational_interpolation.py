@@ -17,9 +17,7 @@ from ..analysis.ring_conformation import (
 from ..constants.config import BOND_ROTATION_AXIS_TOLERANCE
 from ..structures.molecule import (
     CrystalMolecule,
-    _embedded_image_shifts,
-    _refresh_contiguous_bond_geometry,
-    _strip_stale_frac_arrays,
+    _move_contiguous_atoms,
 )
 from ..utils.geometry import dihedral_angle, kabsch_align
 from ._path_core import (
@@ -315,12 +313,9 @@ def _interpolate_constrained_ring(
     native = np.empty_like(aligned)
     native[order_b] = aligned
     target = mol_b.copy()
-    target_images = _embedded_image_shifts(target)
-    target.set_positions(native)
-    _strip_stale_frac_arrays(target)
+    _move_contiguous_atoms(target, native)
     target._calc_results = None
     target.calc = None
-    _refresh_contiguous_bond_geometry(target, image_shifts=target_images)
     _refresh_atom_entity(target, None, target_view.atom_ids)
 
     ring_model = build_ring_model(mol_a, policy)
@@ -342,7 +337,6 @@ def _interpolate_constrained_ring(
     frames = []
     for fraction, local_frame in zip(outcome.path.lambdas, outcome.frames):
         frame = local_frame.copy()
-        image_shifts = _embedded_image_shifts(frame)
         positions = interpolate_rigid_positions(
             frame.positions,
             center=center_a,
@@ -351,11 +345,9 @@ def _interpolate_constrained_ring(
             lam=float(fraction),
             method=method,
         )
-        frame.set_positions(positions)
-        _strip_stale_frac_arrays(frame)
+        _move_contiguous_atoms(frame, positions)
         frame._calc_results = None
         frame.calc = None
-        _refresh_contiguous_bond_geometry(frame, image_shifts=image_shifts)
         _refresh_atom_entity(frame, None, source_view.atom_ids)
         frame.info["kinematic_legacy_ring_method"] = "constrained"
         frame.info["kinematic_rigid_method"] = method.value
@@ -535,16 +527,10 @@ def interpolate_molecule_with_internal_dofs(
         elif fraction <= 0.0:
             pose = positions_a.copy()
         frame = mol_a.copy()
-        # Freeze the source embedding's lattice images before replacing
-        # coordinates. An interpolated pose can cross a cell face without
-        # changing which image an explicit periodic contact refers to.
-        image_shifts = _embedded_image_shifts(frame)
-        frame.set_positions(pose)
-        _strip_stale_frac_arrays(frame)
-        frame._calc_results = None
         # ``CrystalMolecule.copy()`` also copies a materialized graph.  Updating
-        # coordinates alone therefore leaves cached edge vectors/distances at
-        # the source geometry; refresh the cache for every emitted frame.
-        _refresh_contiguous_bond_geometry(frame, image_shifts=image_shifts)
+        # coordinates alone would leave cached edge vectors/distances at the
+        # source geometry; move the cache with every emitted frame.
+        _move_contiguous_atoms(frame, pose)
+        frame._calc_results = None
         frames.append(frame)
     return frames

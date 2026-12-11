@@ -1029,14 +1029,28 @@ guards these rules.
   with the current frame's coordinates, and reference stereochemistry is not
   presented as a newly verified assignment. Export metadata records the
   certificate and endpoint scope; revalidation requires the model.
-* ASE/ExtXYZ round trips can preserve a complete finite typed chemical graph,
-  including stable atom IDs and declared atom/bond stereochemistry. A typed
-  frame used as a model input is independently decoded and validated, so its
-  declared bonds and stereochemistry govern the new model. The
-  graph-only representation does not retain source evidence, alternatives or
-  embeddings. Partial or non-finite chemistry is explicitly marked as
-  unsupported for graph reconstruction instead of being silently treated as a
-  complete typed graph.
+* ASE/ExtXYZ round trips can preserve complete finite and periodic typed
+  chemical graphs, including stable atom IDs and declared atom/bond
+  stereochemistry. A typed frame used as a model input is independently decoded
+  and validated, so its declared bonds and stereochemistry govern the new model.
+  The graph-only representation does not retain source evidence, alternatives or
+  embeddings. Partial chemistry, and entities without an atom-level graph
+  (polymer or multicomponent descriptors), are explicitly marked as unsupported
+  for graph reconstruction instead of being silently treated as a complete typed
+  graph. Releases that read finite graphs only refuse a payload with a periodic
+  one. The payload stores the contact each bond names, and
+  `MolecularCrystal.from_ase_atoms` counts every image shift again from the
+  atoms being read, which may have been moved by lattice vectors or slightly
+  displaced, or given in another basis of the cell; the translation generators
+  of a periodic graph follow the basis. A typed frame used as a model input
+  keeps its declared shifts, which are checked against its coordinates. A bond
+  that was shorter than half the closest periodic plane spacing keeps the one
+  image that is still that short, if its length changed by less than 0.5 Å or
+  that image is also the one nearest the old contact; any other bond whose
+  contact changed by 0.5 Å or more is refused. A payload without that mark is
+  recounted from the records or from the sites wrapped into the cell, and
+  rejected when the contact it means cannot be told; a long bond is never
+  exchanged for its minimum image.
 * Kinematic edges are parameterisations, not chemical assertions. The chemical
   graph stays authoritative.
 

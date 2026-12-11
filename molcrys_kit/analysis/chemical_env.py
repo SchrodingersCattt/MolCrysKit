@@ -41,6 +41,32 @@ def _ordered_cycle(graph: nx.Graph, cycle_nodes) -> List[int]:
     return min(result, reverse)
 
 
+def _short_cycles(graph: nx.Graph, max_size: int) -> List[List[int]]:
+    """Return one shortest cycle through each edge, up to ``max_size`` atoms."""
+    cycles = {}
+    for start, end in graph.edges():
+        parents = {start: None}
+        frontier = [start]
+        for _ in range(max_size - 1):
+            next_frontier = []
+            for node in frontier:
+                for neighbor in sorted(graph.neighbors(node)):
+                    if neighbor in parents or (node == start and neighbor == end):
+                        continue
+                    parents[neighbor] = node
+                    next_frontier.append(neighbor)
+            frontier = next_frontier
+            if end in parents:
+                break
+        if end not in parents:
+            continue
+        path = [end]
+        while parents[path[-1]] is not None:
+            path.append(parents[path[-1]])
+        cycles.setdefault(frozenset(path), path)
+    return list(cycles.values())
+
+
 class ChemicalEnvironment:
     """
     Analyzes the local chemical environment of atoms in a molecule.
@@ -101,22 +127,27 @@ class ChemicalEnvironment:
         with ``==`` which may raise a ValueError for numpy arrays.  We work around
         this by relabelling the graph with plain Python ints before calling the
         function, then mapping the results back.
+
+        A graph that carries a ``max_ring_size`` attribute describes a periodic
+        component with image atoms.  Only cycles up to that size are rings
+        there; a cycle basis would add the pores of the net, and is slow.
         """
         try:
-            # Convert node IDs to plain Python ints to avoid numpy comparison issues
-            node_ids = list(self.graph.nodes())
-            int_to_orig = {i: n for i, n in enumerate(node_ids)}
-            orig_to_int = {n: i for i, n in enumerate(node_ids)}
-            relabelled = nx.relabel_nodes(self.graph, orig_to_int)
-
-            raw_cycles = nx.minimum_cycle_basis(relabelled, weight=None)
-            ordered_cycles = [
-                _ordered_cycle(
-                    self.graph,
-                    [int_to_orig[node] for node in cycle],
-                )
-                for cycle in raw_cycles
-            ]
+            max_ring_size = self.graph.graph.get("max_ring_size")
+            if max_ring_size:
+                found = _short_cycles(self.graph, max_ring_size)
+            else:
+                # Convert node IDs to plain Python ints to avoid numpy
+                # comparison issues
+                node_ids = list(self.graph.nodes())
+                int_to_orig = {i: n for i, n in enumerate(node_ids)}
+                orig_to_int = {n: i for i, n in enumerate(node_ids)}
+                relabelled = nx.relabel_nodes(self.graph, orig_to_int)
+                found = [
+                    [int_to_orig[node] for node in cycle]
+                    for cycle in nx.minimum_cycle_basis(relabelled, weight=None)
+                ]
+            ordered_cycles = [_ordered_cycle(self.graph, cycle) for cycle in found]
 
             self._atom_rings = {}
             for idx in self.graph.nodes():

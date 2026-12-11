@@ -400,13 +400,25 @@ def _selected_indices(
     molecule_indices: Optional[Sequence[int]],
     match_by_idx: Mapping[int, _Match],
     molecule_count: int,
+    end_molecule_count: int,
 ) -> list[int]:
+    """Return the moving molecules; a full path needs a molecule bijection."""
     if molecule_indices is None:
         missing = set(range(molecule_count)) - set(match_by_idx)
         if missing:
             raise CoFrameCorrespondenceError(
                 f"matches do not cover molecules {sorted(missing)}; cover every "
                 "molecule or name the moving ones in molecule_indices"
+            )
+        uncovered_end = set(range(end_molecule_count)) - {
+            int(match.idx_b) for match in match_by_idx.values()
+        }
+        if uncovered_end:
+            raise CoFrameCorrespondenceError(
+                f"matches do not cover end molecules {sorted(uncovered_end)}; a "
+                "full path needs a one-to-one correspondence between all start "
+                "and end molecules. Name the moving molecules in "
+                "molecule_indices to interpolate a subset"
             )
         return sorted(match_by_idx)
     selected = {int(index) for index in molecule_indices}
@@ -750,8 +762,10 @@ def interpolate_coframe(
         or ``match_molecules_vc`` (variable cell). It skips the ambiguity
         search only: an empty sequence, a duplicate or out-of-range molecule,
         and an atom order that is not an element-preserving permutation are
-        refused in both modes. It must cover every start molecule unless
-        ``molecule_indices`` names the moving ones, which must all be covered.
+        refused in both modes. Without ``molecule_indices`` it must pair
+        every start molecule and every end molecule exactly once. With
+        ``molecule_indices`` only the named molecules must be covered; an end
+        molecule is still never paired twice.
     atom_mappings : mapping of int to sequence of int, optional
         Explicit atom order for individual molecules: for start molecule
         ``i``, ``atom_mappings[i][k]`` is the index, in the matched end
@@ -830,7 +844,9 @@ def interpolate_coframe(
         max_isomorphisms=max_isomorphisms,
     )
     match_by_idx = {int(match.idx_a): match for match in resolved_matches}
-    selected = _selected_indices(molecule_indices, match_by_idx, len(start.molecules))
+    selected = _selected_indices(
+        molecule_indices, match_by_idx, len(start.molecules), len(end.molecules)
+    )
 
     record: dict = {
         "schema_version": COFRAME_METADATA_SCHEMA_VERSION,

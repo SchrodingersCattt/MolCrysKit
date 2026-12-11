@@ -153,7 +153,9 @@ All refusals derive from `CoFrameError`, a `ValueError`.
 | Lattices of opposite handedness with `variable_cell=True` | `CoFrameCellError` | `CoFrameCellError` |
 | No molecule assignment (different counts or formulas) | `CoFrameCorrespondenceError` | `CoFrameCorrespondenceError` |
 | Empty `matches`; duplicate or out-of-range molecule; atom order that is not an element-preserving permutation, in `matches` or `atom_mappings` | `CoFrameCorrespondenceError` | `CoFrameCorrespondenceError` |
-| `matches` that omit a molecule, without `molecule_indices` | `CoFrameCorrespondenceError` | `CoFrameCorrespondenceError` |
+| Without `molecule_indices`: `matches` that leave a start molecule or an end molecule unpaired | `CoFrameCorrespondenceError` | `CoFrameCorrespondenceError` |
+| An end molecule paired twice, with or without `molecule_indices` | `CoFrameCorrespondenceError` | `CoFrameCorrespondenceError` |
+| Different molecule counts with automatic matching, with or without `molecule_indices` | `CoFrameCorrespondenceError` (raised by the matcher) | `CoFrameCorrespondenceError` |
 | A selected molecule that is unknown or not covered by `matches` | `CoFrameCorrespondenceError` | `CoFrameCorrespondenceError` |
 | Residual policy breaks its contract | not applicable | `CoFrameResidualPolicyError` |
 | Several atom mappings fit equally well | existing matcher behaviour: the first best candidate is used | `CoFrameAmbiguousMappingError` |
@@ -170,10 +172,16 @@ Details:
   `matches` sequence skips that search and the ambiguity screen, nothing
   else. In both modes it must be non-empty, pair each molecule at most once,
   and give every pair an atom order that is a permutation and pairs atoms of
-  the same element; this holds for pairs that are not selected too. It must
-  cover every start molecule. The one exception is an explicit
-  `molecule_indices`: then only the listed molecules must be covered, and the
-  uncovered ones are spectators. `atom_mappings` overrides the atom
+  the same element; this holds for pairs that are not selected too. A full
+  path (no `molecule_indices`) needs a bijection: every start molecule and
+  every end molecule is paired exactly once, so an end crystal with an extra
+  molecule is refused and the message names the unpaired end molecules. With
+  an explicit `molecule_indices` a partial correspondence is allowed: only
+  the listed molecules must be covered, unlisted start molecules are
+  spectators, and unpaired end molecules are ignored. An end molecule is
+  never paired twice in either case. The automatic matchers themselves
+  require equal molecule counts, so without `matches` a different count is
+  refused even when `molecule_indices` is given. `atom_mappings` overrides the atom
   order of single molecules and refits their pose. The periodic image of each
   end molecule is the one the matcher selects: the minimum-image
   centre-of-mass displacement in a fixed cell, and the componentwise nearest

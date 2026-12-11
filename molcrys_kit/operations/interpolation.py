@@ -16,7 +16,7 @@ import networkx as nx
 import numpy as np
 
 from ..structures.crystal import MolecularCrystal
-from ..structures.molecule import CrystalMolecule
+from ..structures.molecule import CrystalMolecule, _set_positions_carrying_bonds
 from ..utils.geometry import (
     cart_to_frac,
     frac_to_cart,
@@ -802,7 +802,7 @@ def _interpolate_crystal_vc_frames(
                 cart_com_i = frac_to_cart(frac_com, lat_i)
                 new_pos = static_centered[idx] + cart_com_i
 
-            copied.set_positions(new_pos)
+            _set_positions_carrying_bonds(copied, new_pos, new_cell=lat_i)
             molecules.append(copied)
 
         frames.append(
