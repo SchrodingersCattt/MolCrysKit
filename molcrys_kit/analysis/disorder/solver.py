@@ -1158,6 +1158,10 @@ class DisorderSolver:
         valence, explicit PART, and implicit-SP conflicts, every returned
         alternative is internally conflict-free.
         """
+        # Bookkeeping for the decision model: says whether the search below
+        # was complete.  Not read by the solver.
+        search = {"scan_stopped": False, "collection_overflow": False, "cut": False}
+        self._last_alternative_search = search
         component = group_graph.subgraph(component_groups).copy()
         if component.number_of_nodes() == 0:
             return []
@@ -1169,6 +1173,7 @@ class DisorderSolver:
 
         for seen, clique in enumerate(nx.find_cliques(complement), start=1):
             if seen > max_scan:
+                search["scan_stopped"] = True
                 logger.warning(
                     "Stopping disorder alternatives scan at %d cliques for a "
                     "component with %d groups; retaining top %d by occupancy",
@@ -1191,13 +1196,17 @@ class DisorderSolver:
             if len(top_alternatives) < max_collect:
                 heapq.heappush(top_alternatives, heap_item)
             elif rank_key > top_alternatives[0][0]:
+                search["collection_overflow"] = True
                 heapq.heapreplace(top_alternatives, heap_item)
+            else:
+                search["collection_overflow"] = True
 
         ranked_alternatives = sorted(
             ((atoms, weight) for _rank_key, atoms, weight in top_alternatives),
             key=lambda item: (item[1], len(item[0]), tuple(sorted(item[0]))),
             reverse=True,
         )
+        search["cut"] = len(ranked_alternatives) > max_alts
         return ranked_alternatives[:max_alts]
 
     def _build_decision_alternatives(
@@ -1217,12 +1226,16 @@ class DisorderSolver:
         self._reference_independent_set = sorted(optimal_set)
 
         all_alternatives = []
+        # One report per returned component, for the decision model only.
+        search_reports = []
+        self._decision_search_reports = search_reports
         for component in nx.connected_components(group_graph):
             alternatives = self._enumerate_alternatives(
                 group_graph,
                 component,
                 max_alts=max_alts_per_component,
             )
+            report = dict(self._last_alternative_search, reference_inserted=False)
             optimal_groups = [
                 group_idx
                 for group_idx in component
@@ -1243,8 +1256,10 @@ class DisorderSolver:
                     set(atoms) == optimal_key for atoms, _weight in alternatives
                 ):
                     alternatives.insert(0, (optimal_atoms, optimal_weight))
+                    report["reference_inserted"] = True
             if alternatives:
                 all_alternatives.append(alternatives)
+                search_reports.append(report)
 
         return all_alternatives
 
@@ -1281,31 +1296,24 @@ class DisorderSolver:
         self,
         component_alternatives,
         limit: Optional[int] = None,
-        admissible=None,
     ):
         """Rank one alternative per component by joint occupancy weight.
 
         This is the ranking loop behind ``_enumerate_weighted_products``; it
         returns ``(weight, picked_alternatives)`` pairs so a caller can keep
-        the per-component choice.  ``admissible(position, picked,
-        alternatives)`` may return the subset of ``alternatives`` that can
-        extend the partial pick ``picked``.  Rejected extensions are never
-        materialised, so a constraint shrinks the work instead of filtering
-        a finished Cartesian product.  With ``admissible=None`` the result
-        is the unconstrained product in its established order.
+        the per-component choice.  With a ``limit`` the list is cut after
+        every component.  That cut keeps the true top entries only while the
+        components are independent: the weight of a partial pick then bounds
+        the weight of each of its completions in the same way for every
+        partial pick.  Callers must therefore pass independent components.
         """
         ranked = [(1.0, [])]
         beam_limit = limit if limit is not None else None
 
-        for position, alternatives in enumerate(component_alternatives):
+        for alternatives in component_alternatives:
             next_ranked = []
             for prob, picked in ranked:
-                options = (
-                    alternatives
-                    if admissible is None
-                    else admissible(position, picked, alternatives)
-                )
-                for alt in options:
+                for alt in alternatives:
                     next_ranked.append((prob * alt[1], picked + [alt]))
             next_ranked.sort(
                 key=lambda item: (

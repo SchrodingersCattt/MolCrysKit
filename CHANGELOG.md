@@ -19,8 +19,10 @@
   decisions, alternatives, and symmetry orbits that `method="enumerate"`
   multiplies out. `DisorderModel.enumerate` applies `AllowedAlternatives`,
   `ExcludedAlternatives`, `HomogeneousOrbit`, and `CoupleDecisions` before the
-  product is formed and sets `DisorderProvenance.assignment` on each replica.
-  `optimal`, `random`, and `enumerate` are unchanged. See
+  product is formed. Each replica records the requested assignment, the
+  assignment its kept sites realize, and whether the constraints still hold
+  (`DisorderProvenance.requested_assignment`, `realized_assignment`,
+  `constraint_status`). `optimal`, `random`, and `enumerate` are unchanged. See
   `docs/disorder-decisions.md`.
 - Disorder policy for site-centred ligand shells and, when requested, for
   molecule identification. `disorder_realizations` exposes the same rules.
