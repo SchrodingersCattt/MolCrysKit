@@ -23,7 +23,10 @@ except ImportError:  # phone / minimal install
 
 from ..constants.config import (
     CIF_LEGACY_COINCIDENCE_TOLERANCE_A,
+    KEY_BOND_RECORDS_INFO,
+    KEY_DISORDER_GROUP,
     PERIODIC_NEIGHBOR_TOLERANCE_A,
+    RESTORED_CONTACT_MAX_CHANGE_A,
 )
 from .connectivity import _translational_rank
 from .molecule import CrystalMolecule
@@ -533,39 +536,84 @@ def assemble_contacts(
     return [molecule for _, molecule in sorted(molecules, key=lambda m: m[0])], left_out
 
 
-def restore_contacts(
-    molecule: Any, records: list, lattice: Any, pbc: Any
-) -> bool:
+def has_disorder(molecule: Any) -> bool:
+    """Whether any atom belongs to a disorder group."""
+    groups = molecule.arrays.get(KEY_DISORDER_GROUP)
+    return groups is not None and bool(np.any(np.asarray(groups) != 0))
+
+
+def _follow_atoms(positions, pairs, records, lattice, inverse, pbc):
+    """Records and offsets of atoms moved since serialisation, or ``None``.
+
+    A contact keeps its two atoms and the lattice image that joins them; only
+    its vector follows them. That is trusted while no vector has changed by
+    :data:`RESTORED_CONTACT_MAX_CHANGE_A` or by half the closest spacing of a
+    periodic lattice plane, whichever is less, so no other image can fit.
+    """
+    spacings = 1.0 / np.linalg.norm(inverse, axis=0)
+    limit = min([RESTORED_CONTACT_MAX_CHANGE_A, *(0.5 * spacings[pbc])])
+    moved, offsets = [], []
+    for (left, right), record in zip(pairs, records):
+        previous = np.asarray(record["vector"], dtype=float)
+        separation = positions[right] - positions[left]
+        offset = np.where(pbc, np.rint((previous - separation) @ inverse), 0)
+        offset = offset.astype(int)
+        vector = separation + offset @ lattice
+        if np.linalg.norm(vector - previous) >= limit:
+            return None
+        moved.append({**record, "vector": [float(value) for value in vector]})
+        offsets.append(tuple(int(value) for value in offset))
+    return moved, offsets
+
+
+def restore_contacts(molecule: Any, records: list, lattice: Any, pbc: Any) -> str:
     """Attach serialised bond records to a molecule rebuilt from ASE atoms.
 
-    Returns ``False``, and leaves the molecule on its geometric bonds, when
-    records between distinct pairs no longer match its coordinates: the atoms
-    were edited after serialisation.
+    The records are the molecule's topology: its graph is built from them, not
+    from distances. Returns ``"kept"`` when they still describe the coordinates
+    and ``"followed"`` when atoms moved slightly and contacts that geometry
+    cannot find again (periodic ones, or those of a disordered molecule) were
+    moved with them. Otherwise returns ``"geometry"`` and leaves the molecule on
+    its geometric bonds.
+
+    Raises ``ValueError`` when self or parallel contacts cannot be followed.
     """
     local = {int(value): i for i, value in enumerate(molecule.info["atom_indices"])}
     pairs = [(local[record["left"]], local[record["right"]]) for record in records]
     lattice = np.asarray(lattice, dtype=float)
     inverse = np.linalg.pinv(lattice)
+    pbc = np.asarray(pbc, dtype=bool)
     positions = molecule.get_positions()
     offsets = [
         _record_offset(
-            positions,
-            left,
-            right,
-            record["vector"],
-            lattice,
-            inverse,
-            np.asarray(pbc, dtype=bool),
+            positions, left, right, record["vector"], lattice, inverse, pbc
         )
         for (left, right), record in zip(pairs, records)
     ]
-    # Self and parallel contacts cannot be perceived from geometry again.
-    distinct = all(left != right for left, right in pairs) and len(
-        {frozenset(pair) for pair in pairs}
-    ) == len(pairs)
-    stale = any(offset is None for offset in offsets)
-    if stale and distinct:
-        return False
+    status = "kept"
+    if any(offset is None for offset in offsets):
+        # Self and parallel contacts cannot be perceived from geometry again.
+        distinct = all(left != right for left, right in pairs) and len(
+            {frozenset(pair) for pair in pairs}
+        ) == len(pairs)
+        followed = _follow_atoms(positions, pairs, records, lattice, inverse, pbc)
+        if followed is not None and (
+            not distinct
+            or has_disorder(molecule)
+            or any(any(offset) for offset in followed[1])
+        ):
+            records, offsets = followed
+            status = "followed"
+        elif distinct:
+            return "geometry"
+        else:
+            raise ValueError(
+                "Stored bond records no longer match the coordinates, and their "
+                "self or parallel periodic contacts cannot be perceived from "
+                "geometry. Keep the atoms closer to the serialised structure, or "
+                f"delete atoms.info[{KEY_BOND_RECORDS_INFO!r}] to give those "
+                "contacts up."
+            )
 
     molecule.info["bond_records"] = records
     molecule.info["bond_pairs"] = sorted(
@@ -575,17 +623,16 @@ def restore_contacts(
             if record["left"] != record["right"]
         }
     )
-    if not stale and any(any(offset) for offset in offsets):
-        original = molecule.graph
-        attributes = dict(original.graph)
-        attributes.pop("_molcrys_geometry_inferred", None)
-        molecule._graph = _contact_graph(
-            attributes,
-            [original.nodes[atom] for atom in range(len(molecule))],
-            positions,
-            [
-                (left, right, original.get_edge_data(left, right) or {})
-                for left, right in pairs
-            ],
-        )
-    return True
+    original = molecule.graph
+    attributes = dict(original.graph)
+    attributes.pop("_molcrys_geometry_inferred", None)
+    molecule._graph = _contact_graph(
+        attributes,
+        [original.nodes[atom] for atom in range(len(molecule))],
+        positions,
+        [
+            (left, right, original.get_edge_data(left, right) or {})
+            for left, right in pairs
+        ],
+    )
+    return status

@@ -1029,16 +1029,19 @@ guards these rules.
   with the current frame's coordinates, and reference stereochemistry is not
   presented as a newly verified assignment. Export metadata records the
   certificate and endpoint scope; revalidation requires the model.
-* ASE/ExtXYZ round trips can preserve a complete finite typed chemical graph,
-  including stable atom IDs and declared atom/bond stereochemistry. A typed
-  frame used as a model input is independently decoded and validated, so its
-  declared bonds and stereochemistry govern the new model. The
-  graph-only representation does not retain source evidence, alternatives or
-  embeddings. Partial or non-finite chemistry is explicitly marked as
-  unsupported for graph reconstruction instead of being silently treated as a
-  complete typed graph. Bond image shifts are counted from the exported
-  coordinates and the payload says so; payloads without that mark are recounted,
-  or rejected when a bond could mean more than one periodic contact.
+* ASE/ExtXYZ round trips can preserve complete finite and periodic typed
+  chemical graphs, including stable atom IDs and declared atom/bond
+  stereochemistry. A typed frame used as a model input is independently decoded
+  and validated, so its declared bonds and stereochemistry govern the new model.
+  The graph-only representation does not retain source evidence, alternatives or
+  embeddings. Partial chemistry, and entities without an atom-level graph
+  (polymer or multicomponent descriptors), are explicitly marked as unsupported
+  for graph reconstruction instead of being silently treated as a complete typed
+  graph. Releases that read finite graphs only refuse a payload with a periodic
+  one. Bond image shifts are counted from the exported coordinates and the
+  payload says so. A payload without that mark is recounted from the records or
+  from the sites wrapped into the cell, and rejected when the contact it means
+  cannot be told; a long bond is never exchanged for its minimum image.
 * Kinematic edges are parameterisations, not chemical assertions. The chemical
   graph stays authoritative.
 

@@ -72,6 +72,12 @@ KEY_IMAGE_SHIFT = "image_shift"  # Integer lattice image, shape (n, 3)
 KEY_UISO = "uiso"  # Isotropic displacement U, Angstrom^2
 KEY_U_CART = "u_cart"  # Cartesian U tensor, flattened shape (n, 9)
 KEY_BOND_RECORDS_INFO = "_molcrys_bond_records"  # ASE info: serialized contacts
+# How far a serialized periodic contact vector may change, in Angstrom, and
+# still be taken for the same contact after its atoms moved.
+RESTORED_CONTACT_MAX_CHANGE_A = 0.5
+# Molecules of two unit-cell replicas occupy one site when their centres are
+# this close, in Angstrom, up to a lattice translation.
+REPLICA_SITE_MATCH_TOLERANCE_A = 2.0
 # Expansion bookkeeping for authoritative CIF bond images. These arrays are
 # derived while reading; they are not crystallographic site labels.
 KEY_SOURCE_ASU_INDEX = "mck_source_asu_index"

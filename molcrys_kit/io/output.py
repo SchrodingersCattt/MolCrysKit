@@ -779,7 +779,14 @@ def write_cif(
             periodic_vectors = crossing_contacts(
                 mol, global_indices[molecule_index], crystal.lattice
             )
-            for left, right, edge_data in graph.edges(data=True):
+            # A contact with an atom's own image, or between two images of a
+            # pair the graph does not join, is held by the records alone.
+            record_only = [
+                (left, right, {})
+                for left, right in sorted(periodic_vectors)
+                if not graph.has_edge(left, right)
+            ]
+            for left, right, edge_data in [*graph.edges(data=True), *record_only]:
                 left = int(left)
                 right = int(right)
                 if not (0 <= left < len(mol) and 0 <= right < len(mol)):
@@ -1586,10 +1593,21 @@ def write_cif_asu(
     seen_bonds = set()
     for molecule_index, molecule in enumerate(crystal.molecules):
         info = getattr(molecule, "info", {}) or {}
-        raw_pairs = info.get("forward_connectivity") or info.get("bond_pairs")
-        if raw_pairs is None:
+        # ``forward_connectivity`` and graph edges name atoms of the molecule.
+        # ``bond_pairs`` read from a CIF name atoms of the whole crystal.
+        raw_pairs = info.get("forward_connectivity")
+        if not raw_pairs:
             graph = getattr(molecule, "_graph", None)
-            raw_pairs = list(graph.edges()) if graph is not None else []
+            if graph is not None:
+                raw_pairs = list(graph.edges())
+            else:
+                indices = info.get("atom_indices", range(len(molecule)))
+                local = {int(value): i for i, value in enumerate(indices)}
+                raw_pairs = [
+                    (local[left], local[right])
+                    for left, right in info.get("bond_pairs", ())
+                    if left in local and right in local
+                ]
         for raw_pair in raw_pairs:
             try:
                 left, right = int(raw_pair[0]), int(raw_pair[1])

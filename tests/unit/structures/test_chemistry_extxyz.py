@@ -22,7 +22,6 @@ from molcrys_kit.chemistry.models import (
     EvidenceSource,
     FiniteChemicalEntity,
     InferenceStatus,
-    PeriodicChemicalEntity,
 )
 from molcrys_kit.constants.config import KEY_ASSEMBLY, KEY_ATOM_ID
 from molcrys_kit.structures._chemistry_metadata import (
@@ -332,7 +331,7 @@ def test_inconsistent_or_missing_graph_metadata_is_rejected(mutation):
         MolecularCrystal.from_ase_atoms(atoms)
 
 
-def test_partial_or_nonfinite_annotations_are_explicitly_unroundtrippable():
+def test_partial_annotations_are_explicitly_unroundtrippable():
     crystal = _typed_crystal()
     crystal._set_chemistry(None)
     crystal.molecules[1].chemical_entity = None
@@ -340,18 +339,32 @@ def test_partial_or_nonfinite_annotations_are_explicitly_unroundtrippable():
     assert _payload(partial)["status"] == "unsupported"
     with pytest.raises(ValueError, match="cannot restore unsupported chemistry"):
         MolecularCrystal.from_ase_atoms(_extxyz(partial))
-    first = crystal.molecules[0].chemical_entity
-    crystal.molecules[0].chemical_entity = PeriodicChemicalEntity(
-        entity_id="periodic",
-        atoms=first.atoms,
-        bonds=first.bonds,
-        periodic_rank=1,
-        translation_generators=((1, 0, 0),),
+
+
+@pytest.mark.parametrize("repeats", [1, 3])
+def test_periodic_graphs_round_trip(repeats):
+    chain = MolecularCrystal.from_ase(
+        Atoms(
+            "CC",
+            positions=[[0, 5, 5], [1.275, 5.8, 5]],
+            cell=np.diag([2.55, 10, 10]),
+            pbc=True,
+        )
+    ).get_supercell(repeats, 1, 1)
+    expected = annotate_chemistry(chain).components
+
+    flat = chain.to_ase()
+    assert _payload(flat)["status"] == "complete_graphs"
+    restored = MolecularCrystal.from_ase_atoms(_extxyz(flat))
+
+    (entity,) = restored.chemistry.components
+    assert restored.molecules[0].chemical_entity is entity
+    assert entity.periodic_rank == 1
+    assert entity.translation_generators == expected[0].translation_generators
+    assert entity.bonds == tuple(replace(b, evidence=()) for b in expected[0].bonds)
+    assert restored.metadata["molcrys_chemistry_retention"]["format"] == (
+        "MCK-LN1 graphs"
     )
-    periodic = crystal.to_ase()
-    assert "non-finite" in _payload(periodic)["reason"]
-    with pytest.raises(ValueError, match="cannot restore unsupported chemistry"):
-        MolecularCrystal.from_ase_atoms(periodic)
 
 
 def test_molecule_and_crystal_graph_disagreement_is_rejected():
@@ -529,6 +542,22 @@ def test_payload_without_convention_ignores_a_stale_record_of_a_single_bond():
     entity = MolecularCrystal.from_ase_atoms(atoms).molecules[0].chemical_entity
 
     assert entity.bonds[0].atom2_image_shift == (0, 0, 0)
+
+
+def test_payload_without_convention_keeps_a_bond_longer_than_half_the_cell():
+    crystal = _one_bond_crystal("CO", [[1.0, 2, 2], [2.1, 2, 2]], (5, 5, 5))
+    atoms = _without_convention(crystal.to_ase())
+    atoms.positions[1, 0] = 4.0  # 3 A as written; its nearest image is -2 A.
+
+    assert _restored_shift(atoms) == (0, 0, 0)
+
+
+def test_payload_without_convention_refuses_a_shift_it_cannot_place():
+    # The shift names a 6.1 A contact, neither the 1.1 A between the atoms.
+    crystal = _one_bond_crystal("CO", [[1.0, 2, 2], [2.1, 2, 2]], (5, 5, 5), (1, 0, 0))
+
+    with pytest.raises(ValueError, match="which periodic contact"):
+        MolecularCrystal.from_ase_atoms(_without_convention(crystal.to_ase()))
 
 
 def test_unknown_image_shift_convention_is_rejected():

@@ -28,7 +28,7 @@ from ..constants import (
     has_atomic_radius,
     is_metal_element,
 )
-from ..constants.config import KEY_BOND_RECORDS_INFO
+from ..constants.config import KEY_ATOM_ID, KEY_BOND_RECORDS_INFO
 from ..utils.geometry import unwrap_positions_along_bonds
 import itertools
 
@@ -778,6 +778,15 @@ class MolecularCrystal:
             )
             and abs(abs(np.linalg.det(basis_matrix)) - 1.0) <= CIF_SYMMETRY_TOLERANCE
         )
+        flags = np.asarray(self.pbc, dtype=bool)
+        # The same lattice in another basis keeps its periodicity only if each
+        # periodic vector is still built from periodic ones.
+        if same_lattice and np.any(np.rint(basis_matrix)[np.ix_(flags, ~flags)]):
+            raise ValueError(
+                "This change of basis builds a periodic lattice vector from a "
+                "non-periodic one, which would change the periodicity of the "
+                "structure. Keep the periodic axes spanning the same vectors."
+            )
         translation_map = np.eye(3) if same_lattice else inverse_old @ target_lattice
         inverse_new = np.linalg.inv(target_lattice)
         # Recovers a translation's integer coefficients in the source cell from
@@ -1348,12 +1357,28 @@ class MolecularCrystal:
 
                 left_site = site_records[(molecule_index, left_local)]
                 right_site = site_records[(molecule_index, right_local)]
-                right_shift = np.asarray(
-                    right_site.image_shift, dtype=int
-                ) - np.asarray(left_site.image_shift, dtype=int)
-                vector = np.asarray(
-                    molecule.positions[right_local], dtype=float
-                ) - np.asarray(molecule.positions[left_local], dtype=float)
+                # An edge's ``image_shift`` names the bonded image of the stored
+                # atom, counted from the lower local index to the higher one.
+                edge_shift = np.asarray(
+                    (molecule.graph.get_edge_data(left_local, right_local) or {}).get(
+                        "image_shift", (0, 0, 0)
+                    ),
+                    dtype=int,
+                )
+                if edge_shift.shape != (3,):
+                    edge_shift = np.zeros(3, dtype=int)
+                if left_local > right_local:
+                    edge_shift = -edge_shift
+                right_shift = (
+                    np.asarray(right_site.image_shift, dtype=int)
+                    - np.asarray(left_site.image_shift, dtype=int)
+                    + edge_shift
+                )
+                vector = (
+                    np.asarray(molecule.positions[right_local], dtype=float)
+                    - np.asarray(molecule.positions[left_local], dtype=float)
+                    + edge_shift @ np.asarray(self.lattice, dtype=float)
+                )
                 distance_A = float(np.linalg.norm(vector))
 
                 result.append(
@@ -1696,8 +1721,9 @@ class MolecularCrystal:
                 atoms.info["disorder_provenance"] = str(self.disorder_provenance)
 
         # Ordinary simple graphs are reconstructed on import. Preserve full
-        # provenance only when graph topology cannot express every contact.
-        from ._supercell_periodic import crossing_contacts
+        # provenance only when geometry cannot express every contact: it also
+        # cannot tell the alternatives of a disordered site apart.
+        from ._supercell_periodic import crossing_contacts, has_disorder
 
         has_non_simple_bonds = False
         for molecule in self.molecules:
@@ -1716,13 +1742,15 @@ class MolecularCrystal:
             if has_non_simple_bonds:
                 break
         # A contact across a cell boundary is not a short distance either.
-        if has_non_simple_bonds or any(
+        if has_non_simple_bonds or any(map(has_disorder, self.molecules)) or any(
             crossing_contacts(molecule, global_indices, self.lattice)
             for molecule, global_indices in zip(
                 self.molecules, self._molecule_global_indices()
             )
         ):
             bond_records = self.get_bond_records()
+            # The stable IDs find the atoms again after a reorder or deletion.
+            atom_ids = atoms.arrays.get(KEY_ATOM_ID)
             atoms.info[KEY_BOND_RECORDS_INFO] = [
                 {
                     "molecule_index": record.molecule_index,
@@ -1731,6 +1759,14 @@ class MolecularCrystal:
                     "right_image_shift": list(record.right_image_shift),
                     "vector": list(record.vector_A),
                     "role": record.role,
+                    **(
+                        {}
+                        if atom_ids is None
+                        else {
+                            "left_atom_id": str(atom_ids[record.left_global_index]),
+                            "right_atom_id": str(atom_ids[record.right_global_index]),
+                        }
+                    ),
                 }
                 for record in bond_records
             ]
@@ -1817,6 +1853,12 @@ class MolecularCrystal:
             for molecule in molecules
         ]
         records_by_molecule = [[] for _ in molecules]
+        ids = [str(value) for value in atoms.arrays.get(KEY_ATOM_ID, ())]
+        index_of_id = (
+            {value: index for index, value in enumerate(ids)}
+            if len(set(ids)) == len(ids)
+            else {}
+        )
         for raw in serialized_bonds:
             try:
                 molecule_index = int(raw["molecule_index"])
@@ -1825,6 +1867,14 @@ class MolecularCrystal:
                 shift = [int(value) for value in raw["right_image_shift"]]
                 vector = [float(value) for value in raw["vector"]]
                 raw_role = raw["role"] if "role" in raw else None
+                if index_of_id and "left_atom_id" in raw:
+                    left = index_of_id[str(raw["left_atom_id"])]
+                    right = index_of_id[str(raw["right_atom_id"])]
+                    molecule_index = int(mol_idx[left])
+                    if left > right:
+                        left, right = right, left
+                        shift = [-value for value in shift]
+                        vector = [-value for value in vector]
             except (KeyError, TypeError, ValueError):
                 continue
             if not 0 <= molecule_index < len(molecules):
@@ -1842,7 +1892,7 @@ class MolecularCrystal:
             records_by_molecule[molecule_index].append(restored)
         from ._supercell_periodic import restore_contacts
 
-        stale = 0
+        outcomes = []
         for molecule, records in zip(molecules, records_by_molecule):
             if not records:
                 continue
@@ -1853,17 +1903,22 @@ class MolecularCrystal:
                     tuple(record["right_image_shift"]),
                 )
             )
-            if not restore_contacts(
-                molecule, records, atoms.get_cell().array, atoms.get_pbc()
-            ):
-                stale += 1
-        if stale:
-            warnings.warn(
-                f"Stored bond records of {stale} molecule(s) no longer match the "
-                "coordinates; their bonds are perceived from geometry.",
-                UserWarning,
-                stacklevel=2,
+            outcomes.append(
+                restore_contacts(
+                    molecule, records, atoms.get_cell().array, atoms.get_pbc()
+                )
             )
+        for outcome, consequence in (
+            ("followed", "their periodic contacts moved with the atoms"),
+            ("geometry", "their bonds are perceived from geometry"),
+        ):
+            if outcomes.count(outcome):
+                warnings.warn(
+                    f"Stored bond records of {outcomes.count(outcome)} molecule(s) "
+                    f"no longer match the coordinates; {consequence}.",
+                    UserWarning,
+                    stacklevel=2,
+                )
         formula_moiety = info.pop("formula_moiety", None)
         disorder_provenance = info.pop("disorder_provenance", None)
 

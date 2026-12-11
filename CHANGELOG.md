@@ -44,7 +44,26 @@
 - ASE/ExtXYZ chemistry metadata records how image shifts are counted. Graphs
   saved by earlier releases are recounted from the coordinates, or rejected
   when a bond could mean more than one periodic contact. Supercell replication
-  refuses the same ambiguity.
+  refuses the same ambiguity. A long bond is no longer replaced by its shorter
+  minimum image in that recount.
+- `get_bond_records` applies the `image_shift` of a bond held only by the
+  molecule graph. It used to report the separation of the stored atoms.
+- `write_cif` also writes contacts that only the bond records hold, such as an
+  atom bonded to its own image, and `read_mol_crystal` keeps every published
+  contact of an atom pair instead of the first.
+- `from_ase_atoms` no longer keeps records that miss the coordinates. Periodic
+  contacts follow slightly moved atoms; self or parallel contacts that cannot
+  follow raise `ValueError`. Reordered or deleted atoms are found by their IDs.
+- The ASE round trip keeps the bonds of disordered molecules. Perceiving them
+  again from geometry bonded the alternatives of one site to each other.
+- The ASE round trip of a structure annotated with periodic chemistry no longer
+  raises; the periodic graphs are carried like the finite ones.
+- `assemble_replica_supercell` no longer overlaps two molecules when replicas
+  store one molecule in different cells.
+- `transform_cell` refuses a change of basis that would move periodicity onto a
+  non-periodic lattice vector.
+- `write_cif_asu` no longer drops bonds of a crystal read from a CIF. It took
+  crystal-wide atom numbers for molecule-local ones.
 
 ### Added
 

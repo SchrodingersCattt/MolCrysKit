@@ -321,14 +321,47 @@ def test_extxyz_round_trip_keeps_the_periodic_contacts(net, tmp_path):
     assert _contacts(grown, 3) == _contacts(crystal.get_supercell(2, 1, 1), 3)
 
 
-def test_atoms_edited_after_to_ase_are_perceived_from_geometry():
-    atoms = _build(*NETS["chain"]).get_supercell(3, 1, 1).to_ase()
+@pytest.mark.parametrize("repeats", [(1, 1, 1), (3, 1, 1)], ids=["parallel", "single"])
+def test_periodic_contacts_follow_slightly_moved_atoms(repeats):
+    """The unit chain has two contacts of one pair; geometry cannot find them."""
+    crystal = _build(*NETS["chain"]).get_supercell(*repeats)
+    atoms = crystal.to_ase()
     atoms.positions[1, 1] += 0.05
 
-    with pytest.warns(UserWarning, match="no longer match the coordinates"):
+    with pytest.warns(UserWarning, match="moved with the atoms"):
+        restored = MolecularCrystal.from_ase_atoms(atoms)
+
+    assert len(restored.get_bond_records()) == len(crystal.get_bond_records())
+    _assert_records_match_atoms(restored)
+    assert annotate_chemistry(restored).components[0].periodic_rank == 1
+
+
+def test_atoms_moved_too_far_are_perceived_from_geometry():
+    atoms = _build(*NETS["chain"]).get_supercell(3, 1, 1).to_ase()
+    atoms.positions[1, 1] += 1.0
+
+    with pytest.warns(UserWarning, match="perceived from geometry"):
         restored = MolecularCrystal.from_ase_atoms(atoms)
 
     assert all("bond_records" not in m.info for m in restored.molecules)
+
+
+def test_parallel_contacts_that_cannot_follow_their_atoms_are_refused():
+    atoms = _build(*NETS["chain"]).to_ase()
+    atoms.positions[1, 1] += 1.0
+
+    with pytest.raises(ValueError, match="cannot be perceived from geometry"):
+        MolecularCrystal.from_ase_atoms(atoms)
+
+
+@pytest.mark.parametrize("net", NETS)
+def test_reordered_atoms_keep_their_periodic_contacts(net):
+    crystal = _build(*NETS[net]).get_supercell(3, 2, 1)
+
+    restored = MolecularCrystal.from_ase_atoms(crystal.to_ase()[::-1])
+
+    assert _contacts(restored) == _contacts(crystal)
+    _assert_records_match_atoms(restored)
 
 
 def test_finite_crystal_serialises_no_bond_records():

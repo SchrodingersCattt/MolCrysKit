@@ -194,6 +194,11 @@ CASES: list[CifCase] = [
         "synthetic_periodic_chain_disordered_guest.cif", 3,
         expected_element_totals={"C": 2, "Cl": 1}, minimum_random_replicas=1,
     ),
+    CifCase(
+        "synthetic-two-pairs-inversion",
+        "synthetic_two_pairs_inversion.cif", 8,
+        expected_element_totals={"C": 2, "O": 2, "N": 4}, minimum_random_replicas=1,
+    ),
     # --- locked baseline (currently green on main) ---
     CifCase(
         "olex2-embedded-fcf", "olex2_embedded_fcf.cif", 1,
@@ -956,6 +961,25 @@ def test_synthetic_periodic_chain_disordered_guest_topology(cif_data_dir: str):
     formulas = Counter(m.get_chemical_formula() for m in supercell.molecules)
     assert formulas == Counter({"C4": 1, "Cl": 2})
     assert len(supercell.get_bond_records()) == 4
+
+
+def test_synthetic_two_pairs_inversion_topology(cif_data_dir: str, tmp_path):
+    """The asymmetric-unit export keeps the bond of every molecule."""
+    from molcrys_kit.io.cif import read_mol_crystal
+    from molcrys_kit.io.output import write_cif_asu
+
+    path = os.path.join(cif_data_dir, "synthetic_two_pairs_inversion.cif")
+    _, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 8
+    assert formulas == Counter({"C1O1": 2, "N2": 2})
+
+    crystal = read_mol_crystal(path)
+    target = tmp_path / "asu.cif"
+    write_cif_asu(crystal, str(target), symmetry=crystal.metadata["crystal_symmetry"])
+
+    rows = target.read_text(encoding="utf-8")
+    assert "  C1 O1 1.130000" in rows
+    assert "  N1 N2 1.100000" in rows
 
 
 def test_olex2_embedded_fcf_topology(cif_data_dir: str):
