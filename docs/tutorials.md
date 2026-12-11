@@ -11,6 +11,48 @@ restraints](path-coordinates.md) for a complete example, units, periodic image
 choices, diagnostics, and limitations. These are geometry operations, not
 reaction-specific endpoint constructors or electronic-state predictions.
 
+## CoFrame Paths Between Two Crystal Structures
+
+CoFrame (Co-rotating Molecular-Frame Interpolation) builds an initial path
+between two crystals that contain the same molecules. It matches molecules
+and atoms, moves each molecule along a rigid pose path, and can add the
+change of molecular shape in the frame that rotates with the molecule. The
+frames are a starting guess for an external path method; no energy is
+evaluated.
+
+```python
+from molcrys_kit.io import read_mol_crystal
+from molcrys_kit.operations import interpolate_coframe
+
+start = read_mol_crystal("start.cif")
+end = read_mol_crystal("end.cif")
+
+# Rigid mode: the same frames as interpolate_crystal.
+rigid = interpolate_coframe(start, end, n_images=11)
+
+# Conformational mode: the last frame reproduces the mapped end structure.
+flexible = interpolate_coframe(start, end, mode="conformational", n_images=11)
+
+# VC-CoFrame: different lattices need an explicit request.
+variable = interpolate_coframe(
+    start, end, mode="conformational", variable_cell=True, n_images=11
+)
+
+record = flexible[0].metadata["coframe"]
+print(record["algorithm"], record["mode"], record["endpoint_max_error_A"])
+```
+
+The rigid mode is the default and is never replaced by the conformational
+mode automatically. The conformational mode refuses inputs it cannot treat
+without guessing, each with its own exception: an atom mapping that is not
+the unique best fit (`CoFrameAmbiguousMappingError`; pass `atom_mappings` or
+`matches`), endpoints with different bond graphs
+(`CoFrameConnectivityError`), and a four-coordinate centre with opposite
+signed volume (`CoFrameStereoError`). Intermediate frames are not checked:
+inspect bond lengths, contacts, and continuity of the sampled frames before
+use. Modes, metadata, limits, and the relation to the other path
+constructors are described in [CoFrame](coframe.md).
+
 ## Atom-Mapped Reactive Initial Paths
 
 `interpolate_reactive_path` moves one or more independently rigid atom groups
