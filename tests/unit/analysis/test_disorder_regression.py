@@ -363,6 +363,14 @@ CASES: list[CifCase] = [
         expected_element_totals={"C": 2},
         minimum_random_replicas=1,
     ),
+    # Three-alternative assembly, independent two-alternative assembly and
+    # one ordered molecule per asymmetric unit, two symmetry copies (P -1).
+    CifCase(
+        "decision-model-two-orbits",
+        "decision_model_two_orbits.cif",
+        14,
+        expected_element_totals={"C": 4, "N": 4, "O": 6},
+    ),
 ]
 
 
@@ -1221,3 +1229,19 @@ def test_kinematic_bonded_image_topology(cif_data_dir: str):
     contact = validate_kinematic_path(path).check("periodic_contact")
     assert not contact.passed
     assert contact.worst_value == pytest.approx(1.2, abs=1e-8)
+
+
+def test_decision_model_two_orbits_topology(cif_data_dir: str):
+    """Every replica keeps one whole molecule per disordered assembly copy."""
+    path = os.path.join(cif_data_dir, "decision_model_two_orbits.cif")
+    expected = Counter({"CO": 2, "N2": 2, "CO2": 2})
+    for coupled, n_replicas in ((True, 6), (False, 36)):
+        crystals = generate_ordered_replicas_from_disordered_sites(
+            path, method="enumerate", generate_count=0, coupled=coupled
+        )
+        assert len(crystals) == n_replicas
+        for crystal in crystals:
+            assert (
+                Counter(m.get_chemical_formula() for m in crystal.molecules)
+                == expected
+            )

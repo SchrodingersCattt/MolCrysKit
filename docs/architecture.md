@@ -156,6 +156,12 @@ error separates that case from a completed audit that does not close. The
 filter reuses its audit when provenance also requests one. A positive
 enumerate count limits that beam first.
 
+The components and alternatives that `method="enumerate"` multiplies out can be
+read, and restricted before the product is formed, through the experimental
+decision model (`build_disorder_model`); see
+[Disorder decision model](disorder-decisions.md).  It runs through
+`DisorderSolver.solve` and does not change the three solver modes.
+
 `method="optimal"` returns one occupancy-favoured packing.  When exclusive
 components are related by a parent mirror or other operation, that packing can
 lower the detected space group to a subgroup (for example `P2_1` from

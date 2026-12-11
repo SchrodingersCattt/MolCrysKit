@@ -4,6 +4,27 @@ from .process import generate_ordered_replicas_from_disordered_sites
 from .predicates import is_minor_site
 from .provenance import DisorderProvenance
 from .diagnostics import UnresolvedDisorderWarning
+from .decisions import (
+    AllowedAlternatives,
+    CoupleDecisions,
+    DisorderAlternative,
+    DisorderConstraintError,
+    DisorderCount,
+    DisorderDecision,
+    DisorderEnumeration,
+    DisorderModel,
+    DisorderOrbit,
+    DisorderReplicaRecord,
+    EmptyAllowedSetError,
+    ExcludedAlternatives,
+    HomogeneousOrbit,
+    InconsistentConstraintsError,
+    NoFeasibleAssignmentError,
+    OrbitEquivalenceError,
+    RejectedAssignment,
+    UnknownDisorderIdError,
+    build_disorder_model,
+)
 from .policy import (
     DEFAULT_DISORDER_POLICY,
     DISORDER_POLICIES,
@@ -38,4 +59,24 @@ __all__ = [
     "replica_parent_symmetry_closure",
     "replica_respects_parent_symmetry",
     "DisorderProvenance",
+    # Experimental decision model (see decisions.py)
+    "AllowedAlternatives",
+    "CoupleDecisions",
+    "DisorderAlternative",
+    "DisorderConstraintError",
+    "DisorderCount",
+    "DisorderDecision",
+    "DisorderEnumeration",
+    "DisorderModel",
+    "DisorderOrbit",
+    "DisorderReplicaRecord",
+    "EmptyAllowedSetError",
+    "ExcludedAlternatives",
+    "HomogeneousOrbit",
+    "InconsistentConstraintsError",
+    "NoFeasibleAssignmentError",
+    "OrbitEquivalenceError",
+    "RejectedAssignment",
+    "UnknownDisorderIdError",
+    "build_disorder_model",
 ]

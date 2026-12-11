@@ -22,6 +22,9 @@ class DisorderProvenance:
     parent_space_group_symbol: Optional[str] = None
     respects_parent_group: Optional[bool] = None
     notes: tuple[str, ...] = field(default_factory=tuple)
+    # Experimental: decision id -> alternative id, set only on replicas made
+    # through ``DisorderModel.enumerate``.  ``None`` everywhere else.
+    assignment: Optional[dict[str, str]] = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -40,6 +43,8 @@ class DisorderProvenance:
                 None if self.symmetry_audit is None else self.symmetry_audit.to_dict()
             ),
         }
+        if self.assignment is not None:
+            payload["assignment"] = dict(self.assignment)
         return payload
 
 

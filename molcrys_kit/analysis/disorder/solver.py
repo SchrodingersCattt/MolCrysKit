@@ -1270,13 +1270,42 @@ class DisorderSolver:
         component_alternatives,
         limit: Optional[int] = None,
     ) -> List[List[int]]:
+        return [
+            self._combine_alternatives(picked)
+            for _prob, picked in self._rank_weighted_picks(
+                component_alternatives, limit=limit
+            )
+        ]
+
+    def _rank_weighted_picks(
+        self,
+        component_alternatives,
+        limit: Optional[int] = None,
+        admissible=None,
+    ):
+        """Rank one alternative per component by joint occupancy weight.
+
+        This is the ranking loop behind ``_enumerate_weighted_products``; it
+        returns ``(weight, picked_alternatives)`` pairs so a caller can keep
+        the per-component choice.  ``admissible(position, picked,
+        alternatives)`` may return the subset of ``alternatives`` that can
+        extend the partial pick ``picked``.  Rejected extensions are never
+        materialised, so a constraint shrinks the work instead of filtering
+        a finished Cartesian product.  With ``admissible=None`` the result
+        is the unconstrained product in its established order.
+        """
         ranked = [(1.0, [])]
         beam_limit = limit if limit is not None else None
 
-        for alternatives in component_alternatives:
+        for position, alternatives in enumerate(component_alternatives):
             next_ranked = []
             for prob, picked in ranked:
-                for alt in alternatives:
+                options = (
+                    alternatives
+                    if admissible is None
+                    else admissible(position, picked, alternatives)
+                )
+                for alt in options:
                     next_ranked.append((prob * alt[1], picked + [alt]))
             next_ranked.sort(
                 key=lambda item: (
@@ -1290,7 +1319,7 @@ class DisorderSolver:
                 next_ranked = next_ranked[:beam_limit]
             ranked = next_ranked
 
-        return [self._combine_alternatives(picked) for _prob, picked in ranked]
+        return ranked
 
     def _solve_random(
         self,
@@ -1944,6 +1973,7 @@ class DisorderSolver:
         *,
         symmetry_audit: bool = True,
         symmetry_consistent: bool = False,
+        _decision_enumerator=None,
     ) -> List[MolecularCrystal] | List[Tuple[MolecularCrystal, List[int]]]:
         """
         Solve the disorder problem and generate ordered structures using Group-Based approach.
@@ -1979,6 +2009,13 @@ class DisorderSolver:
             Keep only candidates that close under every parent operation.
             Default False. When True and no candidate closes, raise
             ``ValueError``.
+        _decision_enumerator : callable, optional
+            Private hook of the experimental decision model
+            (:mod:`molcrys_kit.analysis.disorder.decisions`).  Only read for
+            ``method='enumerate'``: ``_decision_enumerator(solver,
+            num_structures)`` supplies the candidate atom sets in place of
+            ``_solve_enumerate``.  Every later step is unchanged, and the
+            fate of each candidate is recorded on ``_decision_trace``.
 
         Returns:
         --------
@@ -2036,7 +2073,10 @@ class DisorderSolver:
                 independent_sets = [self._random_independent_set(rng=rng)]
 
         elif method == "enumerate":
-            independent_sets = self._solve_enumerate(num_structures)
+            if _decision_enumerator is not None:
+                independent_sets = _decision_enumerator(self, num_structures)
+            else:
+                independent_sets = self._solve_enumerate(num_structures)
         else:
             raise ValueError(
                 f"Unknown method: {method}. Use 'optimal', 'random', or 'enumerate'"
@@ -2048,6 +2088,12 @@ class DisorderSolver:
         cleaned_sets = []
         for independent_set in independent_sets:
             cleaned_sets.append(self._postprocess_independent_set(independent_set))
+
+        # Decision-model bookkeeping only: snapshots of the candidate list at
+        # each filter, compared by object identity.  Never read by the solver.
+        decision_trace = None
+        if _decision_enumerator is not None and method == "enumerate":
+            decision_trace = {"postprocessed": list(cleaned_sets)}
 
         # --- Formula-based stoichiometry filter ---
         if strict_formula and not (
@@ -2094,6 +2140,9 @@ class DisorderSolver:
                         raise ValueError(message)
                     logger.warning("%s Returning unvalidated candidates.", message)
 
+        if decision_trace is not None:
+            decision_trace["formula_filtered"] = list(cleaned_sets)
+
         audits_by_candidate: dict[tuple[int, ...], object] = {}
         if symmetry_consistent and cleaned_sets:
             paired = [
@@ -2130,6 +2179,9 @@ class DisorderSolver:
                 )
             cleaned_sets = consistent
 
+        if decision_trace is not None:
+            decision_trace["symmetry_filtered"] = list(cleaned_sets)
+
         if cleaned_sets and method in {"random", "enumerate"}:
             reference_set = cleaned_sets[0]
             reference_totals = self._selected_element_totals(reference_set)
@@ -2150,6 +2202,10 @@ class DisorderSolver:
                         )
                 stabilised_sets.append(reference_set if use_reference else cleaned_set)
             cleaned_sets = stabilised_sets
+
+        if decision_trace is not None:
+            decision_trace["final"] = list(cleaned_sets)
+            self._decision_trace = decision_trace
 
         # Reconstruct crystals and run valence-completeness diagnostics
         from .diagnostics import check_valence_completeness
