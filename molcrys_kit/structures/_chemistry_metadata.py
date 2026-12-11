@@ -23,6 +23,7 @@ from ..chemistry.models import (
     InferenceStatus,
     PeriodicChemicalEntity,
 )
+from ..chemistry.topology import analyze_periodic_topology
 from ..constants.config import (
     CIF_LEGACY_COINCIDENCE_TOLERANCE_A,
     KEY_ATOM_ID,
@@ -415,8 +416,6 @@ def _follow_contacts(
 
     def followed(bond, vector):
         first, second = index_of[bond.atom1_id], index_of[bond.atom2_id]
-        if first == second:
-            return bond
         images = contact_images(
             vector, positions[second] - positions[first], cell, inverse, pbc, True
         )
@@ -437,16 +436,32 @@ def _follow_contacts(
             values = None
         if values is None or not np.all(np.isfinite(values)):
             _fail("missing or invalid contact vectors")
-        result.append(
-            replace(
-                entity,
-                bonds=tuple(
-                    followed(bond, vector)
-                    for bond, vector in zip(entity.bonds, values)
-                ),
-            )
+        bonds = tuple(
+            followed(bond, vector) for bond, vector in zip(entity.bonds, values)
         )
+        result.append(_with_recounted_bonds(entity, bonds, pbc))
     return result
+
+
+def _with_recounted_bonds(entity: Any, bonds: tuple, pbc: Any) -> Any:
+    """``entity`` with ``bonds``, whose images were counted again.
+
+    Moving atoms by lattice vectors leaves every cycle translation alone. A
+    change of cell basis renumbers them, and the generators with them.
+    """
+    ids = tuple(atom.atom_id for atom in entity.atoms)
+    axes = tuple(bool(flag) for flag in pbc)
+    before = analyze_periodic_topology(ids, entity.bonds, periodic_axes=axes)
+    after = analyze_periodic_topology(ids, bonds, periodic_axes=axes)
+    if after == before:
+        return replace(entity, bonds=bonds)
+    if after.rank != getattr(entity, "periodic_rank", 0):
+        _fail("the recounted bond images change the periodicity of a graph")
+    if not after.rank:
+        return replace(entity, bonds=bonds)
+    return replace(
+        entity, bonds=bonds, translation_generators=after.translation_generators
+    )
 
 
 def _recorded_contacts(atoms: Any) -> dict[tuple[int, int], list[tuple]]:

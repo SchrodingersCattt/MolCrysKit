@@ -580,7 +580,8 @@ def contact_images(
     other image fits. With ``short_bonds``, a contact that was shorter than that
     half spacing may have changed further, to the one image of the pair that is
     still that short. It must also have kept its length, as a molecule that
-    turned does, or be the image nearest ``previous``.
+    turned does, or be the image nearest ``previous``. An atom has no such
+    image of itself, so a self contact only follows the first way.
     """
     with np.errstate(divide="ignore"):
         spacings = 1.0 / np.linalg.norm(inverse, axis=0)
@@ -600,7 +601,7 @@ def contact_images(
             else separation
         )
         length = np.linalg.norm(nearest)
-        if length < half:
+        if 0 < length < half:
             chosen = images(nearest)
             stretch = abs(length - np.linalg.norm(previous))
             if stretch < RESTORED_CONTACT_MAX_CHANGE_A or np.array_equal(chosen, offset):

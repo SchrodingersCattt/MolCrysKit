@@ -200,6 +200,11 @@ CASES: list[CifCase] = [
         expected_element_totals={"C": 2, "O": 2, "N": 4}, minimum_random_replicas=1,
     ),
     CifCase(
+        "synthetic-self-image-ladder",
+        "synthetic_self_image_ladder.cif", 2,
+        expected_element_totals={"C": 2}, minimum_random_replicas=1,
+    ),
+    CifCase(
         "synthetic-face-split-pair",
         "synthetic_face_split_pair.cif", 4,
         expected_element_totals={"C": 1, "O": 1, "N": 2}, minimum_random_replicas=1,
@@ -1021,6 +1026,35 @@ def test_synthetic_face_split_pair_topology(cif_data_dir: str):
     )
     assert [round(r.distance_A, 3) for r in supercell.get_bond_records()] == [1.1] * 4
 
+
+def test_synthetic_self_image_ladder_topology(cif_data_dir: str):
+    """Bonds of atoms with their own images follow a reordered cell basis."""
+    from molcrys_kit.chemistry.annotation import annotate_chemistry
+    from molcrys_kit.io.cif import read_mol_crystal
+    from molcrys_kit.structures import MolecularCrystal
+
+    path = os.path.join(cif_data_dir, "synthetic_self_image_ladder.cif")
+    _, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 2
+    assert formulas == Counter({"C2": 1})
+
+    crystal = read_mol_crystal(path)
+    annotate_chemistry(crystal)
+    atoms = crystal.to_ase()
+    atoms.set_cell(atoms.cell.array[[1, 2, 0]], scale_atoms=False)
+    restored = MolecularCrystal.from_ase_atoms(atoms)
+
+    (molecule,) = restored.molecules
+    entity = molecule.chemical_entity
+    own = [b for b in entity.bonds if b.atom1_id == b.atom2_id]
+    assert [np.abs(b.atom2_image_shift).tolist() for b in own] == [[0, 0, 1]] * 2
+    assert np.abs(entity.translation_generators).tolist() == [[0, 0, 1]]
+    supercell = restored.get_supercell(1, 1, 3)
+    assert Counter(m.get_chemical_formula() for m in supercell.molecules) == Counter(
+        {"C6": 1}
+    )
+    lengths = Counter(round(r.distance_A, 3) for r in supercell.get_bond_records())
+    assert lengths == Counter({1.45: 6, 1.5: 3})
 
 def test_olex2_embedded_fcf_topology(cif_data_dir: str):
     """An embedded FCF data block must not hide the structural CIF block."""

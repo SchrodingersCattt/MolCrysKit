@@ -70,8 +70,10 @@
   was stretched, misplaced or dropped.
 - `from_ase_atoms` counts the image of every chemical bond again from the atoms
   it is given. After `atoms.wrap()` or any move by lattice vectors the attached
-  chemistry kept the old shifts. A bond without one clear image now raises
-  `ValueError`. `to_ase` stores the bond records of annotated structures.
+  chemistry kept the old shifts. Bonds of atoms with their own images, and the
+  translation generators of periodic graphs, follow a change of cell basis. A
+  bond without one clear image now raises `ValueError`. `to_ase` stores the
+  bond records of annotated structures.
 
 ### Added
 

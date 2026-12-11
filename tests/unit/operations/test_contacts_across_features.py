@@ -17,6 +17,10 @@ from ase import Atoms
 from ase.io import read, write
 
 from molcrys_kit.chemistry.annotation import annotate_chemistry
+from molcrys_kit.chemistry.topology import (
+    analyze_periodic_topology,
+    integer_translation_basis,
+)
 from molcrys_kit.constants.config import KEY_ATOM_ID, KEY_BOND_RECORDS_INFO
 from molcrys_kit.io.cif import read_mol_crystal
 from molcrys_kit.io.output import write_cif
@@ -315,6 +319,43 @@ def test_relaxed_annotated_molecule_keeps_its_bonds_without_a_warning():
     expected = Counter({(1.15, 0.0, 0.0): 1})
     assert _vectors(restored) == expected
     assert _stored_chemical_vectors(restored) == expected
+
+
+@pytest.mark.parametrize(
+    "matrix",
+    [
+        [[0, 1, 0], [0, 0, 1], [1, 0, 0]],  # b, c, a
+        [[1, 1, 0], [0, 1, 0], [0, 0, 1]],  # a + b, b, c
+    ],
+)
+@pytest.mark.parametrize("name", ["finite", "self", "parallel", "zigzag"])
+def test_chemistry_follows_a_change_of_cell_basis(name, matrix):
+    crystal = _annotated(name)
+    atoms = crystal.to_ase()
+    atoms.set_cell(np.asarray(matrix) @ atoms.cell.array, scale_atoms=False)
+
+    restored = MolecularCrystal.from_ase_atoms(atoms)
+
+    assert _vectors(restored) == _vectors(crystal)
+    assert _stored_chemical_vectors(restored) == _vectors(crystal)
+    if name != "finite":
+        (molecule,) = restored.molecules
+        entity = molecule.chemical_entity
+        witnesses = analyze_periodic_topology(
+            tuple(atom.atom_id for atom in entity.atoms), entity.bonds
+        ).translation_generators
+        assert integer_translation_basis(
+            entity.translation_generators
+        ) == integer_translation_basis(witnesses)
+
+
+def test_self_contact_is_refused_in_a_much_larger_cell():
+    # The only image shorter than half the new period is the atom itself.
+    atoms = _annotated("self").to_ase()
+    atoms.set_cell(atoms.cell.array * [[3.0], [1.0], [1.0]], scale_atoms=False)
+
+    with pytest.raises(ValueError, match="which periodic contact"):
+        MolecularCrystal.from_ase_atoms(atoms)
 
 
 def test_chemistry_is_refused_when_a_bond_was_stretched_across_the_cell():
