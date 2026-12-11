@@ -97,6 +97,7 @@ def _refresh_legacy_bond_records(
     molecule: "CrystalMolecule",
     old_positions: np.ndarray,
     translation_map: np.ndarray,
+    renumber: np.ndarray | None = None,
 ) -> None:
     """Update legacy bond vectors while retaining each contact's image.
 
@@ -109,7 +110,9 @@ def _refresh_legacy_bond_records(
     ``bond_records`` is intentionally richer than the molecule graph: a
     simple graph can contain only one edge per atom pair, while a periodic
     pair may have several contacts to different images.  Each record keeps
-    its own translation and its ``right_image_shift`` as written.
+    its own translation and image.  ``right_image_shift`` counts lattice
+    vectors, so ``renumber`` rewrites it after a change of basis; the atoms'
+    own images must be rewritten with it.
     """
     records = molecule.info.get("bond_records")
     if not records:
@@ -140,10 +143,78 @@ def _refresh_legacy_bond_records(
         vector = new[right] - new[left] + translation @ translation_map
 
         refreshed_record = dict(raw)
+        if renumber is not None:
+            record_shift = np.rint(record_shift @ renumber)
         refreshed_record["right_image_shift"] = [int(value) for value in record_shift]
         refreshed_record["vector"] = [float(value) for value in vector]
         refreshed.append(refreshed_record)
     molecule.info["bond_records"] = refreshed
+
+
+def _entity_in_new_cell(
+    entity,
+    atom_ids,
+    wraps: np.ndarray,
+    renumber: np.ndarray,
+    position_map: np.ndarray,
+    lattice: np.ndarray,
+):
+    """``entity`` after a cell change, counted as its molecule's records are.
+
+    Bond image shifts and translation generators count lattice vectors.
+    ``renumber`` writes them in the new basis: the inverse of the change of
+    basis when the lattice itself stays, and the identity when it is deformed,
+    which carries each translation along with its basis vectors. ``wraps`` are
+    the translations each atom was then moved by. Embedded coordinates are
+    mapped by ``position_map`` and moved with their atoms.
+    """
+    if getattr(entity, "bonds", None) is None:
+        return entity
+    wrap = dict(zip(atom_ids, wraps))
+    still = np.zeros(3, dtype=int)
+
+    def integers(vector) -> tuple:
+        return tuple(int(value) for value in np.rint(vector))
+
+    changes = {
+        "bonds": tuple(
+            replace(
+                bond,
+                atom2_image_shift=integers(
+                    np.asarray(bond.atom2_image_shift) @ renumber
+                    + wrap.get(bond.atom2_id, still)
+                    - wrap.get(bond.atom1_id, still)
+                ),
+            )
+            for bond in entity.bonds
+        )
+    }
+    if hasattr(entity, "translation_generators"):
+        changes["translation_generators"] = tuple(
+            integers(np.asarray(generator) @ renumber)
+            for generator in entity.translation_generators
+        )
+    embedding = entity.embedding
+    if embedding is not None and embedding.coordinate_system != "cartesian":
+        changes["embedding"] = None  # Dropped rather than left stale.
+    elif embedding is not None:
+        changes["embedding"] = replace(
+            embedding,
+            coordinates_A=tuple(
+                (
+                    atom_id,
+                    tuple(
+                        float(value)
+                        for value in np.asarray(position) @ position_map
+                        - wrap.get(atom_id, still) @ lattice
+                    ),
+                )
+                for atom_id, position in embedding.coordinates_A
+            ),
+            cell_A=tuple(tuple(float(value) for value in row) for row in lattice),
+        )
+    return replace(entity, **changes)
+
 
 class MolecularCrystal:
     """
@@ -703,6 +774,12 @@ class MolecularCrystal:
             independently, and ``"none"`` leaves the chosen coordinates
             unwrapped.
 
+        Stored periodic images follow the cell: a change of basis renumbers the
+        image shifts of atoms and bonds (``SiteRecord``, ``BondRecord`` and
+        attached chemistry) and the translation generators, a deformation
+        keeps them, and embeddings are moved with their atoms into the new
+        cell.
+
         The source crystal is never mutated.  Molecule partitioning, graph
         topology, and all per-atom arrays are copied.  A serialisable
         ``metadata["cell_transform"]`` record stores the input/output hashes
@@ -788,6 +865,16 @@ class MolecularCrystal:
                 "structure. Keep the periodic axes spanning the same vectors."
             )
         translation_map = np.eye(3) if same_lattice else inverse_old @ target_lattice
+        # Attached chemistry counts translations in lattice vectors, so only a
+        # change of basis renumbers them.
+        renumber = (
+            np.rint(np.linalg.inv(np.rint(basis_matrix)))
+            if same_lattice
+            else np.eye(3)
+        )
+        position_map = (
+            inverse_old @ target_lattice if position_mode == "affine" else np.eye(3)
+        )
         inverse_new = np.linalg.inv(target_lattice)
         # Recovers a translation's integer coefficients in the source cell from
         # its Cartesian form after the change.
@@ -850,7 +937,10 @@ class MolecularCrystal:
             # wrapping translation.  Inferring images by flooring Cartesian
             # coordinates in a sheared target cell can assign neighbouring
             # atoms to different images even for ``wrap_mode='none'``.
-            image_shifts = original_image_shifts - wrap_shifts
+            # The source images count the old vectors, the wraps the new ones.
+            image_shifts = (
+                np.rint(original_image_shifts @ renumber).astype(int) - wrap_shifts
+            )
             image_shifts[:, ~periodic] = 0
             if rigid_com:
                 # Molecules cross faces as a whole, so source images no longer
@@ -880,7 +970,15 @@ class MolecularCrystal:
             # reuse the authoritative per-contact vector.  A graph is simple
             # and may contain only one of several periodic contacts, while
             # ``bond_records`` retains each image-specific contact.
-            _refresh_legacy_bond_records(molecule, original, translation_map)
+            _refresh_legacy_bond_records(molecule, original, translation_map, renumber)
+            molecule.chemical_entity = _entity_in_new_cell(
+                molecule.chemical_entity,
+                molecule.arrays.get(KEY_ATOM_ID, ()),
+                wrap_shifts,
+                renumber,
+                position_map,
+                target_lattice,
+            )
 
             # Refresh cached graph geometry while retaining graph topology.
             if getattr(molecule, "_graph", None) is not None:
@@ -955,7 +1053,7 @@ class MolecularCrystal:
                             translation @ inverse_new
                         ).astype(int)
 
-        if rigid_com and result.chemistry is not None:
+        if result.chemistry is not None:
             # Components are matched by atom identity: entity ids need not be
             # unique across identical molecules.
             entities = {
