@@ -152,6 +152,21 @@ from .periodic_path import (
     PeriodicPathResult,
     interpolate_periodic_paths,
 )
+from .path_lifting import (
+    LiftedPath,
+    LiftingConfig,
+    LiftingPlan,
+    LiftingUnit,
+    PathLiftingError,
+    SegmentConvention,
+    lift_path,
+)
+from .path_detours import (
+    DetourCandidate,
+    DetourConfig,
+    DetourSearchResult,
+    search_path_detours,
+)
 from .periodic_chain import build_periodic_chains
 from .packing import (
     ArticulatedPolicy,
@@ -384,6 +399,17 @@ __all__ = [
     "PeriodicPathError",
     "PeriodicPathResult",
     "interpolate_periodic_paths",
+    "LiftedPath",
+    "LiftingConfig",
+    "LiftingPlan",
+    "LiftingUnit",
+    "PathLiftingError",
+    "SegmentConvention",
+    "lift_path",
+    "DetourCandidate",
+    "DetourConfig",
+    "DetourSearchResult",
+    "search_path_detours",
     "build_periodic_chains",
     "AverageAtomSite",
     "ConstructionValidationError",

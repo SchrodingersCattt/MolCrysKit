@@ -100,3 +100,143 @@ be used by `refine_idpp_path`; see [path coordinates](path-coordinates.md).
 Targets are not inferred from topology, bonding changes, or electronic state.
 The objective never changes its endpoints or configured fixed atoms; the
 reported restraint values do not imply that a soft target was reached.
+
+
+## Molecular path lifting and segment geometry
+
+`lift_path` and `search_path_detours` work on frames that already exist, for
+example the images of a candidate above, an explicit warm path, or frames read
+from a trajectory. They interpolate nothing, run no optimizer, and compute no
+energy or force. They answer three geometric questions: which lattice image of
+each molecule makes the sequence continuous (**lifting**), what the vector and
+length of each segment are when the end cells differ (**segment geometry**),
+and which other end images exist within a stated bound (**detour search**).
+
+```python
+from molcrys_kit.operations import (
+    DetourConfig,
+    LiftingConfig,
+    LiftingPlan,
+    lift_path,
+    search_path_detours,
+)
+
+plan = LiftingPlan.from_crystal(reference_crystal)     # molecules from its bond records
+lifted = lift_path(frames, plan)                       # frames: sequence of ase.Atoms
+lengths = lifted.segment_lengths()                     # one value per segment
+found = search_path_detours(frames[0], frames[-1], plan, detour=DetourConfig(max_candidates=6))
+detour = lift_path([frames[0], frames[-1]], plan, pinned=found.candidates[1].pinned_images())
+```
+
+The example assumes `reference_crystal` and `frames` already exist and that the
+frames hold the atoms of that crystal in the same order.
+
+### Units, gauge and explicit branches
+
+A `LiftingPlan` fixes the **units** that are lifted as a whole. A unit is a
+finite molecule: a connected component of the signed bond graph whose
+translation rank is zero, found by `analyze_periodic_graph`. The plan stores the
+**gauge**, an integer image per atom taken from a spanning tree of the unit
+(`spanning_potentials`, the walk that `cycle_translations` also uses) so that
+`x_a + gauge_a @ L` is one contiguous embedding of the molecule. The gauge
+follows the declared image of every bond. No minimum image is taken inside a
+molecule, so an intramolecular bond longer than half a cell stays on the branch
+the bond records declare.
+
+`LiftingPlan.from_crystal` reads the bond records of a `MolecularCrystal`
+(coordination edges included, as in `MolecularCrystal.molecules`).
+`LiftingPlan.from_edges` takes `(i, j, image_shift)` triples directly, where
+`image_shift` places atom `j` at `x_j + image_shift @ L` relative to atom `i`.
+A component with a nonzero translation rank, such as a chain or a framework,
+is not a finite molecule. The default `periodic_components="reject"` refuses it;
+`"per_atom"` lifts each of its atoms separately and marks those units
+`periodic_atom`, which is not molecule-aware.
+
+For frame `k` and unit `u` the lifted position of atom `a` is
+`x_a + (gauge_a + unit_images[k, u]) @ L_k`. The unit image is the only thing
+lifting chooses:
+
+- **Pinned images are explicit.** `pinned={(frame, unit): (nx, ny, nz)}` is used
+  verbatim, however long the resulting step, and is listed in
+  `LiftedPath.pinned`. A pin on a non-periodic direction is refused.
+- **Unpinned units continue the previous frame.** Frame 0 is the anchor (all
+  images zero unless pinned). For each later frame the unit takes the integer
+  image that minimizes the metric of the segment from the previous lifted frame,
+  among the images within half a shortest cell vector of the nearest one. With
+  the default metric this is the minimum-image step in any cell, skewed ones
+  included. A tie within `tie_tolerance` resolves to the lexicographically
+  smallest shift and is listed in `LiftedPath.ambiguous_steps`; it is never
+  hidden.
+- **Frames must be consistent.** Each frame must give every unit in the plan's
+  embedding up to one integer translation of the whole unit, as when molecules
+  are wrapped as wholes. A molecule split by wrapping its atoms one by one is
+  not repaired; `diagnostics["max_edge_length_change_A"]` reports the change of
+  any intramolecular bond from frame 0, and `LiftingConfig(max_edge_length_change_A=...)`
+  turns it into an error.
+
+### Segment vectors between different cells
+
+Let `f_k` be the lifted fractional coordinates and `L_k` the cell of frame `k`
+(non-periodic rows completed to an invertible matrix, as in the periodic path
+constructor). `LiftingConfig(convention=...)` selects one explicit definition
+of the segment vector `v` from frame `k` to `k + 1`:
+
+| `SegmentConvention` | vector | properties |
+| --- | --- | --- |
+| `MEAN_CELL` (default) | `(f_{k+1} - f_k) @ (L_k + L_{k+1}) / 2` | the displacement relative to the co-deforming lattice; unchanged if a unit sits on a different image in both frames; reverses sign exactly under path reversal |
+| `CARTESIAN` | `f_{k+1} @ L_{k+1} - f_k @ L_k` | difference of the lifted Cartesian positions; equals the mean-cell vector plus the strain drift `((f_k + f_{k+1}) / 2) @ (L_{k+1} - L_k)` |
+
+With equal cells the two conventions coincide with the plain Cartesian
+difference. The cell part of a segment is `LiftedPath.cell_steps()`, the cell
+term of `ArcLengthMetric`: `solve(mean cell, L_{k+1} - L_k)`. Two cells whose
+mean cell is singular, or whose relative change exceeds
+`PATH_LIFTING_MAX_RELATIVE_CELL_STEP`, are written in different lattice bases
+and are refused; align them first (for example with `canonical_periodic_basis`)
+or add frames.
+
+### Replaceable metric
+
+`LiftingConfig(metric=...)` takes any callable that maps two
+`(positions, cell)` points to a finite non-negative number, the call protocol of
+`ArcLengthSampling.metric`. Lifting continuation, detour ranking, and
+`LiftedPath.segment_lengths` all use it. The default is
+`ArcLengthMetric()` without cell weight, the Euclidean length of the whole
+structure's segment, so a call without a metric behaves as the minimum-image
+step and changes no existing result.
+
+### Bounded detour search
+
+`search_path_detours(start, end, plan)` lists end images other than the nearest
+one for each unit. It is independent of `interpolate_periodic_paths`: no path is
+built, and the single-component winding family of that function is not used.
+
+- **Family.** Every unit has its own images within the shortest image plus
+  `extra_length_cell_fraction` shortest cell vectors (or `max_extra_length_A`),
+  ranked by the metric and cut to `max_images_per_unit`. The searched family is
+  every assignment with at most `max_changed_units` (at most 3) units off their
+  best image. Its exact size is reported as `family_unique_count`.
+- **Bounds.** At most `max_candidates` assignments are returned and at most
+  `max_evaluations` are scored. `truncated` says the family is larger than the
+  returned list; `evaluation_truncated` says scoring stopped early;
+  `search_complete_within_family` is true only when every member was scored.
+  Nothing outside the family is searched.
+- **No choice is made.** Candidates are sorted by whole-structure metric cost
+  (ties by shift) and carry a rank that is a list position, not a
+  recommendation. `tied_with_best` and `ambiguous_units` flag ties.
+  `DetourCandidate.pinned_images()` produces the `pinned` mapping that
+  `lift_path` takes, so a chosen candidate becomes an explicit branch.
+
+### Limits
+
+Rank-positive components are not molecule-aware. Frames in which a molecule was
+wrapped atom by atom are reported, not repaired. Interior frames along a detour
+are not interpolated here; use the interpolation operations above with the
+chosen end images. Atom correspondence between endpoints, and a common lattice
+basis, are the caller's input.
+
+The layer owns no second graph, lattice or metric code. Units, ranks and the
+gauge come from the periodic quotient graph (`analyze_periodic_graph` and
+`spanning_potentials`); declared bond images from the bond records
+(`records_to_edges`); the completed cell from `complete_periodic_cell`; exact
+minimum images and bounded image shells from `utils/lattice_mic.py`; and the
+default metric and its call protocol from `ArcLengthMetric`.
