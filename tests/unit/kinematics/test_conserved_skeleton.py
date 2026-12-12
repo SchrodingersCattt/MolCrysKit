@@ -67,7 +67,9 @@ def test_transfer_keeps_an_independent_proton_and_exports_one_reaction_contract(
     assert not topology.audit_observed_graph(new_bond)["passed"]
 
     path = interpolate_kinematic(model, start, finish, n_images=5)
-    np.testing.assert_allclose(path.positions_at(.5)[2], [1.4, 0, 0])
+    # Expected y and z are exactly 0: use the 1e-12 A endpoint bound above
+    # instead of demanding bit-exact zeros from the interpolated proton.
+    np.testing.assert_allclose(path.positions_at(.5)[2], [1.4, 0, 0], atol=1e-12)
     bound = path.contact_policy.bind(model)
     assert bound.policy.graph_distance_exclusion is None
     assert bound.excludes(0, 2, (0, 0, 0))

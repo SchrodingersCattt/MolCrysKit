@@ -134,7 +134,8 @@ def test_deterministic_rebuild_has_identical_ids_and_joints():
 
 
 def test_two_body_chain_has_one_hinge():
-    view = structure_view(Atoms("C4", positions=zigzag(4)))
+    positions = zigzag(4)
+    view = structure_view(Atoms("C4", positions=positions))
     result = build_decomposition(view)
     assert len(result.bodies) == 2
     assert len(result.joints) == 1
@@ -146,8 +147,13 @@ def test_two_body_chain_has_one_hinge():
     assert joint.period == pytest.approx(2.0 * np.pi)
     assert joint.provenance == "untyped-bridge"
     assert any("untyped" in warning for warning in result.warnings)
+    # Centring leaves a round-off residual proportional to the coordinate
+    # magnitude, not an absolute one.
+    centring_atol = 8 * np.finfo(float).eps * max(1.0, float(np.abs(positions).max()))
     for body in result.bodies:
-        assert np.allclose(body.local_positions.mean(axis=0), 0.0, atol=1e-15)
+        np.testing.assert_allclose(
+            body.local_positions.mean(axis=0), 0.0, rtol=0.0, atol=centring_atol
+        )
 
 
 def test_branched_fixture_produces_a_rooted_three_body_forest():

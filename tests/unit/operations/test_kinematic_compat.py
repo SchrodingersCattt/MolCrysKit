@@ -102,7 +102,15 @@ def test_per_image_restraint_preserves_legacy_objective_and_gradient():
         np.zeros(3, bool),
     )
     assert cost == pytest.approx(legacy_cost)
-    np.testing.assert_allclose(gradient, legacy_gradient)
+    # The y and z components are analytically zero, where a relative tolerance
+    # is empty; the absolute floor is round-off relative to the gradient size.
+    assert np.max(np.abs(legacy_gradient)) > 0
+    np.testing.assert_allclose(
+        gradient,
+        legacy_gradient,
+        rtol=1e-12,
+        atol=1e-12 * np.max(np.abs(legacy_gradient)),
+    )
     assert (
         path_restraint_target(restraint, snapshot, image_index=0, n_images=3).weight
         == 0

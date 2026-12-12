@@ -479,6 +479,52 @@ def test_degenerate_metric_is_not_a_false_parent_closure():
     assert audit.operations == ()
 
 
+def test_exact_image_search_enumerates_one_image_on_an_orthogonal_cell(monkeypatch):
+    """Deterministic image count instead of wall clock.
+
+    An orthogonal metric reduces to fractional rounding, so each call builds
+    one Cartesian image batch (``np.einsum``); the general box path would
+    build (2 * half_width + 1)^3 = 27 per call here.
+    """
+    from molcrys_kit.analysis.disorder import symmetry_audit
+
+    class _CountingNumpy:
+        def __init__(self):
+            self.einsum_calls = 0
+
+        def einsum(self, *args, **kwargs):
+            self.einsum_calls += 1
+            return np.einsum(*args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(np, name)
+
+    generator = np.random.default_rng(1)
+    frac = generator.random((60, 3))
+    lattice = np.diag([8.0, 9.0, 11.0])
+    assert _exact_shift_half_width(lattice, 0.35) == 1
+    counter = _CountingNumpy()
+    monkeypatch.setattr(symmetry_audit, "np", counter)
+    for _repeat in range(4):
+        distances = _pairwise_min_image_distances(
+            frac, frac, lattice, (True, True, True), 0.35
+        )
+    monkeypatch.undo()
+    assert counter.einsum_calls <= 4
+    assert distances.shape == (60, 60)
+    assert np.max(np.abs(np.diag(distances))) < 1e-8
+    delta = frac[:, None, :] - frac[None, :, :]
+    shifts = np.array(
+        [(a, b, c) for a in (-1, 0, 1) for b in (-1, 0, 1) for c in (-1, 0, 1)],
+        dtype=float,
+    )
+    brute = np.min(
+        np.linalg.norm((delta[:, :, None, :] + shifts) @ lattice, axis=-1), axis=-1
+    )
+    np.testing.assert_allclose(distances, brute, rtol=0, atol=1e-9)
+
+
+@pytest.mark.performance
 def test_exact_image_search_stays_bounded_on_an_orthogonal_cell():
     import time
 

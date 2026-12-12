@@ -110,8 +110,14 @@ def test_bfdh_shape_cubic_100_is_scaled_cube() -> None:
     )
 
     assert shape.name == "bfdh"
-    assert np.max(np.ptp(shape.bounds, axis=1)) == 60.0
-    assert shape.field(np.array([0.0]), np.array([0.0]), np.array([0.0]))[0] == -1.0
+    # The bounds come from Qhull vertices rescaled to the requested size, so
+    # they carry a few ulp of round-off (~1e-14 A at 30 A); 1e-9 A admits that
+    # and nothing a wrong shape or scale could produce.  The field is a
+    # dimensionless normalised distance, -1 at the centre.
+    assert np.max(np.ptp(shape.bounds, axis=1)) == pytest.approx(60.0, abs=1e-9)
+    assert shape.field(np.array([0.0]), np.array([0.0]), np.array([0.0]))[
+        0
+    ] == pytest.approx(-1.0, abs=1e-12)
     assert np.isclose(
         shape.field(np.array([30.0]), np.array([0.0]), np.array([0.0]))[0],
         0.0,

@@ -228,10 +228,11 @@ def test_explicit_free_and_bounded_torsions_are_honored_and_reported():
 
 
 def test_tiny_positive_bound_is_enforced_across_dihedral_branch_cut():
+    bound = 1e-9
     ring = build_ring_model(
         _molecule(),
         RingPolicy(
-            range(6), angle_policy="free", unsaturated_torsion_max_deviation_rad=1e-9
+            range(6), angle_policy="free", unsaturated_torsion_max_deviation_rad=bound
         ),
     )
     model = ring.model
@@ -266,7 +267,15 @@ def test_tiny_positive_bound_is_enforced_across_dihedral_branch_cut():
     ):
         state = state_at(target_delta / slope)
         actual_delta, raw_angle = measured(state)
-        assert actual_delta == pytest.approx(target_delta, abs=2e-15)
+        # Each probe is 1% from the bound. The placement through a finite-
+        # difference slope and atan2 round-off must stay far below that margin,
+        # and the probe must land on its intended side of the bound.
+        assert np.sign(actual_delta) == np.sign(target_delta)
+        assert abs(actual_delta - target_delta) <= 1e-3 * abs(target_delta)
+        if accepted:
+            assert abs(actual_delta) < bound
+        else:
+            assert abs(actual_delta) > bound
         crossed |= np.sign(raw_angle) != np.sign(reference_angle)
         _, report = _report(ring, state)
         assert report.accepted is accepted

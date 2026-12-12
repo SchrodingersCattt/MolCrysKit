@@ -4,59 +4,83 @@ import json
 import subprocess
 import sys
 import textwrap
+from collections import Counter
 from pathlib import Path
 
 import numpy as np
 import pytest
 
 ROOT = Path(__file__).resolve().parents[3]
+# (fixture, coarsest number of decimals printed in its _atom_site_fract_x/y/z
+# columns).  Both readers parse the same digits, so a disagreement as large
+# as half a unit in that last decimal would already describe a different
+# structure.
 CASES = [
-    ROOT / "tests" / "data" / "test_full_coords.cif",
-    ROOT / "tests" / "data" / "cif" / "synthetic_two_assemblies.cif",
-    ROOT / "tests" / "data" / "cif" / "DAP-4.cif",
+    (ROOT / "tests" / "data" / "test_full_coords.cif", 3),  # e.g. 0.250
+    (ROOT / "tests" / "data" / "cif" / "synthetic_two_assemblies.cif", 4),  # 0.5797
+    (ROOT / "tests" / "data" / "cif" / "DAP-4.cif", 4),  # 0.0732(1)
 ]
+
+# Raw per-atom rows, without rounding: JSON carries floats with repr
+# precision, so the subprocess result is transferred exactly.
+_SNAPSHOT_SOURCE = textwrap.dedent(
+    """
+    def snapshot(path):
+        import numpy as np
+        from molcrys_kit.io.cif import read_mol_crystal
+
+        crystal = read_mol_crystal(path, attach_chemistry=False)
+        rows = []
+        for molecule in crystal.molecules:
+            occupancy = molecule.arrays.get("occupancy")
+            groups = molecule.arrays.get("disorder_group")
+            positions = molecule.get_positions()
+            for index, symbol in enumerate(molecule.get_chemical_symbols()):
+                rows.append({
+                    "symbol": symbol,
+                    "occ": None if occupancy is None else float(occupancy[index]),
+                    "group": None if groups is None else int(groups[index]),
+                    "cart": [float(value) for value in positions[index]],
+                })
+        return {"lattice": np.asarray(crystal.lattice, dtype=float).tolist(), "rows": rows}
+    """
+)
 
 
 def _snapshot(path: Path):
-    from molcrys_kit.io.cif import read_mol_crystal
-
-    crystal = read_mol_crystal(str(path), attach_chemistry=False)
-    rows = []
-    for molecule in crystal.molecules:
-        occupancy = molecule.arrays.get("occupancy")
-        groups = molecule.arrays.get("disorder_group")
-        symbols = molecule.get_chemical_symbols()
-        positions = molecule.get_positions()
-        cell = np.asarray(molecule.get_cell(), dtype=float)
-        fractional = positions @ np.linalg.inv(cell)
-        fractional = fractional - np.floor(fractional + 1e-8)
-        for index, symbol in enumerate(symbols):
-            rows.append(
-                {
-                    "symbol": symbol,
-                    "occ": None
-                    if occupancy is None
-                    else round(float(occupancy[index]), 5),
-                    "group": None if groups is None else int(groups[index]),
-                    "frac": [round(float(value), 3) for value in fractional[index]],
-                }
-            )
-    rows.sort(
-        key=lambda row: (
-            row["symbol"],
-            row["occ"],
-            row["group"],
-            tuple(round(v, 2) for v in row["frac"]),
-        )
-    )
-    return rows
+    namespace: dict = {}
+    exec(_SNAPSHOT_SOURCE, namespace)
+    return namespace["snapshot"](str(path))
 
 
-@pytest.mark.parametrize("path", CASES, ids=lambda path: path.name)
-def test_cif_snapshot_matches_without_desktop_dependencies(path: Path):
+def _class_key(row):
+    # Species, occupancy and disorder group are parsed from identical text by
+    # both readers: compared exactly.
+    return (row["symbol"], row["occ"], row["group"])
+
+
+def _max_matched_distance(got_rows, want_rows, lattice):
+    """Largest minimum-image distance after per-class minimum-cost matching."""
+    from scipy.optimize import linear_sum_assignment
+
+    inverse = np.linalg.inv(lattice)
+    worst = 0.0
+    for key in sorted({_class_key(row) for row in want_rows}, key=repr):
+        want = np.array([row["cart"] for row in want_rows if _class_key(row) == key])
+        got = np.array([row["cart"] for row in got_rows if _class_key(row) == key])
+        frac = (got[:, None, :] - want[None, :, :]) @ inverse
+        frac -= np.round(frac)
+        cost = np.linalg.norm(frac @ lattice, axis=-1)
+        rows, cols = linear_sum_assignment(cost)
+        worst = max(worst, float(cost[rows, cols].max()))
+    return worst
+
+
+@pytest.mark.parametrize("path,decimals", CASES, ids=lambda value: getattr(value, "name", str(value)))
+def test_cif_snapshot_matches_without_desktop_dependencies(path: Path, decimals: int):
     expected = _snapshot(path)
     script = textwrap.dedent(
-        f"""
+        """
         import json
         import sys
 
@@ -71,29 +95,8 @@ def test_cif_snapshot_matches_without_desktop_dependencies(path: Path):
                 return None
 
         sys.meta_path.insert(0, _Blocker())
-        from molcrys_kit.io.cif import read_mol_crystal
-
-        crystal = read_mol_crystal({str(path)!r}, attach_chemistry=False)
-        rows = []
-        for molecule in crystal.molecules:
-            occupancy = molecule.arrays.get("occupancy")
-            groups = molecule.arrays.get("disorder_group")
-            symbols = molecule.get_chemical_symbols()
-            positions = molecule.get_positions()
-            cell = __import__("numpy").asarray(molecule.get_cell(), dtype=float)
-            fractional = positions @ __import__("numpy").linalg.inv(cell)
-            fractional = fractional - __import__("numpy").floor(fractional + 1e-8)
-            for index, symbol in enumerate(symbols):
-                rows.append({{
-                    "symbol": symbol,
-                    "occ": None if occupancy is None else round(float(occupancy[index]), 5),
-                    "group": None if groups is None else int(groups[index]),
-                    "frac": [round(float(value), 3) for value in fractional[index]],
-                }})
-        rows.sort(key=lambda row: (row["symbol"], row["occ"], row["group"], tuple(round(v, 2) for v in row["frac"])))
-        print(json.dumps(rows))
         """
-    )
+    ) + _SNAPSHOT_SOURCE + f"\nprint(json.dumps(snapshot({str(path)!r})))\n"
     completed = subprocess.run(
         [sys.executable, "-c", script],
         cwd=ROOT,
@@ -103,12 +106,21 @@ def test_cif_snapshot_matches_without_desktop_dependencies(path: Path):
     )
     assert completed.returncode == 0, completed.stderr
     actual = json.loads(completed.stdout)
-    assert len(actual) == len(expected)
-    for got, want in zip(actual, expected):
-        assert got["symbol"] == want["symbol"]
-        assert got["occ"] == want["occ"]
-        assert got["group"] == want["group"]
-        assert got["frac"] == pytest.approx(want["frac"], abs=0.002)
+
+    lattice = np.asarray(expected["lattice"], dtype=float)
+    # Half a unit in the last printed decimal of the CIF fractional
+    # coordinates, mapped to angstrom through the cell edges.
+    frac_half_quantum = 0.5 * 10.0 ** -decimals
+    position_bound_A = frac_half_quantum * float(np.linalg.norm(lattice, axis=1).sum())
+
+    got_rows, want_rows = actual["rows"], expected["rows"]
+    assert len(got_rows) == len(want_rows)
+    assert Counter(map(_class_key, got_rows)) == Counter(map(_class_key, want_rows))
+    worst = _max_matched_distance(got_rows, want_rows, lattice)
+    assert worst <= position_bound_A, (
+        f"{path.name}: matched atoms differ by {worst:.3e} A; CIF precision "
+        f"({decimals} decimals) allows {position_bound_A:.3e} A"
+    )
 
 
 def test_explicit_bonds_use_carrier_minimum_image_without_ase():

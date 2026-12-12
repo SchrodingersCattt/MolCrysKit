@@ -3,7 +3,9 @@
 import numpy as np
 import pytest
 from ase import Atoms
+from ase.geometry import find_mic
 
+from molcrys_kit.analysis.path_diagnostics import IntervalSampling, validate_kinematic_path
 from molcrys_kit.kinematics import (
     CellPolicy,
     ContactPolicy,
@@ -184,13 +186,31 @@ def test_coarse_probe_phase_reserves_and_checks_all_final_probes(monkeypatch):
         expected_history.extend(full_loss[1:])
     else:
         expected_history.extend(full_loss)
+    # Analytic seed loss: (1 A threshold + 0.005 A clearance - 0.4 A seed distance)^2.
     assert result.solver.initial_value == pytest.approx(0.366025, abs=1e-6)
     assert result.objective_history[0] == pytest.approx(0.366025, abs=1e-6)
-    assert result.objective_history[-1] == pytest.approx(9.56e-13, rel=1e-2)
-    assert result.iterations == 4
-    assert detail["restoration_cycles"] == 4
     assert list(result.objective_history) == expected_history
     assert detail["restoration_loss_A2"] == expected_history
+    # The restoration search is an internal detail; its exact cycle count and
+    # round-off floor are not the contract. What must hold is feasibility.
+    assert result.solver.status is SolverStatus.CONVERGED
+    assert result.path.start is path.start and result.path.stop is path.stop
+    assert 1 <= result.iterations == detail["restoration_cycles"] <= options.max_cycles
+    # Each witness contributes (clearance - margin)^2, so a total loss of at most
+    # clearance^2 means no sampled witness has a negative contact margin.
+    assert result.objective_history[-1] <= options.clearance_A**2
+    assert detail["clearance_target_reached"]
+    # Independent revalidation of the returned path off the stored nodes.
+    threshold = path.contact_policy.pair_thresholds[tuple(path.model.atom_ids[:2])]
+    lattice = path.model.view.lattice
+    worst = np.inf
+    for progress in np.linspace(0., 1., 1001):
+        positions = result.path.model.forward(result.path.evaluate(float(progress)))
+        _, distance = find_mic(positions[1] - positions[0], lattice, pbc=False)
+        worst = min(worst, float(distance))
+    assert worst >= threshold
+    report = validate_kinematic_path(result.path, interval_sampling=IntervalSampling(.01, 400))
+    assert report.accepted
 
 
 def test_witness_skin_keeps_nonviolating_pairs_as_linear_slack():

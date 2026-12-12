@@ -6,6 +6,7 @@ import json
 from time import perf_counter
 
 import numpy as np
+import pytest
 
 from molcrys_kit.chemistry import analyze_periodic_topology
 from molcrys_kit.chemistry.models import (
@@ -128,8 +129,7 @@ def test_chain_sidecar_schema_is_unchanged(tmp_path):
     assert any(edge.rule_id == "repeat-close" for edge in adapted.provenance.edges)
 
 
-def test_large_cycle_keeps_the_optimized_winding_path():
-    count = 4000
+def _large_cycle(count: int = 4000) -> PeriodicGraph:
     nodes = tuple(f"n{index:05d}" for index in range(count))
     edges = [
         PeriodicEdge(nodes[index], nodes[index + 1], (0, 0, 0))
@@ -138,12 +138,53 @@ def test_large_cycle_keeps_the_optimized_winding_path():
     edges.append(PeriodicEdge(nodes[-1], nodes[0], (2, 0, 0), closure=True))
     graph = PeriodicGraph(nodes, tuple(edges))
     assert len(graph.edges) == len(graph.nodes)
+    return graph
+
+
+def _assert_cover_basis(graph: PeriodicGraph) -> None:
+    adapted = adapt_fragment_graph(graph)
+    assert analyze_periodic_graph(adapted.graph).cover_families[0].subgroup.basis == (
+        (2, 0, 0),
+    )
+
+
+def test_large_cycle_keeps_the_optimized_winding_path(monkeypatch):
+    """Deterministic work count: one shift addition per edge, no spanning forest."""
+    from molcrys_kit.periodic import _connectivity
+
+    count = 4000
+    graph = _large_cycle(count)
+    work = {"add": 0, "cycle_translations": 0}
+    original_add = _connectivity.add
+    original_cycles = _connectivity.cycle_translations
+
+    def counted_add(left, right):
+        work["add"] += 1
+        return original_add(left, right)
+
+    def counted_cycles(*args, **kwargs):
+        work["cycle_translations"] += 1
+        return original_cycles(*args, **kwargs)
+
+    monkeypatch.setattr(_connectivity, "add", counted_add)
+    monkeypatch.setattr(_connectivity, "cycle_translations", counted_cycles)
+    windings = graph.winding_cycles()
+    monkeypatch.undo()
+
+    assert windings == ((2, 0, 0),)
+    # The degree-two walk is taken (the generic forest fallback is not) and
+    # it visits each edge once: 4000 additions today, quadratic would be ~8e6.
+    assert work["cycle_translations"] == 0
+    assert work["add"] <= 2 * count, work
+    _assert_cover_basis(graph)
+
+
+@pytest.mark.performance
+def test_large_cycle_winding_path_stays_within_wall_time():
+    graph = _large_cycle(4000)
     started = perf_counter()
     windings = graph.winding_cycles()
     elapsed = perf_counter() - started
     assert windings == ((2, 0, 0),)
     assert elapsed < 2.0
-    adapted = adapt_fragment_graph(graph)
-    assert analyze_periodic_graph(adapted.graph).cover_families[0].subgroup.basis == (
-        (2, 0, 0),
-    )
+    _assert_cover_basis(graph)

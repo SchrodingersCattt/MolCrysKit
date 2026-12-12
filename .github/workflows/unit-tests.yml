@@ -110,12 +110,138 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[test,desktop]"
 
+      # Tests marked `performance` assert elapsed time; they run in the separate
+      # report-only `performance` job so that a noisy runner cannot fail a
+      # correctness check (docs/numerical-testing.md, section 6).
       - name: Run unit tests with coverage
         if: matrix.python-version == '3.12'
         env:
           COVERAGE_CORE: sysmon
-        run: pytest tests/unit --cov=molcrys_kit --cov-report=term-missing -n 8 --dist worksteal --timeout=180
+        run: pytest tests/unit -m "not performance" --cov=molcrys_kit --cov-report=term-missing -n 8 --dist worksteal --timeout=180
 
       - name: Run unit tests
         if: matrix.python-version != '3.12'
-        run: pytest tests/unit -n 8 --dist worksteal --timeout=180
+        run: pytest tests/unit -m "not performance" -n 8 --dist worksteal --timeout=180
+
+  # Lightweight scenarios whose result is not unique (feasibility searches,
+  # ties): they must hold on every operating system and BLAS, with an
+  # independent validator and deterministic perturbations. The environment
+  # record (platform, library versions, BLAS, threads) is uploaded for each run.
+  numerical-stability:
+    name: Numerical stability (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    env:
+      MCK_NUMERICAL_ENV_JSON: numerical-environment-${{ matrix.os }}.json
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test,desktop]"
+
+      - name: Run numerical-stability tests
+        run: pytest tests/unit -m numerical_stability -v --timeout=180
+
+      - name: Upload environment record
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: numerical-environment-${{ matrix.os }}
+          path: numerical-environment-${{ matrix.os }}.json
+          if-no-files-found: warn
+
+  # Recorded end states in one pinned environment: a change detector, not a
+  # correctness proof. The first step always records the current values so a
+  # deliberate environment change can be re-baselined from the artifact.
+  reference-environment:
+    name: Fixed-environment reference
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      MCK_NUMERICAL_ENV_JSON: numerical-environment-reference.json
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install test dependencies at the pinned versions
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -c .github/reference-environment.txt -e ".[test,desktop]"
+
+      - name: Record the current values
+        env:
+          MCK_RECORD_NUMERICAL_REFERENCE: interval_restoration.recorded.json
+        run: pytest tests/unit/kinematics/test_interval_reference_environment.py -k record -v --timeout=180
+
+      - name: Upload the recorded values
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: numerical-reference-recorded
+          path: |
+            interval_restoration.recorded.json
+            numerical-environment-reference.json
+          if-no-files-found: warn
+
+      - name: Compare with the committed reference
+        env:
+          MCK_REFERENCE_ENVIRONMENT: "1"
+        run: pytest tests/unit -m "reference_environment or numerical_stability" -v --timeout=180
+
+  # Elapsed-time limits. Report only: a missed limit is a warning annotation,
+  # never a failed build. Correctness is decided by the unit-tests job.
+  performance:
+    name: Performance limits (report only)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -e ".[test,desktop]"
+
+      - name: Run performance tests
+        id: timing
+        continue-on-error: true
+        run: pytest tests/unit -m performance -v --timeout=300
+
+      - name: Warn when a limit was missed
+        if: steps.timing.outcome == 'failure'
+        run: echo "::warning title=Performance limits::A timing limit was missed on this runner. Correctness is covered by the unit-tests job; rerun to tell noise from a regression."

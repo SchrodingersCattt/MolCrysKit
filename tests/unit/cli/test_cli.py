@@ -343,6 +343,53 @@ def test_io_info_disordered_as_refined_uses_site_wording() -> None:
     assert "  Total atoms:" not in result.output
 
 
+def _split_printed_command(command_line: str) -> list[str]:
+    """Split a printed command line the way this platform's shell would."""
+    import os
+    import shlex
+
+    if os.name != "nt":
+        return shlex.split(command_line)
+    # cmd.exe hands the quoted command line to the native Windows parser;
+    # POSIX shlex would treat backslashes as escapes outside its shell.
+    import ctypes
+
+    parse = ctypes.windll.shell32.CommandLineToArgvW
+    parse.argtypes = (ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int))
+    parse.restype = ctypes.POINTER(ctypes.c_wchar_p)
+    count = ctypes.c_int()
+    argv = parse(command_line, ctypes.byref(count))
+    assert argv
+    try:
+        return [argv[index] for index in range(count.value)]
+    finally:
+        free = ctypes.windll.kernel32.LocalFree
+        free.argtypes = (ctypes.c_void_p,)
+        free.restype = ctypes.c_void_p
+        free(ctypes.cast(argv, ctypes.c_void_p))
+
+
+def _assert_resolve_command_names(output: str, path: Path) -> list[str]:
+    """The warning prints a copy-pasteable command for exactly this file.
+
+    Paths are quoted by the CLI when they contain spaces or shell-sensitive
+    characters, so the printed line is parsed back to argv instead of being
+    compared with the raw path text.
+    """
+    from molcrys_kit.cli.io_cmd import _quote_cli_path
+
+    assert f"mck io info --resolve-disorder {_quote_cli_path(path)}" in output
+    command_lines = [
+        line.strip()
+        for line in output.splitlines()
+        if "mck io info --resolve-disorder" in line
+    ]
+    assert len(command_lines) == 1, command_lines
+    args = _split_printed_command(command_lines[0])
+    assert args == ["mck", "io", "info", "--resolve-disorder", str(path)]
+    return args
+
+
 def test_io_info_warns_when_resolve_disorder_not_passed() -> None:
     """Teach the exact flag needed to inspect an ordered replica."""
     result = CliRunner().invoke(main, ["io", "info", str(WATER_ORIENTATION)])
@@ -351,7 +398,34 @@ def test_io_info_warns_when_resolve_disorder_not_passed() -> None:
     assert "unresolved disorder metadata" in result.output
     assert "should not be interpreted as an ordered atom count" in result.output
     assert "includes alternate disorder sites" not in result.output
-    assert f"mck io info --resolve-disorder {WATER_ORIENTATION}" in result.output
+    _assert_resolve_command_names(result.output, WATER_ORIENTATION)
+
+
+@pytest.mark.parametrize(
+    "source_name,directory",
+    [
+        ("water_orientation", "dir with space"),
+        ("issue226_lone_partial_na", "dir with space"),
+        ("issue226_lone_partial_na", "plain_dir"),
+    ],
+)
+def test_io_info_resolve_command_round_trips_through_quoting(
+    tmp_path: Path, source_name: str, directory: str
+) -> None:
+    """The printed command reruns on the same file wherever it lives."""
+    source = WATER_ORIENTATION if source_name == "water_orientation" else (
+        DATA / "issue226_lone_partial_na.cif"
+    )
+    dest = tmp_path / directory / f"{source_name} copy.cif"
+    dest.parent.mkdir()
+    dest.write_text(source.read_text(encoding="utf-8"), encoding="utf-8")
+    result = CliRunner().invoke(main, ["io", "info", str(dest)])
+    assert result.exit_code == 0, result.output
+    args = _assert_resolve_command_names(result.output, dest)
+    rerun = CliRunner().invoke(main, args[1:])
+    assert rerun.exit_code == 0, rerun.output
+    # The rerun resolved disorder on that same file: no hint is printed again.
+    assert "mck io info --resolve-disorder" not in rerun.output
 
 
 def test_io_info_no_resolve_warning_for_ordered_cif() -> None:
@@ -535,32 +609,7 @@ def test_io_info_quotes_path_with_whitespace(tmp_path: Path) -> None:
     command = f"mck io info --resolve-disorder {encoded}"
     assert command in result.output
 
-    command_line = next(
-        line.strip()
-        for line in result.output.splitlines()
-        if "mck io info --resolve-disorder" in line
-    )
-    if os.name == "nt":
-        # cmd.exe hands the quoted command line to the native Windows parser;
-        # POSIX shlex would treat backslashes as escapes outside its shell.
-        import ctypes
-
-        parse = ctypes.windll.shell32.CommandLineToArgvW
-        parse.argtypes = (ctypes.c_wchar_p, ctypes.POINTER(ctypes.c_int))
-        parse.restype = ctypes.POINTER(ctypes.c_wchar_p)
-        count = ctypes.c_int()
-        argv = parse(command_line, ctypes.byref(count))
-        assert argv
-        try:
-            args = [argv[index] for index in range(count.value)]
-        finally:
-            free = ctypes.windll.kernel32.LocalFree
-            free.argtypes = (ctypes.c_void_p,)
-            free.restype = ctypes.c_void_p
-            free(ctypes.cast(argv, ctypes.c_void_p))
-    else:
-        args = shlex.split(command_line)
-    assert args == ["mck", "io", "info", "--resolve-disorder", str(dest)]
+    args = _assert_resolve_command_names(result.output, dest)
     rerun = CliRunner().invoke(main, args[1:])
     assert rerun.exit_code == 0, rerun.output
     assert "Total atoms (ordered unit cell): 3" in rerun.output
@@ -577,7 +626,7 @@ def test_io_info_vacancy_partial_occupancy_warning() -> None:
     assert "should not be interpreted as an ordered atom count" in result.output
     assert "includes alternate disorder sites" not in result.output
     assert "Disorder resolution: applied" not in result.output
-    assert f"mck io info --resolve-disorder {path}" in result.output
+    _assert_resolve_command_names(result.output, path)
 
 
 def test_io_info_non_p1_counts_are_unit_cell(tmp_path: Path) -> None:
