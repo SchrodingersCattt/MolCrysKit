@@ -2118,6 +2118,13 @@ class MolecularCrystal:
         :meth:`from_ase` (graph-based molecule identification) if the array
         is missing.
 
+        A molecule without stored bond records, or whose atoms have left them,
+        is bonded by distance. If a cell face splits it, as after
+        ``atoms.wrap()``, the bonds across the face are kept as molecule graph
+        edges with a lattice image shift. The coordinates are not changed.
+        A contact that would close a period is omitted with a UserWarning.
+        Keep the bond records from :meth:`to_ase` to preserve such contacts.
+
         Versioned finite-graph metadata from :meth:`to_ase` is validated
         against stable IDs, elements and the molecule partition before it is
         attached. Malformed, unsupported or inconsistent chemistry raises a
@@ -2127,6 +2134,9 @@ class MolecularCrystal:
         ----------
         atoms : Atoms
             ASE Atoms object, typically from :meth:`to_ase` or an extxyz frame.
+        bond_scale : float, optional
+            Multiplier for the element-pair distance thresholds of both direct
+            and cross-boundary bonds. Stored contacts take precedence.
 
         Returns
         -------
@@ -2248,11 +2258,14 @@ class MolecularCrystal:
             if isinstance(raw_role, str) and raw_role in BOND_ROLES:
                 restored["role"] = raw_role
             records_by_molecule[molecule_index].append(restored)
-        from ._supercell_periodic import restore_contacts
+        from ._supercell_periodic import link_split_molecules, restore_contacts
 
         outcomes = []
-        for molecule, records in zip(molecules, records_by_molecule):
+        # Molecules whose bonds are perceived from their distances.
+        perceived = []
+        for index, (molecule, records) in enumerate(zip(molecules, records_by_molecule)):
             if not records:
+                perceived.append(index)
                 continue
             records.sort(
                 key=lambda record: (
@@ -2270,6 +2283,9 @@ class MolecularCrystal:
                     annotated=decoded_chemistry is not None,
                 )
             )
+            if outcomes[-1] == "geometry":
+                perceived.append(index)
+        link_split_molecules(atoms, mol_idx, molecules, perceived, bond_scale)
         for outcome, consequence in (
             ("followed", "their periodic contacts moved with the atoms"),
             ("geometry", "their bonds are perceived from geometry"),
