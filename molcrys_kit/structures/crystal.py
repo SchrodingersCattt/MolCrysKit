@@ -28,7 +28,7 @@ from ..constants import (
     has_atomic_radius,
     is_metal_element,
 )
-from ..constants.config import KEY_ATOM_ID, KEY_BOND_RECORDS_INFO
+from ..constants.config import KEY_ATOM_ID, KEY_BOND_CELL_INFO, KEY_BOND_RECORDS_INFO
 from ..utils.geometry import unwrap_positions_along_bonds
 import itertools
 
@@ -216,6 +216,130 @@ def _entity_in_new_cell(
     return replace(entity, **changes)
 
 
+def _checked_image_shift(value, periodic: np.ndarray, label: str) -> np.ndarray:
+    """Validate both the declared image and the axes it can translate along."""
+    shift = np.asarray(value)
+    if (
+        shift.shape != (3,)
+        or shift.dtype.kind not in "iuf"
+        or not np.isfinite(shift).all()
+        or not np.array_equal(shift, shift.astype(int))
+    ):
+        raise ValueError(f"{label} image shift must contain three integers.")
+    if np.any(shift[~periodic]):
+        raise ValueError(f"{label} has an image shift on a non-periodic axis.")
+    return shift.astype(int, copy=False)
+
+
+def _bond_basis_change(source, source_periodic, lattice, periodic):
+    """Renumber serialized images only for a change of periodic basis."""
+    from ..constants.config import PERIODIC_NEIGHBOR_TOLERANCE_A
+    from .symmetry import LatticeBasisChange
+
+    if (
+        not periodic.any()
+        or periodic.sum() != source_periodic.sum()
+        or (np.array_equal(source, lattice) and np.array_equal(source_periodic, periodic))
+    ):
+        return None
+    # Open cell vectors can change with the vacuum or be absent entirely.
+    # The pseudoinverse gives only a projection, so verify every old vector.
+    basis = np.zeros((3, 3))
+    basis[~source_periodic, ~periodic] = 1
+    basis[np.ix_(source_periodic, periodic)] = (
+        source[source_periodic] @ np.linalg.pinv(lattice[periodic])
+    )
+    try:
+        change = LatticeBasisChange(basis)
+    except ValueError:
+        return None  # A strained cell keeps its integer image labels.
+    renumber = np.rint(change.matrix).astype(int)
+    if not np.allclose(
+        renumber[source_periodic] @ lattice, source[source_periodic],
+        atol=PERIODIC_NEIGHBOR_TOLERANCE_A, rtol=0,
+    ):
+        return None
+    return renumber
+
+
+def _images_matching_records(
+    molecule: "CrystalMolecule",
+    global_indices,
+    images: np.ndarray,
+    lattice: np.ndarray,
+    pbc,
+) -> np.ndarray:
+    """Atom images from which the stored bond records count their contacts.
+
+    A record constrains only the difference of the two site images. Keep the
+    first atom's guessed image in each connected group, and require every
+    contact to agree with the result, including parallel and self contacts.
+    """
+    from ._supercell_periodic import _record_offset
+
+    local = {int(value): index for index, value in enumerate(global_indices)}
+    inverse = np.linalg.pinv(lattice)
+    periodic = np.asarray(pbc, dtype=bool)
+    positions = molecule.get_positions()
+    links = []  # images[right] - images[left] has to equal the difference
+    for number, raw in enumerate(molecule.info.get("bond_records", ())):
+        label = f"Bond record {number}"
+        try:
+            left, right = local[raw["left"]], local[raw["right"]]
+            raw_shift = raw["right_image_shift"]
+            vector = np.asarray(raw["vector"], dtype=float)
+        except (KeyError, TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                f"{label} is malformed or names an atom outside its molecule."
+            ) from exc
+        if vector.shape != (3,) or not np.isfinite(vector).all():
+            raise ValueError(f"{label} has a malformed vector.")
+        shift = _checked_image_shift(raw_shift, periodic, label)
+        offset = _record_offset(
+            positions, left, right, vector, lattice, inverse, periodic
+        )
+        if offset is None:
+            warnings.warn(
+                f"{label} ({raw['left']}-{raw['right']}) does not match the current "
+                "coordinates under any periodic translation. Its vector cannot "
+                "be reconstructed from the site images.",
+                UserWarning,
+                stacklevel=3,
+            )
+            continue
+        links.append((left, right, shift - offset))
+    if all(np.array_equal(images[b] - images[a], d) for a, b, d in links):
+        return images
+
+    adjacency = [[] for _ in images]
+    for left, right, difference in links:
+        adjacency[left].append((right, difference))
+        adjacency[right].append((left, -difference))
+    solved = images.copy()
+    visited = set()
+    for start in range(len(images)):
+        if start in visited:
+            continue
+        visited.add(start)
+        queue = [start]
+        while queue:
+            current = queue.pop()
+            for other, difference in adjacency[current]:
+                if other not in visited:
+                    visited.add(other)
+                    solved[other] = solved[current] + difference
+                    queue.append(other)
+    # Only the site-image differences must sum to zero around each cycle.
+    # The bond shifts themselves may wind around a periodic network.
+    for left, right, difference in links:
+        if not np.array_equal(solved[right] - solved[left], difference):
+            raise ValueError(
+                "Bond records require inconsistent site images for atoms "
+                f"{global_indices[left]} and {global_indices[right]}."
+            )
+    return solved
+
+
 class MolecularCrystal:
     """
     Main container for a molecular crystal.
@@ -330,12 +454,22 @@ class MolecularCrystal:
             saved = molecule.info.get("atom_indices")
             records = molecule.info.get("bond_records")
             # With fewer atoms than before, which ones are gone is unknown.
-            if saved is None or not records or len(saved) > len(indices):
+            if saved is None or len(saved) > len(indices):
                 continue
             saved = [int(index) for index in saved]
             if saved == indices:
                 continue
             new_index = dict(zip(saved, indices))
+            molecule.info["atom_indices"] = list(indices)
+            if not records:
+                # Graph-only molecules may acquire records on a later edit.
+                # Their saved numbering must already match this crystal.
+                if molecule.info.get("bond_pairs"):
+                    molecule.info["bond_pairs"] = [
+                        (new_index[left], new_index[right])
+                        for left, right in molecule.info["bond_pairs"]
+                    ]
+                continue
             kept = []
             for record in records:
                 try:
@@ -344,7 +478,6 @@ class MolecularCrystal:
                 except (KeyError, TypeError, ValueError):
                     continue
                 kept.append({**record, "left": left, "right": right})
-            molecule.info["atom_indices"] = list(indices)
             molecule.info["bond_records"] = kept
             molecule.info["bond_pairs"] = sorted(
                 {(r["left"], r["right"]) for r in kept if r["left"] != r["right"]}
@@ -1211,6 +1344,14 @@ class MolecularCrystal:
         The result is sorted by ``global_index`` and is the supported public
         alternative to reading molecule ``arrays`` or ``info`` dictionaries.
         Missing displacement parameters are represented by ``None``.
+
+        ``position - image_shift @ lattice`` is the source site from which the
+        ``right_image_shift`` of :meth:`get_bond_records` counts. Bond records
+        fix relative images only. Each connected component keeps the stored
+        or inferred image of its first atom as its reference. Raises
+        ``ValueError`` for malformed records, forbidden axes or conflicting
+        image constraints. A vector from stale coordinates cannot constrain
+        the images and is reported with a ``UserWarning``.
         """
         from ..constants.config import (
             KEY_ASSEMBLY,
@@ -1235,6 +1376,7 @@ class MolecularCrystal:
         records = []
         global_indices = self._molecule_global_indices()
         inv_lattice = np.linalg.pinv(np.asarray(self.lattice, dtype=float))
+        periodic_axes = np.asarray(self.pbc, dtype=bool)
 
         for molecule_index, (molecule, molecule_globals) in enumerate(
             zip(self.molecules, global_indices)
@@ -1267,7 +1409,9 @@ class MolecularCrystal:
                 fractional = position @ inv_lattice
                 image_array = arrays.get(KEY_IMAGE_SHIFT)
                 if image_array is not None:
-                    raw_image = np.asarray(image_array[local_index], dtype=int).reshape(3)
+                    raw_image = _checked_image_shift(
+                        image_array[local_index], periodic_axes, f"Site {global_index}"
+                    )
                 elif all(key in arrays for key in (KEY_FRAC_X, KEY_FRAC_Y, KEY_FRAC_Z)):
                     source_fractional = np.array(
                         [
@@ -1278,6 +1422,7 @@ class MolecularCrystal:
                         dtype=float,
                     )
                     raw_image = np.rint(fractional - source_fractional).astype(int)
+                    raw_image[~periodic_axes] = 0
                 else:
                     raw_image = np.array(
                         [
@@ -1325,6 +1470,22 @@ class MolecularCrystal:
                         u_cart_A2=u_cart,
                     )
                 )
+
+            if molecule.info.get("bond_records"):
+                first = len(records) - len(molecule)
+                guessed = np.array([record.image_shift for record in records[first:]])
+                matched = _images_matching_records(
+                    molecule,
+                    molecule_globals,
+                    guessed,
+                    np.asarray(self.lattice, dtype=float),
+                    self.pbc,
+                )
+                for index, image in enumerate(matched):
+                    records[first + index] = replace(
+                        records[first + index],
+                        image_shift=tuple(int(value) for value in image),
+                    )
 
         return sorted(records, key=lambda record: record.global_index)
 
@@ -1457,14 +1618,13 @@ class MolecularCrystal:
                 right_site = site_records[(molecule_index, right_local)]
                 # An edge's ``image_shift`` names the bonded image of the stored
                 # atom, counted from the lower local index to the higher one.
-                edge_shift = np.asarray(
+                edge_shift = _checked_image_shift(
                     (molecule.graph.get_edge_data(left_local, right_local) or {}).get(
                         "image_shift", (0, 0, 0)
                     ),
-                    dtype=int,
+                    np.asarray(self.pbc, dtype=bool),
+                    f"Graph edge {left_global}-{right_global}",
                 )
-                if edge_shift.shape != (3,):
-                    edge_shift = np.zeros(3, dtype=int)
                 if left_local > right_local:
                     edge_shift = -edge_shift
                 right_shift = (
@@ -1849,6 +2009,11 @@ class MolecularCrystal:
             or crossing_contacts(self)
         ):
             bond_records = self.get_bond_records()
+            if bond_records:
+                atoms.info[KEY_BOND_CELL_INFO] = {
+                    "cell": np.asarray(self.lattice).tolist(),
+                    "pbc": np.asarray(self.pbc, dtype=bool).tolist(),
+                }
             # The stable IDs find the atoms again after a reorder or deletion.
             atom_ids = atoms.arrays.get(KEY_ATOM_ID)
             atoms.info[KEY_BOND_RECORDS_INFO] = [
@@ -1924,7 +2089,40 @@ class MolecularCrystal:
 
         from ..constants.config import (
             KEY_OCCUPANCY, KEY_DISORDER_GROUP, KEY_ASSEMBLY,
+            KEY_FRAC_X, KEY_FRAC_Y, KEY_FRAC_Z, KEY_IMAGE_SHIFT,
         )
+
+        info = dict(atoms.info)
+        serialized_bonds = info.pop(KEY_BOND_RECORDS_INFO, ())
+        basis = info.pop(KEY_BOND_CELL_INFO, None)
+        periodic = np.asarray(atoms.get_pbc(), dtype=bool)
+        renumber = None
+        if basis is not None and len(serialized_bonds):
+            if not isinstance(basis, dict):
+                raise ValueError("Invalid cell for serialized bond records.")
+            source_cell = np.asarray(basis.get("cell"), dtype=float)
+            source_periodic = np.asarray(basis.get("pbc"))
+            if (
+                source_cell.shape != (3, 3) or not np.isfinite(source_cell).all()
+                or source_periodic.shape != (3,) or source_periodic.dtype != bool
+            ):
+                raise ValueError("Invalid cell or PBC for serialized bond records.")
+            renumber = _bond_basis_change(
+                source_cell, source_periodic, atoms.get_cell().array, periodic
+            )
+        calc = getattr(atoms, "calc", None)
+        if renumber is not None:
+            # The same cells have different integer labels in the new basis.
+            # Work on a copy so even the caller's per-atom arrays stay intact.
+            atoms = atoms.copy()
+            if KEY_IMAGE_SHIFT in atoms.arrays:
+                atoms.arrays[KEY_IMAGE_SHIFT] = atoms.arrays[KEY_IMAGE_SHIFT] @ renumber
+            keys = (KEY_FRAC_X, KEY_FRAC_Y, KEY_FRAC_Z)
+            if all(key in atoms.arrays for key in keys):
+                fractional = np.column_stack([atoms.arrays[key] for key in keys])
+                cartesian = fractional @ source_cell
+                shifted = cartesian @ np.linalg.pinv(atoms.get_cell().array)
+                atoms.arrays.update(zip(keys, shifted.T))
 
         n_mol = int(mol_idx.max()) + 1
         base_keys = {"numbers", "positions"}
@@ -1950,9 +2148,7 @@ class MolecularCrystal:
             mol.info["atom_indices"] = indices.tolist()
             molecules.append(mol)
 
-        info = dict(atoms.info)
         info.pop(CHEMISTRY_INFO_KEY, None)
-        serialized_bonds = info.pop(KEY_BOND_RECORDS_INFO, ())
         valid_globals = [
             set(int(index) for index in molecule.info["atom_indices"])
             for molecule in molecules
@@ -1964,33 +2160,41 @@ class MolecularCrystal:
             if len(set(ids)) == len(ids)
             else {}
         )
-        for raw in serialized_bonds:
+        for number, raw in enumerate(serialized_bonds):
             try:
                 molecule_index = int(raw["molecule_index"])
                 left = int(raw["left"])
                 right = int(raw["right"])
-                shift = [int(value) for value in raw["right_image_shift"]]
-                vector = [float(value) for value in raw["vector"]]
-                raw_role = raw["role"] if "role" in raw else None
+                raw_shift = raw["right_image_shift"]
+                vector = np.asarray(raw["vector"], dtype=float)
+                raw_role = raw.get("role")
                 if index_of_id and "left_atom_id" in raw:
-                    left = index_of_id[str(raw["left_atom_id"])]
-                    right = index_of_id[str(raw["right_atom_id"])]
+                    left = index_of_id.get(str(raw["left_atom_id"]))
+                    right = index_of_id.get(str(raw["right_atom_id"]))
+                    if left is None or right is None:
+                        continue  # An endpoint was deleted.
                     molecule_index = int(mol_idx[left])
-                    if left > right:
-                        left, right = right, left
-                        shift = [-value for value in shift]
-                        vector = [-value for value in vector]
-            except (KeyError, TypeError, ValueError):
-                continue
+            except (KeyError, TypeError, ValueError, OverflowError) as exc:
+                raise ValueError(f"Malformed serialized bond record {number}.") from exc
             if not 0 <= molecule_index < len(molecules):
                 continue
             if not {left, right}.issubset(valid_globals[molecule_index]):
                 continue
+            if vector.shape != (3,) or not np.isfinite(vector).all():
+                raise ValueError(f"Malformed vector in serialized bond record {number}.")
+            shift = _checked_image_shift(
+                raw_shift, source_periodic if renumber is not None else periodic,
+                f"Bond record {number}",
+            )
+            if renumber is not None:
+                shift = shift @ renumber
+            if left > right:
+                left, right, shift, vector = right, left, -shift, -vector
             restored = {
                 "left": left,
                 "right": right,
-                "right_image_shift": shift,
-                "vector": vector,
+                "right_image_shift": shift.tolist(),
+                "vector": vector.tolist(),
             }
             if isinstance(raw_role, str) and raw_role in BOND_ROLES:
                 restored["role"] = raw_role
@@ -2033,7 +2237,6 @@ class MolecularCrystal:
 
         # --- extract calculator results ---
         calc_results = None
-        calc = getattr(atoms, "calc", None)
         if calc is not None and hasattr(calc, "results"):
             calc_results = dict(calc.results)
 
