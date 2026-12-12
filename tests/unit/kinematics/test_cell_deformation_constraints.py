@@ -15,6 +15,7 @@ import numpy as np
 import pytest
 from ase import Atoms
 from scipy.linalg import logm
+from scipy.optimize import minimize_scalar
 
 from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
 from molcrys_kit.kinematics import (
@@ -70,6 +71,19 @@ FRAME = np.linalg.qr(np.array([[1.0, 0.3, -0.2], [0.1, 1.0, 0.4], [-0.3, 0.2, 1.
     0
 ].T
 SHEAR_METRIC = np.diag([1.0, 1.0, 1.0, 0.5, 0.5, 0.5])  # Frobenius metric of the chart
+#: Round-off allowance for closed-form identities of dimensionless strain, in
+#: units of the larger of 1 and the compared magnitudes. A handful of floating
+#: point operations (a 3 x 3 product, a matrix logarithm) accumulate a few machine
+#: epsilons and LAPACK builds differ by about that much, so 64 epsilons (1.4e-14)
+#: keeps the identities strict (every scientific effect is orders of magnitude
+#: larger) without pinning one platform's last bit.
+IDENTITY_EPSILONS = 64
+
+
+def _identity_atol(*values):
+    """Absolute tolerance ``IDENTITY_EPSILONS * eps * max(1, |values|)``."""
+    scale = max([1.0, *(float(np.max(np.abs(value))) for value in values)])
+    return IDENTITY_EPSILONS * np.finfo(float).eps * scale
 
 
 def _crystal():
@@ -146,7 +160,7 @@ def test_components_measure_what_they_name(chart):
     np.testing.assert_allclose(principal, [eigenvalues[0], eigenvalues[-1]], atol=1e-12)
 
     aligned = ReferenceAxisShear(0.2).values(chart, STRAIN)
-    np.testing.assert_allclose(aligned, STRAIN[3:], atol=1e-14)
+    np.testing.assert_allclose(aligned, STRAIN[3:], atol=_identity_atol(STRAIN))
     rotated = FRAME @ tensor @ FRAME.T
     expected = [2 * rotated[0, 1], 2 * rotated[0, 2], 2 * rotated[1, 2]]
     np.testing.assert_allclose(
@@ -233,7 +247,9 @@ def test_residual_is_zero_on_the_bound_and_positive_inside(model, chart):
     on_upper = _state(model, [np.log(1.1) / 3] * 3 + [0.0] * 3)
     inside = _state(model, np.zeros(6))
     residual = bound.residual(model, on_upper)
-    assert residual[0] > 0 and residual[1] == pytest.approx(0.0, abs=1e-15)
+    assert residual[0] > 0 and residual[1] == pytest.approx(
+        0.0, abs=_identity_atol(np.log(1.1))
+    )
     assert (bound.residual(model, inside) > 0).all()
     assert bound.labels()[0].startswith("log_volume_ratio>=")
 
@@ -780,8 +796,21 @@ def test_a_curve_beyond_the_nodes_is_judged_by_sampling_while_the_log_chord_is_p
         along.status is VerdictStatus.VIOLATED
         and along.evidence is EvidenceKind.SAMPLED
     )
-    assert along.worst_progress == pytest.approx(0.5)
+    # The sampled worst point is the best grid point, so it is judged against the true
+    # maximiser of the strain norm (found independently of the sampling, near 0.5056)
+    # within the gap the verdict itself reports, not against one particular grid point.
+    true_peak = minimize_scalar(
+        lambda progress: -chart.strain_norm(bulging(progress)),
+        bounds=(0.4, 0.6),
+        method="bounded",
+        options={"xatol": 1e-10},
+    ).x
+    assert 0.5 < true_peak < 0.51
     assert along.sampling["max_gap_declared"] == pytest.approx(0.05)
+    assert abs(along.worst_progress - true_peak) <= along.sampling["max_gap_realized"]
+    # still a violation, and never worse than the true maximum of the strain norm
+    deepest = 0.1 - chart.strain_norm(bulging(true_peak))
+    assert deepest - _identity_atol() <= along.worst_margin < 0.0
 
 
 def test_a_sampled_pass_says_nothing_between_its_samples(chart):
@@ -800,12 +829,17 @@ def test_a_sampled_pass_says_nothing_between_its_samples(chart):
     assert coarse.status is VerdictStatus.SAMPLED_SATISFIED
     assert coarse.evidence is EvidenceKind.SAMPLED and not coarse.established
     assert "between_samples" in coarse.not_implied
-    assert coarse.sampling == {
-        "max_gap_declared": 0.05,
-        "max_gap_realized": pytest.approx(0.05),
-        "tolerance": 1e-12,
-    }
-    assert coarse.evaluations == 21
+    # The declared gap and tolerance are echoed back unchanged. How the grid is cut
+    # is not a contract: the realized gap may be smaller than declared (and one
+    # round-off above it when the declared gap does not divide the span exactly),
+    # and the sample count follows from the span, never from how 1 / 0.05 rounds.
+    assert coarse.sampling["max_gap_declared"] == 0.05
+    assert coarse.sampling["tolerance"] == 1e-12
+    realized = coarse.sampling["max_gap_realized"]
+    assert 0.0 < realized <= 0.05 * (1.0 + _identity_atol())
+    # 20 gaps of at most 0.05 are needed to cover [0, 1], hence 21 samples at least
+    # (the 1e-9 keeps the integer 20 from becoming 21 through a rounded quotient)
+    assert coarse.evaluations >= math.ceil(1.0 / 0.05 - 1e-9) + 1
     assert "nothing is established between those samples" in coarse.claim
     assert "0.05" in coarse.claim
     fine = members.check_path(
@@ -880,7 +914,9 @@ def test_a_lattice_chord_reference_cannot_be_certified_on_the_log_strain_curve(c
     )
     # each verdict agrees with the strain of the lattice chord that the reference draws
     midpoint = chart.strain_from_lattice(0.5 * (lattices[0] + lattices[1]))
-    np.testing.assert_allclose(reference.strain_at(0.5), midpoint, atol=1e-14)
+    np.testing.assert_allclose(
+        reference.strain_at(0.5), midpoint, atol=_identity_atol(midpoint)
+    )
 
 
 def test_a_path_with_a_variable_cell_can_be_checked_directly(model, chart):
@@ -896,8 +932,9 @@ def test_a_path_with_a_variable_cell_can_be_checked_directly(model, chart):
         curve.progress, [float(value) for value in path.control_progress]
     )
     for progress in (0.0, 0.1, 0.3, 0.55, 1.0):
+        on_path = path.evaluate(progress).values[cell]
         np.testing.assert_allclose(
-            curve.strain_at(progress), path.evaluate(progress).values[cell], atol=1e-15
+            curve.strain_at(progress), on_path, atol=_identity_atol(on_path)
         )
     members = CellConstraintSet.from_model(model, [VolumeRatioBound(0.9, 1.1)])
     direct = members.check_path(path)
@@ -1014,9 +1051,10 @@ def test_new_public_names_are_exported_from_the_kinematics_package():
 
 def test_volume_stretch_axes_are_an_orthonormal_basis_led_by_the_isotropic_direction():
     axes = cell_constraints.VOLUME_STRETCH_AXES
-    np.testing.assert_allclose(axes.T @ axes, np.eye(3), atol=1e-15)
-    np.testing.assert_allclose(axes[:, 0], np.ones(3) / math.sqrt(3.0), atol=1e-15)
-    np.testing.assert_allclose(axes[:, 1:].sum(axis=0), [0.0, 0.0], atol=1e-15)
+    tolerance = _identity_atol(axes)
+    np.testing.assert_allclose(axes.T @ axes, np.eye(3), atol=tolerance)
+    np.testing.assert_allclose(axes[:, 0], np.ones(3) / math.sqrt(3.0), atol=tolerance)
+    np.testing.assert_allclose(axes[:, 1:].sum(axis=0), [0.0, 0.0], atol=tolerance)
 
 
 def test_current_lattice_of_a_projected_state_satisfies_the_volume_bound(model):
