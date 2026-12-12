@@ -129,8 +129,19 @@ does not infer a reaction mechanism, electronic state, or chemical target.
    correctness or even exact restraint satisfaction. An external physical
    potential and path optimizer remain necessary for energy-based conclusions.
 
+6. The boundary to an energy-based path optimizer is a data contract, not a
+   solver. `operations.reactive_endpoints` turns one frame and a declared
+   reaction (bond changes plus electron bookkeeping) into two mapped
+   endpoints. `operations.reactive_handoff` exports a reactive path as
+   versioned ASE images that carry the mapping, the bond changes and the
+   declared charge and multiplicity. Engine-specific text writers sit behind
+   `io.neb_input` and consume those images; adding one does not change the
+   contract. No module in the package runs a calculator or implements NEB. The
+   reference driver in `examples/reactive_neb_driver.py` uses ASE's NEB.
+
 See [CoFrame](coframe.md), [path coordinates](path-coordinates.md),
-[periodic paths](periodic-path.md), and [IDPP refinement](idpp-refinement.md)
+[periodic paths](periodic-path.md), [IDPP refinement](idpp-refinement.md),
+and [reactive handoff](reactive-handoff.md)
 for contracts and limitations.
 
 ## Symmetry-path architecture
