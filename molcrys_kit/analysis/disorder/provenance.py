@@ -22,6 +22,20 @@ class DisorderProvenance:
     parent_space_group_symbol: Optional[str] = None
     respects_parent_group: Optional[bool] = None
     notes: tuple[str, ...] = field(default_factory=tuple)
+    # Experimental, set only on replicas made through
+    # ``DisorderModel.enumerate``; ``None`` / empty everywhere else.
+    # requested_assignment: decision id -> alternative id that enumeration
+    #   selected before solver post-processing.
+    # realized_assignment: decision id -> alternative id read back from
+    #   ``kept_indices``, or ``None`` for a decision whose kept sites equal
+    #   no alternative.
+    # constraint_status: "satisfied", "violated" or "not_assessed", judged
+    #   on the realized assignment; violated_constraints lists the
+    #   constraints that fail.
+    requested_assignment: Optional[dict[str, str]] = None
+    realized_assignment: Optional[dict[str, Optional[str]]] = None
+    constraint_status: Optional[str] = None
+    violated_constraints: tuple[dict[str, Any], ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -40,6 +54,17 @@ class DisorderProvenance:
                 None if self.symmetry_audit is None else self.symmetry_audit.to_dict()
             ),
         }
+        if self.realized_assignment is not None:
+            payload["requested_assignment"] = (
+                None
+                if self.requested_assignment is None
+                else dict(self.requested_assignment)
+            )
+            payload["realized_assignment"] = dict(self.realized_assignment)
+            payload["constraint_status"] = self.constraint_status
+            payload["violated_constraints"] = [
+                dict(item) for item in self.violated_constraints
+            ]
         return payload
 
 

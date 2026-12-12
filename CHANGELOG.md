@@ -94,6 +94,15 @@
   merge molecules; if that table does not reproduce the declared molecules,
   reading fails unless bond perception is requested. The two existing modes are
   unchanged.
+- Experimental disorder decision model. `build_disorder_model` lists the
+  decisions, alternatives, and symmetry orbits that `method="enumerate"`
+  multiplies out. `DisorderModel.enumerate` applies `AllowedAlternatives`,
+  `ExcludedAlternatives`, `HomogeneousOrbit`, and `CoupleDecisions` before the
+  product is formed. Each replica records the requested assignment, the
+  assignment its kept sites realize, and whether the constraints still hold
+  (`DisorderProvenance.requested_assignment`, `realized_assignment`,
+  `constraint_status`). `optimal`, `random`, and `enumerate` are unchanged. See
+  `docs/disorder-decisions.md`.
 - Disorder policy for site-centred ligand shells and, when requested, for
   molecule identification. `disorder_realizations` exposes the same rules.
   `find_polyhedra` records `disorder_policy` and `disorder_component_ids`.
