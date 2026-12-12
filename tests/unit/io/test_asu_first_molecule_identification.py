@@ -45,6 +45,55 @@ def get_total_atom_count(mc):
     return sum(len(mol) for mol in mc.molecules)
 
 
+# examples/NaCl.cif prints _atom_site_fract_* with 8 decimals.
+NACL_CIF_FRAC_HALF_QUANTUM = 0.5e-8
+# Two atoms closer than this are the same site counted twice.  Real
+# contacts, including alternative disorder conformers, are far longer
+# (the closest pair of different molecules in example_cubic_disorder.cif is
+# 0.14 A apart, between alternative disorder sites).
+DUPLICATE_SITE_DISTANCE_A = 0.1
+
+
+def _flatten_atoms(mc):
+    symbols = np.array([s for mol in mc.molecules for s in mol.get_chemical_symbols()])
+    positions = np.concatenate([mol.get_positions() for mol in mc.molecules])
+    return symbols, positions
+
+
+def _close_pairs_from_different_molecules(mc, cutoff_A):
+    """Atom pairs of different molecules within cutoff (minimum image).
+
+    Fractional coordinates are wrapped mod 1; the 27 neighbouring images
+    contain every periodic partner closer than half the shortest interplanar
+    spacing, which the asserted cutoff is far below.
+    """
+    from scipy.spatial import cKDTree
+
+    lattice = np.asarray(mc.lattice, dtype=float)
+    spacing = 1.0 / np.linalg.norm(np.linalg.inv(lattice), axis=0)
+    assert cutoff_A < 0.5 * spacing.min()
+
+    _, positions = _flatten_atoms(mc)
+    owner = np.concatenate([np.full(len(mol), i) for i, mol in enumerate(mc.molecules)])
+    frac = positions @ np.linalg.inv(lattice)
+    frac -= np.floor(frac)
+    cart = frac @ lattice
+    shifts = np.array(
+        [[i, j, k] for i in (-1, 0, 1) for j in (-1, 0, 1) for k in (-1, 0, 1)],
+        dtype=float,
+    )
+    images = (cart[None, :, :] + (shifts @ lattice)[:, None, :]).reshape(-1, 3)
+    image_atom = np.tile(np.arange(len(cart)), len(shifts))
+    tree = cKDTree(images)
+    pairs = []
+    for atom, hits in enumerate(tree.query_ball_point(cart, r=cutoff_A)):
+        for hit in hits:
+            other = image_atom[hit]
+            if other > atom and owner[other] != owner[atom]:
+                pairs.append((atom, int(other), float(np.linalg.norm(images[hit] - cart[atom]))))
+    return pairs
+
+
 class TestEquivalence:
     """
     Tests that ASU-first path produces identical results to standard path
@@ -95,26 +144,39 @@ class TestEquivalence:
         assert get_total_atom_count(mc) == get_total_atom_count(mc_std)
 
     def test_equivalence_atom_mapping(self):
-        """Verify atom-to-atom mapping is preserved."""
+        """Both paths place the same atoms at the same sites (modulo lattice).
+
+        Molecule and atom order are internal to each path, so atoms are
+        paired per species by minimum-cost assignment on the minimum-image
+        distance, not by list index.
+        """
+        from scipy.optimize import linear_sum_assignment
+
         cif_path = EXAMPLES_DIR / "NaCl.cif"
         mc = MolecularCrystal.from_cif(str(cif_path), use_asu_first=True)
         mc_std = MolecularCrystal.from_cif(str(cif_path), use_asu_first=False)
-        
-        # Each molecule should have same atom positions (modulo PBC)
-        inv_lat = np.linalg.inv(mc.lattice)
-        for mol, mol_std in zip(mc.molecules, mc_std.molecules):
-            pos = mol.get_positions()
-            pos_std = mol_std.get_positions()
-            assert pos.shape == pos_std.shape
-            # Positions should match within PBC tolerance
-            for i in range(len(pos)):
-                diff = pos[i] - pos_std[i]
-                # Convert Cartesian diff to fractional via L^{-1}
-                frac_diff = diff @ inv_lat
-                frac_diff = frac_diff - np.round(frac_diff)
-                # Convert back to Cartesian for distance check
-                cart_diff = frac_diff @ mc.lattice
-                assert np.linalg.norm(cart_diff) < 0.5  # 0.5 Å tolerance
+
+        lattice = np.asarray(mc.lattice, dtype=float)
+        symbols, positions = _flatten_atoms(mc)
+        symbols_std, positions_std = _flatten_atoms(mc_std)
+        assert Counter(symbols) == Counter(symbols_std)
+
+        # NaCl.cif prints fractional coordinates with 8 decimals: half a unit
+        # in that decimal, mapped to angstrom through the cell edges, bounds
+        # any legitimate difference between two readings of the same file.
+        bound_A = NACL_CIF_FRAC_HALF_QUANTUM * np.linalg.norm(lattice, axis=1).sum()
+        inverse = np.linalg.inv(lattice)
+        for species in sorted(set(symbols)):
+            own = positions[symbols == species]
+            std = positions_std[symbols_std == species]
+            frac = (own[:, None, :] - std[None, :, :]) @ inverse
+            frac -= np.round(frac)
+            cost = np.linalg.norm(frac @ lattice, axis=-1)
+            rows, cols = linear_sum_assignment(cost)
+            worst = cost[rows, cols].max()
+            assert worst <= bound_A, (
+                f"{species}: matched atoms differ by {worst:.3e} A (bound {bound_A:.3e} A)"
+            )
 
     def test_equivalence_bond_connectivity(self):
         """Verify bond connectivity is identical."""
@@ -283,24 +345,12 @@ class TestSpecialPosition:
         """Each physical molecule should appear exactly once."""
         cif_path = EXAMPLES_DIR / "example_cubic_disorder.cif"
         mc = MolecularCrystal.from_cif(str(cif_path), use_asu_first=True)
-        
-        # Check that no two molecules have overlapping atom positions
-        all_atoms = []
-        for i, mol in enumerate(mc.molecules):
-            pos = mol.get_positions()
-            for j in range(len(pos)):
-                all_atoms.append((i, j, pos[j]))
-        
-        # Group by approximate position (within 0.5 Å)
-        positions_used = []
-        for mol_idx, atom_idx, pos in all_atoms:
-            pos_tuple = tuple(np.round(pos, 1))
-            positions_used.append(pos_tuple)
-        
-        # No position should be used more than once
-        # (accounting for PBC, so we check unique positions modulo lattice)
-        # This is a simplified check; full PBC check would be more complex
-        assert len(positions_used) == get_total_atom_count(mc)
+
+        # A molecule replicated twice by a special-position operation puts
+        # atoms of two molecules on the same site (modulo lattice).
+        pairs = _close_pairs_from_different_molecules(mc, DUPLICATE_SITE_DISTANCE_A)
+        assert not pairs, f"{len(pairs)} coincident atom pairs, e.g. {pairs[:3]}"
+        assert get_total_atom_count(mc) == 4768
 
 
 class TestP1Fallback:

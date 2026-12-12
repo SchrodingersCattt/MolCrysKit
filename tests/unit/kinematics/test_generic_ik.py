@@ -342,7 +342,17 @@ def test_frozen_soft_observable_uses_its_declared_tolerance(offset, expected):
     result = solve_kinematic_ik(
         IKProblem(model, state, tasks=(target,), active_dofs=())
     )
-    assert result.task_reports[0].objective == pytest.approx(0.5 * offset**2)
+    # The residual (x + offset) - x loses a few ulps of the 2 A coordinate, so
+    # compare in absolute terms: the objective 0.5*r^2 moves by about r*dr.
+    positions = model.forward(result.state)
+    position_ulps = 8 * np.finfo(float).eps * np.max(np.abs(positions))
+    recomputed = 0.5 * float(np.sum((positions[1] - target.target) ** 2))
+    assert result.task_reports[0].objective == pytest.approx(
+        recomputed, rel=0.0, abs=max(offset, position_ulps) * position_ulps
+    )
+    assert np.sqrt(2 * result.task_reports[0].objective) == pytest.approx(
+        offset, rel=0.0, abs=position_ulps
+    )
     assert result.status is expected
 
 
@@ -387,8 +397,19 @@ def test_frozen_contact_accounts_for_numerical_position_tolerance(overlap, expec
             active_dofs=(),
         )
     )
-    assert result.objective_values["regularizer:contact"] == pytest.approx(
-        overlap**2, rel=1e-5, abs=0.0
+    # The gap (2 + overlap) - |d| with |d| near 2 A is a cancellation that keeps
+    # only a few ulps of the coordinates, so the energy gap^2 is recomputed from
+    # the returned (frozen) geometry and compared with an absolute allowance of
+    # about 2*gap*dr, dr being a few ulps of the largest coordinate.
+    energy = result.objective_values["regularizer:contact"]
+    positions = model.forward(result.state)
+    assert np.array_equal(result.state.values, model.reference_state().values)
+    position_ulps = 8 * np.finfo(float).eps * np.max(np.abs(positions))
+    distance = float(np.linalg.norm(positions[1] - positions[0]))
+    gap = policy.default_min_separation_A - distance
+    assert gap > 0.0
+    assert energy == pytest.approx(
+        gap**2, rel=0.0, abs=2 * max(gap, position_ulps) * position_ulps
     )
     assert result.status is expected
 

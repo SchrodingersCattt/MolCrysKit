@@ -222,6 +222,19 @@ class TestOrientLattice:
 # get_surface_basis tests
 # ---------------------------------------------------------------------------
 
+def _integer_det(T):
+    """Exact determinant of a 3x3 integer matrix.
+
+    Unimodularity is an integer property; ``np.linalg.det`` goes through a
+    floating-point LU and can return 1.0000000000000002 for a unimodular T.
+    """
+    assert np.issubdtype(np.asarray(T).dtype, np.integer)
+    (a, b, c), (d, e, f), (g, h, i) = (
+        [int(value) for value in row] for row in np.asarray(T)
+    )
+    return a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g)
+
+
 class TestGetSurfaceBasis:
     """Tests for the extracted get_surface_basis function."""
 
@@ -230,7 +243,7 @@ class TestGetSurfaceBasis:
         T = get_surface_basis(0, 0, 1, cubic_lattice)
         assert T.dtype == int or np.issubdtype(T.dtype, np.integer)
         # For (001) on cubic, should be identity or similar
-        assert abs(np.linalg.det(T)) == 1
+        assert abs(_integer_det(T)) == 1
 
     def test_110_supercell(self, cubic_lattice):
         """(110) on cubic should give det = 1 or 2 (no unnecessary expansion)."""
@@ -260,7 +273,7 @@ class TestGetSurfaceBasis:
         np.testing.assert_array_equal(basis.T @ miller, [0, 0, 1])
         assert np.linalg.norm(np.cross(*vectors)) == pytest.approx(np.linalg.norm(np.cross(*primitive)))
         # |det T| may be -1; the primitive cell condition is |det T| = 1.
-        assert abs(np.linalg.det(basis)) == 1
+        assert abs(_integer_det(basis)) == 1
         d_hkl = 1.0 / np.linalg.norm(np.linalg.inv(lattice) @ miller)
         A_hkl = abs(np.linalg.det(lattice)) / d_hkl
         assert np.linalg.norm(np.cross(*vectors)) == pytest.approx(A_hkl)

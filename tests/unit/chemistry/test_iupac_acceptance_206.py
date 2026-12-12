@@ -9,6 +9,10 @@ labels, not raw SMILES text.
 
 Unsupported strict refusals stay visible. ``strict=False`` composition text
 is not treated as a name.
+
+The fixtures record wall-clock seconds per call but do not judge them; only
+the ``performance``-marked test enforces ``timeout_seconds`` and the frozen
+``timeouts`` count.
 """
 
 from __future__ import annotations
@@ -266,6 +270,7 @@ def evaluated() -> dict[str, dict]:
 @pytest.fixture(scope="module")
 def invariance(evaluated) -> dict:
     failures = {"identity_failures": 0, "support_changes": 0, "name_changes": 0}
+    probe_seconds: list[tuple[str, float]] = []
     probes = 0
     parents = {row["id"]: row for row in _ROWS if row["role"] == "diagram"}
     for parent in _SWEEP["parents"]:
@@ -283,7 +288,8 @@ def invariance(evaluated) -> dict:
                 failures["identity_failures"] += 1
                 continue
             result, error, elapsed = _timed(lambda variant=variant: smiles_to_iupac(variant, strict=True))
-            assert elapsed <= _TIMEOUT, parent["id"]
+            # Recorded only; the timeout is enforced by the performance test.
+            probe_seconds.append((parent["id"], elapsed))
             got_name = result.name if result is not None else None
             got_error = type(error).__name__ if error else None
             if got_error != base["forward_error"]:
@@ -291,6 +297,7 @@ def invariance(evaluated) -> dict:
             elif got_name != base["forward_name"]:
                 failures["name_changes"] += 1
     failures["probes"] = probes
+    failures["probe_seconds"] = probe_seconds
     return failures
 
 
@@ -328,9 +335,6 @@ def test_frozen_sweep_matches_rdkit_when_available() -> None:
 @pytest.mark.parametrize("row", _ROWS, ids=lambda row: row["id"])
 def test_manifest_state_and_directions(row: dict, evaluated: dict[str, dict]) -> None:
     result = evaluated[row["id"]]
-    assert result["forward_seconds"] <= _TIMEOUT
-    assert result["inverse_seconds"] <= _TIMEOUT
-    assert result["emitted_seconds"] <= _TIMEOUT
     assert result["formula"] == row["formula"]
     assert result["charge"] == row["charge"]
     assert result["radical_electrons"] == row["radical_electrons"]
@@ -390,15 +394,40 @@ def test_invariance_sweep_has_no_support_or_name_changes(invariance: dict) -> No
     assert invariance["name_changes"] == 0
 
 
+def _without_timeouts(report: dict) -> dict:
+    """The report minus its wall-clock count (enforced by the performance test)."""
+    return {key: value for key, value in report.items() if key != "timeouts"}
+
+
+@pytest.mark.performance
+def test_every_timed_call_finishes_within_the_manifest_timeout(
+    evaluated: dict[str, dict], invariance: dict
+) -> None:
+    report = _coverage(evaluated, invariance)
+    frozen = json.loads(_REPORT_PATH.read_text(encoding="utf-8"))
+    assert _TIMEOUT == 5.0
+    for result in evaluated.values():
+        assert result["forward_seconds"] <= _TIMEOUT, result["id"]
+        assert result["inverse_seconds"] <= _TIMEOUT, result["id"]
+        assert result["emitted_seconds"] <= _TIMEOUT, result["id"]
+    assert len(invariance["probe_seconds"]) == invariance["probes"]
+    for parent_id, elapsed in invariance["probe_seconds"]:
+        assert elapsed <= _TIMEOUT, parent_id
+    assert report["timeouts"] == 0
+    assert report == frozen
+    assert invariance["support_changes"] == 0
+    assert invariance["name_changes"] == 0
+
+
 def test_published_coverage_report(evaluated: dict[str, dict], invariance: dict) -> None:
     report = _coverage(evaluated, invariance)
     frozen = json.loads(_REPORT_PATH.read_text(encoding="utf-8"))
-    assert report == frozen
+    assert _without_timeouts(report) == _without_timeouts(frozen)
+    assert frozen["timeouts"] == 0
     assert report["diagram"]["wrong"] == 0
     assert report["diagram"]["unsupported"] == 1
     assert report["diagram"]["uncertified_round_trip"] == 1
     assert report["diagram"]["certified"] == 78
-    assert report["timeouts"] == 0
     assert report["by_direction"]["emitted_name_round_trip"]["mck_ln"] > 0
     assert report["by_direction"]["emitted_name_round_trip"]["opensmiles"] > 0
     assert report["seed_rows"]["wrong"] == 0

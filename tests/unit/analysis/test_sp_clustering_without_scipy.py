@@ -45,22 +45,82 @@ def test_matches_scipy_on_random_geometry(n):
             )
 
 
-@pytest.mark.parametrize("n_clusters", [1, 2, 3, 4, 6])
-def test_matches_scipy_with_tied_distances(n_clusters):
+def _tied_geometries():
     # Symmetry-generated special-position copies sit on regular lattices, so
     # many pair distances are exactly equal.
-    grid = np.array([[i, j, 0.0] for i in range(3) for j in range(4)])
-    dist = np.linalg.norm(grid[:, None] - grid[None, :], axis=-1)
-    assert _partition(_complete_linkage_maxclust(dist, n_clusters)) == _scipy_partition(
-        dist, n_clusters
-    )
+    grid = np.array([[i, j, 0.0] for i in range(3) for j in range(4)], dtype=float)
     ring = np.array(
         [[np.cos(a), np.sin(a), 0.0] for a in np.linspace(0, 2 * np.pi, 6, endpoint=False)]
     )
-    dist = np.linalg.norm(ring[:, None] - ring[None, :], axis=-1)
-    assert _partition(_complete_linkage_maxclust(dist, n_clusters)) == _scipy_partition(
-        dist, n_clusters
-    )
+    return {"grid": grid, "ring": ring}
+
+
+def _distances(points):
+    return np.linalg.norm(points[:, None] - points[None, :], axis=-1)
+
+
+def _assert_valid_complete_linkage_cut(dist, labels, n_clusters):
+    """Certificate that ``labels`` is a complete-linkage ``maxclust`` cut.
+
+    With tied distances the greedy merge order, and with it the partition,
+    the cluster count, the sizes and even the cut height, depend on how ties
+    are broken (SciPy's own result changes when the points are relabelled).
+    What every tie order shares: each point is in exactly one cluster, at most
+    ``n_clusters`` clusters remain, and because all merges at or below the cut
+    height are applied, every pair of clusters is farther apart (complete
+    linkage: largest cross distance) than the largest cluster diameter. Only
+    existing distance values are compared, so the check is exact.
+    """
+    labels = np.asarray(labels)
+    n = len(dist)
+    assert labels.shape == (n,)
+    groups = [np.flatnonzero(labels == value) for value in np.unique(labels)]
+    assert sorted(int(i) for group in groups for i in group) == list(range(n))
+    assert 1 <= len(groups) <= min(n_clusters, n)
+    height = max(dist[np.ix_(group, group)].max() for group in groups)
+    for i, first in enumerate(groups):
+        for second in groups[i + 1 :]:
+            assert dist[np.ix_(first, second)].max() > height
+
+
+def _relabelled(labels, order):
+    """Map labels computed on ``points[order]`` back to the original points."""
+    back = np.empty(len(order), dtype=int)
+    back[order] = labels
+    return back
+
+
+@pytest.mark.parametrize("n_clusters", [1, 2, 3, 4, 6])
+def test_matches_scipy_with_tied_distances(n_clusters):
+    rng = np.random.default_rng(4242 + n_clusters)
+    for name, points in _tied_geometries().items():
+        dist = _distances(points)
+        n = len(points)
+        # Exactly tied input, in the given order and under relabelling: ours
+        # and SciPy's results are both valid complete-linkage cuts.
+        orders = [np.arange(n)] + [rng.permutation(n) for _ in range(8)]
+        for order in orders:
+            sub = dist[np.ix_(order, order)]
+            _assert_valid_complete_linkage_cut(
+                sub, _complete_linkage_maxclust(sub, n_clusters), n_clusters
+            )
+            _assert_valid_complete_linkage_cut(
+                sub, _scipy_labels(sub, n_clusters), n_clusters
+            )
+
+        # Break the ties by 1e-7 of the spacing: far above round-off, so the
+        # cut is unique. It must equal SciPy's exactly and must not depend on
+        # the order of the points.
+        jittered = points + 1e-7 * rng.standard_normal(points.shape)
+        dist = _distances(jittered)
+        values = np.sort(dist[np.triu_indices(n, 1)])
+        assert np.min(np.diff(values) / values[1:]) > 1e3 * np.finfo(float).eps, name
+        expected = _scipy_partition(dist, n_clusters)
+        assert _partition(_complete_linkage_maxclust(dist, n_clusters)) == expected, name
+        for order in orders[1:]:
+            sub = dist[np.ix_(order, order)]
+            labels = _relabelled(_complete_linkage_maxclust(sub, n_clusters), order)
+            assert _partition(labels) == expected, name
 
 
 def test_label_edge_cases():

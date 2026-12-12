@@ -233,6 +233,13 @@ def test_zero_length_axis_is_rejected():
         rotate_fragment_about_bond(mol, 0, 1, 30.0)
 
 
+# Bond vectors with exact-zero components (the chain lies in z = 0) leave a
+# relative tolerance empty.  1e-12 A admits round-off of a recomputed
+# difference of <= 10 A coordinates (~1e-15 A) and nothing a wrong endpoint,
+# image or rotation could produce.
+VECTOR_ATOL_A = 1e-12
+
+
 def test_identified_molecule_keeps_authoritative_local_topology():
     atoms = Atoms(
         "HeCCCC",
@@ -259,6 +266,8 @@ def test_identified_molecule_keeps_authoritative_local_topology():
         np.testing.assert_allclose(
             edge_data["vector"],
             chain.positions[atom_j] - chain.positions[atom_i],
+            rtol=0,
+            atol=VECTOR_ATOL_A,
         )
 
     rotated = rotate_fragment_about_bond(chain, 1, 2, 30.0)
@@ -269,6 +278,8 @@ def test_identified_molecule_keeps_authoritative_local_topology():
         np.testing.assert_allclose(
             edge_data["vector"],
             rotated.positions[atom_j] - rotated.positions[atom_i],
+            rtol=0,
+            atol=VECTOR_ATOL_A,
         )
         np.testing.assert_array_equal(edge_data["image_shift"], [0, 0, 0])
     assert all(
@@ -292,6 +303,8 @@ def test_identified_molecule_keeps_authoritative_local_topology():
         np.testing.assert_allclose(
             record["vector"],
             rotated.positions[right] - rotated.positions[left],
+            rtol=0,
+            atol=VECTOR_ATOL_A,
         )
 
 
