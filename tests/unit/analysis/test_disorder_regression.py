@@ -168,6 +168,10 @@ CASES: list[CifCase] = [
         expected_element_totals={"H": 4, "O": 2}, minimum_random_replicas=1,
     ),
     CifCase(
+        "synthetic-face-crossing-triangle", "synthetic_face_crossing_triangle.cif", 3,
+        expected_element_totals={"C": 3}, minimum_random_replicas=1,
+    ),
+    CifCase(
         "synthetic-conserved-carbonyl-pair", "synthetic_conserved_carbonyl_pair.cif", 4,
         expected_element_totals={"C": 2, "O": 2}, minimum_random_replicas=1,
     ),
@@ -880,6 +884,22 @@ def test_synthetic_kinematic_water_pair_topology(cif_data_dir, tmp_path):
     write_extxyz(result.path.to_crystal_frames(), output)
     for frame in read_extxyz(output, index=":"):
         assert Counter(mol.get_chemical_formula() for mol in frame.molecules) == Counter({"H2O": 2})
+
+
+def test_synthetic_face_crossing_triangle_topology(cif_data_dir: str):
+    """All three relative site images have to agree around a closed ring."""
+    path = os.path.join(cif_data_dir, "synthetic_face_crossing_triangle.cif")
+    crystal, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 3
+    assert formulas == Counter({"C3": 1})
+    assert len(crystal.get_bond_records()) == 3
+    assert crystal.get_connectivity_report().max_rank == 0
+
+    broken = crystal.copy()
+    record = broken.molecules[0].info["bond_records"][0]
+    record["right_image_shift"] = [1, 0, 0] + np.asarray(record["right_image_shift"])
+    with pytest.raises(ValueError, match="inconsistent site images"):
+        broken.get_site_records()
 
 
 def test_synthetic_conserved_carbonyl_pair_topology(cif_data_dir):

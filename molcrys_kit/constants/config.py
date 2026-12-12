@@ -72,6 +72,7 @@ KEY_IMAGE_SHIFT = "image_shift"  # Integer lattice image, shape (n, 3)
 KEY_UISO = "uiso"  # Isotropic displacement U, Angstrom^2
 KEY_U_CART = "u_cart"  # Cartesian U tensor, flattened shape (n, 9)
 KEY_BOND_RECORDS_INFO = "_molcrys_bond_records"  # ASE info: serialized contacts
+KEY_BOND_CELL_INFO = "_molcrys_bond_cell"  # Basis of the serialized lattice images
 # How far a serialized periodic contact vector may change, in Angstrom, and
 # still be taken for the same contact after its atoms moved.
 RESTORED_CONTACT_MAX_CHANGE_A = 0.5
