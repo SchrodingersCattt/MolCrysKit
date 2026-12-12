@@ -1068,11 +1068,21 @@ def test_synthetic_two_pairs_inversion_topology(cif_data_dir: str, tmp_path):
     """The asymmetric-unit export keeps the bond of every molecule."""
     from molcrys_kit.io.cif import read_mol_crystal
     from molcrys_kit.io.output import write_cif_asu
+    from molcrys_kit.structures import MolecularCrystal
 
     path = os.path.join(cif_data_dir, "synthetic_two_pairs_inversion.cif")
     _, n_atoms, _, formulas = _resolve(path)
     assert n_atoms == 8
     assert formulas == Counter({"C1O1": 2, "N2": 2})
+
+    # Every standalone ASU copy starts with local bond endpoints. The final
+    # crystal must number the copies independently before validating images.
+    expanded = MolecularCrystal.from_cif(path, use_asu_first=True)
+    bonds = expanded.get_bond_records()
+    assert {b.molecule_index for b in bonds} == set(range(4))
+    assert sorted(b.distance_A for b in bonds) == pytest.approx([1.10, 1.10, 1.13, 1.13])
+    endpoints = [i for b in bonds for i in (b.left_global_index, b.right_global_index)]
+    assert sorted(endpoints) == list(range(8))
 
     crystal = read_mol_crystal(path)
     target = tmp_path / "asu.cif"
