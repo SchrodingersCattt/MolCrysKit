@@ -336,8 +336,11 @@ def _drive_system(structure, rings, kind):
     assert not np.allclose(positions, reference_positions, atol=1e-3)
 
 
-def test_fused_and_spiro_systems_change_conformation_with_unique_bonds():
+def test_fused_system_changes_conformation_with_unique_bonds():
     _drive_system(*fused_naphthalene(), "fused")
+
+
+def test_spiro_system_changes_conformation_with_unique_bonds():
     bond = 1.5
     first = _polygon(5, bond)
     first = first - first[0]

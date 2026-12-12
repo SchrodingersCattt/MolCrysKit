@@ -214,6 +214,17 @@ CASES: list[CifCase] = [
         expected_element_totals={"C": 2}, minimum_random_replicas=1,
     ),
     CifCase(
+        "synthetic-mixed-zigzag-chain",
+        "synthetic_mixed_zigzag_chain.cif", 3,
+        expected_element_totals={"C": 2, "O": 1}, minimum_random_replicas=1,
+    ),
+    CifCase(
+        "synthetic-chiral-methane",
+        "synthetic_chiral_methane.cif", 5,
+        expected_element_totals={"C": 1, "H": 1, "F": 1, "Cl": 1, "Br": 1},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
         "synthetic-face-split-pair",
         "synthetic_face_split_pair.cif", 4,
         expected_element_totals={"C": 1, "O": 1, "N": 2}, minimum_random_replicas=1,
@@ -1256,6 +1267,155 @@ def test_synthetic_zigzag_chain_topology(cif_data_dir: str):
     assert Counter(m.get_chemical_formula() for m in supercell.molecules) == Counter(
         {"C6": 1}
     )
+
+
+def test_synthetic_chiral_methane_topology(cif_data_dir: str):
+    """A reflection mirrors the stored parity of a stereocentre, a rotation keeps it."""
+    from dataclasses import replace
+
+    from molcrys_kit.chemistry.annotation import annotate_chemistry
+    from molcrys_kit.io.cif import read_mol_crystal
+    from molcrys_kit.operations import transform_crystal_fractional
+    from molcrys_kit.structures.symmetry import FractionalAffineOperation
+
+    path = os.path.join(cif_data_dir, "synthetic_chiral_methane.cif")
+    _, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 5
+    assert formulas == Counter({"Br1C1Cl1F1H1": 1})
+
+    crystal = read_mol_crystal(path)
+    annotate_chemistry(crystal)
+    molecule = crystal.molecules[0]
+    entity = molecule.chemical_entity
+    molecule.chemical_entity = replace(
+        entity,
+        atoms=tuple(
+            replace(atom, stereochemistry="@") if atom.element == "C" else atom
+            for atom in entity.atoms
+        ),
+    )
+    crystal._set_chemistry(
+        replace(crystal.chemistry, components=(molecule.chemical_entity,))
+    )
+
+    def parity(structure):
+        found = {
+            atom.stereochemistry
+            for atom in structure.molecules[0].chemical_entity.atoms
+            if atom.stereochemistry
+        }
+        assert found == {
+            atom.stereochemistry
+            for atom in structure.chemistry.components[0].atoms
+            if atom.stereochemistry
+        }
+        return found.pop()
+
+    turn = FractionalAffineOperation(np.diag([-1, -1, 1]), np.zeros(3))
+    inversion = FractionalAffineOperation(-np.eye(3), np.zeros(3))
+    mirror = FractionalAffineOperation(np.diag([1, 1, -1]), np.zeros(3))
+    assert parity(transform_crystal_fractional(crystal, turn)) == "@"
+    for operation in (inversion, mirror):
+        image = transform_crystal_fractional(crystal, operation)
+        assert parity(image) == "@@"
+        assert parity(transform_crystal_fractional(image, operation)) == "@"
+
+
+def test_synthetic_mixed_zigzag_chain_topology(cif_data_dir: str):
+    """The (100) surface cuts the C2 to O1 contact between adjacent cells."""
+    from molcrys_kit.io.cif import read_mol_crystal
+    from molcrys_kit.operations import generate_topological_slab
+
+    path = os.path.join(cif_data_dir, "synthetic_mixed_zigzag_chain.cif")
+    source = read_mol_crystal(path)
+    assert Counter(m.get_chemical_formula() for m in source.molecules) == {"C2O": 1}
+    assert source.get_connectivity_report().max_rank == 1
+    with pytest.warns(UserWarning, match="end at the slab surfaces"):
+        cut = generate_topological_slab(source, (1, 0, 0), layers=3)
+    assert Counter(m.get_chemical_formula() for m in cut.molecules) == {"C6O3": 1}
+    assert cut.get_connectivity_report().max_rank == 0
+    assert cut.metadata["slab_dangling_bonds"] == 2
+
+
+def test_synthetic_zigzag_chain_contacts_topology(cif_data_dir: str):
+    """Symmetry moves, slabs and replica assembly keep the bonds of a chain."""
+    from molcrys_kit.chemistry.annotation import annotate_chemistry
+    from molcrys_kit.io.cif import read_mol_crystal
+    from molcrys_kit.operations import (
+        assemble_replica_supercell,
+        build_symmetry_path_plan,
+        generate_topological_slab,
+        interpolate_symmetry_path,
+        transform_crystal_fractional,
+    )
+    from molcrys_kit.structures import MolecularCrystal
+    from molcrys_kit.structures.symmetry import FractionalAffineOperation
+
+    path = os.path.join(cif_data_dir, "synthetic_zigzag_chain.cif")
+    crystal = read_mol_crystal(path)
+    annotate_chemistry(crystal)
+
+    def lengths(structure):
+        return sorted(round(r.distance_A, 3) for r in structure.get_bond_records())
+
+    def formulas(structure):
+        return Counter(m.get_chemical_formula() for m in structure.molecules)
+
+    assert lengths(crystal) == [1.505, 1.505]
+
+    inversion = FractionalAffineOperation(-np.eye(3), np.array([0.3, 0.1, 0.0]))
+    assert lengths(transform_crystal_fractional(crystal, inversion)) == [1.505] * 2
+    # Exchanging the equivalent carbon sites realizes this inversion as a
+    # slide. The two parallel contacts must keep their individual images.
+    plan = build_symmetry_path_plan(crystal, inversion)
+    match = plan.provenance.correspondence.molecule_matches[0]
+    np.testing.assert_array_equal(match.atom_correspondence.source_to_target, [1, 0])
+    np.testing.assert_allclose(match.proper_rotation, np.eye(3), atol=1e-10)
+    initial = crystal.get_bond_records()
+    for frame in interpolate_symmetry_path(plan, n_images=3):
+        rows = frame.get_bond_records()
+        assert [b.right_image_shift for b in rows] == [
+            b.right_image_shift for b in initial
+        ]
+        np.testing.assert_allclose(
+            [b.vector_A for b in rows], [b.vector_A for b in initial], atol=1e-10
+        )
+
+    along = generate_topological_slab(crystal, (0, 0, 1), layers=2)
+    assert formulas(along) == Counter({"C2": 2})
+    assert lengths(along) == [1.505] * 4
+    with pytest.warns(UserWarning, match="end at the slab surfaces"):
+        across = generate_topological_slab(crystal, (1, 0, 0), layers=3)
+    assert formulas(across) == Counter({"C6": 1})
+    assert lengths(across) == [1.505] * 5
+    assert across.metadata["slab_dangling_bonds"] == 2
+
+    assembled = assemble_replica_supercell([crystal, crystal.copy()], (2, 1, 1), [0, 1])
+    restored = MolecularCrystal.from_ase_atoms(assembled.to_ase())
+    assert formulas(restored) == Counter({"C4": 1})
+    assert lengths(restored) == [1.505] * 4
+
+
+def test_synthetic_periodic_chain_guest_removal_topology(cif_data_dir: str):
+    """Removing a guest keeps the contacts of the chain beside it."""
+    from molcrys_kit.operations import generate_vacancy
+
+    path = os.path.join(
+        cif_data_dir, "synthetic_periodic_chain_disordered_guest.cif"
+    )
+    crystal, _, _, formulas = _resolve(path)
+    assert formulas == Counter({"C2": 1, "Cl1": 1})
+    chain = [r for r in crystal.get_bond_records() if r.distance_A > 0]
+
+    result = generate_vacancy(crystal, [{"species_id": "Cl_1", "count": 1}])
+
+    assert Counter(m.get_chemical_formula() for m in result.molecules) == Counter(
+        {"C2": 1}
+    )
+    assert sorted(r.distance_A for r in result.get_bond_records()) == pytest.approx(
+        sorted(r.distance_A for r in chain)
+    )
+    assert len(chain) == 2
 
 
 def test_olex2_embedded_fcf_topology(cif_data_dir: str):

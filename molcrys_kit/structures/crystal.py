@@ -11,7 +11,7 @@ import hashlib
 import warnings
 
 from dataclasses import replace
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 try:
     from ase import Atoms
@@ -158,6 +158,7 @@ def _entity_in_new_cell(
     renumber: np.ndarray,
     position_map: np.ndarray,
     lattice: np.ndarray,
+    translation: np.ndarray | float = 0.0,
 ):
     """``entity`` after a cell change, counted as its molecule's records are.
 
@@ -166,7 +167,9 @@ def _entity_in_new_cell(
     basis when the lattice itself stays, and the identity when it is deformed,
     which carries each translation along with its basis vectors. ``wraps`` are
     the translations each atom was then moved by. Embedded coordinates are
-    mapped by ``position_map`` and moved with their atoms.
+    mapped by ``position_map``, shifted by ``translation`` and moved with
+    their atoms. A symmetry of the lattice is the same change with the turned
+    lattice vectors as ``renumber``.
     """
     if getattr(entity, "bonds", None) is None:
         return entity
@@ -206,6 +209,7 @@ def _entity_in_new_cell(
                     tuple(
                         float(value)
                         for value in np.asarray(position) @ position_map
+                        + translation
                         - wrap.get(atom_id, still) @ lattice
                     ),
                 )
@@ -214,6 +218,135 @@ def _entity_in_new_cell(
             cell_A=tuple(tuple(float(value) for value in row) for row in lattice),
         )
     return replace(entity, **changes)
+
+
+def _mirrored_entity(entity):
+    """``entity`` after a reflection of its geometry.
+
+    A stored tetrahedral parity token describes the handedness of the neighbours
+    in a fixed order, so a mirror image swaps ``@`` and ``@@``. A double-bond
+    token describes cis or trans, which a reflection keeps.
+    """
+    atoms = getattr(entity, "atoms", None)
+    if not atoms or all(atom.stereochemistry is None for atom in atoms):
+        return entity
+    swapped = {"@": "@@", "@@": "@"}
+    return replace(
+        entity,
+        atoms=tuple(
+            replace(
+                atom,
+                stereochemistry=swapped.get(atom.stereochemistry, atom.stereochemistry),
+            )
+            for atom in atoms
+        ),
+    )
+
+
+def _move_by_lattice_symmetry(
+    molecule: "CrystalMolecule",
+    positions: np.ndarray,
+    rotation: np.ndarray,
+    lattice: np.ndarray,
+) -> Callable:
+    """Move a molecule and return the same operation for alternative entities.
+
+    ``rotation`` is the fractional linear part ``R`` of the operation and
+    ``positions`` are the old ones under ``f @ R.T`` plus one translation. A
+    contact turns with its atoms: its vector rotates, and the lattice
+    translation ``n`` in it becomes ``n @ R.T``. When ``R`` has determinant
+    -1 (inversion, mirror) the atoms' stored tetrahedral parity is mirrored too.
+    """
+    from ..constants.config import KEY_IMAGE_SHIFT
+    from .molecule import _rotate_bond_vectors, _strip_stale_frac_arrays
+
+    lattice = np.asarray(lattice, dtype=float)
+    coefficients = np.rint(rotation).astype(int).T
+    cartesian = np.linalg.solve(lattice, np.asarray(rotation).T @ lattice)
+    old = molecule.get_positions()
+    molecule.set_positions(np.asarray(positions, dtype=float))
+    _strip_stale_frac_arrays(molecule)
+    translation = molecule.get_positions()[0] - old[0] @ cartesian
+
+    def turned(shift) -> list:
+        return [int(value) for value in np.asarray(shift) @ coefficients]
+
+    _rotate_bond_vectors(molecule, cartesian)
+    graph = getattr(molecule, "_graph", None)
+    if graph is not None:
+        for _, _, data in graph.edges(data=True):
+            if "image_shift" in data:
+                data["image_shift"] = np.asarray(turned(data["image_shift"]))
+    if molecule.info.get("bond_records"):
+        molecule.info["bond_records"] = [
+            {**record, "right_image_shift": turned(record["right_image_shift"])}
+            if "right_image_shift" in record
+            else record
+            for record in molecule.info["bond_records"]
+        ]
+    if KEY_IMAGE_SHIFT in molecule.arrays:
+        molecule.arrays[KEY_IMAGE_SHIFT] = (
+            molecule.arrays[KEY_IMAGE_SHIFT] @ coefficients
+        )
+
+    def moved_entity(entity):
+        moved = _entity_in_new_cell(
+            entity,
+            molecule.arrays.get(KEY_ATOM_ID, ()),
+            np.zeros((len(molecule), 3), dtype=int),
+            coefficients,
+            cartesian,
+            lattice,
+            translation,
+        )
+        return _mirrored_entity(moved) if np.linalg.det(cartesian) < 0 else moved
+
+    molecule.chemical_entity = moved_entity(molecule.chemical_entity)
+    return moved_entity
+
+
+def _adopt_molecule_entities(
+    crystal: "MolecularCrystal", motions: dict[int, Callable] | None = None
+) -> None:
+    """Give ``crystal.chemistry`` the entities its molecules now carry."""
+    if crystal.chemistry is None:
+        return
+    # Components are matched by atom identity: entity ids need not be unique
+    # across identical molecules.
+    entities = {
+        frozenset(atom.atom_id for atom in entity.atoms): entity
+        for entity in (molecule.chemical_entity for molecule in crystal.molecules)
+        if entity is not None
+    }
+    alternatives = crystal.chemistry.alternatives
+    if motions and alternatives:
+        # Each candidate has its own bond orders, images and parity. Carry
+        # those through the same motion without replacing the candidate.
+        by_atoms = {
+            frozenset(crystal.molecules[i].arrays[KEY_ATOM_ID]): move
+            for i, move in motions.items()
+        }
+
+        def moved_alternative(part):
+            ids = frozenset(atom.atom_id for atom in getattr(part, "atoms", ()))
+            return by_atoms[ids](part) if ids in by_atoms else part
+
+        alternatives = tuple(
+            tuple(moved_alternative(part) for part in option) for option in alternatives
+        )
+    crystal._set_chemistry(
+        replace(
+            crystal.chemistry,
+            alternatives=alternatives,
+            components=tuple(
+                entities.get(
+                    frozenset(atom.atom_id for atom in getattr(part, "atoms", ())),
+                    part,
+                )
+                for part in crystal.chemistry.components
+            ),
+        )
+    )
 
 
 def _checked_image_shift(value, periodic: np.ndarray, label: str) -> np.ndarray:
@@ -756,6 +889,7 @@ class MolecularCrystal:
         from .molecule import _strip_stale_frac_arrays
         from ._supercell_periodic import (
             attach_contacts,
+            copy_for_replica,
             join_replicas,
             periodic_contacts,
         )
@@ -798,7 +932,7 @@ class MolecularCrystal:
                     copy_translation = np.dot(translation, self.lattice)
                     if members is None:
                         # Create a copy of the ASE Atoms object
-                        new_atoms = molecule.copy()
+                        new_atoms = copy_for_replica(molecule)
                         displacement = copy_translation
                     else:
                         new_atoms = CrystalMolecule(
@@ -1186,28 +1320,7 @@ class MolecularCrystal:
                             translation @ inverse_new
                         ).astype(int)
 
-        if result.chemistry is not None:
-            # Components are matched by atom identity: entity ids need not be
-            # unique across identical molecules.
-            entities = {
-                frozenset(atom.atom_id for atom in entity.atoms): entity
-                for entity in (m.chemical_entity for m in result.molecules)
-                if entity is not None
-            }
-            result._set_chemistry(
-                replace(
-                    result.chemistry,
-                    components=tuple(
-                        entities.get(
-                            frozenset(
-                                atom.atom_id for atom in getattr(component, "atoms", ())
-                            ),
-                            component,
-                        )
-                        for component in result.chemistry.components
-                    ),
-                )
-            )
+        _adopt_molecule_entities(result)
 
         result.metadata["cell_transform"] = {
             "source_hash": source_hash,
@@ -1618,10 +1731,9 @@ class MolecularCrystal:
                 right_site = site_records[(molecule_index, right_local)]
                 # An edge's ``image_shift`` names the bonded image of the stored
                 # atom, counted from the lower local index to the higher one.
+                edge = molecule.graph[left_local][right_local]
                 edge_shift = _checked_image_shift(
-                    (molecule.graph.get_edge_data(left_local, right_local) or {}).get(
-                        "image_shift", (0, 0, 0)
-                    ),
+                    edge.get("image_shift", (0, 0, 0)),
                     np.asarray(self.pbc, dtype=bool),
                     f"Graph edge {left_global}-{right_global}",
                 )
@@ -1652,7 +1764,7 @@ class MolecularCrystal:
                         vector_A=tuple(float(v) for v in vector),
                         distance_A=distance_A,
                         role=resolve_bond_role(
-                            None,
+                            edge.get("role"),
                             left_site.symbol,
                             right_site.symbol,
                             distance_A,
@@ -1978,36 +2090,11 @@ class MolecularCrystal:
             else:
                 atoms.info["disorder_provenance"] = str(self.disorder_provenance)
 
-        # Ordinary simple graphs are reconstructed on import. Preserve full
-        # provenance only when geometry cannot express every contact: it also
-        # cannot tell the alternatives of a disordered site apart. Annotated
-        # structures keep it too, so that bonds and records stay in step when
-        # atoms are moved by lattice vectors.
-        from ._supercell_periodic import crossing_contacts, has_disorder
+        # Save any contacts or roles that geometry cannot recover. Annotated
+        # structures always keep their records alongside the chemical bonds.
+        from ._supercell_periodic import needs_contact_records
 
-        has_non_simple_bonds = False
-        for molecule in self.molecules:
-            seen_pairs = set()
-            for raw in molecule.info.get("bond_records", ()):
-                try:
-                    left = int(raw["left"])
-                    right = int(raw["right"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                pair = (min(left, right), max(left, right))
-                if left == right or pair in seen_pairs:
-                    has_non_simple_bonds = True
-                    break
-                seen_pairs.add(pair)
-            if has_non_simple_bonds:
-                break
-        # A contact across a cell boundary is not a short distance either.
-        if (
-            has_non_simple_bonds
-            or any(map(has_disorder, self.molecules))
-            or chemistry_payload is not None
-            or crossing_contacts(self)
-        ):
+        if chemistry_payload is not None or needs_contact_records(self):
             bond_records = self.get_bond_records()
             if bond_records:
                 atoms.info[KEY_BOND_CELL_INFO] = {

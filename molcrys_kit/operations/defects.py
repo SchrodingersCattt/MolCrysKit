@@ -60,12 +60,47 @@ def _require_complete_topology_units(
         )
 
 
-def _copy_partition_molecule(molecule: CrystalMolecule) -> CrystalMolecule:
-    copied = molecule.copy()
-    copied.info.pop("atom_indices", None)
-    copied.info.pop("bond_records", None)
-    copied.info.pop("bond_pairs", None)
-    return copied
+def _partition_molecules(
+    crystal: MolecularCrystal, indices: Sequence[int]
+) -> list[CrystalMolecule]:
+    """Copy the molecules at ``indices``, numbering their atoms from zero.
+
+    Bond records name atoms by their place in the crystal, so they are
+    renumbered with them. They carry the periodic contacts, which cannot be
+    perceived from the coordinates again.
+    """
+    source_indices = crystal._molecule_global_indices()
+    result = []
+    offset = 0
+    for index in indices:
+        copied = crystal.molecules[index].copy()
+        saved = copied.info.pop("atom_indices", None)
+        records = copied.info.pop("bond_records", None)
+        copied.info.pop("bond_pairs", None)
+        new_indices = list(range(offset, offset + len(copied)))
+        offset += len(copied)
+        if records:
+            new_index = dict(
+                zip(
+                    map(int, source_indices[index] if saved is None else saved),
+                    new_indices,
+                )
+            )
+            kept = []
+            for record in records:
+                try:
+                    left = new_index[int(record["left"])]
+                    right = new_index[int(record["right"])]
+                except (KeyError, TypeError, ValueError):
+                    continue
+                kept.append({**record, "left": left, "right": right})
+            copied.info["atom_indices"] = new_indices
+            copied.info["bond_records"] = kept
+            copied.info["bond_pairs"] = sorted(
+                {(r["left"], r["right"]) for r in kept if r["left"] != r["right"]}
+            )
+        result.append(copied)
+    return result
 
 
 def _partition_extra_arrays(
@@ -112,10 +147,7 @@ def _partition_by_molecule_indices(
     base_metadata[operation_key] = copy.deepcopy(dict(operation_info))
     remaining = MolecularCrystal(
         lattice=crystal.lattice.copy(),
-        molecules=[
-            _copy_partition_molecule(crystal.molecules[index])
-            for index in remaining_indices
-        ],
+        molecules=_partition_molecules(crystal, remaining_indices),
         pbc=crystal.pbc,
         metadata=base_metadata,
         extra_arrays=_partition_extra_arrays(crystal, remaining_indices),
@@ -127,10 +159,7 @@ def _partition_by_molecule_indices(
     removed_metadata[f"{operation_key}_removed"] = copy.deepcopy(dict(operation_info))
     removed = MolecularCrystal(
         lattice=crystal.lattice.copy(),
-        molecules=[
-            _copy_partition_molecule(crystal.molecules[index])
-            for index in removed_indices
-        ],
+        molecules=_partition_molecules(crystal, removed_indices),
         pbc=crystal.pbc,
         metadata=removed_metadata,
         extra_arrays=_partition_extra_arrays(crystal, removed_indices),

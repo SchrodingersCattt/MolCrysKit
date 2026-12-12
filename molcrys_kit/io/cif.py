@@ -627,6 +627,7 @@ def _build_molecule_graph(
                 right,
                 vector=vector,
                 image_shift=image_shift,
+                role=canonical_records[key]["role"],
             )
 
     # Published/forward connectivity is authoritative when present.  It is
@@ -694,7 +695,11 @@ def _build_molecule_graph(
                 ).astype(int)
             elif "image_shift" not in edge_attributes:
                 image_shift = np.zeros(3, dtype=int)
+            role = classify_bond_role(
+                symbols[left], symbols[right], float(np.linalg.norm(vector))
+            )
             edge_payload = {
+                "role": role,
                 "vector": vector,
                 "image_shift": image_shift,
                 "bond_type": edge_attributes.get("bond_type"),
@@ -718,11 +723,7 @@ def _build_molecule_graph(
                     "right": key[1],
                     "right_image_shift": list(key[2]),
                     "vector": [float(value) for value in vector],
-                    "role": classify_bond_role(
-                        symbols[key[0]],
-                        symbols[key[1]],
-                        float(np.linalg.norm(vector)),
-                    ),
+                    "role": role,
                     "bond_type": edge_attributes.get("bond_type"),
                     "bond_type_known": bool(edge_attributes.get("bond_type_known")),
                     "order": edge_attributes.get("order"),

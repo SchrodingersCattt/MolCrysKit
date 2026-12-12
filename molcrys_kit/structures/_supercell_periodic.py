@@ -29,6 +29,7 @@ from ..constants.config import (
     PERIODIC_NEIGHBOR_TOLERANCE_A,
     RESTORED_CONTACT_MAX_CHANGE_A,
 )
+from ..utils.geometry import unwrap_positions_along_bonds
 from ..utils.lattice_mic import minimum_image_cartesian
 from .molecule import CrystalMolecule
 
@@ -127,20 +128,31 @@ def crossing_contacts(crystal: Any) -> dict[int, dict]:
     return crossing
 
 
-def periodic_contacts(crystal: Any) -> dict[int, list[tuple]]:
+def periodic_contacts(
+    crystal: Any, *, include_direct: bool = False
+) -> dict[int, list[tuple]]:
     """Return ``(left, right, offset, record)`` rows for molecules to rejoin.
 
     ``left`` and ``right`` are local atom indices and ``offset`` is the lattice
     translation from the stored position of ``right`` to the image it contacts.
     A molecule is listed when a contact leaves its stored atoms: that of every
     chain, layer and framework, and of a finite molecule stored in pieces.
+    Surface operations also need direct contacts to rebuild the rotated graph.
     """
     lattice = np.asarray(crystal.lattice, dtype=float)
     inverse = np.linalg.pinv(lattice)
     pbc = np.asarray(crystal.pbc, dtype=bool)
 
+    if include_direct:
+        # A deliberately empty graph must survive without a new search.
+        stored = {i: [] for i in range(len(crystal.molecules))}
+        for record in crystal.get_bond_records():
+            stored[record.molecule_index].append(record)
+    else:
+        stored = _stored_contacts(crystal)
+
     periodic = {}
-    for index, records in _stored_contacts(crystal).items():
+    for index, records in stored.items():
         molecule = crystal.molecules[index]
         contacts = [
             (
@@ -162,14 +174,37 @@ def periodic_contacts(crystal: Any) -> dict[int, list[tuple]]:
         if any(shift is None for _, _, shift, _ in contacts):
             warnings.warn(
                 f"Bond records of molecule {index} do not match its coordinates; "
-                "the supercell perceives its bonds from geometry.",
+                "its bonds are perceived from geometry.",
                 UserWarning,
                 stacklevel=3,
             )
             continue
-        if any(any(shift) for _, _, shift, _ in contacts):
+        if include_direct or any(any(shift) for _, _, shift, _ in contacts):
             periodic[index] = contacts
     return periodic
+
+
+def unwrap_contact_images(n_atoms: int, contacts: list[tuple]) -> np.ndarray:
+    """Integer images to add to stored positions along a spanning forest.
+
+    Use rows from :func:`periodic_contacts`. Prefer unshifted contacts so
+    contiguous pieces stay together. In a finite component, all contacts now
+    join the chosen atoms. In a periodic one, subtract the image difference
+    from each contact offset to find its residual cycle translation.
+    """
+    forest = nx.Graph()
+    groups = nx.utils.UnionFind()
+    for left, right, shift, _ in sorted(contacts, key=lambda row: any(row[2])):
+        if groups[left] == groups[right]:
+            continue
+        groups.union(left, right)
+        vector = np.asarray(shift)
+        forest.add_edge(left, right, vector=vector if left < right else -vector)
+    images = np.zeros((n_atoms, 3), dtype=int)
+    for component in nx.connected_components(forest):
+        nodes = sorted(component)
+        images[nodes], _ = unwrap_positions_along_bonds(forest, nodes, images)
+    return images
 
 
 def join_replicas(
@@ -280,6 +315,31 @@ def _contact_graph(graph_attributes: dict, nodes: list, edges: list) -> nx.Graph
     return graph
 
 
+def copy_for_replica(source: CrystalMolecule) -> CrystalMolecule:
+    """Copy direct bond roles before a replica drops source atom numbering.
+
+    Bonds spanning replicas get their own roles from the rejoined contacts.
+    An unjoined pair must not change its classification just because a
+    translation puts its length on the other side of a numerical threshold.
+    """
+    # Classify a lazy distance graph once, at the source coordinates.
+    if len(source) > 1:
+        source.get_graph()
+    molecule = source.copy()
+    records = molecule.info.get("bond_records")
+    if records:
+        indices = molecule.info.get("atom_indices", range(len(molecule)))
+        local = {index: i for i, index in enumerate(indices)}
+        for record in records:
+            if record.get("role") is None:
+                continue
+            left = local.get(record["left"])
+            right = local.get(record["right"])
+            if molecule.graph.has_edge(left, right):
+                molecule.graph[left][right]["role"] = record["role"]
+    return molecule
+
+
 def attach_contacts(
     target: Any,
     source: Any,
@@ -320,7 +380,10 @@ def attach_contacts(
                 right,
                 cell_shift,
                 record.vector_A,
-                original.get_edge_data(members[left][1], members[right][1]) or {},
+                {
+                    **(original.get_edge_data(members[left][1], members[right][1]) or {}),
+                    "role": record.role,
+                },
             )
             for left, right, cell_shift, record in bonds
         ],
@@ -547,14 +610,55 @@ def assemble_contacts(
             )
 
         edges = [
-            (left, right, shift, vector, edge_data(left, right))
-            for left, right, shift, vector, _ in stored
+            (left, right, shift, vector, {**edge_data(left, right), "role": role})
+            for left, right, shift, vector, role in stored
         ]
         nodes = [copies[i].graph.nodes.get(atom, {}) for i, atom in sources]
         attributes = copies[index].graph.graph
         target._graph = _contact_graph(attributes, nodes, edges)
         molecules.append((members[0], target))
     return [molecule for _, molecule in sorted(molecules, key=lambda m: m[0])], left_out
+
+
+def needs_contact_records(crystal: Any) -> bool:
+    """Can a fresh ASE distance search lose the identity of a contact?
+
+    In particular, a stored metal contact can keep its role across an edit
+    that takes its distance through the covalent cutoff. Only inspect cached
+    graphs here so exporting an ordinary molecule stays lazy.
+    """
+    from .connectivity import classify_bond_role
+    from .records import BOND_ROLES
+
+    for molecule, indices in zip(crystal.molecules, crystal._molecule_global_indices()):
+        if has_disorder(molecule):
+            return True
+        local = {index: i for i, index in enumerate(indices)}
+        roles = {}
+        for raw in molecule.info.get("bond_records", ()):
+            try:
+                left = local[int(raw["left"])]
+                right = local[int(raw["right"])]
+            except (KeyError, TypeError, ValueError):
+                continue
+            pair = (min(left, right), max(left, right))
+            if left == right or pair in roles:
+                return True
+            roles[pair] = raw.get("role")
+        if molecule._graph is not None:
+            for left, right, data in molecule._graph.edges(data=True):
+                pair = (min(left, right), max(left, right))
+                roles.setdefault(pair, data.get("role"))
+        if not roles:
+            continue
+        symbols = molecule.get_chemical_symbols()
+        for (left, right), role in roles.items():
+            if not isinstance(role, str) or role not in BOND_ROLES:
+                continue
+            distance = np.linalg.norm(molecule.positions[right] - molecule.positions[left])
+            if role != classify_bond_role(symbols[left], symbols[right], distance):
+                return True
+    return bool(crossing_contacts(crystal))
 
 
 def has_disorder(molecule: Any) -> bool:
@@ -678,7 +782,7 @@ def _piece_images(joined, crossing):
         piece_of[piece] = number
     links = nx.Graph()
     links.add_nodes_from(range(len(pieces)))
-    for left, right, shift, _ in crossing:
+    for left, right, shift, _, _ in crossing:
         first, second = int(piece_of[left]), int(piece_of[right])
         if first != second:
             links.add_edge(first, second, image={second: shift, first: -shift})
@@ -716,13 +820,14 @@ def link_split_molecules(
     joined = nx.Graph(_molcrys_geometry_inferred=True)
     joined.add_nodes_from(graph.nodes(data=True))
 
-    def add_contact(left, right, shift, vector):
+    def add_contact(left, right, shift, vector, role):
         joined.add_edge(
             left,
             right,
             vector=vector,
             distance=float(np.linalg.norm(vector)),
             image_shift=shift,
+            role=role,
         )
 
     crossing = []
@@ -733,18 +838,18 @@ def link_split_molecules(
         shift = np.asarray(contact["right_image_shift"], dtype=int)
         vector = np.asarray(contact["vector"], dtype=float)
         if shift.any():
-            crossing.append((left, right, shift, vector))
+            crossing.append((left, right, shift, vector, contact["role"]))
         else:
-            add_contact(left, right, shift, vector)
+            add_contact(left, right, shift, vector, contact["role"])
 
     if crossing:
         images = _piece_images(joined, crossing)
         omitted = 0
-        for left, right, shift, vector in crossing:
+        for left, right, shift, vector, role in crossing:
             if not np.array_equal(images[right] - images[left], shift):
                 omitted += 1
                 continue
-            add_contact(left, right, shift, vector)
+            add_contact(left, right, shift, vector, role)
         if omitted:
             noun = "contact" if omitted == 1 else "contacts"
             warnings.warn(
@@ -841,7 +946,10 @@ def restore_contacts(
                 right,
                 offset,
                 record["vector"],
-                original.get_edge_data(left, right) or {},
+                {
+                    **(original.get_edge_data(left, right) or {}),
+                    **({"role": record["role"]} if "role" in record else {}),
+                },
             )
             for (left, right), offset, record in zip(pairs, offsets, records)
         ],

@@ -128,7 +128,7 @@ Core crystal data model.
 - Core: `MolAtom`, `CrystalMolecule`, `MolecularCrystal`, `CrystalTrajectory`, `Molecule`
 - Cell transforms: `MolecularCrystal.transform_cell`. A change of basis that would build a periodic lattice vector from a non-periodic one raises ValueError.
 - Supercells: `MolecularCrystal.get_supercell` keeps every contact of `MolecularCrystal.get_bond_records`, whether a record or a graph edge's image shift holds it. In a periodic chain, layer or framework, and in a finite molecule stored in pieces on both sides of a cell face, a contact reaches another replica. Replicas joined by a contact become one molecule, so the molecule count can be less than the number of cells times the original count. Other molecules are copied one per cell. Finite chemical graphs are not transferred to joined molecules; `metadata['molcrys_supercell_chemistry']` says so.
-- ASE round trip: `MolecularCrystal.to_ase` stores the bond records when geometry cannot express them (a self, parallel or cross-boundary contact, or a disordered molecule) and with every chemistry annotation, and `MolecularCrystal.from_ase_atoms` restores them, finding atoms by their stable IDs after a reorder or deletion. Moving atoms by lattice vectors, as `atoms.wrap()` does, changes no contact.
+- ASE round trip: `MolecularCrystal.to_ase` stores the bond records when geometry cannot express them (a self, parallel or cross-boundary contact, a bond role that differs from the current distance classification, or a disordered molecule) and with every chemistry annotation, and `MolecularCrystal.from_ase_atoms` restores them, finding atoms by their stable IDs after a reorder or deletion. Moving atoms by lattice vectors, as `atoms.wrap()` does, changes no contact.
   - For molecules without usable records, `MolecularCrystal.from_ase_atoms` applies the same element-pair distance thresholds and `bond_scale=1.0` default inside and across the cell. The scale does not override valid records. With molecule indices present, a wrapped finite molecule keeps its coordinates. Its graph stores the image shift for each crossing bond, which `MolecularCrystal.get_bond_records` reports and the next `MolecularCrystal.to_ase` stores.
   - Distance inference omits contacts that would close a period and issues a UserWarning with the number omitted. Keep the bond records from `MolecularCrystal.to_ase` to retain periodic chains, layers and frameworks.
   - After edits that change no contact vector by 0.5 Å (or half the closest periodic plane spacing), periodic contacts, those of disordered molecules and those of annotated molecules follow the atoms. In an annotated molecule a contact that was shorter than half that spacing follows further, to the one image of its atoms that is still that short, if its length changed by less than 0.5 Å or that is also the image nearest the old contact. Otherwise records between distinct atom pairs are dropped with a warning and those bonds are perceived from geometry; self and parallel contacts, which geometry cannot find, raise ValueError.
@@ -218,8 +218,18 @@ Structure-changing workflows. Prefer functional helpers for simple tasks and cla
   - `translate_atom`, `translate_molecule` and `rotate_molecule` keep graph-only
     contacts and their lattice translations. The crystal assigns global endpoints
     when reading the updated graph of a replica without an atom index map.
+    To rotate a finite molecule split
+    across a cell face, the rotation helpers first place its atoms together,
+    rotate around the requested centre, then restore the stored images.
+  - `create_supercell` preserves the chemistry report from `MolecularCrystal.get_supercell`
+    alongside the source metadata and build history. Both it and
+    `assemble_replica_supercell` identify unavailable copies in
+    `metadata["molcrys_supercell_chemistry"]` for annotated inputs.
   - `assemble_replica_supercell` keeps the contacts of periodic components. Where replicas unwrap a component differently, its atoms take one lattice image per site. A contact that leaves a cell is kept when the atom it reaches records it too, or when the replica there lacks the atom it came from. Contacts the replicas do not determine are left out with a warning and counted in `metadata['replica_supercell']['contacts_left_out']`. A finite molecule that one replica stores a lattice vector away from where the first selected replica has it is moved onto the same site.
 - Surface: `generate_topological_slab`, `TopologicalSlabGenerator`, `TerminationInfo`, `enumerate_terminations`, `generate_slabs_with_terminations`, `get_surface_basis`
+  - Slab construction keeps periodic bonds inside the cut, reports dangling
+    bond ends in `metadata["slab_dangling_bonds"]` when present, and warns
+    when it omits attached chemistry. Re-annotate the slab as needed.
 - Reorientation: `reorient_crystal`, `ReorientationInfo`. Site and bond images
   use the reoriented lattice basis. The operation warns when it omits attached
   chemistry. Re-annotate the result before using chemical entities.

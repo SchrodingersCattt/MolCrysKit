@@ -402,13 +402,30 @@ plan = build_symmetry_path_plan(
 frames = interpolate_symmetry_path(plan)
 ```
 
-The operation defines the exact transformed endpoint.  Every accepted molecule
-must also be reachable by a proper rigid rotation and translation.  The default
-limits are a mass-weighted fit RMSD of 0.05 脜 and a maximum covalent-bond length
-error of 2%; both are configurable through `RigidReachabilityTolerance`.  If an
-improper crystal operation or a relaxed target requires real intramolecular
-deformation, planning raises `RigidReachabilityError` rather than compressing
-bonds or adding a discontinuous final frame.
+The operation defines the exact transformed endpoint. Every accepted molecule
+must be reachable by a proper rigid rotation and translation. The default limits
+are a mass-weighted fit RMSD of 0.05 Å and a maximum covalent-bond length error
+of 2%. Both are configurable through `RigidReachabilityTolerance`. An endpoint
+that requires deformation beyond these limits raises `RigidReachabilityError`.
+
+The planner uses the recorded contacts to unwrap bonded pieces for the rigid
+fit. It keeps the original coordinates in the first frame and applies the same
+per-atom image convention throughout. The final coordinates can therefore
+differ from `plan.target` by lattice translations on periodic axes. A finite
+molecule split across a cell face can rotate freely. A periodic chain can turn
+about its repeat direction. A layer or framework can only slide. The fitted
+rotation must preserve each independent translation around a bond cycle, and
+the mapped periodic contacts must agree with the target. For example, the two
+equivalent sites of a zigzag chain can sometimes exchange places to realize
+an inversion by a slide.
+
+`transform_crystal_fractional` gives the endpoint directly, including the
+transformed bond images. Inversion and reflection swap the stored tetrahedral
+parity tokens (`@` and `@@`) and keep the cis/trans double-bond tokens. An
+operation that mixes periodic axes with open ones raises `ValueError`. The
+molecular center is shifted back only along periodic axes. For a slab open
+along z, reflecting a site at z = 8 Å gives z = −8 Å.
+
 If an operation merely permutes symmetry-equivalent molecules already present
 in the full cell, the default planner rejects it as a zero-displacement relabeling
 rather than writing many identical trajectory frames.
@@ -531,6 +548,13 @@ slab = generate_topological_slab(
 )
 
 print(f"Generated slab with {len(slab.molecules)} molecules")
+
+# Chains, layers and frameworks cannot be kept whole: the slab keeps their
+# bonds inside it, warns about the ones that end at a surface and counts them
+# in slab.metadata["slab_dangling_bonds"]. The count is of bond ends left open
+# on atoms kept in the slab, one for each contact a surface cuts; it is not a
+# count of atoms. A kept bond has two ends, so twice the kept bonds plus this
+# count equals the bond ends those atoms had in the crystal.
 
 # Save the slab as a MolecularCrystal to a CIF file
 write_cif(slab, 'slab.cif')
