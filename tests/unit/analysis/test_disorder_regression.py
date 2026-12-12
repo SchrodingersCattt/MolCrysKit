@@ -1096,6 +1096,13 @@ def test_synthetic_face_split_water_topology(cif_data_dir: str):
     )
     lengths = sorted(round(r.distance_A, 3) for r in restored.get_bond_records())
     assert lengths == [0.854, 0.943]
+    # A second read uses the saved records. Its graph must keep the same
+    # short edges even though the caller's atoms are still far apart.
+    again = MolecularCrystal.from_ase_atoms(restored.to_ase())
+    assert sorted(
+        round(data["distance"], 3)
+        for _, _, data in again.molecules[0].graph.edges(data=True)
+    ) == lengths
 
     # Only the shorter, direct O-H is below the reduced distance threshold.
     reduced = MolecularCrystal.from_ase_atoms(atoms, bond_scale=0.7)

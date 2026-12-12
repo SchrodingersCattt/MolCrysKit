@@ -211,11 +211,11 @@ def join_replicas(
     return parts
 
 
-def _store_contacts(target: Any, atom_indices: list, rows: list) -> list[tuple]:
+def _store_contacts(target: Any, atom_indices: list, rows: list) -> None:
     """Write ``(left, right, shift, vector, role)`` rows as bond records.
 
     ``left`` and ``right`` are local to ``target``, whose crystal-wide atom
-    indices are ``atom_indices``. Returns the local pairs in record order.
+    indices are ``atom_indices``.
     """
     records = {}
     for left, right, shift, vector, role in rows:
@@ -234,42 +234,39 @@ def _store_contacts(target: Any, atom_indices: list, rows: list) -> list[tuple]:
         )
         records.setdefault(
             key,
-            (
-                (left, right),
-                {
-                    "left": key[0],
-                    "right": key[1],
-                    "right_image_shift": list(key[2]),
-                    "vector": [float(value) for value in vector],
-                    "role": role,
-                },
-            ),
+            {
+                "left": key[0],
+                "right": key[1],
+                "right_image_shift": list(key[2]),
+                "vector": [float(value) for value in vector],
+                "role": role,
+            },
         )
-    ordered = [records[key] for key in sorted(records)]
     target.info["atom_indices"] = list(atom_indices)
-    target.info["bond_records"] = [record for _, record in ordered]
+    target.info["bond_records"] = [records[key] for key in sorted(records)]
     target.info["bond_pairs"] = sorted(
         {(first, second) for first, second, _ in records if first != second}
     )
-    return [pair for pair, _ in ordered]
 
 
-def _contact_graph(
-    graph_attributes: dict, nodes: list, positions: np.ndarray, edges: list
-) -> nx.Graph:
-    """Build a molecule graph whose edges are contacts, not short distances.
+def _contact_graph(graph_attributes: dict, nodes: list, edges: list) -> nx.Graph:
+    """Represent one actual contact per distinct atom pair.
 
-    ``edges`` are ``(left, right, attributes)``. Edge vectors follow CIF
-    identification: position differences, also across a cell boundary.
+    Each edge gives local endpoints, the lattice offset from the stored atoms,
+    the contact vector and other attributes. Prefer a direct contact where
+    possible. The records retain every parallel and self-image contact.
     """
     graph = nx.Graph()
     graph.graph.update(graph_attributes)
     for atom, data in enumerate(nodes):
         graph.add_node(atom, **data)
-    for left, right, data in edges:
-        if left == right or graph.has_edge(left, right):
+    for left, right, offset, vector, data in edges:
+        if left == right or (graph.has_edge(left, right) and any(offset)):
             continue
-        vector = positions[right] - positions[left]
+        offset = np.asarray(offset, dtype=int)
+        vector = np.asarray(vector, dtype=float)
+        if left > right:
+            left, right, offset, vector = right, left, -offset, -vector
         graph.add_edge(
             left,
             right,
@@ -277,7 +274,7 @@ def _contact_graph(
                 **data,
                 "vector": vector,
                 "distance": float(np.linalg.norm(vector)),
-                "image_shift": np.zeros(3, dtype=int),
+                "image_shift": offset,
             },
         )
     return graph
@@ -296,7 +293,7 @@ def attach_contacts(
     ``images`` are the lattice images of the atoms of ``target`` in the
     supercell and ``offset`` is the crystal-wide index of its first atom.
     """
-    pairs = _store_contacts(
+    _store_contacts(
         target,
         list(range(offset, offset + len(target))),
         [
@@ -317,14 +314,15 @@ def attach_contacts(
     target._graph = _contact_graph(
         original.graph,
         [original.nodes.get(atom, {}) for _, atom in members],
-        target.get_positions(),
         [
             (
                 left,
                 right,
+                cell_shift,
+                record.vector_A,
                 original.get_edge_data(members[left][1], members[right][1]) or {},
             )
-            for left, right in pairs
+            for left, right, cell_shift, record in bonds
         ],
     )
 
@@ -539,7 +537,7 @@ def assemble_contacts(
                     role,
                 )
             )
-        pairs = _store_contacts(target, [int(atom) for atom in members], stored)
+        _store_contacts(target, [int(atom) for atom in members], stored)
 
         def edge_data(left, right):
             (first, a), (second, b) = sources[left], sources[right]
@@ -548,12 +546,13 @@ def assemble_contacts(
                 copies[second].graph.get_edge_data(a, b) or {}
             )
 
-        edges = [(left, right, edge_data(left, right)) for left, right in pairs]
+        edges = [
+            (left, right, shift, vector, edge_data(left, right))
+            for left, right, shift, vector, _ in stored
+        ]
         nodes = [copies[i].graph.nodes.get(atom, {}) for i, atom in sources]
         attributes = copies[index].graph.graph
-        target._graph = _contact_graph(
-            attributes, nodes, target.get_positions(), edges
-        )
+        target._graph = _contact_graph(attributes, nodes, edges)
         molecules.append((members[0], target))
     return [molecule for _, molecule in sorted(molecules, key=lambda m: m[0])], left_out
 
@@ -836,10 +835,15 @@ def restore_contacts(
     molecule._graph = _contact_graph(
         attributes,
         [original.nodes[atom] for atom in range(len(molecule))],
-        positions,
         [
-            (left, right, original.get_edge_data(left, right) or {})
-            for left, right in pairs
+            (
+                left,
+                right,
+                offset,
+                record["vector"],
+                original.get_edge_data(left, right) or {},
+            )
+            for (left, right), offset, record in zip(pairs, offsets, records)
         ],
     )
     return status
