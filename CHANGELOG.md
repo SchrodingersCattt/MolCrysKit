@@ -94,6 +94,15 @@
   merge molecules; if that table does not reproduce the declared molecules,
   reading fails unless bond perception is requested. The two existing modes are
   unchanged.
+- Experimental disorder decision model. `build_disorder_model` lists the
+  decisions, alternatives, and symmetry orbits that `method="enumerate"`
+  multiplies out. `DisorderModel.enumerate` applies `AllowedAlternatives`,
+  `ExcludedAlternatives`, `HomogeneousOrbit`, and `CoupleDecisions` before the
+  product is formed. Each replica records the requested assignment, the
+  assignment its kept sites realize, and whether the constraints still hold
+  (`DisorderProvenance.requested_assignment`, `realized_assignment`,
+  `constraint_status`). `optimal`, `random`, and `enumerate` are unchanged. See
+  `docs/disorder-decisions.md`.
 - Disorder policy for site-centred ligand shells and, when requested, for
   molecule identification. `disorder_realizations` exposes the same rules.
   `find_polyhedra` records `disorder_policy` and `disorder_component_ids`.
@@ -148,6 +157,20 @@
   (`N-propylformamide`, `(butylsulfanyl)pentane`, `hexyl hydroperoxide`).
 - Substitutive fragment naming reuses one CIP assignment per entity. Peptide-sized
   graphs no longer repeat that assignment once per substituent.
+- `E`/`Z` from OpenSMILES directional bonds is read on the CIP-senior ligand of
+  each alkene end. `C/C(F)=C/C` and `F/C(C)=C\C` are one stereoisomer and now
+  share `(2Z)-2-fluorobut-2-ene`; the first was previously labelled `E`. A name
+  with `E`/`Z` is parsed back with the same rule.
+- A chain with only prefix substituents keeps its double bonds in the parent.
+  `CC(F)=CC` is `2-fluorobut-2-ene`; the non-strict result was previously the
+  alkane name `2-fluorobutane`. A chain with a triple bond is refused instead
+  of being named as saturated.
+- N-substituted amides are named by one rule for any unbranched alkanamide
+  parent and any combination of unbranched alkyl, `alkan-n-yl`,
+  `hydroxymethyl`, and `phenyl` on nitrogen (`N-ethyl-N-methylformamide`,
+  `N,N-dimethylacetamide`, `N-phenylacetamide`). Two hydroxymethyl groups are
+  `N,N-bis(hydroxymethyl)`; `N-(propan-2-yl)formamide` replaces the earlier
+  aldehyde-style name `1-[[propan-2-yl]amino]methanal`.
 
 ### Notes
 

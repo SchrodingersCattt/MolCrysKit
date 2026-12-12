@@ -101,6 +101,22 @@ from .interpolation import (
 
 from .conformational_interpolation import interpolate_molecule_with_internal_dofs
 
+from .coframe import (
+    CoFrameAmbiguousMappingError,
+    CoFrameCellError,
+    CoFrameConnectivityError,
+    CoFrameCorrespondenceError,
+    CoFrameEndpointError,
+    CoFrameError,
+    CoFrameMode,
+    CoFrameResidualContext,
+    CoFrameResidualPolicy,
+    CoFrameResidualPolicyError,
+    CoFrameStereoError,
+    CoFrameStereoPolicy,
+    interpolate_coframe,
+)
+
 from .reorientation import reorient_crystal, ReorientationInfo
 
 from .reactive_path import (
@@ -353,6 +369,19 @@ __all__ = [
     "match_molecules",
     "match_molecules_vc",
     "interpolate_molecule_with_internal_dofs",
+    "CoFrameAmbiguousMappingError",
+    "CoFrameCellError",
+    "CoFrameConnectivityError",
+    "CoFrameCorrespondenceError",
+    "CoFrameEndpointError",
+    "CoFrameError",
+    "CoFrameMode",
+    "CoFrameResidualContext",
+    "CoFrameResidualPolicy",
+    "CoFrameResidualPolicyError",
+    "CoFrameStereoError",
+    "CoFrameStereoPolicy",
+    "interpolate_coframe",
     "VCMoleculeMatch",
     "get_surface_basis",
     "reorient_crystal",
