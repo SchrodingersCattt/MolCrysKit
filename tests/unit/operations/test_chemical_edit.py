@@ -620,11 +620,18 @@ def test_contiguous_target_rebases_legacy_boundary_bond_geometry():
     result = apply_chemical_edit(parent, inventory, spec_for(target), seed=3)
     assert result.status == CounterfactualStatus.CONSTRUCTED, result.provenance
     placed = result.crystal.molecules[1]
-    for bond in placed.info["bond_records"]:
-        assert bond["right_image_shift"] == [0, 0, 0]
+    assert placed.info["atom_indices"] == list(range(1, 7))
+    bonds = result.crystal.get_bond_records()
+    assert len(bonds) == len(placed.info["bond_records"]) == len(edges)
+    assert {(b.left_global_index, b.right_global_index) for b in bonds} == {
+        (i + 1, j + 1) for i, j in edges
+    }
+    for bond in bonds:
+        assert bond.right_image_shift == (0, 0, 0)
         np.testing.assert_allclose(
-            bond["vector"],
-            placed.positions[bond["right"]] - placed.positions[bond["left"]],
+            bond.vector_A,
+            placed.positions[bond.right_local_index]
+            - placed.positions[bond.left_local_index],
         )
     assert target.info["bond_records"][0]["vector"] == [99.0, 0, 0]
 
