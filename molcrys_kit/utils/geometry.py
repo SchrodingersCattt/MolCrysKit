@@ -7,6 +7,10 @@ This module provides coordinate transformations and geometric calculations.
 import numpy as np
 from typing import List, Optional, Tuple
 from ..constants import get_atomic_mass, has_atomic_mass
+from ..constants.config import (
+    ROTATION_NEAR_PI_AXIS_TOLERANCE_RAD,
+    ROTATION_ZERO_ANGLE_TOLERANCE_RAD,
+)
 
 
 _GEOM_EPS = 1e-12
@@ -164,17 +168,38 @@ def rotation_to_axis_angle(rotation: np.ndarray) -> Tuple[np.ndarray, float]:
 
     The returned angle is in ``[0, π]``. For the identity rotation, the axis is
     the conventional ``[1, 0, 0]`` and the angle is zero.
+
+    The angle is ``atan2(sin θ, cos θ)`` with ``sin θ`` taken from the
+    antisymmetric part of the matrix, not ``arccos(cos θ)``: the cosine of a
+    small angle differs from 1 by θ²/2, so ``arccos`` cannot resolve an angle
+    below about ``sqrt(eps)`` (1.5e-8 rad). A rotation of 1e-8 rad read as
+    zero, and the round-off of an identity matrix read as an angle of up to
+    5e-8 rad. ``atan2`` resolves both: the former keeps its angle and the
+    latter falls below ``ROTATION_ZERO_ANGLE_TOLERANCE_RAD`` and is the
+    identity. Angles within ``ROTATION_NEAR_PI_AXIS_TOLERANCE_RAD`` of π take
+    the axis from the ``+1`` eigenvector; its sign is taken from the
+    antisymmetric part wherever that exceeds ``ROTATION_ZERO_ANGLE_TOLERANCE_RAD``
+    and is arbitrary at exactly π.
     """
     rotation = np.asarray(rotation, dtype=float)
     if rotation.shape != (3, 3):
         raise ValueError(f"rotation must have shape (3, 3), got {rotation.shape}")
 
-    cos_theta = np.clip((np.trace(rotation) - 1.0) / 2.0, -1.0, 1.0)
-    angle = float(np.arccos(cos_theta))
-    if angle < 1e-10:
+    sine_axis = 0.5 * np.array(
+        [
+            rotation[2, 1] - rotation[1, 2],
+            rotation[0, 2] - rotation[2, 0],
+            rotation[1, 0] - rotation[0, 1],
+        ],
+        dtype=float,
+    )
+    sine = float(np.linalg.norm(sine_axis))
+    cosine = float(np.clip((np.trace(rotation) - 1.0) / 2.0, -1.0, 1.0))
+    angle = float(np.arctan2(sine, cosine))
+    if angle < ROTATION_ZERO_ANGLE_TOLERANCE_RAD:
         return np.array([1.0, 0.0, 0.0]), 0.0
 
-    if np.pi - angle < 1e-7:
+    if np.pi - angle < ROTATION_NEAR_PI_AXIS_TOLERANCE_RAD:
         # Near 180 degrees the usual skew formula is ill-conditioned.  The
         # rotation axis is the eigenvector with eigenvalue +1.
         eigvals, eigvecs = np.linalg.eig(rotation)
@@ -183,17 +208,14 @@ def rotation_to_axis_angle(rotation: np.ndarray) -> Tuple[np.ndarray, float]:
         axis = normalize_vector(axis)
         if np.linalg.norm(axis) < _GEOM_EPS:
             axis = np.array([1.0, 0.0, 0.0])
+        elif sine > ROTATION_ZERO_ANGLE_TOLERANCE_RAD and float(sine_axis @ axis) < 0.0:
+            # An eigenvector has no sign. Short of π the antisymmetric part
+            # still tells which way the rotation turns; at π it carries only
+            # round-off and the sign stays arbitrary.
+            axis = -axis
         return axis, angle
 
-    axis = np.array(
-        [
-            rotation[2, 1] - rotation[1, 2],
-            rotation[0, 2] - rotation[2, 0],
-            rotation[1, 0] - rotation[0, 1],
-        ],
-        dtype=float,
-    ) / (2.0 * np.sin(angle))
-    return normalize_vector(axis), angle
+    return normalize_vector(sine_axis), angle
 
 
 def rotation_log_vector(rotation: np.ndarray) -> np.ndarray:

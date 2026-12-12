@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- `rotation_to_axis_angle` resolves small angles. A rotation of 1e-8 rad used
+  to read as zero, and the round-off of an identity matrix as an angle of up to
+  5e-8 rad about an arbitrary axis, which made `interpolate_coframe` of a
+  molecule onto itself fail its endpoint check for some positions in the cell.
+  Angles just short of π keep the sense of the turn.
 - Molecule and atom edits keep the graph offsets of bonds recovered
   after ASE wrapping. Rotations use the intact finite molecule's centroid
   or centre of mass. Bond roles survive coordinate changes and replication.

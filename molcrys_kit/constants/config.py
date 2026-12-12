@@ -7,6 +7,17 @@ This module provides access to configuration parameters and constants used throu
 # Cartesian distance in Å below which a bond-rotation axis is degenerate.
 BOND_ROTATION_AXIS_TOLERANCE = 1e-12
 
+# Angle in radians below which a rotation matrix is treated as the identity by
+# ``rotation_to_axis_angle``. The angle comes from ``atan2`` of the antisymmetric
+# part, so the round-off of an identity matrix (about 1e-16) lies six orders of
+# magnitude below it and a genuine rotation of 1e-8 rad lies two above it.
+ROTATION_ZERO_ANGLE_TOLERANCE_RAD = 1e-10
+
+# Angle in radians from pi within which ``rotation_to_axis_angle`` takes the
+# axis from the +1 eigenvector instead of the antisymmetric part, which shrinks
+# like sin(angle) there.
+ROTATION_NEAR_PI_AXIS_TOLERANCE_RAD = 1e-7
+
 # Cartesian/half-space tolerance for BFDH plane and vertex deduplication.
 BFDH_GEOMETRY_TOLERANCE = 1e-10
 
