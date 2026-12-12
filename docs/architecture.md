@@ -6,26 +6,34 @@ Path construction and physical path optimization are separate concerns. The
 geometry layer accepts caller-mapped endpoints or explicit image sequences and
 does not infer a reaction mechanism, electronic state, or chemical target.
 
-1. The shared `_path_core` provides rigid-motion, image and frame primitives.
+1. CoFrame (Co-rotating Molecular-Frame Interpolation) is the molecule-wise
+   initializer: a molecule and atom correspondence, a rigid pose path per
+   molecule, and optionally the mapped endpoint residual in the co-rotating
+   frame. `interpolate_coframe` is its entry point. Its rigid mode delegates
+   to `interpolate_crystal` and, as VC-CoFrame, to `interpolate_crystal_vc`,
+   whose outputs are unchanged. It is a geometric initializer and stays
+   separate from the articulated kinematics framework. See [CoFrame](coframe.md).
+2. The shared `_path_core` provides rigid-motion, image and frame primitives.
    `interpolate_reactive_path` applies them to general atom groups and optional
    free-atom arcs; group unwrapping choices and contact diagnostics are explicit.
-2. `interpolate_molecule_with_internal_dofs` can generate an independent
+3. `interpolate_molecule_with_internal_dofs` can generate an independent
    fragment path. `PathLayer` and `compose_path_images` map arbitrary disjoint
    atom subsets onto a base path while retaining frame and endpoint identity.
    The layer does not guess atom correspondence or recompute bond metadata; it
    removes the known coordinate-derived bond-record cache on changed images.
-3. `interpolate_periodic_paths` supplies bounded periodic-graph candidates;
+4. `interpolate_periodic_paths` supplies bounded periodic-graph candidates;
    `refine_idpp_path` refines explicitly initialized images independently.
    Both accept the same `PathRestraint` objects. `PathCoordinate` is a general
    scalar-and-gradient protocol, and `LinearCombinationCoordinate` can couple
    coordinates without a reaction-specific builder.
-4. Callers own coordinate targets, weights, periodic image choices, and
+5. Callers own coordinate targets, weights, periodic image choices, and
    electronic assumptions. Soft-residual diagnostics do not certify physical
    correctness or even exact restraint satisfaction. An external physical
    potential and path optimizer remain necessary for energy-based conclusions.
 
-See [path coordinates](path-coordinates.md), [periodic paths](periodic-path.md),
-and [IDPP refinement](idpp-refinement.md) for contracts and limitations.
+See [CoFrame](coframe.md), [path coordinates](path-coordinates.md),
+[periodic paths](periodic-path.md), and [IDPP refinement](idpp-refinement.md)
+for contracts and limitations.
 
 ## Symmetry-path architecture
 
@@ -155,6 +163,12 @@ proved failures. An unassessed cell is dropped and, when nothing remains, the
 error separates that case from a completed audit that does not close. The
 filter reuses its audit when provenance also requests one. A positive
 enumerate count limits that beam first.
+
+The components and alternatives that `method="enumerate"` multiplies out can be
+read, and restricted before the product is formed, through the experimental
+decision model (`build_disorder_model`); see
+[Disorder decision model](disorder-decisions.md).  It runs through
+`DisorderSolver.solve` and does not change the three solver modes.
 
 `method="optimal"` returns one occupancy-favoured packing.  When exclusive
 components are related by a parent mirror or other operation, that packing can

@@ -27,7 +27,7 @@ golden result.
 | Sequence Rule 2 | implemented | Isotope mass ordering. |
 | Sequence Rules 3–5, pseudoasymmetry, descriptor-dependent priority | indeterminate | No label is forced when these rules may resolve a tie. |
 | Tetrahedral R/S | implemented | Coordinate assignment with planar/degenerate refusal. |
-| Double-bond E/Z | implemented | Endpoint CIP ordering plus projected 3D side test. |
+| Double-bond E/Z | implemented | Endpoint CIP ordering plus projected 3D side test. With OpenSMILES `/` and `\`, the side of the CIP-senior ligand on each end is read from its own marker, or as the opposite of the junior ligand's marker; two ligands written on one side of the same end give no descriptor. |
 | Cumulene, axial/atropisomeric, planar, helical | indeterminate | Not released. |
 | Square-planar, trigonal-bipyramidal, octahedral descriptors | indeterminate | Not released. |
 | Polymer tacticity descriptors | indeterminate | Not released. |
@@ -50,7 +50,7 @@ MolCrysKit-specific chemical semantics would be discarded.
 
 | Standard family | State | Current behavior |
 | --- | --- | --- |
-| Blue Book 2013 | partial | Shared substitutive grammar for acyclic parents (multiplied alcohols, ketones, aldehydes, and carboxylic acids, ene/diene vowel rules, haloalkanes, N-substituted formamides, sulfur links, hydroperoxides, and carbon- or oxygen-centred radicals), Hantzsch–Widman oxygen heterocycles, cycloalkanols, quinones and cyclohexadiene diols, phenoxides, aryl sulfates, and finite peptide-like conjugates. Retained parents (water, benzene, phenol, formamide) stay preferred only when they are in the reviewed set. Full fused-ring and bis-peptide coverage is still outside the grammar. |
+| Blue Book 2013 | partial | Shared substitutive grammar for acyclic parents (multiplied alcohols, ketones, aldehydes, and carboxylic acids, ene/diene vowel rules, haloalkanes and haloalkenes, N-substituted alkanamides, sulfur links, hydroperoxides, and carbon- or oxygen-centred radicals), Hantzsch–Widman oxygen heterocycles, cycloalkanols, quinones and cyclohexadiene diols, phenoxides, aryl sulfates, and finite peptide-like conjugates. Retained parents (water, benzene, phenol, formamide) stay preferred only when they are in the reviewed set. Full fused-ring and bis-peptide coverage is still outside the grammar. |
 | Red Book 2005 | partial | Deterministic composition/dimensionality descriptions; general additive coordination naming is not released. |
 | Purple Book 2008 | partial | Single named repeat-unit `poly(...)` result is provisional; end groups and typed connections remain required. |
 | Full PIN selection | indeterminate outside rows above | `preferred` is never asserted for fallback composition descriptions. |
@@ -59,8 +59,8 @@ MolCrysKit-specific chemical semantics would be discarded.
 
 Forward and inverse naming share one substitutive grammar. It covers the
 earlier neutral parents and, beyond them, multiplied and mixed acyclic
-functional groups, unsaturated acids, haloalkanes, N-substituted formamides,
-sulfides, sulfoxides, sulfones, hydroperoxides and peroxyl radicals, Hantzsch–Widman
+functional groups, unsaturated acids, haloalkanes and haloalkenes,
+N-substituted alkanamides, sulfides, sulfoxides, sulfones, hydroperoxides and peroxyl radicals, Hantzsch–Widman
 oxygen rings, cycloalkanols, quinones, phenoxide and phenoxyl ions, aryl
 sulfates, and finite conjugates such as S-substituted cysteines and glutathione.
 A bis(glutathione) carbonyl is still outside the grammar and stays a composition
@@ -80,12 +80,35 @@ single/double pattern is normalized to the aromatic representation before
 naming, so `C1=CC=CC=C1` and `c1ccccc1` share the benzene result. Saturated
 ketones keep the `an` ending (`hexan-2-one`). Acyclic polyenes keep the
 linking vowel in both directions (`hepta-2,4-diene`, `buta-1,3-diene`).
-Mono-N-alkyl and symmetric N,N-dialkyl formamides, alkyl isocyanates, alkyl
-hydroperoxides and peroxyl radicals, and dialkyl sulfides, sulfoxides, and
-sulfones use that same alkane stem table in both directions
-(`N-propylformamide`, `N,N-diethylformamide`, `(butylsulfanyl)pentane`,
-`hexyl hydroperoxide`). An unsymmetric N,N-dialkyl formamide such as
-`N-ethyl-N-methylformamide` is outside this contract.
+Alkyl isocyanates, alkyl hydroperoxides and peroxyl radicals, and dialkyl
+sulfides, sulfoxides, and sulfones use that same alkane stem table in both
+directions (`(butylsulfanyl)pentane`, `hexyl hydroperoxide`).
+
+N-substituted amides are one rule. The acyl part is formyl or an unbranched
+saturated alkanoyl chain (`formamide`, `acetamide`, `propanamide`, …). The
+nitrogen carries one or two substituents, each chosen independently from
+unbranched alkyl, an unbranched chain attached at an inner carbon
+(`propan-2-yl`), `hydroxymethyl`, and `phenyl`. Prefixes are cited with `N`
+locants in alphanumerical order; identical ones take `N,N-di…`, or
+`N,N-bis(…)` when the prefix is itself substituted
+(`N-ethyl-N-methylformamide`, `N,N-diethylbutanamide`,
+`N,N-bis(hydroxymethyl)formamide`, `N-methyl-N-(propan-2-yl)formamide`,
+`N-phenylacetamide`). A spelling in another order, or one that repeats a
+prefix instead of multiplying it, is refused as non-canonical. N-hydroxy
+amides, imides, lactams, and amides with a branched, unsaturated, or
+substituted acyl or N-alkyl chain are outside the rule and are refused; they
+are not named with the extra group dropped. The rule names closed-shell
+neutral amides only: a formal charge or an unpaired electron on any atom of
+the acyl chain or an N-substituent is refused in both strict and non-strict
+conversion. An amide is senior to aldehydes, ketones, alcohols, and halides,
+so a carbonyl bonded to nitrogen is never written as `oxo` plus `amino` on one
+of those parents (`ClCCNC=O` is refused, not named as an amino aldehyde).
+Under a carboxylic acid the `oxo`/`amino` and `acetamido` prefixes stay.
+
+A chain whose only characteristic groups are detachable prefixes keeps its
+double bonds in the parent (`chloroethene`, `2-fluorobut-2-ene`,
+`1,4-dichlorobuta-1,3-diene`). A triple bond in the chain has no ending in
+this grammar and is refused.
 Repeated skeletal-replacement prefixes are grouped (`2,8-dioxa`). Retained
 parents are used for pyridine, naphthalene, furan, thiophene, and pyrrole.
 Benzene polyols use the hydroxy suffix (`benzene-1,2-diol`). A single

@@ -11,6 +11,48 @@ restraints](path-coordinates.md) for a complete example, units, periodic image
 choices, diagnostics, and limitations. These are geometry operations, not
 reaction-specific endpoint constructors or electronic-state predictions.
 
+## CoFrame Paths Between Two Crystal Structures
+
+CoFrame (Co-rotating Molecular-Frame Interpolation) builds an initial path
+between two crystals that contain the same molecules. It matches molecules
+and atoms, moves each molecule along a rigid pose path, and can add the
+change of molecular shape in the frame that rotates with the molecule. The
+frames are a starting guess for an external path method; no energy is
+evaluated.
+
+```python
+from molcrys_kit.io import read_mol_crystal
+from molcrys_kit.operations import interpolate_coframe
+
+start = read_mol_crystal("start.cif")
+end = read_mol_crystal("end.cif")
+
+# Rigid mode: the same frames as interpolate_crystal.
+rigid = interpolate_coframe(start, end, n_images=11)
+
+# Conformational mode: the last frame reproduces the mapped end structure.
+flexible = interpolate_coframe(start, end, mode="conformational", n_images=11)
+
+# VC-CoFrame: different lattices need an explicit request.
+variable = interpolate_coframe(
+    start, end, mode="conformational", variable_cell=True, n_images=11
+)
+
+record = flexible[0].metadata["coframe"]
+print(record["algorithm"], record["mode"], record["endpoint_max_error_A"])
+```
+
+The rigid mode is the default and is never replaced by the conformational
+mode automatically. The conformational mode refuses inputs it cannot treat
+without guessing, each with its own exception: an atom mapping that is not
+the unique best fit (`CoFrameAmbiguousMappingError`; pass `atom_mappings` or
+`matches`), endpoints with different bond graphs
+(`CoFrameConnectivityError`), and a four-coordinate centre with opposite
+signed volume (`CoFrameStereoError`). Intermediate frames are not checked:
+inspect bond lengths, contacts, and continuity of the sampled frames before
+use. Modes, metadata, limits, and the relation to the other path
+constructors are described in [CoFrame](coframe.md).
+
 ## Atom-Mapped Reactive Initial Paths
 
 `interpolate_reactive_path` moves one or more independently rigid atom groups
@@ -193,6 +235,100 @@ endpoints, interpolates, validates and prints the report, and
 workflow, printing the measured closure sensitivity, the honest refusal of a
 closure-violating path, a closure-preserving path and the infeasible-target
 report.
+## Cell Deformation with Rigid Molecules
+
+`MolecularCrystal.transform_cell` changes the cell metric. `position_mode` says
+what happens to the atoms:
+
+| `position_mode` | Molecular geometry | Molecular centres |
+| --- | --- | --- |
+| `rigid_molecule` (default) | unchanged | stay at their Cartesian positions (whole-molecule wrapping only) |
+| `affine` | strained with the cell | follow the cell |
+| `rigid_fractional_com` | unchanged, including orientation | mass-weighted fractional coordinates unchanged |
+
+Use `rigid_fractional_com` for packing-distance, rigid-unit strain, or density
+scans. Build every target from the original structure, not from the previous
+target.
+
+```python
+import numpy as np
+from molcrys_kit.analysis import check_cell_integrity
+from molcrys_kit.io import read_mol_crystal
+
+source = read_mol_crystal("input.cif")
+for scale in (0.98, 1.00, 1.02, 1.05):
+    target = source.transform_cell(
+        matrix=scale * np.eye(3),  # or new_lattice=...
+        position_mode="rigid_fractional_com",
+        wrap_mode="centroid",
+    )
+    report = check_cell_integrity(target, reference=source)
+    print(scale, report.passed, report.details["contacts"].get("count"))
+```
+
+For each finite molecule or ion `m` with atomic masses `m_i`, the centre
+`c_m = sum(m_i r_i) / sum(m_i)` keeps its fractional coordinate
+`f_m = c_m A^-1`, and every atom moves by the same translation
+`f_m A' - c_m`. Masses come from `get_masses()`, so isotope masses stored on the
+atoms are used. Molecules that cross a cell face are made contiguous from their
+stored bond records first.
+
+- The mode needs an ordered structure of finite molecules and ions. Periodic
+  covalent or coordination components, unresolved disorder, and molecules whose
+  bonds cannot be reconciled with their coordinates are refused. "Ordered" means
+  a resolved replica, or no partial occupancy and no disorder group or assembly
+  label.
+- Bond records are checked before anything moves: a malformed or non-finite
+  record, an endpoint outside the molecule, image shifts that disagree with the
+  vectors around a ring or between two contacts of one atom pair, or a vector
+  longer than a bond while a closer periodic image of the pair exists are
+  refused. A bond that is in no ring may carry any integer shift, because
+  geometry edits such as `translate_molecule` keep the producer's image.
+- `wrap_mode="centroid"` may add one lattice translation per molecule along
+  periodic axes. `wrap_mode="none"` keeps the centres of mass exact without
+  that translation. `wrap_mode="atom"` is refused.
+- A uniform scale `s` multiplies the volume by `s**3`. An anisotropic strain or
+  shear need not keep the parent space group.
+- This is a geometric construction. It does not relax the structure, resolve
+  overlaps, or imply mechanical stability. `report.details["contacts"]` lists
+  atom pairs closer than their summed covalent radii, including periodic
+  self-images; they do not fail the audit. `available: false` means the contacts
+  are unknown, not that there are none.
+
+### Writing the result
+
+`check_cell_integrity(target, reference=source)` states exact invariants of the
+in-memory result (tolerance 1e-8 Å). What survives a file depends on its format:
+
+| | Extended XYZ | CIF |
+| --- | --- | --- |
+| Coordinate precision | 8 decimals, Cartesian | 6 decimals, fractional |
+| Cartesian frame | kept | rebuilt from lengths and angles, so a sheared cell comes back rotated |
+| Unwrapped centres (`wrap_mode="none"`) | kept | lost: every atom is written inside the cell |
+| Molecule partition | kept | kept (see below) |
+
+Use Extended XYZ when absolute coordinates matter. After a CIF round trip, a
+strict comparison with the source can fail for the reasons above even though
+nothing physical changed.
+
+A CIF written from a `rigid_fractional_com` result is read back with its own
+bond table as the complete connectivity, so contacts created by compression do
+not become bonds. If the table does not reproduce the molecules the file
+declares, reading fails. The check covers which atoms form each molecule, not
+every bond inside it: a ring that lost one bond still passes.
+
+To perceive bonds from distances instead, as for any other CIF, pass
+`bond_thresholds={}` (the default thresholds) or your own `bond_thresholds` or
+`bond_scale`. In a compressed cell this can join molecules that only touch.
+
+The same operation from the command line:
+
+```bash
+mck operate transform-cell input.cif -o expanded.cif \
+  --matrix 1.05 0 0 0 1.05 0 0 0 1.05 \
+  --position-mode rigid_fractional_com --wrap-mode centroid --json
+```
+
 ## Extended XYZ Dataset Bundles
 
 MolCrysKit can write molecular-crystal datasets as multi-frame ASE Extended XYZ
@@ -266,13 +402,30 @@ plan = build_symmetry_path_plan(
 frames = interpolate_symmetry_path(plan)
 ```
 
-The operation defines the exact transformed endpoint.  Every accepted molecule
-must also be reachable by a proper rigid rotation and translation.  The default
-limits are a mass-weighted fit RMSD of 0.05 脜 and a maximum covalent-bond length
-error of 2%; both are configurable through `RigidReachabilityTolerance`.  If an
-improper crystal operation or a relaxed target requires real intramolecular
-deformation, planning raises `RigidReachabilityError` rather than compressing
-bonds or adding a discontinuous final frame.
+The operation defines the exact transformed endpoint. Every accepted molecule
+must be reachable by a proper rigid rotation and translation. The default limits
+are a mass-weighted fit RMSD of 0.05 Å and a maximum covalent-bond length error
+of 2%. Both are configurable through `RigidReachabilityTolerance`. An endpoint
+that requires deformation beyond these limits raises `RigidReachabilityError`.
+
+The planner uses the recorded contacts to unwrap bonded pieces for the rigid
+fit. It keeps the original coordinates in the first frame and applies the same
+per-atom image convention throughout. The final coordinates can therefore
+differ from `plan.target` by lattice translations on periodic axes. A finite
+molecule split across a cell face can rotate freely. A periodic chain can turn
+about its repeat direction. A layer or framework can only slide. The fitted
+rotation must preserve each independent translation around a bond cycle, and
+the mapped periodic contacts must agree with the target. For example, the two
+equivalent sites of a zigzag chain can sometimes exchange places to realize
+an inversion by a slide.
+
+`transform_crystal_fractional` gives the endpoint directly, including the
+transformed bond images. Inversion and reflection swap the stored tetrahedral
+parity tokens (`@` and `@@`) and keep the cis/trans double-bond tokens. An
+operation that mixes periodic axes with open ones raises `ValueError`. The
+molecular center is shifted back only along periodic axes. For a slab open
+along z, reflecting a site at z = 8 Å gives z = −8 Å.
+
 If an operation merely permutes symmetry-equivalent molecules already present
 in the full cell, the default planner rejects it as a zero-displacement relabeling
 rather than writing many identical trajectory frames.
@@ -302,6 +455,7 @@ MolCrysKit provides functionality to add hydrogen atoms to molecular crystals ba
 - Configurable bond lengths for different atom pairs
 - Preservation of molecular topology during hydrogen completion
 - CIF `_chemical_formula_moiety` support: when a parseable moiety formula matches a molecular fragment, its H count is used to correct the heuristic plan before H atoms are placed
+- Periodic chains, layers and frameworks: neighbours across a cell boundary count towards each atom's coordination (`optimize_torsion` leaves these components as placed)
 
 ### Best Practices:
 - Verify that the crystal structure is of sufficient quality for hydrogen addition
@@ -394,6 +548,13 @@ slab = generate_topological_slab(
 )
 
 print(f"Generated slab with {len(slab.molecules)} molecules")
+
+# Chains, layers and frameworks cannot be kept whole: the slab keeps their
+# bonds inside it, warns about the ones that end at a surface and counts them
+# in slab.metadata["slab_dangling_bonds"]. The count is of bond ends left open
+# on atoms kept in the slab, one for each contact a surface cuts; it is not a
+# count of atoms. A kept bond has two ends, so twice the kept bonds plus this
+# count equals the bond ends those atoms had in the crystal.
 
 # Save the slab as a MolecularCrystal to a CIF file
 write_cif(slab, 'slab.cif')

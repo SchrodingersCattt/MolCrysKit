@@ -15,6 +15,25 @@ initializes a path; it is not a converged NEB or transition state.
 The same three rigid methods are available as `interpolate_crystal`. Richer
 path constructors are Python-only and are also initial guesses, not energies.
 
+This molecule-wise interpolator is named CoFrame (Co-rotating Molecular-Frame
+Interpolation). `interpolate_coframe` is its Python entry point. The default
+`mode="rigid"` returns the frames of `interpolate_crystal`.
+`mode="conformational"` also interpolates the change of molecular shape, so
+the last frame reproduces the mapped end structure. Pass `variable_cell=True`
+when the lattices differ. The conformational mode raises a `CoFrameError`
+subclass instead of guessing when the atom mapping is ambiguous, the bond
+graphs differ, or a four-coordinate centre is inverted:
+
+```python
+from molcrys_kit.io import read_mol_crystal
+from molcrys_kit.operations import interpolate_coframe
+
+start = read_mol_crystal("start.cif")
+end = read_mol_crystal("end.cif")
+frames = interpolate_coframe(start, end, mode="conformational", n_images=11)
+print(frames[0].metadata["coframe"]["algorithm"])
+```
+
 Conformational interpolation mixes a rigid method with internal degrees of
 freedom:
 

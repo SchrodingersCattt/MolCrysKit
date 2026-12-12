@@ -717,7 +717,9 @@ def _place(source, target, policy, mapping, rotation, destination=None):
         record["image_shift"] = [0, 0, 0]
     m.set_cell(np.zeros((3, 3)))
     m.set_pbc(False)
-    m.info.pop("atom_indices", None)
+    # The placement records now name local atoms. Preserve this map so the
+    # crystal constructor can renumber them when the new partition is known.
+    m.info["atom_indices"] = list(range(len(m)))
     m.arrays.pop("molecule_index", None)
     _refresh_contiguous_bond_geometry(m)
     return m

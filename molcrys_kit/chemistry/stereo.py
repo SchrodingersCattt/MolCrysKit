@@ -362,19 +362,29 @@ def _assign_double_bond(
     # stores E/Z on opposite ends of two equivalent writings.
     center_id = left_id if left_top >= right_top else right_id
     # Directional bonds are stored in the direction they were written. Each
-    # marker is turned to point from the alkene atom out to its ligand before
-    # the two sides are compared. For one substituent on each alkene carbon,
-    # that keeps a reversed traversal on the same E/Z label. A second
-    # substituent can still split, because the first stored marker is not
-    # required to be the CIP-senior ligand. Opposite outward markers are
-    # trans (E); equal outward markers are cis (Z).
+    # marker is turned to point from the alkene atom out to its ligand, and
+    # the side of the CIP-senior ligand is read on each end: from its own
+    # marker, or as the opposite of the junior ligand's marker when only that
+    # one was written. Opposite senior sides are trans (E); equal sides are
+    # cis (Z). Two ligands written on the same side of one end contradict
+    # each other and give no descriptor.
     explicit = _explicit_double_bond_descriptor(
         left_id,
         right_id,
         adjacency,
+        left_order[0],
+        right_order[0],
     )
     if explicit is not None:
         descriptor, marker_reason = explicit
+        if descriptor is None:
+            return _stereo_indeterminate(
+                StereoKind.DOUBLE_BOND,
+                center_id,
+                rules,
+                marker_reason,
+                cip_order,
+            )
         return StereoDescriptor(
             kind=StereoKind.DOUBLE_BOND,
             center_atom_id=center_id,
@@ -498,24 +508,57 @@ def _outward_marker(bond: ChemicalBond, alkene_id: str) -> str:
     return marker
 
 
-def _explicit_double_bond_descriptor(left_id, right_id, adjacency):
-    """Return E/Z when both alkene-side directional tokens are explicit."""
-    left_markers = [
-        _outward_marker(bond, left_id)
-        for neighbor, bond in adjacency.get(left_id, ())
-        if neighbor != right_id and bond.stereochemistry in {"/", "\\"}
-    ]
-    right_markers = [
-        _outward_marker(bond, right_id)
-        for neighbor, bond in adjacency.get(right_id, ())
-        if neighbor != left_id and bond.stereochemistry in {"/", "\\"}
-    ]
-    if not left_markers or not right_markers:
+_CONTRADICTORY_MARKERS = object()
+
+
+def _senior_side(alkene_id, partner_id, senior_id, adjacency):
+    """Outward marker of the CIP-senior ligand on one alkene end.
+
+    Returns ``None`` when no directional bond is written on this end, and
+    ``_CONTRADICTORY_MARKERS`` when two ligands are written on the same side.
+    """
+    markers = {
+        neighbor: _outward_marker(bond, alkene_id)
+        for neighbor, bond in adjacency.get(alkene_id, ())
+        if neighbor != partner_id and bond.stereochemistry in {"/", "\\"}
+    }
+    if not markers:
         return None
-    opposite = left_markers[0] != right_markers[0]
+    if len(markers) > 1 and len(set(markers.values())) != len(markers):
+        return _CONTRADICTORY_MARKERS
+    if senior_id in markers:
+        return markers[senior_id]
+    # Only the junior ligand carries a marker; the senior ligand (possibly an
+    # implicit hydrogen's partner) sits on the other side of the double bond.
+    junior_marker = next(iter(markers.values()))
+    return "\\" if junior_marker == "/" else "/"
+
+
+def _explicit_double_bond_descriptor(
+    left_id, right_id, adjacency, left_senior, right_senior
+):
+    """Return E/Z from explicit directional bonds, read on the CIP-senior ligands.
+
+    ``None`` means no usable marker pair was written. A ``(None, reason)``
+    result means the written markers contradict each other.
+    """
+    left_side = _senior_side(left_id, right_id, left_senior, adjacency)
+    right_side = _senior_side(right_id, left_id, right_senior, adjacency)
+    # A contradiction on one end is reported even when the other end carries
+    # no marker: the written input is inconsistent, and falling through to a
+    # geometric assignment would hide that.
+    if left_side is _CONTRADICTORY_MARKERS or right_side is _CONTRADICTORY_MARKERS:
+        return (
+            None,
+            "explicit directional bonds place two ligands of one double-bond "
+            "end on the same side",
+        )
+    if left_side is None or right_side is None:
+        return None
     return (
-        ("E" if opposite else "Z"),
-        "resolved from explicit OpenSMILES slash/backslash directional bonds",
+        ("E" if left_side != right_side else "Z"),
+        "resolved from explicit OpenSMILES slash/backslash directional bonds "
+        "on the CIP-senior ligands",
     )
 
 

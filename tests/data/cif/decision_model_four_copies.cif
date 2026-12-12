@@ -1,0 +1,40 @@
+data_decision_model_four_copies
+_space_group_IT_number 14
+_space_group_name_H-M_alt 'P 21/c'
+_cell_length_a 12
+_cell_length_b 12
+_cell_length_c 12
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+
+loop_
+_space_group_symop_id
+_space_group_symop_operation_xyz
+1 x,y,z
+2 -x,y+1/2,-z+1/2
+3 -x,-y,-z
+4 x,-y+1/2,z+1/2
+
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+_atom_site_disorder_assembly
+_atom_site_disorder_group
+C1A C 0.2000 0.2500 0.3000 0.50 A 1
+O1A O 0.2940 0.2500 0.3000 0.50 A 1
+C1B C 0.2050 0.2550 0.3000 0.30 A 2
+O1B O 0.2050 0.3490 0.3000 0.30 A 2
+C1C C 0.2000 0.2550 0.3050 0.20 A 3
+O1C O 0.2000 0.2550 0.3990 0.20 A 3
+N1A N 0.6000 0.2000 0.1500 0.60 B 1
+N2A N 0.6915 0.2000 0.1500 0.60 B 1
+N1B N 0.6050 0.2050 0.1500 0.40 B 2
+N2B N 0.6050 0.2965 0.1500 0.40 B 2
+C2 C 0.2500 0.6000 0.0500 1.00 . .
+O2 O 0.3467 0.6000 0.0500 1.00 . .
+O3 O 0.1533 0.6000 0.0500 1.00 . .

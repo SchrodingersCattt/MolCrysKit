@@ -8,6 +8,7 @@ from ase import Atoms
 
 from molcrys_kit.analysis.sanity_check import (
     CheckResult,
+    CovalentDegreePolicy,
     SanityReport,
     check_bond_distances,
     check_covalent_degree,
@@ -413,6 +414,96 @@ class TestIntramolecularOverlapAndDegree:
         assert len(phosphorus) == 1
         assert phosphorus[0]["degree"] == 7
         assert phosphorus[0]["expected"] == {"mode": "max", "value": 6}
+
+
+def _chain(symbols, fractional, a, repeats=1):
+    """A periodic chain along x, written as one repeat unit and grown to a supercell."""
+    cell = np.diag([a, 10.0, 10.0])
+    atoms = Atoms(
+        symbols,
+        positions=np.asarray(fractional, dtype=float) @ cell,
+        cell=cell,
+        pbc=True,
+    )
+    crystal = MolecularCrystal.from_ase(atoms)
+    return crystal.get_supercell(repeats, 1, 1) if repeats > 1 else crystal
+
+
+def _degrees(crystal, symbol):
+    """Covalent degree of every atom of one element, via a policy that reports all."""
+    policy = CovalentDegreePolicy(
+        exact_degree={},
+        max_degree={symbol: 0},
+        terminal_elements=frozenset(),
+    )
+    violations = check_covalent_degree(crystal, policy=policy).details["violations"]
+    return sorted(v["degree"] for v in violations if v["symbol"] == symbol)
+
+
+class TestPeriodicContactCounting:
+    """Degree and overlap count contacts: an atom pair plus its lattice offset."""
+
+    @pytest.mark.parametrize("repeats", [1, 2, 3])
+    def test_parallel_contacts_count_in_primitive_cell_and_supercell(self, repeats):
+        """Each H of an H chain has two neighbours, however large the cell is.
+
+        In the repeat unit both neighbours of an atom are the same other atom,
+        reached through two different images.
+        """
+        chain = _chain("HH", [[0.0, 0.5, 0.5], [0.5, 0.5, 0.5]], a=1.48, repeats=repeats)
+        result = check_covalent_degree(chain)
+        assert not result.passed
+        assert len(result.details["violations"]) == 2 * repeats
+        assert {v["degree"] for v in result.details["violations"]} == {2}
+
+    @pytest.mark.parametrize("repeats", [1, 2, 3])
+    def test_contact_to_the_atoms_own_image_counts_toward_both_images(self, repeats):
+        """A carbon bonded to its own image and to one hydrogen has degree three."""
+        chain = _chain("CH", [[0.0, 0.5, 0.5], [0.0, 0.609, 0.5]], a=1.54, repeats=repeats)
+        assert _degrees(chain, "C") == [3] * repeats
+
+    def test_coordination_contacts_do_not_count_as_covalent(self):
+        atoms = Atoms(
+            "OHHZnZn",
+            positions=[
+                [5.0, 5.0, 5.0],
+                [5.96, 5.0, 5.0],
+                [4.76, 5.93, 5.0],
+                [5.0, 5.0, 7.1],
+                [5.0, 5.0, 2.9],
+            ],
+            cell=[10.0, 10.0, 10.0],
+            pbc=True,
+        )
+        crystal = MolecularCrystal.from_ase(atoms)
+        roles = {record.role for record in crystal.get_bond_records()}
+        assert roles == {"covalent", "coordination"}
+        assert _degrees(crystal, "O") == [2]
+
+    def test_exemption_follows_the_contact_not_the_atom_pair(self):
+        """A bonded H2 squeezed into a short cell overlaps its own neighbour image."""
+        atoms = Atoms(
+            "HH",
+            positions=[[0.0, 5.0, 5.0], [0.74, 5.0, 5.0]],
+            cell=[10.0, 10.0, 10.0],
+            pbc=True,
+        )
+        crystal = MolecularCrystal.from_ase(atoms)
+        assert check_intramolecular_overlap(crystal).passed
+
+        squeezed = crystal.transform_cell(
+            np.diag([1.25, 10.0, 10.0]), position_mode="rigid_fractional_com"
+        )
+        contacts = check_intramolecular_overlap(squeezed).details["contacts"]
+
+        assert [(c["pair"], c["image_shift"]) for c in contacts] == [((0, 1), (-1, 0, 0))]
+        assert contacts[0]["distance_A"] == pytest.approx(0.51)
+
+    @pytest.mark.parametrize("repeats", [1, 2, 3])
+    def test_bonded_chain_has_no_overlap_in_any_cell(self, repeats):
+        chain = _chain("CC", [[0.0, 0.5, 0.5], [0.5, 0.58, 0.5]], a=2.55, repeats=repeats)
+        assert check_intramolecular_overlap(chain).passed
+        assert check_covalent_degree(chain).passed
 
 
 class TestCheckTopologyPreservation:

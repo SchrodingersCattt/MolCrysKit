@@ -11,6 +11,8 @@ from molcrys_kit.analysis.interactions import LocalGeometry
 from molcrys_kit.analysis.stoichiometry import StoichiometryAnalyzer
 from molcrys_kit.constants.config import (
     KEY_ASYM_ID,
+    KEY_BOND_RECORDS_INFO,
+    KEY_IMAGE_SHIFT,
     KEY_LABEL,
     KEY_SYM_OP_INDEX,
     KEY_U_CART,
@@ -19,6 +21,7 @@ from molcrys_kit.constants.config import (
 from molcrys_kit.io import read_extxyz, read_mol_crystal, write_cif, write_extxyz
 from molcrys_kit.io.cif import identify_molecules
 from molcrys_kit.operations import add_hydrogens
+from molcrys_kit.operations.molecule_manipulation import translate_molecule
 from molcrys_kit.structures import CrystalMolecule, MolecularCrystal
 
 
@@ -841,3 +844,205 @@ def test_formula_unit_selection_uses_global_mic_in_highly_skew_cell():
     assert nitrogen.molecule_index == 2
     assert nitrogen.image_shift == (-10, 1, 0)
     assert shifted == pytest.approx((0.04, 0.05, 0.0))
+
+
+def _water(positions):
+    return MolecularCrystal.from_ase(
+        Atoms("OHH", positions=positions, cell=np.diag([10.0] * 3), pbc=True)
+    )
+
+
+def _unwrapped_input():
+    return _water([[0.3, 5, 5], [1.1, 5.3, 5], [-0.2, 5.8, 5]])
+
+
+def _translated_across_a_face():
+    crystal = _water([[4.0, 5, 5], [4.8, 5.3, 5], [3.5, 5.8, 5]])
+    return translate_molecule(crystal, 0, [-3.9, 0.0, 0.0])
+
+
+def _moved_in_place():
+    crystal = _water([[4.0, 5, 5], [4.8, 5.3, 5], [3.5, 5.8, 5]])
+    crystal.molecules[0].positions -= [3.9, 0.0, 0.0]
+    return crystal
+
+
+def _hydrogens_added_across_a_face():
+    atoms = Atoms(
+        "CO",
+        positions=[[9.5, 5, 5], [0.93, 5, 5]],
+        cell=np.diag([10.0] * 3),
+        pbc=True,
+    )
+    return add_hydrogens(MolecularCrystal.from_ase(atoms))
+
+
+def _chain_with_unwrapped_input():
+    atoms = Atoms(
+        "CC",
+        positions=[[0, 5, 5], [-1.275, 5.8, 5]],
+        cell=np.diag([2.55, 10, 10]),
+        pbc=True,
+    )
+    return MolecularCrystal.from_ase(atoms)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        _unwrapped_input,
+        _translated_across_a_face,
+        _moved_in_place,
+        _hydrogens_added_across_a_face,
+        _chain_with_unwrapped_input,
+    ],
+)
+def test_bond_images_are_counted_from_the_reported_sites(build):
+    crystal = build()
+
+    lattice = np.asarray(crystal.lattice, dtype=float)
+    sources = [
+        np.asarray(site.cartesian_position_A) - np.asarray(site.image_shift) @ lattice
+        for site in crystal.get_site_records()
+    ]
+    bonds = crystal.get_bond_records()
+    assert bonds
+    for bond in bonds:
+        rebuilt = (
+            sources[bond.right_global_index]
+            + np.asarray(bond.right_image_shift) @ lattice
+            - sources[bond.left_global_index]
+        )
+        np.testing.assert_allclose(rebuilt, bond.vector_A, atol=1e-8)
+
+
+@pytest.mark.parametrize("kind", ["parallel", "self"])
+def test_site_images_reject_inconsistent_periodic_contacts(kind):
+    # A real winding is legal. Changing a record's shift without its vector
+    # forces contradictory site-image differences for the same pair of atoms.
+    if kind == "parallel":
+        crystal = _chain_with_unwrapped_input()
+    else:
+        crystal = MolecularCrystal.from_ase(
+            Atoms("C", positions=[[0, 5, 5]], cell=[1.45, 10, 10], pbc=True)
+        )
+    assert crystal.get_connectivity_report().max_rank == 1
+    record = crystal.molecules[0].info["bond_records"][0]
+    record["right_image_shift"] = [-2, 0, 0]
+    with pytest.raises(ValueError, match="inconsistent site images"):
+        crystal.get_site_records()
+
+
+@pytest.mark.parametrize(
+    "changes, message",
+    [
+        ({"right_image_shift": [0, 0, 1]}, "non-periodic axis"),
+        ({"right_image_shift": [0.5, 0, 0]}, "integer"),
+        ({"vector": [np.nan, 0, 0]}, "malformed"),
+        ({"right": 5}, "malformed"),
+    ],
+)
+def test_site_images_reject_invalid_records(changes, message):
+    crystal = MolecularCrystal.from_ase(
+        Atoms(
+            "CO", positions=[[0, 5, 5], [1, 5, 5]], cell=[10] * 3,
+            pbc=(True, True, False),
+        )
+    )
+    crystal.molecules[0].info["bond_records"][0].update(changes)
+    with pytest.raises(ValueError, match=message):
+        crystal.get_site_records()
+
+
+@pytest.mark.parametrize("vector", [[1, 0, 10], [1.25, 0, 0]])
+def test_site_images_report_stale_bond_vectors(vector):
+    crystal = MolecularCrystal.from_ase(
+        Atoms(
+            "CO", positions=[[0, 5, 5], [1, 5, 5]], cell=[10] * 3,
+            pbc=(True, True, False),
+        )
+    )
+    crystal.molecules[0].info["bond_records"][0]["vector"] = vector
+    with pytest.warns(UserWarning, match="does not match the current coordinates"):
+        crystal.get_site_records()
+
+
+@pytest.mark.parametrize("kind", ["site", "edge"])
+def test_non_periodic_axis_has_no_site_or_graph_images(kind):
+    crystal = _unwrapped_input()
+    crystal.pbc = (True, True, False)
+    molecule = crystal.molecules[0]
+    molecule.info.pop("bond_records")
+    if kind == "site":
+        molecule.set_array(KEY_IMAGE_SHIFT, np.array([[0, 0, 1]] * 3))
+    else:
+        molecule.graph.edges[0, 1]["image_shift"] = [0, 0, 1]
+    with pytest.raises(ValueError, match="non-periodic axis"):
+        crystal.get_bond_records()
+
+
+def test_site_images_keep_the_first_atoms_reference():
+    crystal = _unwrapped_input()
+    molecule = crystal.molecules[0]
+    molecule.set_array(KEY_IMAGE_SHIFT, np.array([[2, -1, 0], [0, 0, 0], [1, 0, 0]]))
+    assert [site.image_shift for site in crystal.get_site_records()] == [
+        (2, -1, 0), (2, -1, 0), (2, -1, 0)
+    ]
+    np.testing.assert_array_equal(molecule.arrays[KEY_IMAGE_SHIFT][1], [0, 0, 0])
+
+
+def test_ase_rejects_fractional_bond_images_before_integer_conversion():
+    atoms = _chain_with_unwrapped_input().to_ase()
+    atoms.info[KEY_BOND_RECORDS_INFO][0]["right_image_shift"] = [0, 0, 0.5]
+    with pytest.raises(ValueError, match="integer"):
+        MolecularCrystal.from_ase_atoms(atoms)
+
+
+def test_ase_change_of_basis_renumbers_site_and_bond_images():
+    crystal = _chain_with_unwrapped_input()
+    atoms = crystal.to_ase()
+    atoms.set_array(KEY_IMAGE_SHIFT, np.array([[2, 0, 0], [2, 0, 0]]))
+    atoms.set_cell(atoms.cell.array[[1, 2, 0]], scale_atoms=False)
+    restored = MolecularCrystal.from_ase_atoms(atoms)
+
+    assert restored.get_site_records()[0].image_shift == (0, 0, 2)
+    assert [record.right_image_shift for record in restored.get_bond_records()] == [
+        (0, 0, record.right_image_shift[0]) for record in crystal.get_bond_records()
+    ]
+    np.testing.assert_array_equal(atoms.arrays[KEY_IMAGE_SHIFT][0], [2, 0, 0])
+
+
+@pytest.mark.parametrize("vacuum, new_vacuum", [(0, 0), (10, 18)])
+def test_ase_change_of_periodic_basis_is_independent_of_vacuum(vacuum, new_vacuum):
+    crystal = MolecularCrystal.from_ase(
+        Atoms(
+            "C", positions=[[0, 5, 0]], cell=[1.4, 10, vacuum],
+            pbc=(True, True, False),
+        )
+    )
+    atoms = crystal.to_ase()
+    atoms.set_cell([[0, 10, 0], [-1.4, 0, 0], [0, 0, new_vacuum]], scale_atoms=False)
+    (record,) = MolecularCrystal.from_ase_atoms(atoms).get_bond_records()
+    assert record.right_image_shift == (0, 1, 0)
+    assert record.vector_A == pytest.approx((-1.4, 0, 0))
+
+
+@pytest.mark.parametrize("order", [[1, 2, 0], [2, 0, 1]])
+def test_ase_image_labels_follow_a_permutation_of_the_periodic_axes(order):
+    crystal = MolecularCrystal.from_ase(
+        Atoms(
+            "C", positions=[[0, 5, 0]], cell=[1.4, 10, 12],
+            pbc=(True, True, False),
+        )
+    )
+    atoms = crystal.to_ase()
+    atoms.set_cell(atoms.cell.array[order], scale_atoms=False)
+    atoms.set_pbc(atoms.pbc[order])
+    (record,) = MolecularCrystal.from_ase_atoms(atoms).get_bond_records()
+    assert record.right_image_shift == tuple(np.array([-1, 0, 0])[order])
+    assert record.vector_A == pytest.approx((-1.4, 0, 0))
+
+    # The old third axis was open, even when the new third axis is periodic.
+    atoms.info[KEY_BOND_RECORDS_INFO][0]["right_image_shift"] = [0, 0, 1]
+    with pytest.raises(ValueError, match="non-periodic axis"):
+        MolecularCrystal.from_ase_atoms(atoms)

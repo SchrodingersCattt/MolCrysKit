@@ -50,26 +50,47 @@ def _strip_stale_frac_arrays(atoms_obj) -> None:
             del atoms_obj.arrays[key]
 
 
+def _bond_frame(molecule: "CrystalMolecule") -> tuple[np.ndarray, np.ndarray]:
+    """Select the same lattice and periodic axes as the public bond records.
+
+    A molecule constructed from bare ASE atoms may lack its own cell.
+    Standalone fragments use the cell and PBC they carry themselves.
+    """
+    crystal = molecule.crystal
+    if crystal is None:
+        cell, periodic = molecule.get_cell(), molecule.get_pbc()
+    else:
+        cell, periodic = crystal.lattice, crystal.pbc
+    return np.asarray(cell, dtype=float), np.asarray(periodic, dtype=bool)
+
+
 def _embedded_image_shifts(molecule: "CrystalMolecule") -> np.ndarray:
     """Return per-atom lattice images used to rebase legacy bond vectors.
 
-    A stored ``image_shift`` array is authoritative. Otherwise the images are
-    the cell floors of the current Cartesian coordinates, which is the image
-    difference already absorbed when a contiguous molecule was unwrapped.
+    Use the same convention as get_site_records before an edit discards the
+    CIF fractional coordinates. Only periodic axes contribute images, even in
+    a slab whose open cell vector is zero.
     """
+    cell, periodic = _bond_frame(molecule)
     stored = molecule.arrays.get("image_shift")
     if stored is not None and np.asarray(stored).shape == (len(molecule), 3):
-        return np.asarray(stored, dtype=int).copy()
+        images = np.asarray(stored, dtype=int).copy()
+    else:
+        fractional = molecule.get_positions() @ np.linalg.pinv(cell)
+        keys = (KEY_FRAC_X, KEY_FRAC_Y, KEY_FRAC_Z)
+        if all(key in molecule.arrays for key in keys):
+            source = np.asarray([molecule.arrays[key] for key in keys], dtype=float).T
+            images = np.rint(fractional - source)
+        else:
+            images = np.floor(fractional + 1e-10)
+        images = np.where(periodic, images, 0).astype(int)
 
-    image_shifts = np.zeros((len(molecule), 3), dtype=int)
-    cell = np.asarray(molecule.get_cell(), dtype=float)
-    has_cell = cell.shape == (3, 3) and abs(float(np.linalg.det(cell))) > 1e-12
-    if not has_cell or len(molecule) == 0:
-        return image_shifts
-    periodic = np.asarray(molecule.get_pbc(), dtype=bool)
-    fractional = np.asarray(molecule.get_positions(), dtype=float) @ np.linalg.inv(cell)
-    image_shifts[:, periodic] = np.floor(fractional[:, periodic] + 1e-12).astype(int)
-    return image_shifts
+    if molecule.info.get("bond_records"):
+        from .crystal import _images_matching_records
+
+        indices = molecule.info.get("atom_indices", range(len(molecule)))
+        return _images_matching_records(molecule, indices, images, cell, periodic)
+    return images
 
 
 def _refresh_contiguous_bond_geometry(
@@ -78,8 +99,9 @@ def _refresh_contiguous_bond_geometry(
 ) -> None:
     """Refresh canonical edge geometry for contiguous molecular coordinates.
 
-    A ``CrystalMolecule`` stores an unwrapped coordinate image, so every cached
-    graph edge uses a zero lattice-image shift. Explicit
+    A freshly unwrapped molecule has zero graph edge shifts. When an edit
+    supplies the original ``image_shifts``, carry each graph edge's offset
+    from the stored positions, including bonds split by ASE wrapping. Explicit
     ``info['bond_records']`` keep the endpoint indices and per-contact image
     shifts stored by their producer. CIF identification stores crystal-global
     endpoints, and ``MolecularCrystal.get_bond_records`` accepts a legacy
@@ -91,34 +113,60 @@ def _refresh_contiguous_bond_geometry(
     ``image_shifts`` captured before a coordinate edit so a motion that crosses
     a cell face does not rebase those contacts onto a different lattice image.
     When it is omitted, stored images or the floors of the current coordinates
-    are used. A missing record list is filled from the cached graph.
+    are used. A missing record list is filled from the cached graph when
+    the molecule has an atom index map or stands alone.
     """
     positions = np.asarray(molecule.get_positions(), dtype=float)
     legacy_records = molecule.info.get("bond_records")
+    cell, _ = _bond_frame(molecule)
+    if image_shifts is not None:
+        image_shifts = np.asarray(image_shifts, dtype=int)
+        if image_shifts.shape != (len(molecule), 3):
+            raise ValueError("image_shifts must have shape (n_atoms, 3)")
 
     if molecule._graph is not None:
         symbols = molecule.get_chemical_symbols()
-        from .connectivity import classify_bond_role
+        from .connectivity import resolve_bond_role
 
+        # New records name atoms the way ``get_bond_records`` looks them up.
+        names = molecule.info.get("atom_indices")
+        if names is None or len(names) != len(molecule):
+            names = range(len(molecule))
         records = []
         for atom_i, atom_j, edge_data in molecule._graph.edges(data=True):
             left, right = sorted((int(atom_i), int(atom_j)))
-            vector = positions[right] - positions[left]
             image_shift = np.zeros(3, dtype=int)
+            record_shift = image_shift
+            if image_shifts is not None:
+                image_shift = np.asarray(
+                    edge_data.get("image_shift", image_shift), dtype=int
+                )
+                record_shift = image_shift + image_shifts[right] - image_shifts[left]
+            vector = positions[right] - positions[left] + image_shift @ cell
             edge_data["vector"] = vector.copy()
             distance = float(np.linalg.norm(vector))
             edge_data["distance"] = distance
             edge_data["image_shift"] = image_shift
             records.append(
                 {
-                    "left": left,
-                    "right": right,
-                    "right_image_shift": [0, 0, 0],
+                    "left": int(names[left]),
+                    "right": int(names[right]),
+                    "right_image_shift": record_shift.tolist(),
                     "vector": [float(value) for value in vector],
-                    "role": classify_bond_role(symbols[left], symbols[right], distance),
+                    "role": resolve_bond_role(
+                        edge_data.get("role"), symbols[left], symbols[right], distance
+                    ),
                 }
             )
         if not legacy_records:
+            if molecule.crystal is not None and molecule.info.get("atom_indices") is None:
+                # Only the owning crystal knows the flat ordering of a replica.
+                # Its public records already read the refreshed graph directly.
+                return
+            if records:
+                # A standalone fragment may be inserted after other atoms.
+                # Record its current numbering so the crystal can rebase it.
+                molecule.info["atom_indices"] = list(names)
             molecule.info["bond_records"] = sorted(
                 records,
                 key=lambda record: (record["left"], record["right"]),
@@ -132,14 +180,9 @@ def _refresh_contiguous_bond_geometry(
     # or self-image edges.  Preserve the complete legacy payload and refresh
     # each vector against its own stored image shift instead of rebuilding the
     # payload from graph edges (which would silently drop those records).
-    cell = np.asarray(molecule.get_cell(), dtype=float)
-    has_cell = cell.shape == (3, 3) and abs(float(np.linalg.det(cell))) > 1e-12
-    if image_shifts is None:
-        shifts_by_atom = _embedded_image_shifts(molecule)
-    else:
-        shifts_by_atom = np.asarray(image_shifts, dtype=int)
-        if shifts_by_atom.shape != (len(molecule), 3):
-            raise ValueError("image_shifts must have shape (n_atoms, 3)")
+    shifts_by_atom = (
+        _embedded_image_shifts(molecule) if image_shifts is None else image_shifts
+    )
 
     global_indices = molecule.info.get("atom_indices")
     if global_indices is None:
@@ -164,9 +207,8 @@ def _refresh_contiguous_bond_geometry(
         if not (0 <= left_local < len(molecule) and 0 <= right_local < len(molecule)):
             continue
         vector = positions[right_local] - positions[left_local]
-        if has_cell:
-            current_shift = shifts_by_atom[right_local] - shifts_by_atom[left_local]
-            vector = vector + (record_shift - current_shift) @ cell
+        current_shift = shifts_by_atom[right_local] - shifts_by_atom[left_local]
+        vector = vector + (record_shift - current_shift) @ cell
         refreshed_record = dict(raw)
         # Keep the producer's endpoint indices. CIF records are crystal-global;
         # ``MolecularCrystal.get_bond_records`` rejects endpoints that are not
@@ -175,6 +217,119 @@ def _refresh_contiguous_bond_geometry(
         refreshed_record["vector"] = [float(value) for value in vector]
         refreshed.append(refreshed_record)
     molecule.info["bond_records"] = refreshed
+
+
+def _set_positions_carrying_bonds(
+    molecule: "CrystalMolecule",
+    positions: np.ndarray,
+    new_cell: np.ndarray | None = None,
+) -> None:
+    """Move a molecule's atoms and carry its cached bond geometry with them.
+
+    A contact vector is the separation of its endpoints in this molecule plus a
+    lattice translation. The separation follows the new positions and the
+    translation is kept, so a contact stays on its periodic image whichever
+    coordinates its ``right_image_shift`` was counted from. Topology, shifts,
+    and roles are not touched. CIF ``frac_*`` arrays are dropped.
+
+    Pass ``new_cell`` when the coordinates move into a different lattice: the
+    translation then keeps its integer coefficients. ``molecule.cell`` must
+    still be the lattice the cached vectors belong to.
+    """
+    old_positions = molecule.get_positions()
+    old_cell = np.asarray(molecule.get_cell(), dtype=float)
+    molecule.set_positions(np.asarray(positions, dtype=float))
+    _strip_stale_frac_arrays(molecule)
+    new_positions = molecule.get_positions()
+
+    def carried(vector, left: int, right: int) -> np.ndarray:
+        translation = np.asarray(vector, dtype=float) - (
+            old_positions[right] - old_positions[left]
+        )
+        if new_cell is not None and abs(float(np.linalg.det(old_cell))) > 1e-12:
+            images = np.rint(np.linalg.solve(old_cell.T, translation))
+            translation = images @ np.asarray(new_cell, dtype=float)
+        return new_positions[right] - new_positions[left] + translation
+
+    graph = getattr(molecule, "_graph", None)
+    if graph is not None:
+        for first, second, edge_data in graph.edges(data=True):
+            left, right = sorted((int(first), int(second)))
+            if "vector" in edge_data:
+                vector = carried(edge_data["vector"], left, right)
+                edge_data["vector"] = vector
+            else:
+                vector = new_positions[right] - new_positions[left]
+                if "image_shift" in edge_data:
+                    # Bare ASE molecules need not carry their parent's cell.
+                    cell = new_cell
+                    if cell is None:
+                        cell = getattr(molecule.crystal, "lattice", old_cell)
+                    vector = vector + np.asarray(edge_data["image_shift"]) @ cell
+                    edge_data["vector"] = vector
+            edge_data["distance"] = float(np.linalg.norm(vector))
+
+    records = molecule.info.get("bond_records")
+    if not records:
+        return
+    global_indices = molecule.info.get("atom_indices")
+    if global_indices is None:
+        global_indices = range(len(molecule))
+    global_to_local = {int(index): local for local, index in enumerate(global_indices)}
+
+    # Build new records: the payload may be shared with the molecule this one
+    # was copied from.
+    carried_records = []
+    for raw in records:
+        record = dict(raw)
+        try:
+            left = global_to_local[int(raw["left"])]
+            right = global_to_local[int(raw["right"])]
+            record["vector"] = [
+                float(value) for value in carried(raw["vector"], left, right)
+            ]
+        except (KeyError, TypeError, ValueError):
+            pass  # ``get_bond_records`` cannot map these records either.
+        carried_records.append(record)
+    molecule.info["bond_records"] = carried_records
+
+
+def _move_contiguous_atoms(
+    molecule: "CrystalMolecule",
+    positions: np.ndarray,
+) -> None:
+    """:func:`_set_positions_carrying_bonds` for an edited contiguous molecule.
+
+    A graph-only contact can reach a different image of a stored atom.
+    Keep that graph after carrying its vectors instead of making it contiguous.
+    """
+    images = None
+    if molecule._graph is not None and not molecule.info.get("bond_records"):
+        images = _embedded_image_shifts(molecule)
+    _set_positions_carrying_bonds(molecule, positions)
+    if images is not None:
+        _refresh_contiguous_bond_geometry(molecule, image_shifts=images)
+
+
+def _rotate_bond_vectors(molecule: "CrystalMolecule", matrix: np.ndarray) -> None:
+    """Rotate the cached bond vectors (``vector @ matrix``) with the molecule.
+
+    Use this when the lattice rotates with the coordinates, so every contact
+    stays on its periodic image.
+    """
+    graph = getattr(molecule, "_graph", None)
+    if graph is not None:
+        for _, _, edge_data in graph.edges(data=True):
+            if "vector" in edge_data:
+                edge_data["vector"] = np.asarray(edge_data["vector"]) @ matrix
+    records = molecule.info.get("bond_records")
+    if records:
+        molecule.info["bond_records"] = [
+            {**record, "vector": (np.asarray(record["vector"]) @ matrix).tolist()}
+            if "vector" in record
+            else dict(record)
+            for record in records
+        ]
 
 
 class CrystalMolecule(Atoms):
@@ -424,6 +579,8 @@ class CrystalMolecule(Atoms):
             )
             from ..analysis.interactions.bonding import get_bonding_threshold
 
+            from .connectivity import classify_bond_role
+
             radii = [
                 get_atomic_radius(s) if has_atomic_radius(s) else 0.5 for s in symbols
             ]
@@ -436,7 +593,12 @@ class CrystalMolecule(Atoms):
                     radii[i], radii[j], is_metal_flags[i], is_metal_flags[j]
                 )
                 if distance < threshold:
-                    self._graph.add_edge(i, j, distance=distance)
+                    self._graph.add_edge(
+                        i,
+                        j,
+                        distance=distance,
+                        role=classify_bond_role(symbols[i], symbols[j], distance),
+                    )
 
     def get_centroid(self) -> np.ndarray:
         """

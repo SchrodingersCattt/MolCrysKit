@@ -1,4 +1,4 @@
-"""Versioned finite chemical graph metadata for ASE/ExtXYZ structures.
+"""Versioned chemical graph metadata for ASE/ExtXYZ structures.
 
 MCK-LN1 transports identity, atom and bond attributes, and inference status;
 its graph-only use here intentionally drops coordinate embeddings and source
@@ -21,11 +21,31 @@ from ..chemistry.models import (
     EvidenceSource,
     FiniteChemicalEntity,
     InferenceStatus,
+    PeriodicChemicalEntity,
 )
-from ..constants.config import KEY_ATOM_ID
+from ..chemistry.topology import analyze_periodic_topology
+from ..constants.config import (
+    CIF_LEGACY_COINCIDENCE_TOLERANCE_A,
+    KEY_ATOM_ID,
+    KEY_BOND_RECORDS_INFO,
+    PERIODIC_NEIGHBOR_TOLERANCE_A,
+)
+from ..utils.lattice_mic import minimum_image_cartesian
+from ._supercell_periodic import contact_images
 
 CHEMISTRY_INFO_KEY = "_molcrys_finite_chemistry_v1"
 CHEMISTRY_RETENTION_KEY = "molcrys_chemistry_retention"
+# How ``atom2_image_shift`` was counted in a payload. Payloads without the key
+# come from releases that copied the bond record's source-site image.
+_SHIFT_CONVENTION_KEY = "image_shift_convention"
+_EMBEDDING_SHIFTS = "embedding"
+# The contact each bond of a component names, so that its image can be counted
+# again from the atoms that are imported.
+_CONTACT_VECTORS_KEY = "contact_vectors_A"
+# Chains, layers and frameworks travel in the same MCK-LN1 notation.
+_GRAPHS = (FiniteChemicalEntity, PeriodicChemicalEntity)
+_FINITE_STATUS = "complete_finite_graphs"
+_PERIODIC_STATUS = "complete_graphs"
 _NOT_PRESERVED = (
     "embedding",
     "source_evidence",
@@ -137,8 +157,8 @@ def _decode_notation(value: Any) -> FiniteChemicalEntity:
         entity = from_line_notation(value, dialect="mck-ln")
     except (ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
         raise ValueError("finite chemistry metadata: invalid MCK-LN1 graph") from exc
-    if not isinstance(entity, FiniteChemicalEntity) or entity.embedding is not None:
-        _fail("only finite, embedding-free MCK-LN1 graphs are supported")
+    if not isinstance(entity, _GRAPHS) or entity.embedding is not None:
+        _fail("only embedding-free finite or periodic MCK-LN1 graphs are supported")
     return entity
 
 
@@ -155,8 +175,44 @@ def _unsupported(reason: str) -> str:
     return json.dumps({"version": 1, "status": "unsupported", "reason": reason})
 
 
+def _contact_vectors(entity: Any, atoms: Any, index_of: dict) -> list:
+    """The contact of each bond, as a vector from ``atom1`` to ``atom2``.
+
+    A shift counts from the entity's embedding. Atoms that left it by lattice
+    translations alone are therefore read at their embedded positions; otherwise
+    the exported positions are used.
+    """
+    cell = np.asarray(atoms.cell, dtype=float)
+    inverse = np.linalg.pinv(cell)
+    positions = atoms.get_positions()
+    embedding = entity.embedding
+    if (
+        embedding is not None
+        and embedding.coordinate_system == "cartesian"
+        # An embedding left behind by renamed atoms places none of them.
+        and dict(embedding.coordinates_A).keys() >= {a.atom_id for a in entity.atoms}
+    ):
+        counted = positions.copy()
+        for atom in entity.atoms:
+            counted[index_of[atom.atom_id]] = embedding.position(atom.atom_id)
+        moved = positions - counted
+        images = np.where(atoms.pbc, np.rint(moved @ inverse), 0)
+        if np.allclose(
+            moved, images @ cell, atol=PERIODIC_NEIGHBOR_TOLERANCE_A, rtol=0
+        ):
+            positions = counted
+    return [
+        (
+            positions[index_of[bond.atom2_id]]
+            - positions[index_of[bond.atom1_id]]
+            + np.asarray(bond.atom2_image_shift) @ cell
+        ).tolist()
+        for bond in entity.bonds
+    ]
+
+
 def encode_finite_chemistry(crystal: Any, atoms: Any) -> str | None:
-    """Encode complete finite graphs, or an explicit non-roundtrippable marker."""
+    """Encode complete graphs, or an explicit non-roundtrippable marker."""
     chemistry = crystal.chemistry
     molecule_entities = tuple(
         molecule.chemical_entity for molecule in crystal.molecules
@@ -164,15 +220,14 @@ def encode_finite_chemistry(crystal: Any, atoms: Any) -> str | None:
     if chemistry is None and all(entity is None for entity in molecule_entities):
         return None
     if any(
-        entity is not None and not isinstance(entity, FiniteChemicalEntity)
+        entity is not None and not isinstance(entity, _GRAPHS)
         for entity in molecule_entities
     ):
-        return _unsupported("a molecule has a non-finite chemical entity")
+        return _unsupported("a molecule has no atom-level chemical graph")
     if chemistry is not None and any(
-        not isinstance(component, FiniteChemicalEntity)
-        for component in chemistry.components
+        not isinstance(component, _GRAPHS) for component in chemistry.components
     ):
-        return _unsupported("crystal chemistry contains a non-finite component")
+        return _unsupported("crystal chemistry has a component without atoms")
 
     flat_ids, groups = _atom_partition(atoms)
     if len(groups) != len(crystal.molecules):
@@ -216,12 +271,13 @@ def encode_finite_chemistry(crystal: Any, atoms: Any) -> str | None:
             _fail("molecule and crystal chemistry disagree")
         components[index] = entity
     if not components or any(entity is None for entity in components):
-        return _unsupported("finite chemistry is not available for every molecule")
+        return _unsupported("chemistry is not available for every molecule")
 
     records = []
+    index_of = {atom_id: index for index, atom_id in enumerate(flat_ids)}
     for index, entity in enumerate(components):
         graph = _graph_only(entity)
-        ids = tuple(atom.atom_id for atom in graph.atoms)
+        ids =tuple(atom.atom_id for atom in graph.atoms)
         # MCK-LN1 uses '~' as an atom-field delimiter but its current writer
         # does not escape '~' in arbitrary stable IDs. Use local aliases only
         # inside the notation and retain the original IDs in the JSON record.
@@ -230,12 +286,23 @@ def encode_finite_chemistry(crystal: Any, atoms: Any) -> str | None:
         value = to_line_notation(aliased, dialect="mck-ln").value
         if _graph_only(_decode_notation(value)) != aliased:
             _fail("the graph cannot be represented faithfully by MCK-LN1")
-        records.append({"molecule_index": index, "atom_ids": ids, "graph": value})
+        records.append(
+            {
+                "molecule_index": index,
+                "atom_ids": ids,
+                "graph": value,
+                _CONTACT_VECTORS_KEY: _contact_vectors(entity, atoms, index_of),
+            }
+        )
     return json.dumps(
         {
             "version": 1,
-            "status": "complete_finite_graphs",
+            # Releases that read finite graphs only refuse the other status.
+            "status": _FINITE_STATUS
+            if all(isinstance(entity, FiniteChemicalEntity) for entity in components)
+            else _PERIODIC_STATUS,
             "format": "MCK-LN1",
+            _SHIFT_CONVENTION_KEY: _EMBEDDING_SHIFTS,
             "crystal_status": chemistry.status.value if chemistry is not None else None,
             "components": records,
             "not_preserved": list(_NOT_PRESERVED),
@@ -245,7 +312,7 @@ def encode_finite_chemistry(crystal: Any, atoms: Any) -> str | None:
 
 
 def decode_finite_chemistry(atoms: Any, raw: Any) -> tuple:
-    """Validate and decode complete finite graphs before making a crystal."""
+    """Validate and decode complete graphs before making a crystal."""
     if not isinstance(raw, str) or not raw.strip():
         _fail("payload must be a nonempty JSON string")
     try:
@@ -263,7 +330,7 @@ def decode_finite_chemistry(atoms: Any, raw: Any) -> tuple:
             f"cannot restore unsupported chemistry: {payload.get('reason', 'unknown reason')}"
         )
     if (
-        payload.get("status") != "complete_finite_graphs"
+        payload.get("status") not in {_FINITE_STATUS, _PERIODIC_STATUS}
         or payload.get("format") != "MCK-LN1"
     ):
         _fail("unsupported or missing graph format")
@@ -307,7 +374,200 @@ def decode_finite_chemistry(atoms: Any, raw: Any) -> tuple:
         entities[index] = entity
     if any(entity is None for entity in entities):
         _fail("components must cover every molecule")
+    convention = payload.get(_SHIFT_CONVENTION_KEY)
+    if convention is None:
+        entities = _count_from_coordinates(atoms, flat_ids, entities)
+    elif convention != _EMBEDDING_SHIFTS:
+        _fail("unsupported image shift convention")
     return flat_ids, tuple(entities), crystal_status
+
+
+def count_images_from_atoms(atoms: Any, raw: str, decoded: tuple) -> tuple:
+    """Count every bond image of ``decoded`` again from ``atoms``.
+
+    For an import that builds a new crystal: atoms may have moved, or been
+    moved by lattice vectors, since the payload was written.
+    ``decode_finite_chemistry`` itself keeps the declared shifts, for readers
+    which check them against the atoms they are given.
+    """
+    flat_ids, entities, status = decoded
+    payload = json.loads(raw)
+    if payload.get(_SHIFT_CONVENTION_KEY) != _EMBEDDING_SHIFTS:
+        return decoded  # Already counted from these atoms.
+    vectors = [None] * len(entities)
+    for record in payload["components"]:
+        vectors[record["molecule_index"]] = record.get(_CONTACT_VECTORS_KEY)
+    entities = _follow_contacts(atoms, flat_ids, entities, vectors)
+    return flat_ids, tuple(entities), status
+
+
+def _follow_contacts(
+    atoms: Any, flat_ids: tuple[str, ...], entities: tuple, vectors: list
+) -> list:
+    """Give each bond the image its stored contact has between ``atoms``.
+
+    A bond whose contact no longer has one clear image is refused.
+    """
+    cell = np.asarray(atoms.cell, dtype=float)
+    inverse = np.linalg.pinv(cell)
+    pbc = np.asarray(atoms.pbc, dtype=bool)
+    positions = atoms.get_positions()
+    index_of = {atom_id: index for index, atom_id in enumerate(flat_ids)}
+
+    def followed(bond, vector):
+        first, second = index_of[bond.atom1_id], index_of[bond.atom2_id]
+        images = contact_images(
+            vector, positions[second] - positions[first], cell, inverse, pbc, True
+        )
+        if images is None:
+            _fail(
+                f"cannot tell which periodic contact bond "
+                f"{bond.atom1_id}-{bond.atom2_id} means after its atoms moved; "
+                f"delete atoms.info[{CHEMISTRY_INFO_KEY!r}] to import the "
+                "structure without chemistry"
+            )
+        return replace(bond, atom2_image_shift=tuple(int(v) for v in images))
+
+    result = []
+    for entity, raw in zip(entities, vectors):
+        try:
+            values = np.asarray(raw, dtype=float).reshape(len(entity.bonds), 3)
+        except (TypeError, ValueError):
+            values = None
+        if values is None or not np.all(np.isfinite(values)):
+            _fail("missing or invalid contact vectors")
+        bonds = tuple(
+            followed(bond, vector) for bond, vector in zip(entity.bonds, values)
+        )
+        result.append(_with_recounted_bonds(entity, bonds, pbc))
+    return result
+
+
+def _with_recounted_bonds(entity: Any, bonds: tuple, pbc: Any) -> Any:
+    """``entity`` with ``bonds``, whose images were counted again.
+
+    Moving atoms by lattice vectors leaves every cycle translation alone. A
+    change of cell basis renumbers them, and the generators with them.
+    """
+    ids = tuple(atom.atom_id for atom in entity.atoms)
+    axes = tuple(bool(flag) for flag in pbc)
+    before = analyze_periodic_topology(ids, entity.bonds, periodic_axes=axes)
+    after = analyze_periodic_topology(ids, bonds, periodic_axes=axes)
+    if after == before:
+        return replace(entity, bonds=bonds)
+    if after.rank != getattr(entity, "periodic_rank", 0):
+        _fail("the recounted bond images change the periodicity of a graph")
+    if not after.rank:
+        return replace(entity, bonds=bonds)
+    return replace(
+        entity, bonds=bonds, translation_generators=after.translation_generators
+    )
+
+
+def _recorded_contacts(atoms: Any) -> dict[tuple[int, int], list[tuple]]:
+    """Read serialized ``(label, vector)`` contacts, ordered low to high index."""
+    contacts: dict[tuple[int, int], list[tuple]] = {}
+    for raw in atoms.info.get(KEY_BOND_RECORDS_INFO, ()):
+        try:
+            left, right = int(raw["left"]), int(raw["right"])
+            label = np.asarray(raw["right_image_shift"], dtype=int).reshape(3)
+            vector = np.asarray(raw["vector"], dtype=float).reshape(3)
+        except (KeyError, TypeError, ValueError):
+            continue
+        if right < left:
+            left, right, label, vector = right, left, -label, -vector
+        contacts.setdefault((left, right), []).append((label, vector))
+    return contacts
+
+
+def _count_from_coordinates(
+    atoms: Any, flat_ids: tuple[str, ...], entities: list
+) -> list:
+    """Move shifts from a payload without a convention onto the coordinates.
+
+    A pair with several recorded contacts is converted only when the stored
+    shift names exactly one of them under both readings. Any other pair has one
+    bonded contact (``to_ase`` writes the records whenever a pair has more):
+    its recorded vector if that fits the coordinates. Without one, the stored
+    shift counts from the two sites wrapped into the cell, which names the
+    contact. It is accepted when it is the separation of the stored atoms or
+    their minimum image, and refused otherwise: a long bond is never exchanged
+    for a shorter image. A self-image shift is the same under both readings.
+    """
+    cell = np.asarray(atoms.cell, dtype=float)
+    if abs(float(np.linalg.det(cell))) <= 1e-12:
+        return entities
+    positions = atoms.get_positions()
+    index_of = {atom_id: index for index, atom_id in enumerate(flat_ids)}
+    contacts = _recorded_contacts(atoms)
+    fractional = positions @ np.linalg.inv(cell)
+    # An atom this close to a face may have been wrapped from either side.
+    margin = CIF_LEGACY_COINCIDENCE_TOLERANCE_A / np.linalg.norm(cell, axis=1)
+    on_face = np.any(
+        (np.abs(fractional - np.rint(fractional)) <= margin) & atoms.pbc, axis=1
+    )
+    wrapping = np.where(atoms.pbc, np.floor(fractional), 0).astype(int)
+
+    def refuse(bond):
+        _fail(
+            f"cannot tell which periodic contact bond "
+            f"{bond.atom1_id}-{bond.atom2_id} means"
+        )
+
+    def named(bond, first, second, shift, separation):
+        """Image of a contact that no record of these coordinates names."""
+        nearest = minimum_image_cartesian(separation, cell, atoms.pbc)
+        if on_face[first] or on_face[second]:
+            # The wrapped sites are not known; only agreement is safe.
+            if not same(separation, nearest):
+                refuse(bond)
+            return (0, 0, 0)
+        images = np.where(atoms.pbc, shift - (wrapping[second] - wrapping[first]), 0)
+        vector = separation + images @ cell
+        if not (same(vector, separation) or same(vector, nearest)):
+            refuse(bond)
+        return tuple(int(value) for value in images)
+
+    def same(left, right) -> bool:
+        return np.allclose(left, right, atol=PERIODIC_NEIGHBOR_TOLERANCE_A, rtol=0)
+
+    def images_of(vector, separation):
+        """Shift that turns ``separation`` into ``vector``, if any does."""
+        images = np.rint(np.linalg.solve(cell.T, vector - separation)).astype(int)
+        images[~atoms.pbc] = 0
+        if not same(separation + images @ cell, vector):
+            return None
+        return tuple(int(value) for value in images)
+
+    def converted(bond):
+        first, second = index_of[bond.atom1_id], index_of[bond.atom2_id]
+        if first == second:
+            return bond
+        sign = -1 if second < first else 1
+        pair = (min(first, second), max(first, second))
+        shift = np.asarray(bond.atom2_image_shift, dtype=int)
+        separation = positions[second] - positions[first]
+        recorded = [(sign * label, sign * v) for label, v in contacts.get(pair, ())]
+        if len(recorded) > 1:
+            meant = [
+                vector
+                for label, vector in recorded
+                if np.array_equal(label, shift)
+                or same(separation + shift @ cell, vector)
+            ]
+            images = images_of(meant[0], separation) if len(meant) == 1 else None
+            if images is None:
+                refuse(bond)
+        else:
+            images = images_of(recorded[0][1], separation) if recorded else None
+            if images is None:
+                images = named(bond, first, second, shift, separation)
+        return replace(bond, atom2_image_shift=images)
+
+    return [
+        replace(entity, bonds=tuple(converted(bond) for bond in entity.bonds))
+        for entity in entities
+    ]
 
 
 def attach_finite_chemistry(crystal: Any, decoded: tuple) -> None:
@@ -317,14 +577,19 @@ def attach_finite_chemistry(crystal: Any, decoded: tuple) -> None:
         _fail("reconstructed molecule partition changed")
     for molecule, entity in zip(crystal.molecules, entities):
         molecule.chemical_entity = entity
+    kind = (
+        "finite graphs"
+        if all(isinstance(entity, FiniteChemicalEntity) for entity in entities)
+        else "graphs"
+    )
     crystal.metadata[CHEMISTRY_RETENTION_KEY] = {
-        "format": "MCK-LN1 finite graphs",
+        "format": f"MCK-LN1 {kind}",
         "not_preserved": list(_NOT_PRESERVED),
     }
     if crystal_status is not None:
         evidence = Evidence(
             source=EvidenceSource.LINE_NOTATION,
-            method="ASE/ExtXYZ MCK-LN1 finite graph import",
+            method=f"ASE/ExtXYZ MCK-LN1 {kind[:-1]} import",
             detail="Original evidence and embedding were not retained.",
         )
         crystal._set_chemistry(
@@ -334,7 +599,7 @@ def attach_finite_chemistry(crystal: Any, decoded: tuple) -> None:
                 status=crystal_status,
                 evidence=(evidence,),
                 warnings=(
-                    "ASE/ExtXYZ preserved finite chemical graphs only; source evidence, "
+                    "ASE/ExtXYZ preserved chemical graphs only; source evidence, "
                     "warnings, alternatives and embeddings were not retained.",
                 ),
             )

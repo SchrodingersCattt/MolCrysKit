@@ -17,6 +17,7 @@ from typing import Optional, Sequence
 
 import numpy as np
 
+from ..structures._supercell_periodic import crossing_contacts
 from ..structures.crystal import MolecularCrystal
 from ..structures.molecule import CrystalMolecule
 
@@ -649,6 +650,10 @@ def write_cif(
     all_masses = []
     molecule_offsets = []
     all_bond_edges = []
+    # Note the graphs the crystal already holds before reading its contacts,
+    # which may perceive more of them.
+    materialized = [getattr(mol, "_graph", None) for mol in crystal.molecules]
+    crossing = crossing_contacts(crystal)
 
     for molecule_index, mol in enumerate(crystal.molecules):
         molecule_offsets.append(len(all_symbols))
@@ -772,9 +777,17 @@ def write_cif(
         # Preserve an already-materialized molecular graph.  Do not trigger
         # fresh geometric bond perception for molecules that have no graph:
         # explicit template connectivity is the source of truth here.
-        graph = getattr(mol, "_graph", None)
+        graph = materialized[molecule_index]
         if graph is not None:
-            for left, right, edge_data in graph.edges(data=True):
+            periodic_vectors = crossing.get(molecule_index, {})
+            # A contact with an atom's own image, or between two images of a
+            # pair the graph does not join, is held by the records alone.
+            record_only = [
+                (left, right, {})
+                for left, right in sorted(periodic_vectors)
+                if not graph.has_edge(left, right)
+            ]
+            for left, right, edge_data in [*graph.edges(data=True), *record_only]:
                 left = int(left)
                 right = int(right)
                 if not (0 <= left < len(mol) and 0 <= right < len(mol)):
@@ -788,22 +801,34 @@ def write_cif(
                             - np.asarray(positions[left], dtype=float)
                         )
                     )
-                all_bond_edges.append(
-                    (
-                        molecule_offset + left,
-                        molecule_offset + right,
-                        distance,
-                        _cif_bond_token(edge_data),
-                        _cif_bond_annotations(edge_data),
-                        _p1_bond_symmetry_code(
-                            positions[left],
-                            positions[right],
-                            all_frac_positions[molecule_offset + left],
-                            all_frac_positions[molecule_offset + right],
-                            crystal.lattice,
-                        ),
+                # One row per contact: where the pair meets across a cell
+                # boundary, the records name the bonded images.
+                images = periodic_vectors.get((min(left, right), max(left, right)))
+                if images is None:
+                    contacts = [(positions[right], distance)]
+                else:
+                    sign = 1.0 if left < right else -1.0
+                    contacts = [
+                        (positions[left] + sign * v, float(np.linalg.norm(v)))
+                        for v in images
+                    ]
+                for end, length in contacts:
+                    all_bond_edges.append(
+                        (
+                            molecule_offset + left,
+                            molecule_offset + right,
+                            length,
+                            _cif_bond_token(edge_data),
+                            _cif_bond_annotations(edge_data),
+                            _p1_bond_symmetry_code(
+                                positions[left],
+                                end,
+                                all_frac_positions[molecule_offset + left],
+                                all_frac_positions[molecule_offset + right],
+                                crystal.lattice,
+                            ),
+                        )
                     )
-                )
 
     def _sanitise_label(label, symbol: str, atom_index: int) -> str:
         text = str(label).strip() if label is not None else ""
@@ -1569,10 +1594,21 @@ def write_cif_asu(
     seen_bonds = set()
     for molecule_index, molecule in enumerate(crystal.molecules):
         info = getattr(molecule, "info", {}) or {}
-        raw_pairs = info.get("forward_connectivity") or info.get("bond_pairs")
-        if raw_pairs is None:
+        # ``forward_connectivity`` and graph edges name atoms of the molecule.
+        # ``bond_pairs`` read from a CIF name atoms of the whole crystal.
+        raw_pairs = info.get("forward_connectivity")
+        if not raw_pairs:
             graph = getattr(molecule, "_graph", None)
-            raw_pairs = list(graph.edges()) if graph is not None else []
+            if graph is not None:
+                raw_pairs = list(graph.edges())
+            else:
+                indices = info.get("atom_indices", range(len(molecule)))
+                local = {int(value): i for i, value in enumerate(indices)}
+                raw_pairs = [
+                    (local[left], local[right])
+                    for left, right in info.get("bond_pairs", ())
+                    if left in local and right in local
+                ]
         for raw_pair in raw_pairs:
             try:
                 left, right = int(raw_pair[0]), int(raw_pair[1])

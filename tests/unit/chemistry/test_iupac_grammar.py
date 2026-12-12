@@ -423,3 +423,226 @@ def test_bis_glutathione_carbonyl_stays_outside_the_grammar() -> None:
     assert result.kind is NamingKind.IUPAC_COMPOSITION_DESCRIPTION
     with pytest.raises(NamingIndeterminateError):
         smiles_to_iupac(smiles, strict=True)
+
+
+# --- N-substituted alkanamides: one rule for mono, symmetric and mixed N -----
+
+_N_SUBSTITUTED_AMIDES = (
+    ("CCN(C)C=O", "N-ethyl-N-methylformamide"),
+    ("CCCN(CC)C=O", "N-ethyl-N-propylformamide"),
+    ("CCN(CO)C=O", "N-ethyl-N-(hydroxymethyl)formamide"),
+    ("OCN(CO)C=O", "N,N-bis(hydroxymethyl)formamide"),
+    ("CNC(C)=O", "N-methylacetamide"),
+    ("CN(C)C(C)=O", "N,N-dimethylacetamide"),
+    ("CCN(C)C(C)=O", "N-ethyl-N-methylacetamide"),
+    ("CCNC(=O)CC", "N-ethylpropanamide"),
+    ("CCN(C)C(=O)CC", "N-ethyl-N-methylpropanamide"),
+    ("CCN(CC)C(=O)CCC", "N,N-diethylbutanamide"),
+    ("CNC(=O)CCCCCCCCCC", "N-methylundecanamide"),
+    ("O=CNc1ccccc1", "N-phenylformamide"),
+    ("O=CN(C)c1ccccc1", "N-methyl-N-phenylformamide"),
+    ("CC(=O)Nc1ccccc1", "N-phenylacetamide"),
+    ("CC(C)NC=O", "N-(propan-2-yl)formamide"),
+    ("CC(C)N(C)C=O", "N-methyl-N-(propan-2-yl)formamide"),
+    ("CCC(CC)NC(C)=O", "N-(pentan-3-yl)acetamide"),
+)
+
+
+@pytest.mark.parametrize(("smiles", "name"), _N_SUBSTITUTED_AMIDES)
+def test_n_substituted_amides_round_trip(smiles: str, name: str) -> None:
+    result = smiles_to_iupac(smiles, strict=True)
+    assert result.name == name
+    assert notations_equivalent(smiles, iupac_to_smiles(name).value) is True
+
+
+def test_n_substituted_amide_name_does_not_depend_on_the_smiles_walk() -> None:
+    writings = ("CCN(C)C=O", "CN(CC)C=O", "O=CN(C)CC", "C(=O)N(CC)C")
+    names = {smiles_to_iupac(smiles, strict=True).name for smiles in writings}
+    assert names == {"N-ethyl-N-methylformamide"}
+
+
+@pytest.mark.parametrize(
+    "name",
+    (
+        "N-methyl-N-ethylformamide",  # prefixes out of alphanumerical order
+        "N-methyl-N-methylformamide",  # identical prefixes need N,N-di
+        "N-(hydroxymethyl)-N-(hydroxymethyl)formamide",  # needs N,N-bis(...)
+        "N-(pentan-2-yl)-N-methylacetamide",
+    ),
+)
+def test_non_canonical_n_prefix_spellings_are_refused(name: str) -> None:
+    with pytest.raises(NamingParseError):
+        from_iupac_name(name)
+
+
+@pytest.mark.parametrize(
+    "name",
+    (
+        "N-methylmethanamide",  # formamide is the retained parent
+        "N,N-diethyl-N-methylformamide",  # three substituents on one amide N
+        "N-ethylN-methylformamide",
+        "N-propan-2-ylformamide",  # a prefix with a locant is enclosed
+    ),
+)
+def test_malformed_n_substituted_amide_names_are_refused(name: str) -> None:
+    with pytest.raises(NamingParseError):
+        from_iupac_name(name)
+
+
+@pytest.mark.parametrize(
+    "smiles",
+    (
+        "CN(O)C=O",  # N-hydroxy amide: hydroxamic acid family, not an N-alkyl amide
+        "C=CNC=O",  # unsaturated N-substituent
+        "ClCCNC=O",  # substituted N-alkyl chain
+        "CNC(=O)C=C",  # unsaturated acyl chain
+        "CNC(=O)C(C)C",  # branched acyl chain
+        "CC(=O)NC(C)=O",  # imide
+        "O=C1CCCN1C",  # lactam
+    ),
+)
+def test_amides_outside_the_rule_are_not_named_with_a_dropped_group(smiles: str) -> None:
+    """A refused amide must not come back as a shorter N-alkyl amide name."""
+    with pytest.raises(NamingIndeterminateError):
+        smiles_to_iupac(smiles, strict=True)
+    loose = smiles_to_iupac(smiles, strict=False).name
+    assert not loose.startswith("N-") and not loose.startswith("N,N-")
+
+
+# --- E/Z is read on the CIP-senior ligands, not on the first written slash ----
+
+# Each row lists writings of one stereoisomer. Expected descriptors follow the
+# CIP sequence rule on each alkene end (F > C > H, Cl > F, Br > Cl, I > Br).
+_ALKENE_CONFIGURATIONS = (
+    (("C/C(F)=C/C", r"F/C(C)=C\C", r"C(\C)(/F)=C/C"), "(2Z)-2-fluorobut-2-ene"),
+    ((r"C/C(F)=C\C", "F/C(C)=C/C"), "(2E)-2-fluorobut-2-ene"),
+    (("C/C(Cl)=C/C",), "(2Z)-2-chlorobut-2-ene"),
+    (("Cl/C=C/Cl", r"Cl\C=C\Cl"), "(1E)-1,2-dichloroethene"),
+    ((r"Cl/C=C\Cl", r"Cl\C=C/Cl"), "(1Z)-1,2-dichloroethene"),
+    (("F/C(Cl)=C/Br", r"Cl/C(F)=C\Br"), "(1Z)-2-bromo-1-chloro-1-fluoroethene"),
+    ((r"C(=C/Cl)(\F)Br", r"Br/C(F)=C\Cl"), "(1Z)-1-bromo-2-chloro-1-fluoroethene"),
+    ((r"Cl/C=C(F)/Br", "Br/C(F)=C/Cl"), "(1E)-1-bromo-2-chloro-1-fluoroethene"),
+    (("F/C(Cl)=C(/Br)I",), "(1E)-1-bromo-2-chloro-2-fluoro-1-iodoethene"),
+    ((r"F/C(Cl)=C(I)\Br",), "(1Z)-1-bromo-2-chloro-2-fluoro-1-iodoethene"),
+    (("Cl/C=C/C=C/Cl",), "(1E,3E)-1,4-dichlorobuta-1,3-diene"),
+    ((r"Cl/C=C\C=C/Cl",), "(1Z,3Z)-1,4-dichlorobuta-1,3-diene"),
+    ((r"CC/C(Cl)=C(/F)C",), "(2Z)-3-chloro-2-fluoropent-2-ene"),
+)
+
+
+@pytest.mark.parametrize(("writings", "name"), _ALKENE_CONFIGURATIONS)
+def test_alkene_descriptor_follows_cip_senior_ligands(writings, name: str) -> None:
+    for smiles in writings:
+        assert smiles_to_iupac(smiles, strict=True).name == name
+        assert notations_equivalent(smiles, iupac_to_smiles(name).value) is True
+
+
+def test_opposite_alkene_descriptors_are_different_stereoisomers() -> None:
+    z_name = "(2Z)-2-fluorobut-2-ene"
+    e_name = "(2E)-2-fluorobut-2-ene"
+    z_graph = iupac_to_smiles(z_name).value
+    e_graph = iupac_to_smiles(e_name).value
+    assert notations_equivalent(z_graph, e_graph) is False
+    assert notations_equivalent("C/C(F)=C/C", z_graph) is True
+    assert notations_equivalent("C/C(F)=C/C", e_graph) is False
+
+
+def test_contradictory_directional_bonds_give_no_descriptor() -> None:
+    """Two ligands written on one side of the same alkene end are not E or Z."""
+    result = smiles_to_iupac("C(/C)(/F)=C/C", strict=False)
+    assert "E)" not in result.name and "Z)" not in result.name
+
+
+# --- prefix-only chains keep their unsaturation in the parent ------------------
+
+_SUBSTITUTED_ALKENES = (
+    ("C=CCl", "chloroethene"),
+    ("ClC=CCl", "1,2-dichloroethene"),
+    ("FC(F)=C(F)F", "1,1,2,2-tetrafluoroethene"),
+    ("CC(F)=CC", "2-fluorobut-2-ene"),
+    ("ClCC=C", "3-chloroprop-1-ene"),
+    ("C=C(Cl)C", "2-chloroprop-1-ene"),
+    ("CC(Cl)=C(C)C", "2-chloro-3-methylbut-2-ene"),
+    ("ClC=CC=CCl", "1,4-dichlorobuta-1,3-diene"),
+)
+
+
+@pytest.mark.parametrize(("smiles", "name"), _SUBSTITUTED_ALKENES)
+def test_substituted_alkene_parent_keeps_the_double_bond(smiles: str, name: str) -> None:
+    result = smiles_to_iupac(smiles, strict=True)
+    assert result.name == name
+    assert notations_equivalent(smiles, iupac_to_smiles(name).value) is True
+
+
+@pytest.mark.parametrize("smiles", ("CC(F)=CC", "C=CCl", "ClC=CCl", "ClC#C", "OC(=O)C#C"))
+def test_unsaturated_chain_is_never_named_as_the_alkane(smiles: str) -> None:
+    """The non-strict fallback must not drop a multiple bond from the parent."""
+    name = smiles_to_iupac(smiles, strict=False).name
+    assert not name.endswith("ane")
+    assert not name.endswith("anoic acid")
+
+
+# --- review follow-up: chemical state and amide seniority ----------------------
+
+
+@pytest.mark.parametrize(
+    "smiles",
+    (
+        "O=CNC[CH2]",  # carbon radical in the N-substituent
+        "O=CNC[CH2-]",  # carbanion in the N-substituent
+        "O=CNC[CH2+]",  # carbocation in the N-substituent
+        "CNC(=O)C[CH2]",  # carbon radical in the acyl chain
+        "O=CN[CH2]",  # radical on the atom bonded to nitrogen
+    ),
+)
+def test_charged_or_radical_amides_are_not_named_as_the_neutral_amide(smiles: str) -> None:
+    """The non-strict result must not drop a charge or an unpaired electron."""
+    with pytest.raises(NamingIndeterminateError):
+        smiles_to_iupac(smiles, strict=True)
+    loose = smiles_to_iupac(smiles, strict=False)
+    assert loose.kind is NamingKind.IUPAC_COMPOSITION_DESCRIPTION
+    assert "amide" not in loose.name
+
+
+@pytest.mark.parametrize(
+    "smiles",
+    (
+        "ClCCNC=O",  # substituted N-alkyl chain
+        "C=CNC=O",  # unsaturated N-substituent
+        "NC(=O)CCl",  # primary amide with a substituted acyl chain
+        "CNC(=O)CO",  # amide with a lower-ranked hydroxy group
+    ),
+)
+def test_unsupported_amide_is_not_named_as_a_lower_ranked_class(smiles: str) -> None:
+    """An amide outside the rule is refused, not written as oxo plus amino."""
+    with pytest.raises(NamingIndeterminateError):
+        smiles_to_iupac(smiles, strict=True)
+    loose = smiles_to_iupac(smiles, strict=False)
+    assert loose.kind is NamingKind.IUPAC_COMPOSITION_DESCRIPTION
+    for wrong in ("methanal", "oxoeth", "amino]"):
+        assert wrong not in loose.name
+
+
+def test_oxo_amino_prefixes_remain_under_a_senior_acid() -> None:
+    """With a carboxylic acid as principal group the amide is a prefix, as before."""
+    assert smiles_to_iupac("CC(=O)NCC(=O)O", strict=True).name == "2-acetamidoethanoic acid"
+    assert smiles_to_iupac("NCC=O", strict=True).name == "2-aminoethanal"
+    assert smiles_to_iupac("CC(=O)CN", strict=True).name == "1-aminopropan-2-one"
+
+
+@pytest.mark.parametrize("smiles", ("C(/C)(/F)=CC", "C(/C)(/F)=C/C"))
+def test_contradictory_markers_are_reported_before_missing_markers(smiles: str) -> None:
+    """Two ligands on one side of an end is a contradiction even if the other end is bare."""
+    from molcrys_kit.chemistry.stereo import StereoKind, assign_stereochemistry
+
+    entity = complete_open_smiles_hydrogens(from_line_notation(smiles))
+    double = [
+        item
+        for item in assign_stereochemistry(entity).descriptors
+        if item.kind is StereoKind.DOUBLE_BOND
+    ]
+    assert len(double) == 1
+    assert double[0].descriptor is None
+    assert "same side" in double[0].reason
+    name = smiles_to_iupac(smiles, strict=False).name
+    assert "E)" not in name and "Z)" not in name

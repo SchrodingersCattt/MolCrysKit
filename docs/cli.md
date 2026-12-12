@@ -94,9 +94,9 @@ see [Mercury import limitations](mryx.md). `--resolve-disorder` is rejected for 
 | `mck operate disorder-supercell INPUT` | Assemble selected disorder replicas into translated cells | `-o/--output OUTPUT`, `--scale A B C`, `--replica-index INT` (repeat once per cell), `--method {optimal,random,enumerate}`, `--seed INT`, `--coupled`, `--symmetry-consistent`, `--strict-formula`, `--independent-assemblies`, `--allow-lossy-occupancy` |
 | `mck operate vacancy INPUT` | Generate vacancy defects | `-o/--output OUTPUT`, `--species SPECIES_ID COUNT` (repeatable), `--seed-index INT`, `--method STR`, `--random-seed INT` |
 | `mck operate desolvate INPUT` | Remove solvent molecules | `-o/--output OUTPUT`, `--targets STR` (repeatable, required), `--allow-unmatched`, `--allow-lossy-occupancy` |
-| `mck operate interpolate START END` | Interpolate between structures | `-o/--output OUTPUT`, `--method {se3_screw,com_so3,slerp}`, `--n-images INT`, `--n-output-images INT`, `--sampling uniform-index`, `--include-endpoints/--exclude-endpoints` |
+| `mck operate interpolate START END` | Interpolate between structures (rigid [CoFrame](coframe.md), fixed cell) | `-o/--output OUTPUT`, `--method {se3_screw,com_so3,slerp}`, `--n-images INT`, `--n-output-images INT`, `--sampling uniform-index`, `--include-endpoints/--exclude-endpoints` |
 | `mck operate pack SPEC` | Build a geometry-only molecular packing from a validated JSON spec | `-o/--output OUTPUT`, `--json` |
-| `mck operate transform-cell INPUT` | Change the periodic cell while keeping molecules intact | `-o/--output OUTPUT`, `--lattice` (9 values) or `--matrix` (9 values), `--position-mode {rigid_molecule,affine}`, `--wrap-mode {centroid,atom,none}`, `--json` |
+| `mck operate transform-cell INPUT` | Change the periodic cell while keeping molecules intact | `-o/--output OUTPUT`, `--lattice` (9 values) or `--matrix` (9 values), `--position-mode {rigid_molecule,affine,rigid_fractional_com}`, `--wrap-mode {centroid,atom,none}`, `--json` ([position modes](tutorials.md#cell-deformation-with-rigid-molecules)) |
 | `mck operate reorient INPUT` | Reorient crystal for axis-aligned simulations | `-o/--output OUTPUT`, `--direction H K L`, `--target-axis {x,y,z}` (default: z), `--no-reduce` |
 
 ```bash

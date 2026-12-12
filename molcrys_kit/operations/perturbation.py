@@ -6,8 +6,8 @@ and perturbations to molecular crystals and individual molecules.
 """
 
 import numpy as np
-from ..structures.molecule import CrystalMolecule, _strip_stale_frac_arrays
-from ..utils.geometry import get_rotation_matrix
+from ..structures.molecule import CrystalMolecule, _set_positions_carrying_bonds
+from .rotation import rotate_molecule_at_center
 
 
 def apply_gaussian_displacement_molecule(
@@ -31,8 +31,7 @@ def apply_gaussian_displacement_molecule(
 
     # Apply displacements
     new_positions = positions + displacements
-    molecule.set_positions(new_positions)
-    _strip_stale_frac_arrays(molecule)
+    _set_positions_carrying_bonds(molecule, new_positions)
 
 
 def apply_gaussian_displacement_crystal(crystal, sigma: float) -> None:
@@ -77,8 +76,7 @@ def apply_directional_displacement(
 
     # Apply displacement
     new_positions = positions + displacement
-    molecule.set_positions(new_positions)
-    _strip_stale_frac_arrays(molecule)
+    _set_positions_carrying_bonds(molecule, new_positions)
 
 
 def apply_random_rotation(molecule: CrystalMolecule, max_angle: float = 10.0) -> None:
@@ -99,27 +97,4 @@ def apply_random_rotation(molecule: CrystalMolecule, max_angle: float = 10.0) ->
     # Generate random rotation angle
     angle = np.random.uniform(0, max_angle)
 
-    # Convert to radians
-    angle_rad = np.radians(angle)
-
-    # Get the rotation matrix using the utility function
-    rotation_matrix = get_rotation_matrix(axis, angle_rad)
-
-    # Get molecule centroid
-    centroid = molecule.get_centroid()
-
-    # Get current positions
-    positions = molecule.get_positions()
-
-    # Translate molecule to origin
-    translated_positions = positions - centroid
-
-    # Apply rotation
-    rotated_positions = np.dot(translated_positions, rotation_matrix.T)
-
-    # Translate back
-    new_positions = rotated_positions + centroid
-
-    # Update positions
-    molecule.set_positions(new_positions)
-    _strip_stale_frac_arrays(molecule)
+    rotate_molecule_at_center(molecule, axis, angle)

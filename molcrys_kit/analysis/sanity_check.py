@@ -35,7 +35,9 @@ from ase.neighborlist import neighbor_list
 
 from ..constants import ATOMIC_RADII, VDW_RADII, is_metal_element
 from ..constants.config import BONDING_CONFIG, SANITY_CHECK_CONFIG
+from ..structures._supercell_periodic import periodic_contacts
 from ..structures.connectivity import classify_bond_role
+from ..structures.records import BOND_ROLE_COVALENT
 from .interactions.bonding import get_bonding_threshold
 
 
@@ -860,30 +862,89 @@ def expected_covalent_degree_bounds(
     return ("skip", None, None)
 
 
-def _covalent_neighborhood(crystal, atoms, i_idx, j_idx, distances, shifts):
-    """Build covalent neighbour sets and the bonded-pair set for one crystal.
+# A contact is one bond between two atoms at a definite lattice offset:
+# ``(i, j, offset)`` joins atom ``i`` to the image of atom ``j`` that lies
+# ``offset`` cells from its stored position. The atom pair alone is not enough.
+# Two atoms can touch through several images, and an atom can touch its own
+# image.
+Offset = tuple[int, int, int]
+Contact = tuple[int, int, Offset]
 
-    Recovers covalent H (and other) contacts across periodic boundaries when
-    the molecule graph was inferred from unwrapped Cartesian positions.
+
+def _negated(offset: Offset) -> Offset:
+    return (-offset[0], -offset[1], -offset[2])
+
+
+def _contact_key(i, j, offset) -> Contact:
+    """Canonical identity of a contact, whichever end it was listed from.
+
+    The lower atom comes first and the offset flips with the order. A contact
+    from an atom to its own image is one contact; it takes the larger of
+    ``offset`` and ``-offset``.
     """
-    bonded: set[tuple[int, int]] = set()
-    neighbors: list[set[int]] = [set() for _ in range(len(atoms))]
-    for edge in crystal.get_bond_records():
-        i, j = edge.left_global_index, edge.right_global_index
-        bonded.add((min(i, j), max(i, j)))
-        if edge.role == "covalent":
-            neighbors[i].add(j)
-            neighbors[j].add(i)
+    i, j = int(i), int(j)
+    forward = (int(offset[0]), int(offset[1]), int(offset[2]))
+    backward = _negated(forward)
+    if i > j or (i == j and backward > forward):
+        return (j, i, backward)
+    return (i, j, forward)
 
-    numbers = atoms.numbers
+
+def _contact_ends(key: Contact):
+    """Both incidences of a contact: ``(atom, (neighbour, offset from atom))``.
+
+    A contact between an atom and its own image touches that atom twice, once
+    toward each image.
+    """
+    i, j, offset = key
+    yield i, (j, offset)
+    yield j, (i, _negated(offset))
+
+
+def _recorded_contacts(crystal) -> dict[Contact, str]:
+    """Contacts stored as bond records, mapped to their role.
+
+    The offset is the one that agrees with the stored coordinates, the frame in
+    which ``to_ase`` and the neighbour list work. It comes from the same
+    reading of the records as the supercell, slab and symmetry-path code.
+    Molecules whose records do not match their coordinates contribute none,
+    and warn.
+    """
+    contacts: dict[Contact, str] = {}
+    for rows in periodic_contacts(crystal, include_direct=True).values():
+        for _, _, offset, record in rows:
+            key = _contact_key(
+                record.left_global_index, record.right_global_index, offset
+            )
+            if contacts.get(key) != BOND_ROLE_COVALENT:
+                contacts[key] = record.role
+    return contacts
+
+
+def _covalent_neighborhood(crystal, atoms, i_idx, j_idx, distances, shifts):
+    """Contacts of one crystal and the covalent incidences of each atom.
+
+    Returns ``(contacts, neighbors)``. ``contacts`` maps every recorded contact,
+    of any role, to its role; the overlap check exempts those. ``neighbors[i]``
+    is the set of ``(atom, offset)`` incidences of the covalent contacts of atom
+    ``i``, so ``len(neighbors[i])`` is its covalent degree. Parallel contacts to
+    one atom count separately, and a contact to the atom's own image counts
+    once toward each image.
+
+    Recovers covalent contacts across periodic boundaries when the molecule
+    graph was inferred from unwrapped Cartesian positions and the records do not
+    hold them.
+    """
+    contacts = _recorded_contacts(crystal)
+
     symbols = atoms.get_chemical_symbols()
     molecules = atoms.arrays["molecule_index"]
     for i, j, distance, shift in zip(i_idx, j_idx, distances, shifts):
-        if i >= j or molecules[i] != molecules[j] or not np.any(shift):
+        if not np.any(shift) or molecules[i] != molecules[j]:
             continue
-        if (i, j) in bonded:
+        key = _contact_key(i, j, shift)
+        if key in contacts:
             continue
-        # Recover missing cross-boundary covalent contacts for inferred graphs.
         if not crystal.molecules[molecules[i]].graph.graph.get("_molcrys_geometry_inferred"):
             continue
         si, sj = symbols[i], symbols[j]
@@ -895,26 +956,33 @@ def _covalent_neighborhood(crystal, atoms, i_idx, j_idx, distances, shifts):
             is_metal_element(si),
             is_metal_element(sj),
         )
-        if distance < threshold and classify_bond_role(si, sj, distance) == "covalent":
-            bonded.add((i, j))
-            neighbors[i].add(j)
-            neighbors[j].add(i)
-    return bonded, neighbors
+        if distance < threshold and classify_bond_role(si, sj, distance) == BOND_ROLE_COVALENT:
+            contacts[key] = BOND_ROLE_COVALENT
+
+    neighbors: list[set[tuple[int, Offset]]] = [set() for _ in range(len(atoms))]
+    for key, role in contacts.items():
+        if role != BOND_ROLE_COVALENT:
+            continue
+        for atom, incidence in _contact_ends(key):
+            neighbors[atom].add(incidence)
+    return contacts, neighbors
 
 
-def _is_isolated_diatomic_pair(
-    i: int,
-    j: int,
-    neighbors: Sequence[set[int]],
+def _is_isolated_diatomic_contact(
+    key: Contact,
+    neighbors: Sequence[set],
     symbols: Sequence[str],
     policy: CovalentDegreePolicy,
 ) -> bool:
-    """True when i-j is a lone terminal–terminal diatomic (e.g. isolated H2)."""
+    """True when the contact is a lone terminal–terminal diatomic (e.g. isolated H2)."""
+    i, j, offset = key
+    if i == j:
+        return False
     if symbols[i] not in policy.terminal_elements:
         return False
     if symbols[j] not in policy.terminal_elements:
         return False
-    return neighbors[i] == {j} and neighbors[j] == {i}
+    return neighbors[i] == {(j, offset)} and neighbors[j] == {(i, _negated(offset))}
 
 
 def _intramolecular_overlap_records(
@@ -930,25 +998,30 @@ def _intramolecular_overlap_records(
 ) -> list[dict]:
     """Severe intramolecular nonbonded overlaps under periodic boundaries.
 
-    Ordinary bonded pairs are skipped. A graph edge between two terminal
-    elements remains an overlap candidate when it is not an isolated diatomic
-    (at least one partner has another covalent neighbour). That generalises the
-    crowded H–H / shared-contact case from the original bond-distance side
-    effect.
+    A recorded contact is exempt as one contact: another image of the same
+    atom pair, or of an atom and itself, is judged on its own. A recorded
+    contact between two terminal elements remains an overlap candidate when it
+    is not an isolated diatomic (at least one partner has another covalent
+    neighbour). That generalises the crowded H–H / shared-contact case from the
+    original bond-distance side effect.
+
+    One entry is kept per atom pair, the closest contact that is not exempt.
     """
-    bonded, neighbors = _covalent_neighborhood(
+    contacts, neighbors = _covalent_neighborhood(
         crystal, atoms, i_idx, j_idx, distances, shifts
     )
     symbols = atoms.get_chemical_symbols()
     molecules = atoms.arrays["molecule_index"]
     vdw = np.array([VDW_RADII.get(s, 0.0) for s in symbols])
     closest: dict[tuple[int, int], dict] = {}
-    for i, j, distance in zip(i_idx, j_idx, distances):
-        if i >= j or molecules[i] != molecules[j]:
+    for i, j, distance, shift in zip(i_idx, j_idx, distances, shifts):
+        if molecules[i] != molecules[j]:
             continue
-        pair = (int(i), int(j))
-        if pair in bonded:
-            if _is_isolated_diatomic_pair(i, j, neighbors, symbols, policy):
+        key = _contact_key(i, j, shift)
+        if key != (int(i), int(j), tuple(int(v) for v in shift)):
+            continue  # the neighbour list gives every contact from both ends
+        if key in contacts:
+            if _is_isolated_diatomic_contact(key, neighbors, symbols, policy):
                 continue
             # Shared contact of terminal elements (e.g. C–H···H–O perceived as H–H).
             if (
@@ -959,12 +1032,14 @@ def _intramolecular_overlap_records(
         if not vdw[i] or not vdw[j]:
             continue
         limit = float(vdw_scale * (vdw[i] + vdw[j]))
+        pair = (key[0], key[1])
         if distance < limit and (pair not in closest or distance < closest[pair]["distance_A"]):
             closest[pair] = {
                 "pair": pair,
                 "distance_A": float(distance),
                 "cutoff_A": limit,
                 "symbols": (symbols[i], symbols[j]),
+                "image_shift": key[2],
             }
     return list(closest.values())
 
@@ -995,6 +1070,7 @@ def _covalent_degree_violations(
         mode, minimum, maximum = expected_covalent_degree_bounds(symbol, policy=policy)
         if mode == "skip":
             continue
+        incidences = sorted(neighbors[index])
         if mode == "exact":
             # Isolated H2 already has degree 1 and therefore satisfies exact=1.
             if degree == minimum:
@@ -1005,7 +1081,8 @@ def _covalent_degree_violations(
                     "symbol": symbol,
                     "degree": degree,
                     "expected": {"mode": "exact", "value": minimum},
-                    "neighbors": sorted(neighbors[index]),
+                    "neighbors": [atom for atom, _ in incidences],
+                    "contacts": incidences,
                 }
             )
             continue
@@ -1016,7 +1093,8 @@ def _covalent_degree_violations(
                     "symbol": symbol,
                     "degree": degree,
                     "expected": {"mode": "max", "value": maximum},
-                    "neighbors": sorted(neighbors[index]),
+                    "neighbors": [atom for atom, _ in incidences],
+                    "contacts": incidences,
                 }
             )
     return violations

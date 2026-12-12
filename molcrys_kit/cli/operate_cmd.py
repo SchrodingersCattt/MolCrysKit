@@ -1028,7 +1028,11 @@ def interpolate(
     n_output_images: int | None, sampling: str | None, include_endpoints: bool,
     allow_lossy_occupancy: bool,
 ) -> None:
-    """Interpolate crystal images between two endpoints."""
+    """Interpolate crystal images between two endpoints.
+
+    Uses the rigid, fixed-cell CoFrame (co-rotating molecular-frame)
+    interpolator. The frames are an initial guess, not an optimized path.
+    """
     from molcrys_kit.operations import UniformIndexSampling, interpolate_crystal, sample_path_frames
     from molcrys_kit.operations._path_core import path_lambda_values
 
@@ -1073,9 +1077,14 @@ def interpolate(
 @click.option("--matrix", nargs=9, type=float, default=None, metavar="M11 M12 M13 M21 M22 M23 M31 M32 M33")
 @click.option(
     "--position-mode",
-    type=click.Choice(["rigid_molecule", "affine"]),
+    type=click.Choice(["rigid_molecule", "affine", "rigid_fractional_com"]),
     default="rigid_molecule",
     show_default=True,
+    help=(
+        "rigid_molecule keeps Cartesian positions; affine strains every atom; "
+        "rigid_fractional_com keeps each molecule rigid and moves its center of "
+        "mass with the lattice."
+    ),
 )
 @click.option(
     "--wrap-mode",
@@ -1105,12 +1114,15 @@ def transform_cell(
     basis_matrix = None if matrix is None else tuple(matrix)
     import numpy as np
 
-    target = source.transform_cell(
-        new_lattice=None if lattice_matrix is None else np.asarray(lattice_matrix).reshape(3, 3),
-        matrix=None if basis_matrix is None else np.asarray(basis_matrix).reshape(3, 3),
-        position_mode=position_mode,
-        wrap_mode=wrap_mode,
-    )
+    try:
+        target = source.transform_cell(
+            new_lattice=None if lattice_matrix is None else np.asarray(lattice_matrix).reshape(3, 3),
+            matrix=None if basis_matrix is None else np.asarray(basis_matrix).reshape(3, 3),
+            position_mode=position_mode,
+            wrap_mode=wrap_mode,
+        )
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
     from molcrys_kit.analysis import check_cell_integrity
 
     report = check_cell_integrity(target, reference=source)
@@ -1121,7 +1133,13 @@ def transform_cell(
     if as_json:
         click.echo(json_mod.dumps(report.to_dict(), indent=2, default=str))
     else:
-        click.echo(f"Wrote {output}  |  cell integrity: PASS")
+        contacts = report.details.get("contacts", {})
+        overlap = (
+            f"  |  short contacts: {contacts['count']}" if contacts.get("count") else ""
+        )
+        if contacts.get("available") is False:
+            overlap = "  |  short contacts: unknown"
+        click.echo(f"Wrote {output}  |  cell integrity: PASS{overlap}")
 
 
 @click.command()

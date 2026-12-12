@@ -13,6 +13,15 @@ BFDH_GEOMETRY_TOLERANCE = 1e-10
 # Cartesian tolerance passed to periodic neighbor searches, in Angstrom.
 PERIODIC_NEIGHBOR_TOLERANCE_A = 1e-8
 
+# Largest cycle treated as a chemical ring in a periodic component, in atoms.
+# Longer cycles there are pores of the net. Hydrogen completion also follows
+# periodic images far enough to close a ring of this size.
+PERIODIC_COMPONENT_MAX_RING_SIZE = 8
+
+# Cartesian tolerance, in Angstrom, for rigid-molecule cell transforms: bond
+# records versus coordinates, intramolecular vectors, and centre-of-mass drift.
+CELL_TRANSFORM_RIGID_TOLERANCE_A = 1e-8
+
 # Exact minimum-image lattice search (Fincke–Pohst shell enumeration).
 LATTICE_MIC_CELL_DET_EPS = 1e-12
 LATTICE_MIC_ROW_NORM_EPS = 1e-12
@@ -62,6 +71,14 @@ KEY_FRAC_Z = "frac_z"  # CIF fractional z-coordinate
 KEY_IMAGE_SHIFT = "image_shift"  # Integer lattice image, shape (n, 3)
 KEY_UISO = "uiso"  # Isotropic displacement U, Angstrom^2
 KEY_U_CART = "u_cart"  # Cartesian U tensor, flattened shape (n, 9)
+KEY_BOND_RECORDS_INFO = "_molcrys_bond_records"  # ASE info: serialized contacts
+KEY_BOND_CELL_INFO = "_molcrys_bond_cell"  # Basis of the serialized lattice images
+# How far a serialized periodic contact vector may change, in Angstrom, and
+# still be taken for the same contact after its atoms moved.
+RESTORED_CONTACT_MAX_CHANGE_A = 0.5
+# Molecules of two unit-cell replicas occupy one site when their centres are
+# this close, in Angstrom, up to a lattice translation.
+REPLICA_SITE_MATCH_TOLERANCE_A = 2.0
 # Expansion bookkeeping for authoritative CIF bond images. These arrays are
 # derived while reading; they are not crystallographic site labels.
 KEY_SOURCE_ASU_INDEX = "mck_source_asu_index"

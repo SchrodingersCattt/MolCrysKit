@@ -1,0 +1,22 @@
+data_synthetic_mixed_zigzag_chain
+# Three distinct sites along a. Both carbons must survive the cut in order.
+_cell_length_a 3.9
+_cell_length_b 10
+_cell_length_c 11
+_cell_angle_alpha 80
+_cell_angle_beta 96
+_cell_angle_gamma 80
+_space_group_name_H-M_alt 'P 1'
+_space_group_IT_number 1
+loop_
+_space_group_symop_operation_xyz
+'x, y, z'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+C1 C 0.10 0.50 0.5
+C2 C 0.42 0.57 0.5
+O1 O 0.75 0.50 0.5
