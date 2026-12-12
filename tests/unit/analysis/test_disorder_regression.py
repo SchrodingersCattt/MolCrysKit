@@ -933,6 +933,19 @@ def test_synthetic_face_crossing_methanol_topology(cif_data_dir: str):
     assert molecule.graph.number_of_edges() == 5
     assert [molecule.graph.degree(i) for i, s in enumerate(symbols) if s == "H"] == [1] * 4
     assert len(completed.get_bond_records()) == 5
+    # Bond images count from the sites reported with them.
+    lattice = np.asarray(completed.lattice, dtype=float)
+    sources = [
+        np.asarray(site.cartesian_position_A) - np.asarray(site.image_shift) @ lattice
+        for site in completed.get_site_records()
+    ]
+    for record in completed.get_bond_records():
+        rebuilt = (
+            sources[record.right_global_index]
+            + np.asarray(record.right_image_shift) @ lattice
+            - sources[record.left_global_index]
+        )
+        np.testing.assert_allclose(rebuilt, record.vector_A, atol=1e-8)
 
 
 def test_synthetic_periodic_methylene_chain_topology(cif_data_dir: str):

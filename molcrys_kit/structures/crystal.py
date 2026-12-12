@@ -216,6 +216,63 @@ def _entity_in_new_cell(
     return replace(entity, **changes)
 
 
+def _images_matching_records(
+    molecule: "CrystalMolecule",
+    global_indices,
+    images: np.ndarray,
+    lattice: np.ndarray,
+    pbc,
+) -> np.ndarray:
+    """Atom images from which the stored bond records count their contacts.
+
+    A record's ``right_image_shift`` counts from the positions its producer saw
+    and stays with the contact when atoms move. ``images`` are the guesses for
+    those positions; they are returned unchanged when every record agrees.
+    Otherwise each atom reached through a record takes the image the record
+    implies, counted from the first atom of its group.
+    """
+    from ._supercell_periodic import _record_offset
+
+    local = {int(value): index for index, value in enumerate(global_indices)}
+    inverse = np.linalg.pinv(lattice)
+    periodic = np.asarray(pbc, dtype=bool)
+    positions = molecule.get_positions()
+    links = []  # images[right] - images[left] has to equal the difference
+    for raw in molecule.info.get("bond_records", ()):
+        try:
+            left, right = local[int(raw["left"])], local[int(raw["right"])]
+            shift = np.asarray(raw["right_image_shift"], dtype=int).reshape(3)
+            offset = _record_offset(
+                positions, left, right, raw["vector"], lattice, inverse, periodic
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+        if offset is not None and left != right:
+            links.append((left, right, shift - offset))
+    if all(np.array_equal(images[b] - images[a], d) for a, b, d in links):
+        return images
+
+    adjacency = [[] for _ in images]
+    for left, right, difference in links:
+        adjacency[left].append((right, difference))
+        adjacency[right].append((left, -difference))
+    solved = images.copy()
+    visited = set()
+    for start in range(len(images)):
+        if start in visited:
+            continue
+        visited.add(start)
+        queue = [start]
+        while queue:
+            current = queue.pop()
+            for other, difference in adjacency[current]:
+                if other not in visited:
+                    visited.add(other)
+                    solved[other] = solved[current] + difference
+                    queue.append(other)
+    return solved
+
+
 class MolecularCrystal:
     """
     Main container for a molecular crystal.
@@ -1211,6 +1268,10 @@ class MolecularCrystal:
         The result is sorted by ``global_index`` and is the supported public
         alternative to reading molecule ``arrays`` or ``info`` dictionaries.
         Missing displacement parameters are represented by ``None``.
+
+        ``position - image_shift @ lattice`` is the source site from which the
+        ``right_image_shift`` of :meth:`get_bond_records` counts. Where stored
+        or inferred images contradict a bond record, the record decides.
         """
         from ..constants.config import (
             KEY_ASSEMBLY,
@@ -1325,6 +1386,22 @@ class MolecularCrystal:
                         u_cart_A2=u_cart,
                     )
                 )
+
+            if molecule.info.get("bond_records"):
+                first = len(records) - len(molecule)
+                guessed = np.array([record.image_shift for record in records[first:]])
+                matched = _images_matching_records(
+                    molecule,
+                    molecule_globals,
+                    guessed,
+                    np.asarray(self.lattice, dtype=float),
+                    self.pbc,
+                )
+                for index, image in enumerate(matched):
+                    records[first + index] = replace(
+                        records[first + index],
+                        image_shift=tuple(int(value) for value in image),
+                    )
 
         return sorted(records, key=lambda record: record.global_index)
 

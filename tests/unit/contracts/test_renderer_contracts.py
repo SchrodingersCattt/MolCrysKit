@@ -19,6 +19,7 @@ from molcrys_kit.constants.config import (
 from molcrys_kit.io import read_extxyz, read_mol_crystal, write_cif, write_extxyz
 from molcrys_kit.io.cif import identify_molecules
 from molcrys_kit.operations import add_hydrogens
+from molcrys_kit.operations.molecule_manipulation import translate_molecule
 from molcrys_kit.structures import CrystalMolecule, MolecularCrystal
 
 
@@ -841,3 +842,72 @@ def test_formula_unit_selection_uses_global_mic_in_highly_skew_cell():
     assert nitrogen.molecule_index == 2
     assert nitrogen.image_shift == (-10, 1, 0)
     assert shifted == pytest.approx((0.04, 0.05, 0.0))
+
+def _water(positions):
+    return MolecularCrystal.from_ase(
+        Atoms("OHH", positions=positions, cell=np.diag([10.0] * 3), pbc=True)
+    )
+
+
+def _unwrapped_input():
+    return _water([[0.3, 5, 5], [1.1, 5.3, 5], [-0.2, 5.8, 5]])
+
+
+def _translated_across_a_face():
+    crystal = _water([[4.0, 5, 5], [4.8, 5.3, 5], [3.5, 5.8, 5]])
+    return translate_molecule(crystal, 0, [-3.9, 0.0, 0.0])
+
+
+def _moved_in_place():
+    crystal = _water([[4.0, 5, 5], [4.8, 5.3, 5], [3.5, 5.8, 5]])
+    crystal.molecules[0].positions -= [3.9, 0.0, 0.0]
+    return crystal
+
+
+def _hydrogens_added_across_a_face():
+    atoms = Atoms(
+        "CO",
+        positions=[[9.5, 5, 5], [0.93, 5, 5]],
+        cell=np.diag([10.0] * 3),
+        pbc=True,
+    )
+    return add_hydrogens(MolecularCrystal.from_ase(atoms))
+
+
+def _chain_with_unwrapped_input():
+    atoms = Atoms(
+        "CC",
+        positions=[[0, 5, 5], [-1.275, 5.8, 5]],
+        cell=np.diag([2.55, 10, 10]),
+        pbc=True,
+    )
+    return MolecularCrystal.from_ase(atoms)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        _unwrapped_input,
+        _translated_across_a_face,
+        _moved_in_place,
+        _hydrogens_added_across_a_face,
+        _chain_with_unwrapped_input,
+    ],
+)
+def test_bond_images_are_counted_from_the_reported_sites(build):
+    crystal = build()
+
+    lattice = np.asarray(crystal.lattice, dtype=float)
+    sources = [
+        np.asarray(site.cartesian_position_A) - np.asarray(site.image_shift) @ lattice
+        for site in crystal.get_site_records()
+    ]
+    bonds = crystal.get_bond_records()
+    assert bonds
+    for bond in bonds:
+        rebuilt = (
+            sources[bond.right_global_index]
+            + np.asarray(bond.right_image_shift) @ lattice
+            - sources[bond.left_global_index]
+        )
+        np.testing.assert_allclose(rebuilt, bond.vector_A, atol=1e-8)
