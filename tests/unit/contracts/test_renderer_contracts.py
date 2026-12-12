@@ -1025,3 +1025,24 @@ def test_ase_change_of_periodic_basis_is_independent_of_vacuum(vacuum, new_vacuu
     (record,) = MolecularCrystal.from_ase_atoms(atoms).get_bond_records()
     assert record.right_image_shift == (0, 1, 0)
     assert record.vector_A == pytest.approx((-1.4, 0, 0))
+
+
+@pytest.mark.parametrize("order", [[1, 2, 0], [2, 0, 1]])
+def test_ase_image_labels_follow_a_permutation_of_the_periodic_axes(order):
+    crystal = MolecularCrystal.from_ase(
+        Atoms(
+            "C", positions=[[0, 5, 0]], cell=[1.4, 10, 12],
+            pbc=(True, True, False),
+        )
+    )
+    atoms = crystal.to_ase()
+    atoms.set_cell(atoms.cell.array[order], scale_atoms=False)
+    atoms.set_pbc(atoms.pbc[order])
+    (record,) = MolecularCrystal.from_ase_atoms(atoms).get_bond_records()
+    assert record.right_image_shift == tuple(np.array([-1, 0, 0])[order])
+    assert record.vector_A == pytest.approx((-1.4, 0, 0))
+
+    # The old third axis was open, even when the new third axis is periodic.
+    atoms.info[KEY_BOND_RECORDS_INFO][0]["right_image_shift"] = [0, 0, 1]
+    with pytest.raises(ValueError, match="non-periodic axis"):
+        MolecularCrystal.from_ase_atoms(atoms)

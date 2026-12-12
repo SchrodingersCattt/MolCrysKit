@@ -149,8 +149,9 @@ Core crystal data model.
     that no periodic translation can reconstruct triggers a UserWarning
     and contributes no image constraint. Rebuild the records from current
     coordinates before using those vectors. When ASE carries bond records,
-    `MolecularCrystal.to_ase` saves their cell so `MolecularCrystal.from_ase_atoms` can renumber site and bond
-    images after a unimodular change of basis.
+    `MolecularCrystal.to_ase` saves the cell and periodic axes alongside them.
+    `MolecularCrystal.from_ase_atoms` then renumbers site and bond images
+    after a unimodular change of periodic basis, including an axis permutation.
   - `get_connectivity_report()` returns a `ConnectivityReport`. regime is `CONNECTIVITY_REGIME_MOLECULAR` when every component has translational rank 0, and `CONNECTIVITY_REGIME_EXTENDED` when any component has rank 1–3 (chain, layer, or framework). max_rank is the largest component rank. components is one `ComponentConnectivity` per molecule component (molecule_index, rank, regime, translation_generators). Rank is the lattice-winding dimension of the signed bond graph, including coordination contacts, and does not inspect element symbols. `CONNECTIVITY_REGIMES` is the allowed set. A cell-face crossing that only unwraps a finite molecule stays molecular.
 - Symmetry: `FractionalAffineOperation`, `LatticeBasisChange`, `CrystalSymmetry`, `identity_operation`, `validate_subgroup`, `left_cosets`, `domain_representatives`
 - Constructors: `MolecularCrystal.from_cif(path, use_asu_first=False)`, `MolecularCrystal.from_ase(atoms)`, `MolecularCrystal.from_pymatgen(structure)`
