@@ -439,3 +439,22 @@ class TestReorientCrystal:
             result_sizes = sorted(len(m) for m in result.molecules)
             assert result_sizes == orig_sizes, \
                 f"dir={direction}: molecule sizes changed {orig_sizes} -> {result_sizes}"
+
+
+@pytest.mark.parametrize("hkl, axis", [((1, 1, 1), "x"), ((3, 2, -1), "z")])
+def test_image_shifts_use_the_tilt_reduced_basis(hkl, axis):
+    from ase import Atoms
+    from molcrys_kit.structures import MolecularCrystal
+
+    crystal = MolecularCrystal.from_ase(
+        Atoms("C", positions=[[0, 5, 5]], cell=[1.4, 10, 10], pbc=True)
+    )
+    result, info = reorient_crystal(crystal, hkl, target_axis=axis)
+    (bond,) = result.get_bond_records()
+    (original,) = crystal.get_bond_records()
+    np.testing.assert_allclose(
+        bond.right_image_shift @ result.lattice,
+        original.vector_A @ info.rotation_matrix,
+        atol=1e-8,
+    )
+    np.testing.assert_allclose(result.molecules[0].cell.array, result.lattice)

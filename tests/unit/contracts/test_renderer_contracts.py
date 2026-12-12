@@ -1010,3 +1010,18 @@ def test_ase_change_of_basis_renumbers_site_and_bond_images():
         (0, 0, record.right_image_shift[0]) for record in crystal.get_bond_records()
     ]
     np.testing.assert_array_equal(atoms.arrays[KEY_IMAGE_SHIFT][0], [2, 0, 0])
+
+
+@pytest.mark.parametrize("vacuum, new_vacuum", [(0, 0), (10, 18)])
+def test_ase_change_of_periodic_basis_is_independent_of_vacuum(vacuum, new_vacuum):
+    crystal = MolecularCrystal.from_ase(
+        Atoms(
+            "C", positions=[[0, 5, 0]], cell=[1.4, 10, vacuum],
+            pbc=(True, True, False),
+        )
+    )
+    atoms = crystal.to_ase()
+    atoms.set_cell([[0, 10, 0], [-1.4, 0, 0], [0, 0, new_vacuum]], scale_atoms=False)
+    (record,) = MolecularCrystal.from_ase_atoms(atoms).get_bond_records()
+    assert record.right_image_shift == (0, 1, 0)
+    assert record.vector_A == pytest.approx((-1.4, 0, 0))

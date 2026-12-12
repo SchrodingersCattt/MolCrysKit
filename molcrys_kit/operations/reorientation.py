@@ -137,20 +137,22 @@ def reorient_crystal(
     d_spacing = abs(np.dot(stacking_vector, normal))
 
     # 5. Apply rotation to all molecule positions
-    # A translation n in the input basis becomes n @ inv(T.T) in the
-    # surface basis. The Cartesian rotation does not change these integers.
-    renumber = np.rint(np.linalg.inv(transformation_matrix.T)).astype(int)
+    # orient_lattice can reduce the tilt by further integer row operations.
+    # Express the rotated original vectors in the actual output basis.
+    inv_lattice = np.linalg.inv(rotated_lattice)
+    renumber = np.rint(crystal.lattice @ M @ inv_lattice).astype(int)
     unwrapped_mols = crystal.get_unwrapped_molecules()
     rotated_mols = []
     for mol in unwrapped_mols:
         mol_copy = mol.copy()
         mol_copy.positions = mol.get_positions() @ M
+        mol_copy.set_cell(rotated_lattice)
+        mol_copy.set_pbc(True)
         _refresh_legacy_bond_records(mol_copy, mol.get_positions(), M, renumber)
         mol_copy.arrays[KEY_IMAGE_SHIFT] = mol.arrays[KEY_IMAGE_SHIFT] @ renumber
         rotated_mols.append(mol_copy)
 
     # 6. Wrap molecular centroids into the new unit cell [0, 1)
-    inv_lattice = np.linalg.inv(rotated_lattice)
     wrapped_mols = []
     for mol in rotated_mols:
         centroid = mol.get_centroid()

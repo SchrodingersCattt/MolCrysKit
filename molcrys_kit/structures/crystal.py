@@ -342,21 +342,31 @@ def _checked_image_shift(value, periodic: np.ndarray, label: str) -> np.ndarray:
 
 
 def _bond_basis_change(source, lattice, periodic: np.ndarray):
-    """Renumber serialized images only for a change of basis of the same cell."""
+    """Renumber serialized images only for a change of periodic basis."""
+    from ..constants.config import PERIODIC_NEIGHBOR_TOLERANCE_A
     from .symmetry import LatticeBasisChange
 
-    if source is None or np.array_equal(source, lattice):
+    if source is None or not periodic.any() or np.array_equal(source, lattice):
         return None
     source = np.asarray(source, dtype=float)
     if source.shape != (3, 3) or not np.isfinite(source).all():
         raise ValueError("Invalid cell for serialized bond records.")
+    # Open cell vectors can change with the vacuum or be absent entirely.
+    # The pseudoinverse gives only a projection, so verify every old vector.
+    basis = np.eye(3)
+    basis[np.ix_(periodic, periodic)] = source[periodic] @ np.linalg.pinv(
+        lattice[periodic]
+    )
     try:
-        change = LatticeBasisChange(source @ np.linalg.inv(lattice))
-    except (ValueError, np.linalg.LinAlgError):
+        change = LatticeBasisChange(basis)
+    except ValueError:
         return None  # A strained cell keeps its integer image labels.
     renumber = np.rint(change.matrix).astype(int)
-    if np.any(renumber[np.ix_(periodic, ~periodic)]):
-        raise ValueError("Bond basis change mixes periodic and non-periodic axes.")
+    if not np.allclose(
+        renumber[periodic] @ lattice, source[periodic],
+        atol=PERIODIC_NEIGHBOR_TOLERANCE_A, rtol=0,
+    ):
+        return None
     return renumber
 
 
@@ -2184,7 +2194,9 @@ class MolecularCrystal:
             keys = (KEY_FRAC_X, KEY_FRAC_Y, KEY_FRAC_Z)
             if all(key in atoms.arrays for key in keys):
                 fractional = np.column_stack([atoms.arrays[key] for key in keys])
-                atoms.arrays.update(zip(keys, (fractional @ renumber).T))
+                cartesian = fractional @ np.asarray(source_cell)
+                shifted = cartesian @ np.linalg.pinv(atoms.get_cell().array)
+                atoms.arrays.update(zip(keys, shifted.T))
 
         n_mol = int(mol_idx.max()) + 1
         base_keys = {"numbers", "positions"}
