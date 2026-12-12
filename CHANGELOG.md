@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- `optimize_kinematic_states` and `optimize_kinematic_path` report an exhausted
+  `max_wall_seconds` when the clock reading equals the deadline, as the solver
+  and the interval scanner already did. A zero budget used to run on when the
+  clock had not ticked since the call started (Windows `time.monotonic`
+  advances in 15.6 ms steps; 145 of 300 zero-budget calls ran on).
 - Molecule and atom edits keep the graph offsets of bonds recovered
   after ASE wrapping. Rotations use the intact finite molecule's centroid
   or centre of mass. Bond roles survive coordinate changes and replication.

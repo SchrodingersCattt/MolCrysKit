@@ -11,6 +11,8 @@ exercised with a small protocol-faithful dummy constraint declared here.
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -929,6 +931,40 @@ def test_optimizer_reports_budget_exhausted_for_an_exhausted_wall_clock():
     assert "max_wall_seconds" in result.message
     assert np.array_equal(result.states[0].values, states[0].values)
     assert np.array_equal(result.states[-1].values, states[-1].values)
+
+
+def test_a_zero_wall_budget_is_exhausted_when_the_clock_has_not_ticked(monkeypatch):
+    """A clock reading equal to the deadline is a missed deadline.
+
+    ``time.monotonic`` advances in 15.6 ms steps on Windows, so the first check
+    after a zero budget often reads the very value that set the deadline. The
+    solver and the interval scanner already use ``>=``; the optimiser used
+    ``>`` and, on such a clock, ran on (145 of 300 zero-budget calls did, on
+    Windows Python 3.11). A clock that never advances makes that outcome
+    deterministic.
+    """
+    monkeypatch.setattr(time, "monotonic", lambda: 1000.0)
+    model, states = jagged_chain_path()
+    result = optimize_kinematic_states(
+        model, states, budget=SolverBudget(max_wall_seconds=0.0)
+    )
+    assert result.status is SolverStatus.BUDGET_EXHAUSTED
+    assert "max_wall_seconds" in result.message
+    assert np.array_equal(result.states[0].values, states[0].values)
+    assert np.array_equal(result.states[-1].values, states[-1].values)
+
+
+def test_a_positive_wall_budget_is_not_exhausted_by_a_clock_that_has_not_ticked(
+    monkeypatch,
+):
+    """Only equality with the deadline counts: a budget in hand is not spent."""
+    monkeypatch.setattr(time, "monotonic", lambda: 1000.0)
+    model, states = jagged_chain_path()
+    result = optimize_kinematic_states(
+        model, states, budget=SolverBudget(max_wall_seconds=60.0)
+    )
+    assert result.status is SolverStatus.CONVERGED
+    assert "max_wall_seconds" not in result.message
 
 
 def test_optimizer_result_reports_the_metric_scale_and_sampled_clearance():
