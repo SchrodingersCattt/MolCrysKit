@@ -620,6 +620,47 @@ def assemble_contacts(
     return [molecule for _, molecule in sorted(molecules, key=lambda m: m[0])], left_out
 
 
+def needs_contact_records(crystal: Any) -> bool:
+    """Can a fresh ASE distance search lose the identity of a contact?
+
+    In particular, a stored metal contact can keep its role across an edit
+    that takes its distance through the covalent cutoff. Only inspect cached
+    graphs here so exporting an ordinary molecule stays lazy.
+    """
+    from .connectivity import classify_bond_role
+    from .records import BOND_ROLES
+
+    for molecule, indices in zip(crystal.molecules, crystal._molecule_global_indices()):
+        if has_disorder(molecule):
+            return True
+        local = {index: i for i, index in enumerate(indices)}
+        roles = {}
+        for raw in molecule.info.get("bond_records", ()):
+            try:
+                left = local[int(raw["left"])]
+                right = local[int(raw["right"])]
+            except (KeyError, TypeError, ValueError):
+                continue
+            pair = (min(left, right), max(left, right))
+            if left == right or pair in roles:
+                return True
+            roles[pair] = raw.get("role")
+        if molecule._graph is not None:
+            for left, right, data in molecule._graph.edges(data=True):
+                pair = (min(left, right), max(left, right))
+                roles.setdefault(pair, data.get("role"))
+        if not roles:
+            continue
+        symbols = molecule.get_chemical_symbols()
+        for (left, right), role in roles.items():
+            if not isinstance(role, str) or role not in BOND_ROLES:
+                continue
+            distance = np.linalg.norm(molecule.positions[right] - molecule.positions[left])
+            if role != classify_bond_role(symbols[left], symbols[right], distance):
+                return True
+    return bool(crossing_contacts(crystal))
+
+
 def has_disorder(molecule: Any) -> bool:
     """Whether any atom belongs to a disorder group."""
     groups = molecule.arrays.get(KEY_DISORDER_GROUP)

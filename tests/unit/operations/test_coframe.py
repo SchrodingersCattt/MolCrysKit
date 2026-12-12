@@ -1059,7 +1059,8 @@ def test_bond_refresh_adds_no_records_the_start_molecule_lacks(mode, variable_ce
             frozenset(edge) for edge in start_graph.edges()
         }
         for atom_i, atom_j, data in graph.edges(data=True):
-            assert set(data) == {"distance"}
+            assert set(data) == set(start_graph[atom_i][atom_j]) == {"distance", "role"}
+            assert data["role"] == start_graph[atom_i][atom_j]["role"]
             assert data["distance"] == pytest.approx(
                 np.linalg.norm(positions[atom_i] - positions[atom_j]), abs=1e-10
             )

@@ -2081,36 +2081,11 @@ class MolecularCrystal:
             else:
                 atoms.info["disorder_provenance"] = str(self.disorder_provenance)
 
-        # Ordinary simple graphs are reconstructed on import. Preserve full
-        # provenance only when geometry cannot express every contact: it also
-        # cannot tell the alternatives of a disordered site apart. Annotated
-        # structures keep it too, so that bonds and records stay in step when
-        # atoms are moved by lattice vectors.
-        from ._supercell_periodic import crossing_contacts, has_disorder
+        # Save any contacts or roles that geometry cannot recover. Annotated
+        # structures always keep their records alongside the chemical bonds.
+        from ._supercell_periodic import needs_contact_records
 
-        has_non_simple_bonds = False
-        for molecule in self.molecules:
-            seen_pairs = set()
-            for raw in molecule.info.get("bond_records", ()):
-                try:
-                    left = int(raw["left"])
-                    right = int(raw["right"])
-                except (KeyError, TypeError, ValueError):
-                    continue
-                pair = (min(left, right), max(left, right))
-                if left == right or pair in seen_pairs:
-                    has_non_simple_bonds = True
-                    break
-                seen_pairs.add(pair)
-            if has_non_simple_bonds:
-                break
-        # A contact across a cell boundary is not a short distance either.
-        if (
-            has_non_simple_bonds
-            or any(map(has_disorder, self.molecules))
-            or chemistry_payload is not None
-            or crossing_contacts(self)
-        ):
+        if chemistry_payload is not None or needs_contact_records(self):
             bond_records = self.get_bond_records()
             if bond_records:
                 atoms.info[KEY_BOND_CELL_INFO] = {

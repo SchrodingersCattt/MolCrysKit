@@ -226,6 +226,7 @@ def test_declared_role_survives_rotation_and_replication():
     moved = ops.translate_atom(crystal, 0, 1, np.array([-0.8, 0, 0]))
     for result in (
         moved,
+        MolecularCrystal.from_ase_atoms(moved.to_ase()),
         ops.generate_topological_slab(moved, (1, 0, 1), layers=2),
         moved.get_supercell(2, 1, 1),
         ops.assemble_replica_supercell([moved], (2, 1, 1), [0, 0]),
@@ -250,6 +251,8 @@ def test_replication_preserves_inferred_role_at_cutoff(scale):
     assert [r.role for r in crystal.get_bond_records()] == ["covalent"]
     for result in copies:
         assert [r.role for r in result.get_bond_records()] == ["covalent"] * 2
+        restored = MolecularCrystal.from_ase_atoms(result.to_ase())
+        assert [r.role for r in restored.get_bond_records()] == ["covalent"] * 2
 
 
 def test_parallel_roles_follow_the_contact_in_each_copy():
