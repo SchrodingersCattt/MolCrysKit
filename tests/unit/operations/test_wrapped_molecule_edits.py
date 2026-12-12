@@ -109,3 +109,54 @@ def test_edit_keeps_the_stored_role_of_a_crossing_contact(wrapped):
         "covalent",
         "coordination",
     ]
+
+
+@pytest.mark.parametrize("copies", ["supercell", "slab", "replicas"])
+def test_in_place_rotation_of_later_copies_keeps_global_endpoints(copies):
+    unit = MolecularCrystal.from_ase(
+        Atoms("OH", positions=[[0.1, 5, 5], [1, 5, 5]], cell=[10] * 3, pbc=True)
+    )
+    if copies == "supercell":
+        crystal = unit.get_supercell(2, 1, 1)
+    elif copies == "slab":
+        crystal = ops.generate_topological_slab(unit, (0, 0, 1), layers=2, vacuum=5.0)
+    else:
+        crystal = ops.assemble_replica_supercell([unit, unit], (2, 1, 1), [0, 1])
+
+    ops.rotate_molecule_at_com(crystal.molecules[1], _Z, 30)
+
+    first, second = crystal.get_bond_records()
+    assert (first.left_global_index, first.right_global_index) == (0, 1)
+    assert (second.left_global_index, second.right_global_index) == (2, 3)
+    mol = crystal.molecules[1]
+    np.testing.assert_allclose(second.vector_A, mol.positions[1] - mol.positions[0])
+    np.testing.assert_allclose(mol.graph[0][1]["vector"], second.vector_A)
+
+
+@pytest.mark.parametrize("vacuum", [0.0, 10.0])
+@pytest.mark.parametrize("source_fractions", [False, True])
+def test_graph_edit_uses_the_original_site_convention(vacuum, source_fractions):
+    atoms = Atoms(
+        "OH",
+        positions=[[0.1, 5, 5], [19.6, 5.8, 5]],
+        cell=[10, 10, vacuum],
+        pbc=[True, True, False],
+    )
+    atoms.set_array("molecule_index", np.zeros(2, dtype=int))
+    if source_fractions:
+        # Coordinates are already in the source images, including H outside
+        # the home cell. Cell floors alone label the second atom differently.
+        atoms.set_array("frac_x", np.array([0.01, 1.96]))
+        atoms.set_array("frac_y", np.array([0.5, 0.58]))
+        atoms.set_array("frac_z", np.array([0.5, 0.5]))
+    crystal = MolecularCrystal.from_ase_atoms(atoms)
+    (before,) = crystal.get_bond_records()
+    assert before.right_image_shift == ((-2, 0, 0) if source_fractions else (-1, 0, 0))
+
+    translated = ops.translate_molecule(crystal, 0, [0, 0, 0.2])
+    (after,) = translated.get_bond_records()
+    assert after.right_image_shift == before.right_image_shift
+    np.testing.assert_allclose(after.vector_A, before.vector_A)
+    np.testing.assert_allclose(
+        translated.molecules[0].positions, atoms.positions + [0, 0, 0.2]
+    )

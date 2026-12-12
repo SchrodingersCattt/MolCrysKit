@@ -53,23 +53,31 @@ def _strip_stale_frac_arrays(atoms_obj) -> None:
 def _embedded_image_shifts(molecule: "CrystalMolecule") -> np.ndarray:
     """Return per-atom lattice images used to rebase legacy bond vectors.
 
-    A stored ``image_shift`` array is authoritative. Otherwise the images are
-    the cell floors of the current Cartesian coordinates, which is the image
-    difference already absorbed when a contiguous molecule was unwrapped.
+    Use the same convention as get_site_records before an edit discards the
+    CIF fractional coordinates. Only periodic axes contribute images, even in
+    a slab whose open cell vector is zero.
     """
+    periodic = np.asarray(molecule.get_pbc(), dtype=bool)
+    cell = np.asarray(molecule.get_cell(), dtype=float)
     stored = molecule.arrays.get("image_shift")
     if stored is not None and np.asarray(stored).shape == (len(molecule), 3):
-        return np.asarray(stored, dtype=int).copy()
+        images = np.asarray(stored, dtype=int).copy()
+    else:
+        fractional = molecule.get_positions() @ np.linalg.pinv(cell)
+        keys = (KEY_FRAC_X, KEY_FRAC_Y, KEY_FRAC_Z)
+        if all(key in molecule.arrays for key in keys):
+            source = np.asarray([molecule.arrays[key] for key in keys], dtype=float).T
+            images = np.rint(fractional - source)
+        else:
+            images = np.floor(fractional + 1e-10)
+        images = np.where(periodic, images, 0).astype(int)
 
-    image_shifts = np.zeros((len(molecule), 3), dtype=int)
-    cell = np.asarray(molecule.get_cell(), dtype=float)
-    has_cell = cell.shape == (3, 3) and abs(float(np.linalg.det(cell))) > 1e-12
-    if not has_cell or len(molecule) == 0:
-        return image_shifts
-    periodic = np.asarray(molecule.get_pbc(), dtype=bool)
-    fractional = np.asarray(molecule.get_positions(), dtype=float) @ np.linalg.inv(cell)
-    image_shifts[:, periodic] = np.floor(fractional[:, periodic] + 1e-12).astype(int)
-    return image_shifts
+    if molecule.info.get("bond_records"):
+        from .crystal import _images_matching_records
+
+        indices = molecule.info.get("atom_indices", range(len(molecule)))
+        return _images_matching_records(molecule, indices, images, cell, periodic)
+    return images
 
 
 def _refresh_contiguous_bond_geometry(
@@ -150,7 +158,6 @@ def _refresh_contiguous_bond_geometry(
     # or self-image edges.  Preserve the complete legacy payload and refresh
     # each vector against its own stored image shift instead of rebuilding the
     # payload from graph edges (which would silently drop those records).
-    has_cell = cell.shape == (3, 3) and abs(float(np.linalg.det(cell))) > 1e-12
     shifts_by_atom = (
         _embedded_image_shifts(molecule) if image_shifts is None else image_shifts
     )
@@ -178,9 +185,8 @@ def _refresh_contiguous_bond_geometry(
         if not (0 <= left_local < len(molecule) and 0 <= right_local < len(molecule)):
             continue
         vector = positions[right_local] - positions[left_local]
-        if has_cell:
-            current_shift = shifts_by_atom[right_local] - shifts_by_atom[left_local]
-            vector = vector + (record_shift - current_shift) @ cell
+        current_shift = shifts_by_atom[right_local] - shifts_by_atom[left_local]
+        vector = vector + (record_shift - current_shift) @ cell
         refreshed_record = dict(raw)
         # Keep the producer's endpoint indices. CIF records are crystal-global;
         # ``MolecularCrystal.get_bond_records`` rejects endpoints that are not
