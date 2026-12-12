@@ -29,6 +29,10 @@ CLI loads that only set `--resolve-disorder` (`io info`, `io molecules`,
 false. Exporter group numbers stay local to each assembly (numbered from 1
 within that assembly) and are not remapped onto one global sequence.
 
+To see which independent choices the solver inferred for an input, and which
+alternatives each choice has, build the experimental
+[disorder decision model](disorder-decisions.md).
+
 ## Validate output
 
 `--strict-formula` (or `strict_formula=True`) requires a parseable and

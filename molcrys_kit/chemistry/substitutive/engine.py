@@ -32,6 +32,7 @@ from .acyclic import (
     _is_double,
     _is_single,
     _prefix_string,
+    _stems,
     alkane_stem,
 )
 
@@ -936,58 +937,194 @@ def _analyze_isocyanate(entity, atoms, adj):
     return None
 
 
-def _analyze_formamide(entity, atoms, adj):
+# N-substituent prefixes that are themselves substituted and take enclosing
+# marks and ``bis`` instead of ``di``.
+_N_COMPOUND_SUBSTITUENTS = frozenset({"hydroxymethyl"})
+_AMIDE_RETAINED_PARENTS = {1: "formamide", 2: "acetamide"}
+
+
+def _amide_parent_word(count: int) -> str | None:
+    """Parent of an unbranched alkanamide with ``count`` chain carbons."""
+    retained = _AMIDE_RETAINED_PARENTS.get(count)
+    if retained is not None:
+        return retained
+    stem = alkane_stem(count)
+    return None if stem is None else f"{stem}anamide"
+
+
+def _saturated_chain(atoms, adj, start, blocked):
+    """Unbranched, unsubstituted, all-single-bond carbon chain from ``start``."""
+    chain = _chain_from(atoms, adj, start, blocked)
+    if chain is None:
+        return None
+    members = set(chain)
+    previous = blocked
+    for carbon in chain:
+        bond = _bond(adj, previous, carbon)
+        if bond is None or not _is_single(bond):
+            return None
+        if any(
+            neighbor not in members and neighbor != blocked
+            for neighbor in _neighbors(adj, atoms, carbon)
+        ):
+            return None
+        previous = carbon
+    return chain
+
+
+def _n_substituent(entity, atoms, adj, root, nitrogen):
+    """Prefix word and atoms of one carbon-rooted substituent on an amide N.
+
+    Only substituents that the inverse grammar rebuilds are named: unbranched
+    alkyl, hydroxymethyl and phenyl. Anything else returns ``None`` so that
+    the amide is refused instead of being named with a dropped group.
+    """
+    if atoms[root].element != "C":
+        return None
+    link = _bond(adj, nitrogen, root)
+    if link is None or not _is_single(link):
+        return None
+    others = _neighbors(adj, atoms, root, nitrogen)
+    if (
+        len(others) == 1
+        and atoms[others[0]].element == "O"
+        and _h(entity, root) == 2
+        and _h(entity, others[0]) > 0
+        and _is_single(_bond(adj, root, others[0]))
+        and _neighbors(adj, atoms, others[0]) == [root]
+        and not (atoms[others[0]].formal_charge or atoms[others[0]].radical_electrons)
+    ):
+        return "hydroxymethyl", {root, others[0]}
+    ring = _aromatic_six(entity, atoms, adj, root)
+    if ring is not None:
+        cycle, outside = ring
+        if all(neighbor == nitrogen for neighbor in outside):
+            return "phenyl", set(cycle)
+        return None
+    chain = _saturated_chain(atoms, adj, root, nitrogen)
+    if chain is not None:
+        return _alkyl_word(len(chain)), set(chain)
+    return _alkan_n_yl(atoms, adj, root, nitrogen)
+
+
+def _alkan_n_yl(atoms, adj, root, blocked):
+    """Unbranched saturated chain attached at an interior carbon (``propan-2-yl``)."""
+    members = set()
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if node in members:
+            continue
+        if atoms[node].element != "C":
+            return None
+        members.add(node)
+        for neighbor in _neighbors(adj, atoms, node):
+            if neighbor == blocked and node == root:
+                continue
+            if neighbor == blocked:
+                return None
+            bond = _bond(adj, node, neighbor)
+            if bond is None or not _is_single(bond):
+                return None
+            stack.append(neighbor)
+    inner = {
+        node: [neighbor for neighbor in _neighbors(adj, atoms, node) if neighbor in members]
+        for node in members
+    }
+    ends = [node for node, linked in inner.items() if len(linked) == 1]
+    if len(ends) != 2 or any(len(linked) > 2 for linked in inner.values()) or len(inner[root]) != 2:
+        return None
+    ordered = _path(inner, min(ends), max(ends))
+    if len(ordered) != len(members):
+        return None
+    position = ordered.index(root) + 1
+    locant = min(position, len(ordered) + 1 - position)
+    stem = alkane_stem(len(ordered))
+    if stem is None:
+        return None
+    return f"{stem}an-{locant}-yl", members
+
+
+def _render_n_prefixes(words) -> str:
+    """Alphanumerically ordered ``N-`` prefixes with multiplying terms."""
+    counts: dict[str, int] = {}
+    for word in words:
+        counts[word] = counts.get(word, 0) + 1
+    rendered = []
+    for word in sorted(counts):
+        # A prefix with its own locant (``propan-2-yl``) is enclosed as well.
+        compound = word in _N_COMPOUND_SUBSTITUENTS or "-" in word
+        if counts[word] == 1:
+            rendered.append(f"N-({word})" if compound else f"N-{word}")
+        else:
+            locants = ",".join("N" for _index in range(counts[word]))
+            rendered.append(
+                f"{locants}-bis({word})" if compound else f"{locants}-di{word}"
+            )
+    return "-".join(rendered)
+
+
+def _analyze_n_substituted_amide(entity, atoms, adj):
+    """N-substituted unbranched alkanamides (``N-ethyl-N-methylpropanamide``).
+
+    The acyl part is formyl or an unbranched saturated alkanoyl chain, and the
+    nitrogen carries one or two substituents from :func:`_n_substituent`. The
+    two substituents are independent, so mono, symmetric and unsymmetric
+    patterns come from one rule. Primary amides stay with the retained and
+    acyclic recognizers.
+    """
     for carbon, atom in atoms.items():
-        if atom.element != "C" or _h(entity, carbon) < 1:
+        if atom.element != "C" or atom.radical_electrons or (atom.formal_charge or 0):
             continue
         partners = _neighbors(adj, atoms, carbon)
         oxygen = [item for item in partners if atoms[item].element == "O" and _is_double(_bond(adj, carbon, item))]
         nitrogen = [item for item in partners if atoms[item].element == "N" and _is_single(_bond(adj, carbon, item))]
-        if len(oxygen) != 1 or len(nitrogen) != 1 or len(partners) != 2:
+        acyl_tail = [item for item in partners if atoms[item].element == "C"]
+        if len(oxygen) != 1 or len(nitrogen) != 1 or len(partners) != 2 + len(acyl_tail):
             continue
-        subs = []
+        if len(acyl_tail) > 1 or (not acyl_tail and _h(entity, carbon) < 1):
+            continue
+        amide_n = atoms[nitrogen[0]]
+        if amide_n.radical_electrons or (amide_n.formal_charge or 0):
+            continue
         represented = {carbon, oxygen[0], nitrogen[0]}
+        acyl_count = 1
+        if acyl_tail:
+            tail = _saturated_chain(atoms, adj, acyl_tail[0], carbon)
+            if tail is None:
+                continue
+            represented.update(tail)
+            acyl_count += len(tail)
+        subs = []
         ok = True
         for neighbor in _neighbors(adj, atoms, nitrogen[0], carbon):
-            if atoms[neighbor].element == "O" and _h(entity, neighbor) > 0:
-                return None
-            if atoms[neighbor].element == "C" and _h(entity, neighbor) == 2 and any(
-                atoms[other].element == "O" and _h(entity, other) > 0
-                for other in _neighbors(adj, atoms, neighbor, nitrogen[0])
-            ):
-                hydroxy = next(
-                    other
-                    for other in _neighbors(adj, atoms, neighbor, nitrogen[0])
-                    if atoms[other].element == "O"
-                )
-                subs.append("hydroxymethyl")
-                represented.update({neighbor, hydroxy})
-            else:
-                chain = _chain_from(atoms, adj, neighbor, nitrogen[0])
-                if chain is None or any(_extra_on_alkyl(entity, atoms, adj, item, chain, nitrogen[0]) for item in chain):
-                    ok = False
-                    break
-                subs.append(_alkyl_word(len(chain)))
-                represented.update(chain)
-        if not ok or represented != _heavy_set(atoms):
+            named = _n_substituent(entity, atoms, adj, neighbor, nitrogen[0])
+            if named is None or named[1] & represented:
+                ok = False
+                break
+            subs.append(named[0])
+            represented.update(named[1])
+        if not ok or not subs or represented != _heavy_set(atoms):
             continue
-        if not subs:
-            continue
-        subs_sorted = sorted(subs)
-        if (
-            len(subs_sorted) == 2
-            and subs_sorted[0] == subs_sorted[1]
-            and subs_sorted[0] != "hydroxymethyl"
+        # The rule names closed-shell neutral amides. A charge or an unpaired
+        # electron anywhere in the acyl chain or an N-substituent is another
+        # compound class, not the same name with the state dropped.
+        if any(
+            atoms[atom_id].radical_electrons or (atoms[atom_id].formal_charge or 0)
+            for atom_id in represented
         ):
-            body = f"N,N-di{subs_sorted[0]}"
-        elif subs_sorted == ["hydroxymethyl", "methyl"]:
-            body = "N-(hydroxymethyl)-N-methyl"
-        else:
-            rendered = []
-            for name in subs_sorted:
-                rendered.append(f"N-({name})" if name == "hydroxymethyl" else f"N-{name}")
-            body = "-".join(rendered)
-        return _result(f"{body}formamide", {}, *_trace("Name the N-substituted formamide."))
+            return None
+        parent = _amide_parent_word(acyl_count)
+        if parent is None:
+            continue
+        return _result(
+            f"{_render_n_prefixes(subs)}{parent}",
+            {},
+            *_trace(
+                "Name the alkanamide parent from the acyl chain.",
+                "Cite the nitrogen substituents with N locants in alphanumerical order.",
+            ),
+        )
     return None
 
 
@@ -1134,6 +1271,13 @@ def _analyze_chain(entity, atoms, adj):
     senior = max(item[1] for item in groups) if groups else 0
     principal_kind = next(kind for kind, rank, _anchor, _extra in groups if rank == senior) if groups else "halide"
     anchors = {anchor for kind, rank, anchor, _extra in groups if rank == senior and kind == principal_kind}
+    if principal_kind != "acid" and _has_acyl_nitrogen(atoms, adj):
+        # An amide outranks aldehydes, ketones, alcohols and halides, and this
+        # chain grammar has no amide suffix. Naming the carbonyl as oxo plus
+        # amino on a lower-ranked parent would give the wrong compound class
+        # (an amide written as an amino aldehyde). Under a senior acid the
+        # oxo/amino prefixes are the standard form and stay.
+        return None
     candidates = []
     for component in trees:
         nodes = list(component)
@@ -1163,10 +1307,17 @@ def _analyze_chain(entity, atoms, adj):
                 if anchors and len(principal_locants) != len([anchor for anchor in anchors if anchor in component]):
                     continue
                 ene = []
+                unsupported_bond = False
                 for index, atom_id in enumerate(ordered[:-1]):
                     bond = _bond(adj, atom_id, ordered[index + 1])
                     if bond is not None and _is_double(bond):
                         ene.append(numbering[atom_id])
+                    elif bond is None or not _is_single(bond):
+                        # A triple or delocalised chain bond has no ending in
+                        # this grammar; naming it as a single bond is wrong.
+                        unsupported_bond = True
+                if unsupported_bond:
+                    continue
                 simple = []
                 complex_prefs = []
                 consumed = set(ordered)
@@ -1256,11 +1407,51 @@ def _analyze_chain(entity, atoms, adj):
     ))
 
 
+def _has_acyl_nitrogen(atoms, adj) -> bool:
+    """True when some carbon carries ``=O`` and a singly bonded nitrogen."""
+    for carbon, atom in atoms.items():
+        if atom.element != "C":
+            continue
+        partners = _neighbors(adj, atoms, carbon)
+        if any(
+            atoms[item].element == "O" and _is_double(_bond(adj, carbon, item))
+            for item in partners
+        ) and any(
+            atoms[item].element == "N" and _is_single(_bond(adj, carbon, item))
+            for item in partners
+        ):
+            return True
+    return False
+
+
+_ENE_ENDINGS = {2: "diene", 3: "triene", 4: "tetraene"}
+
+
+def _hydrocarbon_parent(stem, count, ene):
+    """Unbranched hydrocarbon parent with its double-bond locants.
+
+    A chain whose only characteristic groups are detachable prefixes keeps its
+    unsaturation in the parent (``but-2-ene``, ``buta-1,3-diene``); dropping it
+    would name an alkene as the alkane.
+    """
+    if not ene:
+        return _alkane_word(count)
+    if len(ene) == 1:
+        # Ethene and propene have one possible position; the locant is omitted
+        # only for ethene, where no substituent numbering depends on it.
+        return "ethene" if count == 2 else f"{stem}-{ene[0]}-ene"
+    ending = _ENE_ENDINGS.get(len(ene))
+    if ending is None:
+        return None
+    head = stem if stem.endswith("a") else stem + "a"
+    return f"{head}-{','.join(map(str, ene))}-{ending}"
+
+
 def _render_parent(stem, count, kind, locants, ene):
     locants = tuple(locants)
     ene = tuple(ene)
     if kind == "halide":
-        return _alkane_word(count)
+        return _hydrocarbon_parent(stem, count, ene)
     if kind == "acid":
         if len(locants) == 2 and set(locants) == {1, count}:
             if not ene:
@@ -1645,7 +1836,7 @@ def _analyze(entity: FiniteChemicalEntity):
         _analyze_small,
         _analyze_peroxide,
         _analyze_isocyanate,
-        _analyze_formamide,
+        _analyze_n_substituted_amide,
         _analyze_sulfur_link,
         _analyze_carbon_radical,
         _analyze_chain,
@@ -2085,6 +2276,30 @@ def _parse_parent(build: _Build, parent: str):
         _attach_oxo(build, 1)
         _attach_oxo(build, count)
         return {"kind": "aldehyde", "count": count}
+    if parent == "ethene":
+        _add_chain(build, 2, {1: 2.0})
+        return {"kind": "alkene", "count": 2}
+    alkene = re.fullmatch(r"([a-z]+)-(\d+)-ene", parent)
+    if alkene:
+        count = _stem_count(alkene.group(1))
+        locant = int(alkene.group(2))
+        if count is None or count < 3 or not 1 <= locant < count:
+            return None
+        _add_chain(build, count, {locant: 2.0})
+        return {"kind": "alkene", "count": count}
+    polyene = re.fullmatch(r"([a-z]+)a-(\d+(?:,\d+)+)-(di|tri|tetra)ene", parent)
+    if polyene:
+        count = _stem_count(polyene.group(1))
+        locants = tuple(int(item) for item in polyene.group(2).split(","))
+        if (
+            count is None
+            or _MULTIPLIER_WORDS.get(polyene.group(3)) != len(locants)
+            or len(set(locants)) != len(locants)
+            or any(not 1 <= locant < count for locant in locants)
+        ):
+            return None
+        _add_chain(build, count, {locant: 2.0 for locant in locants})
+        return {"kind": "alkene", "count": count}
     alkane = re.fullmatch(r"([a-z]+)ane", parent)
     if alkane and parent not in {"methane"}:
         count = _stem_count(alkane.group(1))
@@ -2126,6 +2341,9 @@ def parse_extended(name: str):
     build = _Build()
     parsed = _parse_parent(build, parent)
     if parsed is None:
+        unlocanted = _parse_unlocanted_prefix(name)
+        if unlocanted is not None:
+            return unlocanted
         # Heterocycle and functional-class parents carry their own prefixes.
         return _parse_decorated_parent(name)
     for locant, word, compound in _expand_prefixes(prefixes):
@@ -2135,6 +2353,22 @@ def parse_extended(name: str):
         elif not _attach_simple(build, locant, word):
             return None
     return build.entity(name)
+
+
+def _parse_unlocanted_prefix(name: str):
+    """One simple prefix whose locant is omitted on ethene (``chloroethene``).
+
+    The forward grammar omits locant 1 for a single simple prefix on a
+    two-carbon parent. Saturated ``chloroethane`` belongs to the legacy
+    haloalkane parser; this covers the unsaturated parent.
+    """
+    for word in sorted(_SIMPLE, key=len, reverse=True):
+        if name.startswith(word) and name[len(word) :] == "ethene":
+            build = _Build()
+            if _parse_parent(build, "ethene") is None or not _attach_simple(build, 1, word):
+                return None
+            return build.entity(name)
+    return None
 
 
 def _attach_complex(build: _Build, anchor: str, text: str) -> bool:
@@ -2283,6 +2517,97 @@ def _attach_yl(build: _Build, anchor: str, text: str) -> bool:
     return True
 
 
+_N_PREFIX_TOKEN = re.compile(
+    r"n,n-bis\((?P<bis>[a-z0-9-]+)\)"
+    r"|n,n-di(?P<di>[a-z]+?)(?=-n-|$)"
+    r"|n-\((?P<compound>[a-z0-9-]+)\)"
+    r"|n-(?P<simple>[a-z]+?)(?=-n-|$)"
+)
+
+
+def _read_n_prefixes(text: str) -> list[str] | None:
+    """Substituent words of an ``N-…-N-…`` prefix string, or ``None``."""
+    words: list[str] = []
+    position = 0
+    while position < len(text):
+        if words:
+            if text[position] != "-":
+                return None
+            position += 1
+        match = _N_PREFIX_TOKEN.match(text, position)
+        if match is None:
+            return None
+        if match.group("bis") or match.group("di"):
+            word = match.group("bis") or match.group("di")
+            words.extend((word, word))
+        else:
+            words.append(match.group("compound") or match.group("simple"))
+        position = match.end()
+    return words
+
+
+def _attach_n_substituent(build: _Build, nitrogen: str, word: str) -> bool:
+    if word == "hydroxymethyl":
+        methylene = build.fresh("C")
+        build.bond(nitrogen, methylene)
+        build.bond(methylene, build.fresh("O"))
+        return True
+    if word == "phenyl":
+        _attach_phenyl(build, nitrogen, ())
+        return True
+    inner = re.fullmatch(r"([a-z]+)an-(\d+)-yl", word)
+    if inner:
+        count = _stem_count(inner.group(1))
+        locant = int(inner.group(2))
+        if count is None or not 1 < locant < count:
+            return False
+        carbons = [build.fresh("C") for _index in range(count)]
+        for left, right in zip(carbons, carbons[1:]):
+            build.bond(left, right)
+        build.bond(nitrogen, carbons[locant - 1])
+        return True
+    count = _alkyl_count(word)
+    if count is None or _alkyl_word(count) != word:
+        return False
+    _attach_n_alkyl(build, nitrogen, count)
+    return True
+
+
+def _parse_n_substituted_amide(name: str):
+    """Inverse of :func:`_analyze_n_substituted_amide`.
+
+    The prefix order and multiplying terms are not checked here; the caller
+    regenerates the name from the graph and refuses a spelling that differs.
+    """
+    lowered = name.lower()
+    if not lowered.startswith("n") or not lowered.endswith("amide"):
+        return None
+    # The last prefix and the parent are written as one word
+    # (``…-N-methylpropanamide``), so the parent is found by its ending. A
+    # longer parent word is tried first; ``undecanamide`` also ends in
+    # ``decanamide``.
+    parents = []
+    for count in sorted(_stems()):
+        word = _amide_parent_word(count)
+        if word is not None and lowered.endswith(word) and len(lowered) > len(word):
+            parents.append((word, count))
+    for word, acyl_count in sorted(parents, key=lambda item: len(item[0]), reverse=True):
+        substituents = _read_n_prefixes(lowered[: -len(word)])
+        if not substituents or len(substituents) > 2:
+            continue
+        attempt = _Build()
+        _add_chain(attempt, acyl_count)
+        nitrogen = attempt.fresh("N")
+        attempt.bond("C1", attempt.fresh("O"), 2.0)
+        attempt.bond("C1", nitrogen)
+        if all(
+            _attach_n_substituent(attempt, nitrogen, substituent)
+            for substituent in substituents
+        ):
+            return attempt.entity(name)
+    return None
+
+
 def _parse_special_name(name: str):
     build = _Build()
     if name == "hydron":
@@ -2352,39 +2677,9 @@ def _parse_special_name(name: str):
             build.bond(nitrogen, carbon, 2.0)
             build.bond(carbon, oxygen, 2.0)
             return build.entity(name)
-    formamide = re.fullmatch(
-        r"n,n-di([a-z]+)formamide"
-        r"|n-\(hydroxymethyl\)-n-methylformamide"
-        r"|n-\(hydroxymethyl\)formamide"
-        r"|n-([a-z]+)formamide",
-        name.lower(),
-    )
-    if formamide:
-        carbon = build.atom("C1", "C")
-        oxygen = build.fresh("O")
-        nitrogen = build.fresh("N")
-        build.bond(carbon, oxygen, 2.0)
-        build.bond(carbon, nitrogen)
-        lowered = name.lower()
-        dialkyl = re.fullmatch(r"n,n-di([a-z]+)formamide", lowered)
-        monoalkyl = re.fullmatch(r"n-([a-z]+)formamide", lowered)
-        if dialkyl and _alkyl_count(dialkyl.group(1)) is not None:
-            _attach_n_alkyl(build, nitrogen, _alkyl_count(dialkyl.group(1)))
-            _attach_n_alkyl(build, nitrogen, _alkyl_count(dialkyl.group(1)))
-        elif "n-(hydroxymethyl)-n-methyl" in lowered:
-            methylene = build.fresh("C")
-            build.bond(nitrogen, methylene)
-            build.bond(methylene, build.fresh("O"))
-            build.bond(nitrogen, build.fresh("C"))
-        elif "n-(hydroxymethyl)" in lowered:
-            methylene = build.fresh("C")
-            build.bond(nitrogen, methylene)
-            build.bond(methylene, build.fresh("O"))
-        elif monoalkyl and _alkyl_count(monoalkyl.group(1)) is not None:
-            _attach_n_alkyl(build, nitrogen, _alkyl_count(monoalkyl.group(1)))
-        else:
-            return None
-        return build.entity(name)
+    amide = _parse_n_substituted_amide(name)
+    if amide is not None:
+        return amide
     sulfur = re.fullmatch(r"\(([a-z]+)\)([a-z]+)", name)
     if sulfur:
         inner, parent = sulfur.groups()

@@ -1028,7 +1028,11 @@ def interpolate(
     n_output_images: int | None, sampling: str | None, include_endpoints: bool,
     allow_lossy_occupancy: bool,
 ) -> None:
-    """Interpolate crystal images between two endpoints."""
+    """Interpolate crystal images between two endpoints.
+
+    Uses the rigid, fixed-cell CoFrame (co-rotating molecular-frame)
+    interpolator. The frames are an initial guess, not an optimized path.
+    """
     from molcrys_kit.operations import UniformIndexSampling, interpolate_crystal, sample_path_frames
     from molcrys_kit.operations._path_core import path_lambda_values
 

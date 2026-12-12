@@ -1158,6 +1158,10 @@ class DisorderSolver:
         valence, explicit PART, and implicit-SP conflicts, every returned
         alternative is internally conflict-free.
         """
+        # Bookkeeping for the decision model: says whether the search below
+        # was complete.  Not read by the solver.
+        search = {"scan_stopped": False, "collection_overflow": False, "cut": False}
+        self._last_alternative_search = search
         component = group_graph.subgraph(component_groups).copy()
         if component.number_of_nodes() == 0:
             return []
@@ -1169,6 +1173,7 @@ class DisorderSolver:
 
         for seen, clique in enumerate(nx.find_cliques(complement), start=1):
             if seen > max_scan:
+                search["scan_stopped"] = True
                 logger.warning(
                     "Stopping disorder alternatives scan at %d cliques for a "
                     "component with %d groups; retaining top %d by occupancy",
@@ -1191,13 +1196,17 @@ class DisorderSolver:
             if len(top_alternatives) < max_collect:
                 heapq.heappush(top_alternatives, heap_item)
             elif rank_key > top_alternatives[0][0]:
+                search["collection_overflow"] = True
                 heapq.heapreplace(top_alternatives, heap_item)
+            else:
+                search["collection_overflow"] = True
 
         ranked_alternatives = sorted(
             ((atoms, weight) for _rank_key, atoms, weight in top_alternatives),
             key=lambda item: (item[1], len(item[0]), tuple(sorted(item[0]))),
             reverse=True,
         )
+        search["cut"] = len(ranked_alternatives) > max_alts
         return ranked_alternatives[:max_alts]
 
     def _build_decision_alternatives(
@@ -1217,12 +1226,16 @@ class DisorderSolver:
         self._reference_independent_set = sorted(optimal_set)
 
         all_alternatives = []
+        # One report per returned component, for the decision model only.
+        search_reports = []
+        self._decision_search_reports = search_reports
         for component in nx.connected_components(group_graph):
             alternatives = self._enumerate_alternatives(
                 group_graph,
                 component,
                 max_alts=max_alts_per_component,
             )
+            report = dict(self._last_alternative_search, reference_inserted=False)
             optimal_groups = [
                 group_idx
                 for group_idx in component
@@ -1243,8 +1256,10 @@ class DisorderSolver:
                     set(atoms) == optimal_key for atoms, _weight in alternatives
                 ):
                     alternatives.insert(0, (optimal_atoms, optimal_weight))
+                    report["reference_inserted"] = True
             if alternatives:
                 all_alternatives.append(alternatives)
+                search_reports.append(report)
 
         return all_alternatives
 
@@ -1270,6 +1285,28 @@ class DisorderSolver:
         component_alternatives,
         limit: Optional[int] = None,
     ) -> List[List[int]]:
+        return [
+            self._combine_alternatives(picked)
+            for _prob, picked in self._rank_weighted_picks(
+                component_alternatives, limit=limit
+            )
+        ]
+
+    def _rank_weighted_picks(
+        self,
+        component_alternatives,
+        limit: Optional[int] = None,
+    ):
+        """Rank one alternative per component by joint occupancy weight.
+
+        This is the ranking loop behind ``_enumerate_weighted_products``; it
+        returns ``(weight, picked_alternatives)`` pairs so a caller can keep
+        the per-component choice.  With a ``limit`` the list is cut after
+        every component.  That cut keeps the true top entries only while the
+        components are independent: the weight of a partial pick then bounds
+        the weight of each of its completions in the same way for every
+        partial pick.  Callers must therefore pass independent components.
+        """
         ranked = [(1.0, [])]
         beam_limit = limit if limit is not None else None
 
@@ -1290,7 +1327,7 @@ class DisorderSolver:
                 next_ranked = next_ranked[:beam_limit]
             ranked = next_ranked
 
-        return [self._combine_alternatives(picked) for _prob, picked in ranked]
+        return ranked
 
     def _solve_random(
         self,
@@ -1944,6 +1981,7 @@ class DisorderSolver:
         *,
         symmetry_audit: bool = True,
         symmetry_consistent: bool = False,
+        _decision_enumerator=None,
     ) -> List[MolecularCrystal] | List[Tuple[MolecularCrystal, List[int]]]:
         """
         Solve the disorder problem and generate ordered structures using Group-Based approach.
@@ -1979,6 +2017,13 @@ class DisorderSolver:
             Keep only candidates that close under every parent operation.
             Default False. When True and no candidate closes, raise
             ``ValueError``.
+        _decision_enumerator : callable, optional
+            Private hook of the experimental decision model
+            (:mod:`molcrys_kit.analysis.disorder.decisions`).  Only read for
+            ``method='enumerate'``: ``_decision_enumerator(solver,
+            num_structures)`` supplies the candidate atom sets in place of
+            ``_solve_enumerate``.  Every later step is unchanged, and the
+            fate of each candidate is recorded on ``_decision_trace``.
 
         Returns:
         --------
@@ -2036,7 +2081,10 @@ class DisorderSolver:
                 independent_sets = [self._random_independent_set(rng=rng)]
 
         elif method == "enumerate":
-            independent_sets = self._solve_enumerate(num_structures)
+            if _decision_enumerator is not None:
+                independent_sets = _decision_enumerator(self, num_structures)
+            else:
+                independent_sets = self._solve_enumerate(num_structures)
         else:
             raise ValueError(
                 f"Unknown method: {method}. Use 'optimal', 'random', or 'enumerate'"
@@ -2048,6 +2096,12 @@ class DisorderSolver:
         cleaned_sets = []
         for independent_set in independent_sets:
             cleaned_sets.append(self._postprocess_independent_set(independent_set))
+
+        # Decision-model bookkeeping only: snapshots of the candidate list at
+        # each filter, compared by object identity.  Never read by the solver.
+        decision_trace = None
+        if _decision_enumerator is not None and method == "enumerate":
+            decision_trace = {"postprocessed": list(cleaned_sets)}
 
         # --- Formula-based stoichiometry filter ---
         if strict_formula and not (
@@ -2094,6 +2148,9 @@ class DisorderSolver:
                         raise ValueError(message)
                     logger.warning("%s Returning unvalidated candidates.", message)
 
+        if decision_trace is not None:
+            decision_trace["formula_filtered"] = list(cleaned_sets)
+
         audits_by_candidate: dict[tuple[int, ...], object] = {}
         if symmetry_consistent and cleaned_sets:
             paired = [
@@ -2130,6 +2187,9 @@ class DisorderSolver:
                 )
             cleaned_sets = consistent
 
+        if decision_trace is not None:
+            decision_trace["symmetry_filtered"] = list(cleaned_sets)
+
         if cleaned_sets and method in {"random", "enumerate"}:
             reference_set = cleaned_sets[0]
             reference_totals = self._selected_element_totals(reference_set)
@@ -2150,6 +2210,10 @@ class DisorderSolver:
                         )
                 stabilised_sets.append(reference_set if use_reference else cleaned_set)
             cleaned_sets = stabilised_sets
+
+        if decision_trace is not None:
+            decision_trace["final"] = list(cleaned_sets)
+            self._decision_trace = decision_trace
 
         # Reconstruct crystals and run valence-completeness diagnostics
         from .diagnostics import check_valence_completeness

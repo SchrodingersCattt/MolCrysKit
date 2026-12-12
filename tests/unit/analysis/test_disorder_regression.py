@@ -419,6 +419,22 @@ CASES: list[CifCase] = [
         expected_element_totals={"C": 1, "H": 2, "O": 1},
         minimum_random_replicas=1,  # Ordered input has exactly one state.
     ),
+    # Three-alternative assembly, independent two-alternative assembly and
+    # one ordered molecule per asymmetric unit, two symmetry copies (P -1).
+    CifCase(
+        "decision-model-two-orbits",
+        "decision_model_two_orbits.cif",
+        14,
+        expected_element_totals={"C": 4, "N": 4, "O": 6},
+    ),
+    # Orientational disorder of one ring: the nitrogen sits on either of two
+    # para positions. The two positions are one choice, not two.
+    CifCase(
+        "orientation-pyridine-labelled",
+        "orientation_pyridine_labelled.cif",
+        22,
+        expected_element_totals={"C": 10, "H": 10, "N": 2},
+    ),
 ]
 
 
@@ -1590,3 +1606,118 @@ def test_kinematic_bonded_image_topology(cif_data_dir: str):
     contact = validate_kinematic_path(path).check("periodic_contact")
     assert not contact.passed
     assert contact.worst_value == pytest.approx(1.2, abs=1e-8)
+
+
+def test_decision_model_two_orbits_topology(cif_data_dir: str):
+    """Every replica keeps one whole molecule per disordered assembly copy."""
+    path = os.path.join(cif_data_dir, "decision_model_two_orbits.cif")
+    expected = Counter({"CO": 2, "N2": 2, "CO2": 2})
+    for coupled, n_replicas in ((True, 6), (False, 36)):
+        crystals = generate_ordered_replicas_from_disordered_sites(
+            path, method="enumerate", generate_count=0, coupled=coupled
+        )
+        assert len(crystals) == n_replicas
+        for crystal in crystals:
+            assert (
+                Counter(m.get_chemical_formula() for m in crystal.molecules)
+                == expected
+            )
+
+
+def _molecule_formulas(crystal) -> list[str]:
+    formulas = []
+    for molecule in crystal.molecules:
+        counts = Counter(molecule.get_chemical_symbols())
+        formulas.append("".join(f"{element}{counts[element]}" for element in sorted(counts)))
+    return sorted(formulas)
+
+
+# Generous covalent cutoffs for the synthetic ring (C-C/C-N 1.39 A, C-H 1.08 A).
+_RING_BOND_MAX_A = 1.6
+_XH_BOND_MAX_A = 1.25
+
+
+def _assert_pyridine_rings(crystal) -> None:
+    """Each molecule is one six-membered ring with one N and five CH.
+
+    A formula check alone would accept a ring whose atoms are right but whose
+    hydrogens sit on the wrong atoms. This walks the heavy-atom ring and
+    counts the hydrogens bonded to every ring atom.
+    """
+    assert len(crystal.molecules) == 2
+    for molecule in crystal.molecules:
+        symbols = molecule.get_chemical_symbols()
+        positions = np.asarray(molecule.get_positions(), dtype=float)
+        heavy = [index for index, symbol in enumerate(symbols) if symbol != "H"]
+        hydrogens = [index for index, symbol in enumerate(symbols) if symbol == "H"]
+        assert sorted(symbols[index] for index in heavy) == ["C"] * 5 + ["N"]
+        neighbours = {
+            index: [
+                other
+                for other in heavy
+                if other != index
+                and np.linalg.norm(positions[index] - positions[other]) < _RING_BOND_MAX_A
+            ]
+            for index in heavy
+        }
+        assert all(len(linked) == 2 for linked in neighbours.values())
+        # One closed walk through all six heavy atoms: a single ring.
+        walk, previous, current = [heavy[0]], None, heavy[0]
+        while True:
+            step = [item for item in neighbours[current] if item != previous]
+            previous, current = current, step[0]
+            if current == walk[0]:
+                break
+            walk.append(current)
+        assert len(walk) == 6
+        for index in heavy:
+            attached = sum(
+                np.linalg.norm(positions[index] - positions[hydrogen]) < _XH_BOND_MAX_A
+                for hydrogen in hydrogens
+            )
+            assert attached == (0 if symbols[index] == "N" else 1)
+
+
+@pytest.mark.parametrize("coupled", (False, True))
+def test_orientation_pyridine_labelled_topology(coupled: bool) -> None:
+    """Every replica keeps two pyridines; no ring becomes benzene or a diazine.
+
+    With PART labels the nitrogen at one position and the CH at the other
+    belong to one alternative, so a ring cannot take carbon at both positions
+    or nitrogen at both.
+    """
+    path = os.path.join(CIF_DATA_DIR, "orientation_pyridine_labelled.cif")
+    replicas = generate_ordered_replicas_from_disordered_sites(
+        filepath=path, generate_count=0, method="enumerate", coupled=coupled
+    )
+    assert len(replicas) == (2 if coupled else 4)
+    for replica in replicas:
+        assert _molecule_formulas(replica) == ["C5H5N1", "C5H5N1"]
+        _assert_pyridine_rings(replica)
+    optimal = generate_ordered_replicas_from_disordered_sites(
+        filepath=path, generate_count=1, method="optimal"
+    )
+    assert _molecule_formulas(optimal[0]) == ["C5H5N1", "C5H5N1"]
+    _assert_pyridine_rings(optimal[0])
+
+
+@pytest.mark.xfail(
+    strict=True,
+    reason=(
+        "Without disorder labels the two ring positions are solved as independent "
+        "choices and the hydrogens do not follow their carbon, so replicas contain "
+        "benzene plus a diazine or rings with a wrong hydrogen count. The cell-level "
+        "composition check passes because the element totals are unchanged. "
+        "Tracked in #98."
+    ),
+)
+def test_orientation_pyridine_unlabelled_topology() -> None:
+    """Label-free target: the same input without PART labels must give the same rings."""
+    path = os.path.join(CIF_DATA_DIR, "orientation_pyridine_unlabelled.cif")
+    replicas = generate_ordered_replicas_from_disordered_sites(
+        filepath=path, generate_count=0, method="enumerate"
+    )
+    assert replicas
+    for replica in replicas:
+        assert _molecule_formulas(replica) == ["C5H5N1", "C5H5N1"]
+        _assert_pyridine_rings(replica)
