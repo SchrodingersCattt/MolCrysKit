@@ -391,6 +391,59 @@ def test_exhausted_subdivision_budget_is_not_a_continuous_certificate(monkeypatc
     assert "no continuous clearance certificate" in result.message
 
 
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_a_rejected_prediction_is_retried_from_the_previous_sample(
+    monkeypatch, adaptive
+):
+    """A sample whose tangent prediction fails is solved once more from the last one.
+
+    From the third sample on the corrector starts at a tangent prediction. The
+    solver is told to refuse exactly those starts (an honest, unaccepted result
+    with no active degrees of freedom), so the only way to converge is the
+    documented retry from the previous accepted sample. This pins that
+    behaviour without relying on how many iterations a hard problem needs.
+    """
+    problem, schedule = position_problem(max_iterations=CORRECTOR_BUDGET)
+    real = ik_solver.solve_kinematic_ik
+    accepted_states = []
+    refused_starts, retried_starts = [], []
+
+    def refuse_predictions(sub):
+        previous = accepted_states[-1] if accepted_states else None
+        is_prediction = len(accepted_states) >= 2 and not np.array_equal(
+            sub.initial_state.values, previous.values
+        )
+        if is_prediction:
+            refused_starts.append(sub.initial_state)
+            return real(replace(sub, active_dofs=()))
+        if len(accepted_states) >= 2:
+            retried_starts.append(sub.initial_state)
+        result = real(sub)
+        if result.accepted:
+            accepted_states.append(result.state)
+        return result
+
+    monkeypatch.setattr(ik_solver, "solve_kinematic_ik", refuse_predictions)
+    result = plan_kinematic_continuation(
+        problem, schedule, n_images=5, adaptive=adaptive
+    )
+
+    assert result.accepted and result.path is not None
+    path = result.path
+    # Every prediction after the second sample was refused and then retried
+    # from the sample accepted just before it.
+    assert len(refused_starts) == path.n_frames - 2
+    assert len(retried_starts) == len(refused_starts)
+    for start, retry in zip(refused_starts, retried_starts):
+        assert not np.array_equal(start.values, retry.values)
+    # The retried samples still meet the declared task tolerance.
+    for state, progress in zip(path.states, path.lambdas):
+        assert np.allclose(
+            path.model.forward(state)[0], schedule.value(float(progress)), atol=1e-8
+        )
+    assert validate_kinematic_path(path).accepted
+
+
 @pytest.mark.parametrize("waypoint", [0.0, 1.5, True])
 def test_invalid_waypoint_raises(waypoint):
     problem, schedule = position_problem()
