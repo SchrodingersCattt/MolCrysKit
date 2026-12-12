@@ -1,5 +1,46 @@
 # Contributing
 
+## Architecture and canonical implementations
+
+Use the [capability ownership map](docs/architecture.md#capability-ownership-and-dependency-direction)
+before proposing or implementing an algorithm. Identify the existing owner,
+related implementations and callers. Reuse or extend that implementation
+rather than adding a second production authority for the same semantics.
+
+Incremental, regression-tested changes are preferred over both sweeping
+rewrites and additive duplication. When extracting a shared kernel, preserve
+public imports and behavior with thin compatibility adapters; migrate callers
+and retire superseded production logic. A temporary migration path requires
+a linked issue, accountable owner, rationale and explicit removal gate.
+Separate backends are justified by measured performance, dependency profiles
+or independent verification, and must have a shared documented semantic
+contract and parity/regression tests. Distinct domain policies are not
+duplicate mathematical engines; do not merge them by silently changing
+scientific defaults.
+
+For a PR that adds or modifies algorithms, shared abstractions, or
+cross-package dependencies, fill in **Architecture Impact** in the PR body.
+For an unrelated change, one reasoned `Architecture: N/A` line is sufficient.
+
+Review bar:
+
+- **P0**: conflicting implementations demonstrably cause critical incorrect
+  scientific results or corrupt structural invariants.
+- **P1**: new unjustified duplicate production algorithms, violation of an
+  explicit dependency boundary, or missing migration/exit plan for newly
+  introduced parallel implementations.
+- **P2**: local organization and naming improvements without a correctness
+  or dependency-contract violation.
+
+The static architecture contract test
+(`tests/unit/contracts/test_architecture_layers.py`) ratchets selected
+internal import boundaries of the shared kernels. The few exact exceptions are
+consumer-side adapters with a stated reason in the test and in
+`docs/architecture.md`; do not add one to land new code. Such a test cannot
+establish semantic nonduplication: code review and cross-backend behavioral
+tests remain necessary.
+
+
 ## Documentation ships with the change
 
 A pull request that changes user-facing behavior, the public API, the CLI,

@@ -1,5 +1,102 @@
 # MolCrysKit Architecture
 
+## Capability ownership and dependency direction
+
+One canonical authority per mathematical or chemical capability, not
+necessarily one function or one numerical backend. Domain workflows compose the
+shared kernels and supply explicit policies. Different scientific meanings,
+independent reference checks and proven fast backends may coexist; a
+compatibility facade must not silently become a second authority.
+
+The table names the module that owns each capability now, and the contract its
+callers keep. Keep it synchronized when ownership changes. The consolidation
+tracked in #216 (periodic core), #279 (shared geometry) and #280 (shared
+molecular templates) is complete and described here as current; #290 and #261
+are still open. Record any temporary production duplication in the pull
+request with a linked issue, responsible owner, rationale and exit gate.
+
+| Capability | Owner | Contract and open migration |
+|---|---|---|
+| Exact periodic quotient topology, shifts, rank and translation subgroups | `periodic/` | Pure algorithms and the immutable quotient graph; no domain imports. `chemistry/topology.py` is a compatibility adapter over its primitives, `analysis/polyhedron_network.py` calls them, and `periodic_adapters.py` copies fragment, chemical and polyhedron graphs into the quotient |
+| Net equivalence, linking and duality | `nets/` | Reads the periodic graph; no second quotient topology |
+| Chemical identity, typed connectivity and perception | `chemistry/` | No re-perception from trial geometry when explicit identity or topology is supplied |
+| Structure records, symmetry algebra and molecular templates | `structures/`, `structures/symmetry.py`, `structures/molecular_template.py` | Domain data, fractional affine algebra, and the shared template, instance identity and pose conventions. `operations/forward.py` keeps its public imports. Callers use these types rather than shadow records |
+| Exact general-cell minimum images and lattice shells | `utils/lattice_mic.py` | Reuse the exact primitives; `geometry/neighbors.py` and the kinematic contact objective build on them |
+| Pair and image neighbor search | `geometry/neighbors.py` | One candidate-screening contract. Kinematics, forward construction, chemical editing, the chain builder and molecular replacement keep their own radius and boundary policies through adapters |
+| Contact rules | `geometry/contacts.py` | Radius, type, atom-pair and image-pair limits with explicit exclusions. `kinematics/contact_policy.py` and `kinematics/_contact_geometry.py` adapt it; independent acceptance rebuilds from current coordinates |
+| Spatial region primitives | `geometry/regions.py` | NumPy-only implicit shapes and boundary residuals. `_bfdh_shape.py` builds the BFDH field; `operations/implicit_shape.py` is a compatibility facade |
+| Molecular motion, internal coordinates, FK/JVP/VJP and constrained solvers | `kinematics/` | Canonical articulated representation, including the per-template adapter in `kinematics/templates.py`. Operation-level path and packing workflows use its model and solvers |
+| Rigid-motion, image and frame primitives for paths | `operations/_path_core.py` | Shared by the ordinary, reactive, symmetry-path and CoFrame adapters |
+| Molecule-wise path initialization (CoFrame, VC-CoFrame) | `operations/coframe.py` (`interpolate_coframe`) over `operations/interpolation.py` (`interpolate_crystal`, `interpolate_crystal_vc`, molecule matching) | `coframe.py` owns no matching, quaternion, lattice or minimum-image code. It validates inputs, selects a residual policy and records provenance; the rigid mode delegates to `interpolation.py` without changing its geometry, and the mode is never switched implicitly. A geometric initializer, separate from `kinematics/` and `operations/kinematic_*.py`. Naming, entry-point and baseline consolidation is open work in #290 |
+| Structure construction, editing and packing | `operations/` | Forward ASU and space-group construction, chemical editing, periodic chain construction, supercells and constrained packing are sibling workflows over the shared geometry; packing does not carry its own contact engine |
+| Disorder resolution and inference | `analysis/disorder/` | Occupancy and model inference stay distinct from coordinate packing |
+| Coordination-shell and polyhedron analysis | `analysis/packing_shell.py`, `analysis/polyhedron_network.py` | Local scientific policies and provenance; periodic connectivity mathematics comes from `periodic/` |
+| Crystallographic model building and refinement | `model_building/`, `refinement/` | Consume existing chemistry, symmetry, disorder and kinematic contracts (#261) |
+| User entry points and formats | `cli/`, `io/`, public exports and skills | Adapt domain models; do not implement new scientific kernels |
+
+Arrows in the diagram point from a consumer to the layer it may depend on.
+
+```mermaid
+flowchart TD
+    API["Public API / CLI / skills"]
+    OPS["operations: construct, edit, carve, transform, paths"]
+    ANA["analysis / nets"]
+    DOM["structures / chemistry / kinematics"]
+    GEO["geometry: neighbors, contacts, regions"]
+    PER["periodic: quotient topology"]
+    API --> OPS
+    API --> ANA
+    OPS --> DOM
+    ANA --> DOM
+    OPS --> GEO
+    DOM --> GEO
+    OPS --> PER
+    ANA --> PER
+    DOM --> PER
+    GEO --> PER
+```
+
+This is the intended direction, not a claim that every current import follows
+it. The boundaries below are the part that is enforced, by
+`tests/unit/contracts/test_architecture_layers.py`:
+
+- `periodic/` imports only `constants/` and itself. Keep topology, embedding
+  and domain provenance distinct, and keep domain adapters beside their
+  consumers.
+- `geometry/` imports only `constants/`, `utils/` and `periodic/`. Do not add a
+  mandatory desktop dependency to the lightweight installation: the package is
+  NumPy-only, and SciPy-based construction lives in an adapter.
+- `kinematics/` must not import `operations/`. Static configuration and
+  trajectory optimization have different objectives, so not every algorithm
+  needs the same optimizer.
+- A package added later under `molcrys_kit/` is refused by `periodic/` and
+  `geometry/` until the contract names it.
+
+Two exact exceptions cross those boundaries, each a consumer-side adapter that
+loads domain types late:
+
+- `periodic/adapters.py` re-exports `periodic_adapters`. `periodic` loads the
+  module on first attribute access, and `periodic_adapters` imports domain types
+  only inside adapter entry points and under `TYPE_CHECKING`.
+- `geometry/regions.py` calls `_bfdh_shape`, which needs SciPy and `structures`.
+  The import sits inside the classmethod, with a second one for annotations
+  under `TYPE_CHECKING`.
+
+A third exception must not be added to land new code. The test fails when an
+exception stops being needed, so remove it then.
+
+A fixed extended host is not a finite articulated molecule. Preserve its
+explicit topology and treat it as obstacle geometry where appropriate.
+
+For each shared extraction, inventory consumers, compare their semantics before
+consolidation, migrate them through compatibility adapters, and remove obsolete
+production paths. A performance backend needs parity with the reference
+contract, not identical source code; independent final verification must remain
+independent where needed. Do not mark a refactor complete simply because a new
+abstraction exists. A static import check cannot detect mathematical
+duplication: backend parity, behavioral contracts and migration or removal
+checks belong in the implementation pull request.
+
 ## Composable geometry-path architecture
 
 Path construction and physical path optimization are separate concerns. The
