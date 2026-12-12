@@ -16,6 +16,7 @@ from molcrys_kit.constants.coframe import (
     COFRAME_ENDPOINT_TOLERANCE_A,
     COFRAME_METADATA_KEY,
 )
+from molcrys_kit.constants.config import ROTATION_ZERO_ANGLE_TOLERANCE_RAD
 from molcrys_kit.structures.molecule import _refresh_contiguous_bond_geometry
 from molcrys_kit.operations import (
     CoFrameAmbiguousMappingError,
@@ -346,8 +347,47 @@ def test_half_turn_is_flagged_and_zero_turn_is_not():
     still = interpolate_coframe(start, start, mode="conformational", n_images=3)
     entry = still[0].metadata[COFRAME_METADATA_KEY]["correspondence"][0]
     assert entry["rotation_near_pi"] is False
-    assert entry["rotation_angle_deg"] == pytest.approx(0.0, abs=1.0e-6)
+    # A zero turn is the identity to round-off: below the angle that
+    # rotation_to_axis_angle reports as zero (it used to be 1.2e-6 deg).
+    assert entry["rotation_angle_deg"] <= np.degrees(ROTATION_ZERO_ANGLE_TOLERANCE_RAD)
     assert _max_step(still) <= COFRAME_ENDPOINT_TOLERANCE_A
+
+
+@pytest.mark.parametrize("method", ["se3_screw", "com_so3", "slerp"])
+@pytest.mark.parametrize("seed", range(12))
+def test_a_molecule_mapped_onto_itself_survives_coordinate_round_off(method, seed):
+    """Two copies that differ by 1e-13 relative noise are a zero turn.
+
+    The fitted rotation is then the identity up to round-off. ``arccos`` of its
+    trace cannot resolve angles below 1.5e-8 rad, so the rotation read as a turn
+    of that size about an arbitrary axis and the interpolated last frame missed
+    the end structure by more than ``COFRAME_ENDPOINT_TOLERANCE_A`` (13 of 40
+    origins failed for ``se3_screw`` and ``com_so3``). The outcome must not
+    depend on where the molecule sits in the cell.
+    """
+    rng = np.random.default_rng(seed)
+    base = ASYMMETRIC + ORIGIN + rng.uniform(-3.0, 3.0, size=3)
+    noise = rng.normal(size=base.shape) * 1.0e-13 * np.abs(base).max()
+    start = _crystal(SKEW, _molecule(base))
+    end = _crystal(SKEW, _molecule(base + noise))
+
+    frames = interpolate_coframe(
+        start, end, mode="conformational", method=method, n_images=3
+    )
+
+    entry = frames[0].metadata[COFRAME_METADATA_KEY]["correspondence"][0]
+    assert entry["rotation_near_pi"] is False
+    assert entry["rotation_angle_deg"] <= np.degrees(ROTATION_ZERO_ANGLE_TOLERANCE_RAD)
+    assert _max_step(frames) <= COFRAME_ENDPOINT_TOLERANCE_A
+    np.testing.assert_allclose(
+        frames[0].molecules[0].get_positions(), base, rtol=0, atol=COFRAME_ENDPOINT_TOLERANCE_A
+    )
+    np.testing.assert_allclose(
+        frames[-1].molecules[0].get_positions(),
+        base + noise,
+        rtol=0,
+        atol=COFRAME_ENDPOINT_TOLERANCE_A,
+    )
 
 
 # ── periodic images ─────────────────────────────────────────────────────────

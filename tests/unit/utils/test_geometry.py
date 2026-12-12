@@ -25,6 +25,7 @@ from molcrys_kit.utils.geometry import (
     quaternion_slerp,
     quaternion_to_rotation_matrix,
     rotation_matrix_to_quaternion,
+    rotation_log_vector,
     rotation_to_axis_angle,
     se3_exp,
     se3_log,
@@ -435,3 +436,100 @@ class TestDihedralAndAdjustment:
             [np.array([1.5, 1, 0])],
         )
         assert np.isfinite(result)
+
+
+class TestRotationToAxisAngleResolution:
+    """The angle of a rotation near 0 and near pi is resolved to round-off.
+
+    ``arccos((trace - 1) / 2)`` cannot resolve an angle below sqrt(eps) = 1.5e-8
+    rad, because cos(theta) differs from 1 by theta**2 / 2. ``atan2`` of the
+    antisymmetric part does. Tolerances are in radians and follow from the
+    round-off of the matrix entries: an entry carries an absolute error of a few
+    ulp of 1, so the sine part of a rotation by theta is known to a few eps, not
+    to a relative few eps.
+    """
+
+    EPS = float(np.finfo(float).eps)
+    #: rad. A few ulp of 1: the absolute error of the antisymmetric part.
+    ANGLE_ATOL = 8.0 * EPS
+    AXIS = np.array([1.0, 2.0, 3.0]) / np.sqrt(14.0)
+
+    @pytest.mark.parametrize("theta", [1e-9, 1e-8, 3e-8, 1e-7, 1e-6, 1e-3])
+    def test_small_angles_are_recovered_not_snapped_or_quantised(self, theta):
+        rotation = get_rotation_matrix(self.AXIS, theta)
+        axis, angle = rotation_to_axis_angle(rotation)
+        assert angle == pytest.approx(theta, abs=self.ANGLE_ATOL)
+        # The axis is known to the same absolute error divided by the angle.
+        assert np.linalg.norm(axis - self.AXIS) <= 16.0 * self.EPS / theta
+        reconstructed = get_rotation_matrix(axis, angle)
+        np.testing.assert_allclose(reconstructed, rotation, rtol=0, atol=self.ANGLE_ATOL)
+
+    def test_identity_round_off_is_the_identity(self):
+        rng = np.random.default_rng(20260101)
+        for _ in range(200):
+            noise = rng.normal(size=(3, 3)) * self.EPS
+            axis, angle = rotation_to_axis_angle(np.eye(3) + noise)
+            assert angle == 0.0
+            np.testing.assert_array_equal(axis, [1.0, 0.0, 0.0])
+
+    def test_a_rotation_times_its_inverse_is_the_identity(self):
+        for theta in (0.3, 1.1, 2.9):
+            rotation = get_rotation_matrix(self.AXIS, theta)
+            identity = rotation @ get_rotation_matrix(self.AXIS, -theta)
+            _, angle = rotation_to_axis_angle(identity)
+            assert angle == 0.0
+
+    @pytest.mark.parametrize("theta", [0.7, 2.0])
+    def test_a_1e13_perturbation_moves_the_angle_by_about_as_much(self, theta):
+        rotation = get_rotation_matrix(self.AXIS, theta)
+        _, reference = rotation_to_axis_angle(rotation)
+        rng = np.random.default_rng(7)
+        for _ in range(20):
+            noise = rng.normal(size=(3, 3)) * 1e-13
+            _, angle = rotation_to_axis_angle(rotation + noise)
+            assert abs(angle - reference) <= 1e-12
+
+    @pytest.mark.parametrize("gap", [1e-3, 1e-5, 1e-7, 1e-8, 1e-9])
+    def test_angles_close_to_pi_keep_their_angle_axis_and_sense(self, gap):
+        theta = np.pi - gap
+        rotation = get_rotation_matrix(self.AXIS, theta)
+        axis, angle = rotation_to_axis_angle(rotation)
+        assert angle == pytest.approx(theta, abs=self.ANGLE_ATOL)
+        # Short of pi the sense of the turn is resolved: the axis is the one the
+        # matrix was built from, not its negative (a turn the other way round).
+        np.testing.assert_allclose(axis, self.AXIS, rtol=0, atol=1e-9)
+        np.testing.assert_allclose(
+            get_rotation_matrix(axis, angle), rotation, rtol=0, atol=1e-9
+        )
+
+    def test_at_pi_the_axis_is_a_direction_whatever_its_sign(self):
+        rotation = get_rotation_matrix(self.AXIS, np.pi)
+        axis, angle = rotation_to_axis_angle(rotation)
+        assert angle == pytest.approx(np.pi, abs=self.ANGLE_ATOL)
+        assert abs(float(axis @ self.AXIS)) == pytest.approx(1.0, abs=1e-12)
+        np.testing.assert_allclose(
+            get_rotation_matrix(axis, angle), rotation, rtol=0, atol=1e-12
+        )
+
+    @pytest.mark.parametrize(
+        "rotation",
+        [np.diag([1.0, -1.0, -1.0]), np.diag([-1.0, 1.0, -1.0]), np.diag([-1.0, -1.0, 1.0])],
+    )
+    def test_exact_half_turns(self, rotation):
+        axis, angle = rotation_to_axis_angle(rotation)
+        assert angle == pytest.approx(np.pi, abs=self.ANGLE_ATOL)
+        np.testing.assert_allclose(rotation @ axis, axis, atol=self.ANGLE_ATOL)
+        assert np.linalg.norm(axis) == pytest.approx(1.0, abs=self.ANGLE_ATOL)
+
+    def test_the_log_vector_is_continuous_through_the_old_resolution_floor(self):
+        """omega = axis * angle varies smoothly across 1.5e-8 rad.
+
+        With arccos the log vector jumped from 0 to 1.5e-8 and back as theta
+        crossed the quantisation steps; here it equals theta * axis throughout.
+        """
+        for theta in np.geomspace(1e-9, 1e-6, 25):
+            rotation = get_rotation_matrix(self.AXIS, theta)
+            omega = rotation_log_vector(rotation)
+            np.testing.assert_allclose(
+                omega, theta * self.AXIS, rtol=0, atol=self.ANGLE_ATOL
+            )
