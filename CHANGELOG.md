@@ -25,6 +25,11 @@
   does, under the atom IDs of the copies, and reports those it leaves out. The
   entities used to keep the IDs of the source, so the result could not be read
   back from `to_ase`.
+- `SiteRecord.image_shift` agrees with `BondRecord.right_image_shift`. With
+  atoms outside the home cell, as from `from_ase` input, or after atoms were
+  moved across a cell face, the two could not rebuild the bond vector.
+  Contradictory image constraints now raise an error, and stale vectors
+  produce a warning. Serialized contacts follow ASE lattice basis changes.
 - `annotate_chemistry` no longer counts a lattice vector twice for a bond that
   crosses a cell face. `ChemicalBond.atom2_image_shift` is now counted from the
   unwrapped `Embedding` instead of copied from `BondRecord.right_image_shift`,

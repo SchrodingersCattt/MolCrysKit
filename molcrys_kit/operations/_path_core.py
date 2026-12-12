@@ -14,7 +14,13 @@ import numpy as np
 from ase import Atoms
 from ase.geometry import find_mic
 
-from ..constants.config import KEY_FRAC_X, KEY_FRAC_Y, KEY_FRAC_Z
+from ..constants.config import (
+    KEY_BOND_CELL_INFO,
+    KEY_BOND_RECORDS_INFO,
+    KEY_FRAC_X,
+    KEY_FRAC_Y,
+    KEY_FRAC_Z,
+)
 from ..structures.crystal import MolecularCrystal
 from ..structures.molecule import _set_positions_carrying_bonds
 from ..utils.geometry import (
@@ -141,7 +147,7 @@ def copy_crystal_with_molecule_positions(
     return frame
 
 
-_DERIVED_GEOMETRY_INFO = ("_molcrys_bond_records",)
+_DERIVED_GEOMETRY_INFO = (KEY_BOND_RECORDS_INFO, KEY_BOND_CELL_INFO)
 
 
 def invalidate_path_geometry_caches(atoms) -> tuple[str, ...]:

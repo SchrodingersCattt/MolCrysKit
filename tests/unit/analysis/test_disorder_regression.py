@@ -168,6 +168,10 @@ CASES: list[CifCase] = [
         expected_element_totals={"H": 4, "O": 2}, minimum_random_replicas=1,
     ),
     CifCase(
+        "synthetic-face-crossing-triangle", "synthetic_face_crossing_triangle.cif", 3,
+        expected_element_totals={"C": 3}, minimum_random_replicas=1,
+    ),
+    CifCase(
         "synthetic-conserved-carbonyl-pair", "synthetic_conserved_carbonyl_pair.cif", 4,
         expected_element_totals={"C": 2, "O": 2}, minimum_random_replicas=1,
     ),
@@ -893,6 +897,22 @@ def test_synthetic_kinematic_water_pair_topology(cif_data_dir, tmp_path):
         assert Counter(mol.get_chemical_formula() for mol in frame.molecules) == Counter({"H2O": 2})
 
 
+def test_synthetic_face_crossing_triangle_topology(cif_data_dir: str):
+    """All three relative site images have to agree around a closed ring."""
+    path = os.path.join(cif_data_dir, "synthetic_face_crossing_triangle.cif")
+    crystal, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 3
+    assert formulas == Counter({"C3": 1})
+    assert len(crystal.get_bond_records()) == 3
+    assert crystal.get_connectivity_report().max_rank == 0
+
+    broken = crystal.copy()
+    record = broken.molecules[0].info["bond_records"][0]
+    record["right_image_shift"] = [1, 0, 0] + np.asarray(record["right_image_shift"])
+    with pytest.raises(ValueError, match="inconsistent site images"):
+        broken.get_site_records()
+
+
 def test_synthetic_conserved_carbonyl_pair_topology(cif_data_dir):
     source = os.path.join(cif_data_dir, "synthetic_conserved_carbonyl_pair.cif")
     crystal, count, _, formulas = _resolve(source)
@@ -944,6 +964,19 @@ def test_synthetic_face_crossing_methanol_topology(cif_data_dir: str):
     assert molecule.graph.number_of_edges() == 5
     assert [molecule.graph.degree(i) for i, s in enumerate(symbols) if s == "H"] == [1] * 4
     assert len(completed.get_bond_records()) == 5
+    # Bond images count from the sites reported with them.
+    lattice = np.asarray(completed.lattice, dtype=float)
+    sources = [
+        np.asarray(site.cartesian_position_A) - np.asarray(site.image_shift) @ lattice
+        for site in completed.get_site_records()
+    ]
+    for record in completed.get_bond_records():
+        rebuilt = (
+            sources[record.right_global_index]
+            + np.asarray(record.right_image_shift) @ lattice
+            - sources[record.left_global_index]
+        )
+        np.testing.assert_allclose(rebuilt, record.vector_A, atol=1e-8)
 
 
 def test_synthetic_periodic_methylene_chain_topology(cif_data_dir: str):
@@ -1087,6 +1120,30 @@ def test_synthetic_self_image_ladder_topology(cif_data_dir: str):
     )
     lengths = Counter(round(r.distance_A, 3) for r in supercell.get_bond_records())
     assert lengths == Counter({1.45: 6, 1.5: 3})
+
+
+def test_reoriented_ladder_topology(cif_data_dir: str):
+    """The rotated self contacts count periods in the new stacking direction."""
+    from molcrys_kit.chemistry import annotate_chemistry
+    from molcrys_kit.io.cif import read_mol_crystal
+    from molcrys_kit.operations import reorient_crystal
+
+    crystal = read_mol_crystal(os.path.join(cif_data_dir, "synthetic_self_image_ladder.cif"))
+    annotate_chemistry(crystal)
+    with pytest.warns(UserWarning, match="chemistry"):
+        result, info = reorient_crystal(crystal, (1, 0, 0))
+    assert Counter(m.get_chemical_formula() for m in result.molecules) == {"C2": 1}
+    assert result.chemistry is None
+    assert result.molecules[0].chemical_entity is None
+    assert crystal.chemistry is not None
+    own = [r for r in result.get_bond_records() if r.left_local_index == r.right_local_index]
+    assert len(own) == 2
+    for bond in own:
+        assert np.abs(bond.right_image_shift).tolist() == [0, 0, 1]
+        np.testing.assert_allclose(
+            bond.vector_A, bond.right_image_shift @ info.rotated_lattice, atol=1e-8
+        )
+
 
 def test_synthetic_zigzag_chain_topology(cif_data_dir: str):
     """Chemistry of a chain follows a change of basis made by transform_cell."""

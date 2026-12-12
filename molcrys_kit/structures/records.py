@@ -39,8 +39,9 @@ class SiteRecord:
     ``global_index`` follows :meth:`MolecularCrystal.to_ase` ordering, while
     ``molecule_index`` and ``local_index`` locate the same atom in the
     molecule partition.  ``asym_index`` is the source asymmetric-unit index
-    when known.  ``image_shift`` records the integer lattice translation used
-    to make the molecule contiguous.
+    when known. Subtract ``image_shift @ lattice`` from the Cartesian position
+    to get the reference site for bond images. A common image translation of
+    one connected component preserves every bond vector.
     """
 
     site_id: str

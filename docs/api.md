@@ -26,7 +26,7 @@
 | Compare fixed diffraction predictions | `benchmarks.model_building.reflections.compare_predictions` | ordinary HKLF 4 observations and supplied calculated intensities | baseline-relative scores and tied ranks | [Reflection benchmark](../benchmarks/model_building/README.md) |
 | Parse CIF (class) | `MolecularCrystal.from_cif` | CIF path, `use_asu_first=` | `MolecularCrystal` | source docstring |
 | Identify molecules | `identify_molecule_indices`, `identify_molecules` | ASE/CIF-derived structure | molecule indices or molecules | `disorder_policy` defaults to `as_refined` (no atoms dropped). `major` and `exclusive` are explicit. `explicit_bonds_only=True` skips distance perception, which the CIF reader uses for [rigid-transform output](tutorials.md#writing-the-result) |
-| Export renderer-ready structure | `MolecularCrystal.get_site_records`, `MolecularCrystal.get_bond_records` | `MolecularCrystal` | immutable site/bond records | source docstring |
+| Export renderer-ready structure | `MolecularCrystal.get_site_records`, `MolecularCrystal.get_bond_records` | `MolecularCrystal` | immutable records with consistent relative site images | [Renderer contracts](#mckstructures) |
 | Bond role and connectivity regime | `MolecularCrystal.get_bond_records`, `MolecularCrystal.get_connectivity_report`, `classify_bond_role` | ASE/CIF `MolecularCrystal` | `BondRecord.role` (`covalent` or `coordination`) and molecular/extended regime | source docstring |
 | Attach chemistry-domain records | `annotate_chemistry` | `MolecularCrystal` | `CrystalChemistry` | source docstring |
 | Infer bond orders and formal charges | `infer_chemistry` | `MolecularCrystal` | `CrystalChemistry` with alternatives/warnings | source docstring |
@@ -138,6 +138,19 @@ Core crystal data model.
     A bond held only by the molecule graph takes the edge's image shift,
     counted from the stored coordinates.
     Edge identity is (left_global_index, right_global_index, right_image_shift) with role on that same record.
+    With stored positions *r*, site images *s*, bond image *n* and lattice *A*,
+    the vector is `r[j] - r[i] + (n - s[j] + s[i]) @ A`. Bond records fix
+    relative images only. Each connected component keeps its first atom's
+    stored or inferred image as a reference. A common translation of all
+    images in that component leaves the vectors unchanged.
+    Both getters raise ValueError for malformed records, images on open
+    axes, or incompatible site-image constraints, including parallel and
+    self-image contacts. Real lattice winding remains legal. A stale vector
+    that no periodic translation can reconstruct triggers a UserWarning
+    and contributes no image constraint. Rebuild the records from current
+    coordinates before using those vectors. When ASE carries bond records,
+    `MolecularCrystal.to_ase` saves their cell so `MolecularCrystal.from_ase_atoms` can renumber site and bond
+    images after a unimodular change of basis.
   - `get_connectivity_report()` returns a `ConnectivityReport`. regime is `CONNECTIVITY_REGIME_MOLECULAR` when every component has translational rank 0, and `CONNECTIVITY_REGIME_EXTENDED` when any component has rank 1–3 (chain, layer, or framework). max_rank is the largest component rank. components is one `ComponentConnectivity` per molecule component (molecule_index, rank, regime, translation_generators). Rank is the lattice-winding dimension of the signed bond graph, including coordination contacts, and does not inspect element symbols. `CONNECTIVITY_REGIMES` is the allowed set. A cell-face crossing that only unwraps a finite molecule stays molecular.
 - Symmetry: `FractionalAffineOperation`, `LatticeBasisChange`, `CrystalSymmetry`, `identity_operation`, `validate_subgroup`, `left_cosets`, `domain_representatives`
 - Constructors: `MolecularCrystal.from_cif(path, use_asu_first=False)`, `MolecularCrystal.from_ase(atoms)`, `MolecularCrystal.from_pymatgen(structure)`
@@ -199,7 +212,9 @@ Structure-changing workflows. Prefer functional helpers for simple tasks and cla
 - Build/edit: `assemble_replica_supercell`, `create_supercell`, `translate_atom`, `translate_molecule`, `rotate_molecule`, `replace_molecule`, `MoleculeManipulator`, `MoleculeClashError`
   - `assemble_replica_supercell` keeps the contacts of periodic components. Where replicas unwrap a component differently, its atoms take one lattice image per site. A contact that leaves a cell is kept when the atom it reaches records it too, or when the replica there lacks the atom it came from. Contacts the replicas do not determine are left out with a warning and counted in `metadata['replica_supercell']['contacts_left_out']`. A finite molecule that one replica stores a lattice vector away from where the first selected replica has it is moved onto the same site.
 - Surface: `generate_topological_slab`, `TopologicalSlabGenerator`, `TerminationInfo`, `enumerate_terminations`, `generate_slabs_with_terminations`, `get_surface_basis`
-- Reorientation: `reorient_crystal`, `ReorientationInfo`
+- Reorientation: `reorient_crystal`, `ReorientationInfo`. Site and bond images
+  use the reoriented lattice basis. The operation warns when it omits attached
+  chemistry. Re-annotate the result before using chemical entities.
 - H/solvent/defects: `HydrogenCompleter`, `add_hydrogens`, `Desolvator`, `DesolvationPlan`, `remove_solvents`, `resolve_desolvation_targets`, `VacancyGenerator`, `generate_vacancy`, `VoidCarver`, `carve_void`
   - Each hydrogen placed by `add_hydrogens` is bonded to the atom it was placed on, in the molecule graph and in the bond records. The input's bonds are kept as they are; atom positions do not depend on this bonding.
   - In a periodic chain, layer or framework, H counts and directions follow the crystal's bond records, including contacts across a cell boundary. Cycles longer than 8 atoms are treated as pores of the net rather than rings, and torsion optimisation leaves these components as placed. The size limit is a heuristic of hydrogen completion: a true ring larger than that inside such a component, such as a macrocyclic linker, is not recognised either, so check the H placed on it.
