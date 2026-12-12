@@ -20,6 +20,7 @@ import inspect
 import warnings
 from collections import Counter
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -32,8 +33,10 @@ from molcrys_kit.chemistry import (
     annotate_chemistry,
     integer_translation_basis,
 )
-from molcrys_kit.constants.config import KEY_ATOM_ID
+from molcrys_kit.constants.config import KEY_ATOM_ID, KEY_LABEL
+from molcrys_kit.io import read_mol_crystal
 from molcrys_kit.structures import CrystalMolecule, MolecularCrystal
+from molcrys_kit.structures.connectivity import classify_bond_role
 from molcrys_kit.structures.symmetry import FractionalAffineOperation
 
 COPIES = ("graph", "records", "chemistry", "embedding", "crystal", "ase")
@@ -64,6 +67,9 @@ def _crystal(topology):
             pbc=True,
         )
     )
+    # Labels identify the source site even when a copy gets a fresh atom ID.
+    for molecule in crystal.molecules:
+        molecule.arrays[KEY_LABEL] = molecule.arrays[KEY_ATOM_ID].copy()
     annotate_chemistry(crystal)
     return crystal
 
@@ -71,30 +77,23 @@ def _crystal(topology):
 # --- reading each copy ------------------------------------------------------
 
 
+def _contact(left, right, shift, role, vector):
+    """Canonical direction, including self contacts to opposite images."""
+    shift = np.asarray(shift)
+    vector = np.asarray(vector, float)
+    assert shift.shape == (3,) and np.array_equal(shift, np.rint(shift))
+    if (right, left, tuple(-shift)) < (left, right, tuple(shift)):
+        left, right, shift, vector = right, left, -shift, -vector
+    return (left, right, tuple(map(int, shift)), role), vector
+
+
 def _same_contacts(left, right):
-    """Whether two lists of bond vectors agree, ignoring order and direction."""
-    if len(left) != len(right):
-        return False
-    remaining = [np.asarray(vector, float) for vector in right]
-    for vector in left:
-        for index, other in enumerate(remaining):
-            if np.allclose(vector, other, atol=TOL) or np.allclose(
-                vector, -other, atol=TOL
-            ):
-                del remaining[index]
-                break
-        else:
-            return False
-    return True
-
-
-def _is_translation(vector, crystal):
-    """Whether ``vector`` is an integer sum of periodic lattice vectors."""
-    coefficients = np.linalg.solve(np.asarray(crystal.lattice, float).T, vector)
-    periodic = np.asarray(crystal.pbc, bool)
-    return bool(
-        np.allclose(coefficients, np.rint(coefficients), atol=TOL)
-        and np.allclose(coefficients[~periodic], 0.0, atol=TOL)
+    """One vector per distinct atom pair, image and role."""
+    a, b = dict(left), dict(right)
+    return (
+        len(a) == len(left) == len(right) == len(b)
+        and a.keys() == b.keys()
+        and all(np.allclose(a[key], b[key], atol=TOL, rtol=0) for key in a)
     )
 
 
@@ -108,72 +107,117 @@ def _atom_positions(crystal):
     }
 
 
-def _bond_vectors(entity, positions, lattice):
-    return [
-        positions[bond.atom2_id]
-        - positions[bond.atom1_id]
-        + np.asarray(bond.atom2_image_shift) @ lattice
-        for bond in entity.bonds
-    ]
+def _entity_contacts(entity, positions, lattice):
+    symbols = {atom.atom_id: atom.element for atom in entity.atoms}
+    contacts = []
+    for bond in entity.bonds:
+        left, right = bond.atom1_id, bond.atom2_id
+        shift = np.asarray(bond.atom2_image_shift)
+        vector = positions[right] - positions[left] + shift @ lattice
+        # Provisional annotations carry no explicit renderer role.
+        role = bond.kind.value
+        if role == "unknown":
+            role = classify_bond_role(
+                symbols[left], symbols[right], np.linalg.norm(vector)
+            )
+        contacts.append(_contact(left, right, shift, role, vector))
+    return contacts
 
 
 def _generators_follow_bonds(entity):
-    if not hasattr(entity, "translation_generators"):
-        return True
-    cycles = analyze_periodic_topology(
+    topology = analyze_periodic_topology(
         tuple(atom.atom_id for atom in entity.atoms), entity.bonds
-    ).translation_generators
-    return integer_translation_basis(
-        entity.translation_generators
-    ) == integer_translation_basis(cycles)
+    )
+    return getattr(
+        entity, "periodic_rank", 0
+    ) == topology.rank and integer_translation_basis(
+        getattr(entity, "translation_generators", ())
+    ) == integer_translation_basis(topology.translation_generators)
 
 
 def _records_by_molecule(crystal):
+    """Count every image from the stored positions, as chemistry and graph do."""
+    sites = {site.global_index: site for site in crystal.get_site_records()}
+    assert (
+        len({site.site_id for site in sites.values()})
+        == len(sites)
+        == sum(map(len, crystal.molecules))
+    )
+    open_axes = ~np.asarray(crystal.pbc, bool)
+    assert not any(
+        np.any(np.asarray(site.image_shift)[open_axes]) for site in sites.values()
+    )
     grouped = {}
     for record in crystal.get_bond_records():
-        grouped.setdefault(record.molecule_index, []).append(record)
+        left = sites[record.left_global_index]
+        right = sites[record.right_global_index]
+        assert left.molecule_index == right.molecule_index == record.molecule_index
+        assert (left.local_index, right.local_index) == (
+            record.left_local_index,
+            record.right_local_index,
+        )
+        assert not np.any(np.asarray(record.right_image_shift)[open_axes])
+        shift = (
+            np.subtract(record.right_image_shift, right.image_shift) + left.image_shift
+        )
+        assert np.isclose(record.distance_A, np.linalg.norm(record.vector_A), atol=TOL)
+        grouped.setdefault(record.molecule_index, []).append(
+            _contact(left.site_id, right.site_id, shift, record.role, record.vector_A)
+        )
     return grouped
 
 
+def _all_contacts(grouped):
+    return [contact for rows in grouped.values() for contact in rows]
+
+
 def _graph_state(crystal, grouped):
-    lattice = np.asarray(crystal.lattice, float)
+    # A simple graph represents each distinct non-self pair exactly once. Any
+    # of its parallel contacts is valid, with the image and vector of that edge.
     for index, molecule in enumerate(crystal.molecules):
-        known = [record.vector_A for record in grouped.get(index, ())]
-        for first, second, data in molecule.graph.edges(data=True):
-            if "vector" not in data:
-                continue
-            left, right = sorted((first, second))
-            separation = molecule.positions[right] - molecule.positions[left]
-            vector = np.asarray(data["vector"], float)
-            if not _is_translation(vector - separation, crystal):
-                return "stale"
-            if "image_shift" in data and not np.allclose(
-                separation + np.asarray(data["image_shift"]) @ lattice,
-                vector,
-                atol=TOL,
+        ids = molecule.arrays[KEY_ATOM_ID]
+        known = dict(grouped.get(index, ()))
+        pairs = {(i, j) for i, j, _, _ in known if i != j}
+        graph = molecule.graph
+        if set(graph) != set(range(len(molecule))) or len(graph.edges) != len(pairs):
+            return "stale"
+        for first, second, data in graph.edges(data=True):
+            i, j = sorted((first, second))
+            shift = np.asarray(data.get("image_shift", (0, 0, 0)))
+            # Some distance graphs only carry a distance and no cached vector.
+            vector = (
+                molecule.positions[j] - molecule.positions[i] + shift @ crystal.lattice
+            )
+            distance = np.linalg.norm(vector)
+            role = data.get(
+                "role",
+                classify_bond_role(molecule[i].symbol, molecule[j].symbol, distance),
+            )
+            key, oriented = _contact(ids[i], ids[j], shift, role, vector)
+            if (
+                key[:2] not in pairs
+                or key not in known
+                or not np.allclose(oriented, known[key], atol=TOL)
+                or not np.allclose(data.get("vector", vector), vector, atol=TOL)
+                or not np.isclose(data["distance"], distance, atol=TOL)
             ):
-                return "stale"
-            if not any(_same_contacts([vector], [other]) for other in known):
                 return "stale"
     return "ok"
 
 
-def _records_state(crystal, grouped, expected, lengths):
-    records = [record for rows in grouped.values() for record in rows]
-    if len(records) != expected:
+def _records_state(crystal, grouped, expected):
+    records = _all_contacts(grouped)
+    if len(records) != expected or len(dict(records)) != expected:
         return "stale"
-    for index, rows in grouped.items():
-        positions = crystal.molecules[index].positions
-        for record in rows:
-            separation = (
-                positions[record.right_local_index] - positions[record.left_local_index]
-            )
-            if not _is_translation(np.asarray(record.vector_A) - separation, crystal):
-                return "stale"
-    if lengths is not None and not np.allclose(
-        sorted(record.distance_A for record in records), lengths, atol=TOL
-    ):
-        return "stale"
+    positions = _atom_positions(crystal)
+    for (left, right, shift, _), vector in records:
+        if np.any(np.asarray(shift)[~np.asarray(crystal.pbc, bool)]):
+            return "stale"
+        separation = positions[right] - positions[left]
+        if not np.allclose(
+            vector, separation + np.asarray(shift) @ crystal.lattice, atol=TOL
+        ):
+            return "stale"
     return "ok"
 
 
@@ -198,10 +242,7 @@ def _chemistry_states(crystal, grouped):
         entity = molecule.chemical_entity
         ids = {str(value) for value in molecule.arrays.get(KEY_ATOM_ID, ())}
         if {atom.atom_id for atom in entity.atoms} != ids or not (
-            _same_contacts(
-                _bond_vectors(entity, positions, lattice),
-                [record.vector_A for record in rows],
-            )
+            _same_contacts(_entity_contacts(entity, positions, lattice), rows)
             and _generators_follow_bonds(entity)
         ):
             graph = "stale"
@@ -232,13 +273,12 @@ def _crystal_state(crystal, grouped):
     named = {atom.atom_id for part in chemistry.components for atom in part.atoms}
     if named != set(positions):
         return "stale"
-    vectors = [
-        vector
+    contacts = [
+        contact
         for part in chemistry.components
-        for vector in _bond_vectors(part, positions, lattice)
+        for contact in _entity_contacts(part, positions, lattice)
     ]
-    records = [record.vector_A for rows in grouped.values() for record in rows]
-    if not _same_contacts(vectors, records):
+    if not _same_contacts(contacts, _all_contacts(grouped)):
         return "stale"
     if not all(_generators_follow_bonds(part) for part in chemistry.components):
         return "stale"
@@ -247,9 +287,12 @@ def _crystal_state(crystal, grouped):
 
 def _ase_state(crystal, grouped):
     restored = MolecularCrystal.from_ase_atoms(crystal.to_ase())
-    records = [record.vector_A for rows in grouped.values() for record in rows]
-    if not _same_contacts(
-        [record.vector_A for record in restored.get_bond_records()], records
+    records = _all_contacts(grouped)
+    restored_rows = _records_by_molecule(restored)
+    if (
+        _records_state(restored, restored_rows, len(records)) != "ok"
+        or _graph_state(restored, restored_rows) != "ok"
+        or not _same_contacts(_all_contacts(restored_rows), records)
     ):
         return "stale"
     had = any(
@@ -265,15 +308,17 @@ def _ase_state(crystal, grouped):
         return "dropped" if had or records else "ok"
     positions = _atom_positions(restored)
     lattice = np.asarray(restored.lattice, float)
-    vectors = [
-        vector
+    contacts = [
+        contact
         for entity in entities
-        for vector in _bond_vectors(entity, positions, lattice)
+        for contact in _entity_contacts(entity, positions, lattice)
     ]
-    return "ok" if _same_contacts(vectors, records) else "stale"
+    if not _same_contacts(contacts, records):
+        return "stale"
+    return "ok" if all(map(_generators_follow_bonds, entities)) else "stale"
 
 
-def _states(crystal, expected, lengths):
+def _states(crystal, expected):
     def read(function, *args):
         try:
             return function(crystal, *args)
@@ -284,7 +329,7 @@ def _states(crystal, expected, lengths):
     chemistry, embedding = _chemistry_states(crystal, grouped)
     return {
         "graph": read(_graph_state, grouped),
-        "records": read(_records_state, grouped, expected, lengths),
+        "records": read(_records_state, grouped, expected),
         "chemistry": chemistry,
         "embedding": embedding,
         "crystal": read(_crystal_state, grouped),
@@ -514,6 +559,9 @@ OPERATIONS = {
             c,
             ops.translate_molecule(c, 0, np.array([0.2, 0.0, 0.0])),
             mode="conformational",
+            # A pure translation has a near-identity fitted rotation. SLERP
+            # avoids trace-to-angle cancellation in the endpoint check.
+            method="slerp",
             n_images=3,
         )[1],
         rigid=False,
@@ -670,6 +718,7 @@ INTENDED = _table(
             "only finite graphs are replicated",
         ),
         (("add_hydrogens",), ALL, DROPPED, "new atoms need a fresh annotation"),
+        (SLABS + ("reorient_crystal",), ALL, DROPPED, "reports omitted chemistry"),
         (("replace_molecule",), ALL, UNREADABLE, _PARTLY),
         (("apply_chemical_edit",), ("finite",), UNREADABLE, _PARTLY),
         (
@@ -696,7 +745,6 @@ INTENDED = _table(
 _EMBEDDING = {"embedding": "stale"}
 _MOVED = "moves atoms and leaves the embedded coordinates behind"
 _LEFT = "returns a crystal without crystal.chemistry; molecules keep theirs"
-_LONG = "edges across the old cell face keep the long unwrapped separation"
 
 # Wrong today. Delete a rule, or a name in it, once the operation is fixed.
 KNOWN_GAPS = _table(
@@ -758,68 +806,133 @@ KNOWN_GAPS = _table(
             _LEFT,
         ),
         (("apply_chemical_edit",), ("finite",), {"crystal": "dropped"}, _LEFT),
-        (
-            SUPERCELLS + ("assemble_replica_supercell",),
-            CHAINS,
-            {"graph": "stale"},
-            _LONG,
-        ),
-        (
-            ("reorient_crystal",),
-            ALL,
-            DROPPED,
-            "drops chemistry silently, though the motion could carry it",
-        ),
-        (SLABS, ALL, DROPPED, "drops chemistry silently"),
     ]
 )
+
+
+def _assert_replicas(source, result, repeats, translations=None):
+    """Lift each source contact to its target atom and supercell image."""
+    translations = translations or {}
+    source_sites = {site.site_id: site for site in source.get_site_records()}
+    assert len(result.get_site_records()) == len(source_sites) * np.prod(repeats)
+    replicas = {}
+    for site in result.get_site_records():
+        original = source_sites[site.label]
+        assert site.symbol == original.symbol
+        delta = np.subtract(site.cartesian_position_A, original.cartesian_position_A)
+        cell = np.rint(np.linalg.solve(source.lattice.T, delta)).astype(int)
+        np.testing.assert_allclose(
+            delta, cell @ source.lattice + translations.get(tuple(cell), 0), atol=TOL
+        )
+        replicas[original.site_id, tuple(cell)] = site.site_id
+    assert set(replicas) == {
+        (atom, cell) for atom in source_sites for cell in np.ndindex(repeats)
+    }
+
+    expected = []
+    for (left, right, shift, role), vector in _all_contacts(
+        _records_by_molecule(source)
+    ):
+        for cell in np.ndindex(repeats):
+            image, target = np.divmod(np.add(cell, shift), repeats)
+            # The translated replica in this fixture cannot witness a
+            # contact reaching it at the position of the unshifted copy.
+            if translations and not np.allclose(
+                translations.get(cell, 0), translations.get(tuple(target), 0), atol=TOL
+            ):
+                continue
+            expected.append(
+                _contact(
+                    replicas[left, cell],
+                    replicas[right, tuple(target)],
+                    image,
+                    role,
+                    vector,
+                )
+            )
+    assert _same_contacts(_all_contacts(_records_by_molecule(result)), expected)
 
 
 def _run(name, topology):
     operation = OPERATIONS[name]
     source = _crystal(topology)
-    records = source.get_bond_records()
     pristine = _crystal(topology)
     try:
         result = operation.apply(source)
     except Exception as error:
         return {"raises": type(error).__name__}
+    records = _all_contacts(_records_by_molecule(pristine))
     expected = len(records) * operation.copies + operation.added(pristine, result)
-    rigid = operation.rigid is True or (
-        operation.rigid == "finite" and topology == "finite"
-    )
-    lengths = (
-        sorted(record.distance_A for record in records for _ in range(operation.copies))
-        if rigid
-        else None
-    )
-    return _states(result, expected, lengths)
+    if operation.copies > 1:
+        _assert_replicas(pristine, result, (operation.copies, 1, 1))
+    else:
+        # Comparing the copies to each other would miss a consistent rewire
+        # in every copy. Only these two operations change the winding axes
+        # of our fixtures (the chain lies along a).
+        change = {
+            "transform_cell basis": np.asarray(_PERMUTE).T,
+            "transform_crystal_fractional": _TWOFOLD.rotation.T,
+        }.get(name, np.eye(3, dtype=int))
+        rigid = operation.rigid is True or (
+            operation.rigid == "finite" and topology == "finite"
+        )
+        actual = dict(_all_contacts(_records_by_molecule(result)))
+        for (left, right, shift, role), vector in records:
+            key, _ = _contact(left, right, shift @ change, role, vector)
+            assert key in actual
+            if rigid:
+                assert np.linalg.norm(actual[key]) == pytest.approx(
+                    np.linalg.norm(vector), abs=TOL
+                )
+    return _states(result, expected)
+
+
+def test_contact_identity_distinguishes_equal_vectors():
+    shift = (1, 0, 0)
+    vector = [1.0, 0.0, 0.0]
+
+    def edge(left, right, image=shift, role="covalent"):
+        return _contact(left, right, image, role, vector)
+
+    edges = [edge("A", "B"), edge("C", "D")]
+    reverse = _contact("B", "A", np.negative(shift), "covalent", np.negative(vector))
+    assert _same_contacts(edges, [edges[1], reverse])
+    assert not _same_contacts(edges, [edge("A", "D"), edge("C", "B")])
+    assert not _same_contacts(edges, [edges[0], edge("C", "D", (0, 0, 0))])
+    assert not _same_contacts(edges, [edges[0], edge("C", "D", role="coordination")])
+
+
+@pytest.mark.parametrize("topology", ["finite", "parallel"])
+def test_empty_graph_cannot_represent_bonded_pairs(topology):
+    crystal = _crystal(topology)
+    records = _records_by_molecule(crystal)
+    crystal.molecules[0].graph.clear_edges()
+    assert _graph_state(crystal, records) == "stale"
+
+
+@pytest.mark.parametrize("attribute", ["distance", "vector", "image_shift", "role"])
+def test_graph_edge_must_match_its_contact(attribute):
+    crystal = _crystal("parallel")
+    records = _records_by_molecule(crystal)
+    edge = crystal.molecules[0].graph[0][1]
+    edge[attribute] = {
+        "distance": 8.0,
+        "vector": np.negative(edge["vector"]),
+        "image_shift": (-1, 0, 0),
+        "role": "coordination",
+    }[attribute]
+    assert _graph_state(crystal, records) == "stale"
 
 
 @pytest.mark.parametrize("topology", TOPOLOGIES)
 def test_source_crystal_is_consistent(topology):
     crystal = _crystal(topology)
     records = crystal.get_bond_records()
-    lengths = sorted(record.distance_A for record in records)
     assert records
-    assert _states(crystal, len(records), lengths) == dict.fromkeys(COPIES, "ok")
+    assert _states(crystal, len(records)) == dict.fromkeys(COPIES, "ok")
 
 
-@pytest.mark.parametrize(
-    "name",
-    [
-        "get_supercell",
-        "assemble_replica_supercell",
-        pytest.param(
-            "create_supercell",
-            marks=pytest.mark.xfail(
-                raises=KeyError,
-                strict=True,
-                reason="overwrites the metadata that holds get_supercell's report",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("name", SUPERCELLS + ("assemble_replica_supercell",))
 @pytest.mark.parametrize("topology", PERIODIC)
 def test_supercell_says_what_chemistry_it_left_out(name, topology):
     result = OPERATIONS[name].apply(_crystal(topology))
@@ -852,8 +965,9 @@ def test_assembling_copies_of_one_crystal_equals_get_supercell(topology):
     assembled = ops.assemble_replica_supercell([crystal], cells, [0, 0, 0, 0])
     assert _what_a_supercell_holds(assembled) == _what_a_supercell_holds(repeated)
     for supercell in (repeated, assembled):
+        _assert_replicas(crystal, supercell, cells)
         restored = MolecularCrystal.from_ase_atoms(supercell.to_ase())
-        assert len(restored.get_bond_records()) == len(supercell.get_bond_records())
+        _assert_replicas(crystal, restored, cells)
 
 
 @pytest.mark.parametrize("topology", ALL)
@@ -872,7 +986,13 @@ def test_each_replica_keeps_its_own_coordinates(topology):
     assert any("left out" in str(warning.message) for warning in caught) == bool(
         left_out
     )
-    states = _states(assembled, len(assembled.get_bond_records()), None)
+    _assert_replicas(
+        crystal,
+        assembled,
+        (2, 1, 1),
+        translations={(1, 0, 0): np.array([0.0, 0.03, 0.0]) @ crystal.lattice},
+    )
+    states = _states(assembled, len(assembled.get_bond_records()))
     assert states["records"] == "ok"
     if topology == "finite":
         # The chemistry of the second replica sits at its own coordinates.
@@ -939,6 +1059,63 @@ def test_slab_keeps_or_counts_every_bond_end(cell, hkl):
     dangling = slab.metadata.get("slab_dangling_bonds", 0)
     assert 2 * kept + dangling == ends_in_crystal
     assert dangling > 0
+
+
+@pytest.mark.parametrize("hkl", [(0, 0, 1), (1, 0, 0)])
+def test_triclinic_slab_keeps_the_right_zigzag_contacts(hkl):
+    """C1 and C2 are distinct. C2 contacts O1 one repeat further along a."""
+    source = read_mol_crystal(
+        Path(__file__).parents[2] / "data" / "cif" / "synthetic_mixed_zigzag_chain.cif"
+    )
+    layers = 3
+    cut = hkl == (1, 0, 0)
+    slab = ops.generate_topological_slab(source, hkl, layers=layers, vacuum=5.0)
+    # In this cell (001) leaves a in the plane and (100) stacks along a.
+    # Sort copies of each source label by height, independent of atom order.
+    sites = slab.get_site_records()
+    replicas = {}
+    for original in source.get_site_records():
+        copies = sorted(
+            (s for s in sites if s.label == original.label),
+            key=lambda s: s.cartesian_position_A[2],
+        )
+        assert len(copies) == layers
+        for layer, site in enumerate(copies):
+            assert site.symbol == original.symbol
+            replicas[original.site_id, layer] = site.site_id
+
+    # Compare full vectors in the frame where the first surface axis
+    # points along x and the face normal points along z.
+    a, b = (ops.get_surface_basis(*hkl, source.lattice).T @ source.lattice)[:2]
+    x = a / np.linalg.norm(a)
+    z = np.cross(a, b)
+    z /= np.linalg.norm(z)
+    rotation = np.column_stack((x, np.cross(z, x), z))
+    expected = []
+    for (left, right, shift, role), vector in _all_contacts(
+        _records_by_molecule(source)
+    ):
+        for layer in range(layers):
+            target = layer + shift[0] if cut else layer
+            if 0 <= target < layers:
+                image = (0, 0, 0) if cut else shift
+                expected.append(
+                    _contact(
+                        replicas[left, layer],
+                        replicas[right, target],
+                        image,
+                        role,
+                        vector @ rotation,
+                    )
+                )
+    grouped = _records_by_molecule(slab)
+    actual = _all_contacts(grouped)
+    assert _same_contacts(actual, expected)
+    dangling = slab.metadata.get("slab_dangling_bonds", 0)
+    assert dangling == (2 if cut else 0)
+    assert 2 * len(actual) + dangling == 2 * layers * len(source.get_bond_records())
+    assert _records_state(slab, grouped, len(expected)) == "ok"
+    assert _graph_state(slab, grouped) == "ok"
 
 
 # A rigid path turns each molecule while the lattice stays. The molecule can turn
@@ -1015,7 +1192,7 @@ def _cases():
             yield pytest.param(name, topology, marks=marks, id=f"{name}-{topology}")
 
 
-@pytest.mark.parametrize("name, topology", _cases())
+@pytest.mark.parametrize("name, topology", list(_cases()))
 def test_bond_data_follows(name, topology):
     found = _run(name, topology)
     expected = INTENDED.get((name, topology), ({}, []))[0]

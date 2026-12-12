@@ -210,6 +210,11 @@ CASES: list[CifCase] = [
         expected_element_totals={"C": 2}, minimum_random_replicas=1,
     ),
     CifCase(
+        "synthetic-mixed-zigzag-chain",
+        "synthetic_mixed_zigzag_chain.cif", 3,
+        expected_element_totals={"C": 2, "O": 1}, minimum_random_replicas=1,
+    ),
+    CifCase(
         "synthetic-chiral-methane",
         "synthetic_chiral_methane.cif", 5,
         expected_element_totals={"C": 1, "H": 1, "F": 1, "Cl": 1, "Br": 1},
@@ -1178,6 +1183,22 @@ def test_synthetic_chiral_methane_topology(cif_data_dir: str):
         image = transform_crystal_fractional(crystal, operation)
         assert parity(image) == "@@"
         assert parity(transform_crystal_fractional(image, operation)) == "@"
+
+
+def test_synthetic_mixed_zigzag_chain_topology(cif_data_dir: str):
+    """The (100) surface cuts the C2 to O1 contact between adjacent cells."""
+    from molcrys_kit.io.cif import read_mol_crystal
+    from molcrys_kit.operations import generate_topological_slab
+
+    path = os.path.join(cif_data_dir, "synthetic_mixed_zigzag_chain.cif")
+    source = read_mol_crystal(path)
+    assert Counter(m.get_chemical_formula() for m in source.molecules) == {"C2O": 1}
+    assert source.get_connectivity_report().max_rank == 1
+    with pytest.warns(UserWarning, match="end at the slab surfaces"):
+        cut = generate_topological_slab(source, (1, 0, 0), layers=3)
+    assert Counter(m.get_chemical_formula() for m in cut.molecules) == {"C6O3": 1}
+    assert cut.get_connectivity_report().max_rank == 0
+    assert cut.metadata["slab_dangling_bonds"] == 2
 
 
 def test_synthetic_zigzag_chain_contacts_topology(cif_data_dir: str):
