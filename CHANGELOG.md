@@ -157,6 +157,20 @@
   (`N-propylformamide`, `(butylsulfanyl)pentane`, `hexyl hydroperoxide`).
 - Substitutive fragment naming reuses one CIP assignment per entity. Peptide-sized
   graphs no longer repeat that assignment once per substituent.
+- `E`/`Z` from OpenSMILES directional bonds is read on the CIP-senior ligand of
+  each alkene end. `C/C(F)=C/C` and `F/C(C)=C\C` are one stereoisomer and now
+  share `(2Z)-2-fluorobut-2-ene`; the first was previously labelled `E`. A name
+  with `E`/`Z` is parsed back with the same rule.
+- A chain with only prefix substituents keeps its double bonds in the parent.
+  `CC(F)=CC` is `2-fluorobut-2-ene`; the non-strict result was previously the
+  alkane name `2-fluorobutane`. A chain with a triple bond is refused instead
+  of being named as saturated.
+- N-substituted amides are named by one rule for any unbranched alkanamide
+  parent and any combination of unbranched alkyl, `alkan-n-yl`,
+  `hydroxymethyl`, and `phenyl` on nitrogen (`N-ethyl-N-methylformamide`,
+  `N,N-dimethylacetamide`, `N-phenylacetamide`). Two hydroxymethyl groups are
+  `N,N-bis(hydroxymethyl)`; `N-(propan-2-yl)formamide` replaces the earlier
+  aldehyde-style name `1-[[propan-2-yl]amino]methanal`.
 
 ### Notes
 
