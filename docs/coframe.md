@@ -282,6 +282,7 @@ What exists in the package, and which parts belong to the CoFrame family.
 | Rotation and lattice math | `kabsch_align`, `rotation_to_axis_angle`, `se3_log`, `se3_exp`, `quaternion_slerp`, `rotation_matrix_to_quaternion`, `quaternion_to_rotation_matrix`, `lattice_deformation_logm`, `lattice_at_lambda`, `minimum_image_vector` | `utils/geometry.py` | shared primitives |
 | Internal-coordinate conformer path | `interpolate_molecule_with_internal_dofs` | `operations/conformational_interpolation.py` | own name |
 | Symmetry path | `build_symmetry_path_plan`, `interpolate_symmetry_path`, `generate_collective_symmetry_path` | `operations/symmetry_path.py` | own name |
+| Variable-cell crystal correspondence | `enumerate_crystal_correspondences`, `CellCorrespondenceConfig`, `apply_cell_basis` | `operations/crystal_correspondence.py`, shared fit in `operations/_correspondence_core.py` (private) | own name; audit of candidates, no path |
 | Reactive path | `interpolate_reactive_path`, `write_reactive_path` | `operations/reactive_path.py` | own name |
 | Periodic geometric candidates | `interpolate_periodic_paths` | `operations/periodic_path.py` | own name |
 | Path composition and restraints | `PathLayer`, `compose_path_images`, `PathRestraint`, coordinate classes | `operations/path_composition.py`, `operations/path_constraints.py` | own names |
