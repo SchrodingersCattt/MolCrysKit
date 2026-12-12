@@ -322,6 +322,9 @@ def copy_for_replica(source: CrystalMolecule) -> CrystalMolecule:
     An unjoined pair must not change its classification just because a
     translation puts its length on the other side of a numerical threshold.
     """
+    # Classify a lazy distance graph once, at the source coordinates.
+    if len(source) > 1:
+        source.get_graph()
     molecule = source.copy()
     records = molecule.info.get("bond_records")
     if records:
@@ -738,7 +741,7 @@ def _piece_images(joined, crossing):
         piece_of[piece] = number
     links = nx.Graph()
     links.add_nodes_from(range(len(pieces)))
-    for left, right, shift, _ in crossing:
+    for left, right, shift, _, _ in crossing:
         first, second = int(piece_of[left]), int(piece_of[right])
         if first != second:
             links.add_edge(first, second, image={second: shift, first: -shift})
@@ -776,13 +779,14 @@ def link_split_molecules(
     joined = nx.Graph(_molcrys_geometry_inferred=True)
     joined.add_nodes_from(graph.nodes(data=True))
 
-    def add_contact(left, right, shift, vector):
+    def add_contact(left, right, shift, vector, role):
         joined.add_edge(
             left,
             right,
             vector=vector,
             distance=float(np.linalg.norm(vector)),
             image_shift=shift,
+            role=role,
         )
 
     crossing = []
@@ -793,18 +797,18 @@ def link_split_molecules(
         shift = np.asarray(contact["right_image_shift"], dtype=int)
         vector = np.asarray(contact["vector"], dtype=float)
         if shift.any():
-            crossing.append((left, right, shift, vector))
+            crossing.append((left, right, shift, vector, contact["role"]))
         else:
-            add_contact(left, right, shift, vector)
+            add_contact(left, right, shift, vector, contact["role"])
 
     if crossing:
         images = _piece_images(joined, crossing)
         omitted = 0
-        for left, right, shift, vector in crossing:
+        for left, right, shift, vector, role in crossing:
             if not np.array_equal(images[right] - images[left], shift):
                 omitted += 1
                 continue
-            add_contact(left, right, shift, vector)
+            add_contact(left, right, shift, vector, role)
         if omitted:
             noun = "contact" if omitted == 1 else "contacts"
             warnings.warn(

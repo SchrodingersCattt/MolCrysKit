@@ -530,6 +530,8 @@ class CrystalMolecule(Atoms):
             )
             from ..analysis.interactions.bonding import get_bonding_threshold
 
+            from .connectivity import classify_bond_role
+
             radii = [
                 get_atomic_radius(s) if has_atomic_radius(s) else 0.5 for s in symbols
             ]
@@ -542,7 +544,12 @@ class CrystalMolecule(Atoms):
                     radii[i], radii[j], is_metal_flags[i], is_metal_flags[j]
                 )
                 if distance < threshold:
-                    self._graph.add_edge(i, j, distance=distance)
+                    self._graph.add_edge(
+                        i,
+                        j,
+                        distance=distance,
+                        role=classify_bond_role(symbols[i], symbols[j], distance),
+                    )
 
     def get_centroid(self) -> np.ndarray:
         """

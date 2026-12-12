@@ -215,7 +215,7 @@ Structure-changing workflows. Prefer functional helpers for simple tasks and cla
 - Perturb/rotate: `apply_gaussian_displacement_molecule`, `apply_gaussian_displacement_crystal`, `apply_directional_displacement`, `apply_random_rotation`, `rotate_molecule_at_center`, `rotate_molecule_at_com`
 - Chemical editing: `ChemicalAtomMapping`, `ChemicalEdit`, `CrystalEditSpec`, `CrystalInventory`, `PlacementPolicy`, `MoleculeInsertion`, `StoichiometryPolicy`, `PackingTransferPlan`, `CounterfactualStatus`, `CounterfactualResult`, `RelaxationProtocol`, `apply_chemical_edit`, `transfer_packing`, `periodic_clash_diagnostics`, `write_cf0`; see [placement, inventories, refusals and protocols](chemical_edit.md). These symbols are also lazy attributes of the top-level package.
 - Build/edit: `assemble_replica_supercell`, `create_supercell`, `translate_atom`, `translate_molecule`, `rotate_molecule`, `replace_molecule`, `MoleculeManipulator`, `MoleculeClashError`
-  - `create_supercell` preserves the chemistry report from `get_supercell`
+  - `create_supercell` preserves the chemistry report from `MolecularCrystal.get_supercell`
     alongside the source metadata and build history. Both it and
     `assemble_replica_supercell` identify unavailable copies in
     `metadata["molcrys_supercell_chemistry"]` for annotated inputs.

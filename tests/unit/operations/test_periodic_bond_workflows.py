@@ -233,6 +233,23 @@ def test_declared_role_survives_rotation_and_replication():
         assert [r.role for r in result.get_bond_records()] == ["coordination"] * len(
             result.molecules
         )
+        for molecule in result.molecules:
+            assert molecule.graph[0][1]["role"] == "coordination"
+
+
+@pytest.mark.parametrize("scale", [1.0, 1.1])
+def test_replication_preserves_inferred_role_at_cutoff(scale):
+    # Translation by 10 A can round this distance above the covalent cutoff.
+    atoms = Atoms("ZnN", positions=[[0, 5, 5], [2.05, 5, 5]], cell=[10] * 3, pbc=True)
+    atoms.set_array("molecule_index", np.zeros(2, dtype=int))
+    crystal = MolecularCrystal.from_ase_atoms(atoms, bond_scale=scale)
+    copies = (
+        crystal.get_supercell(2, 1, 1),
+        ops.assemble_replica_supercell([crystal], (2, 1, 1), [0, 0]),
+    )
+    assert [r.role for r in crystal.get_bond_records()] == ["covalent"]
+    for result in copies:
+        assert [r.role for r in result.get_bond_records()] == ["covalent"] * 2
 
 
 def test_parallel_roles_follow_the_contact_in_each_copy():
