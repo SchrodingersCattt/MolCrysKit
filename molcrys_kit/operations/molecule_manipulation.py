@@ -23,6 +23,7 @@ from ..structures.molecule import (
 )
 from ..geometry.neighbors import minimum_cross_distance
 from ..utils.geometry import get_rotation_matrix
+from .rotation import _rotate_about_center
 
 
 # ---------------------------------------------------------------------------
@@ -314,20 +315,7 @@ class MoleculeManipulator:
 
         mol_copy = self.crystal.molecules[molecule_index].copy()
 
-        if center == "com":
-            pivot = mol_copy.get_center_of_mass()
-        elif center == "centroid":
-            pivot = mol_copy.get_centroid()
-        else:
-            raise ValueError(f"Unknown center mode '{center}'. Use 'com' or 'centroid'.")
-
-        angle_rad = np.radians(angle)
-        rot_mat = get_rotation_matrix(axis, angle_rad)
-
-        positions = mol_copy.get_positions()
-        translated = positions - pivot
-        rotated = translated @ rot_mat.T
-        _move_contiguous_atoms(mol_copy, rotated + pivot)
+        _rotate_about_center(mol_copy, axis, angle, center)
 
         return _build_crystal_with_replaced_molecule(
             self.crystal, molecule_index, mol_copy, preserve_composition=True

@@ -5,47 +5,56 @@ This module provides functions for rotating molecules and crystals.
 """
 
 import numpy as np
-from ..structures.molecule import CrystalMolecule, _set_positions_carrying_bonds
+from ..structures._rigid_com import _stored_bonds
+from ..structures._supercell_periodic import _record_offset, unwrap_contact_images
+from ..structures.molecule import CrystalMolecule, _move_contiguous_atoms
 from ..utils.geometry import get_rotation_matrix
 
 
-def _rotate_molecule_around_point(
-    molecule: CrystalMolecule, point: np.ndarray, axis: np.ndarray, angle: float
-) -> None:
-    """
-    Rotate a molecule around a specified point by a specified angle around a given axis.
+def _rotation_offsets(molecule, positions):
+    """Lift a wrapped finite molecule without changing its stored images."""
+    pbc = np.asarray(molecule.get_pbc(), dtype=bool)
+    if not pbc.any() or (
+        molecule._graph is None and not molecule.info.get("bond_records")
+    ):
+        return np.zeros_like(positions)
 
-    Parameters
-    ----------
-    molecule : CrystalMolecule
-        The molecule to rotate.
-    point : np.ndarray
-        The point around which to rotate the molecule.
-    axis : np.ndarray
-        The rotation axis as a 3D vector.
-    angle : float
-        The rotation angle in degrees.
-    """
-    # Convert angle to radians
-    angle_rad = np.radians(angle)
+    cell = np.asarray(molecule.get_cell(), dtype=float)
+    inverse = np.linalg.pinv(cell)
+    contacts = []
+    for left, right, vector, _, record in _stored_bonds(
+        molecule, positions, cell, "molecule"
+    ):
+        shift = _record_offset(positions, left, right, vector, cell, inverse, pbc)
+        if shift is None:
+            raise ValueError("Bond vector is inconsistent with the stored positions.")
+        contacts.append((left, right, shift, record))
 
-    # Get the rotation matrix using the utility function
-    rotation_matrix = get_rotation_matrix(axis, angle_rad)
+    if not any(any(shift) for _, _, shift, _ in contacts):
+        return np.zeros_like(positions)
+    images = unwrap_contact_images(len(molecule), contacts)
+    if any(
+        not np.array_equal(images[right] - images[left], shift)
+        for left, right, shift, _ in contacts
+    ):
+        # A periodic network has no finite lift. Preserve the existing fixed-cell
+        # edit, rotating the stored positions and keeping all lattice offsets.
+        return np.zeros_like(positions)
+    return images @ cell
 
-    # Get current positions
+
+def _rotate_about_center(molecule, axis, angle, center):
+    """Rotate about the intact molecule's pivot, then restore its storage images."""
+    if center not in ("com", "centroid"):
+        raise ValueError(f"Unknown center mode '{center}'. Use 'com' or 'centroid'.")
     positions = molecule.get_positions()
-
-    # Translate molecule to origin (centered at the specified point)
-    translated_positions = positions - point
-
-    # Apply rotation
-    rotated_positions = np.dot(translated_positions, rotation_matrix.T)
-
-    # Translate back to original position
-    new_positions = rotated_positions + point
-
-    # Update molecule positions
-    _set_positions_carrying_bonds(molecule, new_positions)
+    offsets = _rotation_offsets(molecule, positions)
+    whole = positions + offsets
+    masses = molecule.get_masses() if center == "com" else None
+    pivot = np.average(whole, axis=0, weights=masses)
+    matrix = get_rotation_matrix(axis, np.radians(angle))
+    rotated = (whole - pivot) @ matrix.T + pivot
+    _move_contiguous_atoms(molecule, rotated - offsets)
 
 
 def rotate_molecule_at_center(
@@ -63,8 +72,7 @@ def rotate_molecule_at_center(
     angle : float
         The rotation angle in degrees.
     """
-    centroid = molecule.get_centroid()
-    _rotate_molecule_around_point(molecule, centroid, axis, angle)
+    _rotate_about_center(molecule, axis, angle, "centroid")
 
 
 def rotate_molecule_at_com(
@@ -82,5 +90,4 @@ def rotate_molecule_at_com(
     angle : float
         The rotation angle in degrees.
     """
-    center_of_mass = molecule.get_center_of_mass()
-    _rotate_molecule_around_point(molecule, center_of_mass, axis, angle)
+    _rotate_about_center(molecule, axis, angle, "com")

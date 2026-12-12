@@ -78,8 +78,9 @@ def _refresh_contiguous_bond_geometry(
 ) -> None:
     """Refresh canonical edge geometry for contiguous molecular coordinates.
 
-    A ``CrystalMolecule`` stores an unwrapped coordinate image, so every cached
-    graph edge uses a zero lattice-image shift. Explicit
+    A freshly unwrapped molecule has zero graph edge shifts. When an edit
+    supplies the original ``image_shifts``, carry each graph edge's offset
+    from the stored positions, including bonds split by ASE wrapping. Explicit
     ``info['bond_records']`` keep the endpoint indices and per-contact image
     shifts stored by their producer. CIF identification stores crystal-global
     endpoints, and ``MolecularCrystal.get_bond_records`` accepts a legacy
@@ -95,10 +96,15 @@ def _refresh_contiguous_bond_geometry(
     """
     positions = np.asarray(molecule.get_positions(), dtype=float)
     legacy_records = molecule.info.get("bond_records")
+    cell = np.asarray(molecule.get_cell(), dtype=float)
+    if image_shifts is not None:
+        image_shifts = np.asarray(image_shifts, dtype=int)
+        if image_shifts.shape != (len(molecule), 3):
+            raise ValueError("image_shifts must have shape (n_atoms, 3)")
 
     if molecule._graph is not None:
         symbols = molecule.get_chemical_symbols()
-        from .connectivity import classify_bond_role
+        from .connectivity import resolve_bond_role
 
         # New records name atoms the way ``get_bond_records`` looks them up.
         names = molecule.info.get("atom_indices")
@@ -107,8 +113,14 @@ def _refresh_contiguous_bond_geometry(
         records = []
         for atom_i, atom_j, edge_data in molecule._graph.edges(data=True):
             left, right = sorted((int(atom_i), int(atom_j)))
-            vector = positions[right] - positions[left]
             image_shift = np.zeros(3, dtype=int)
+            record_shift = image_shift
+            if image_shifts is not None:
+                image_shift = np.asarray(
+                    edge_data.get("image_shift", image_shift), dtype=int
+                )
+                record_shift = image_shift + image_shifts[right] - image_shifts[left]
+            vector = positions[right] - positions[left] + image_shift @ cell
             edge_data["vector"] = vector.copy()
             distance = float(np.linalg.norm(vector))
             edge_data["distance"] = distance
@@ -117,9 +129,11 @@ def _refresh_contiguous_bond_geometry(
                 {
                     "left": int(names[left]),
                     "right": int(names[right]),
-                    "right_image_shift": [0, 0, 0],
+                    "right_image_shift": record_shift.tolist(),
                     "vector": [float(value) for value in vector],
-                    "role": classify_bond_role(symbols[left], symbols[right], distance),
+                    "role": resolve_bond_role(
+                        edge_data.get("role"), symbols[left], symbols[right], distance
+                    ),
                 }
             )
         if not legacy_records:
@@ -136,14 +150,10 @@ def _refresh_contiguous_bond_geometry(
     # or self-image edges.  Preserve the complete legacy payload and refresh
     # each vector against its own stored image shift instead of rebuilding the
     # payload from graph edges (which would silently drop those records).
-    cell = np.asarray(molecule.get_cell(), dtype=float)
     has_cell = cell.shape == (3, 3) and abs(float(np.linalg.det(cell))) > 1e-12
-    if image_shifts is None:
-        shifts_by_atom = _embedded_image_shifts(molecule)
-    else:
-        shifts_by_atom = np.asarray(image_shifts, dtype=int)
-        if shifts_by_atom.shape != (len(molecule), 3):
-            raise ValueError("image_shifts must have shape (n_atoms, 3)")
+    shifts_by_atom = (
+        _embedded_image_shifts(molecule) if image_shifts is None else image_shifts
+    )
 
     global_indices = molecule.info.get("atom_indices")
     if global_indices is None:
@@ -257,9 +267,12 @@ def _move_contiguous_atoms(
 
     A molecule that has a graph but no records also gets them from the graph.
     """
+    images = None
+    if molecule._graph is not None and not molecule.info.get("bond_records"):
+        images = _embedded_image_shifts(molecule)
     _set_positions_carrying_bonds(molecule, positions)
-    if not molecule.info.get("bond_records"):
-        _refresh_contiguous_bond_geometry(molecule)
+    if images is not None:
+        _refresh_contiguous_bond_geometry(molecule, image_shifts=images)
 
 
 def _rotate_bond_vectors(molecule: "CrystalMolecule", matrix: np.ndarray) -> None:
