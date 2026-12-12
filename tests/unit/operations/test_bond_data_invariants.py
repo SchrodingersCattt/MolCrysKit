@@ -598,6 +598,8 @@ OUT_OF_SCOPE = {
             "legacy_workflow_targets",
             "path_restraint_target",
             "search_path_detours",
+            "check_reactive_bond_invariant",
+            "check_reactive_neb_band",
         ),
         "analysis or planning; returns no new geometry",
     ),
@@ -620,6 +622,7 @@ OUT_OF_SCOPE = {
     "write_cf0": "writes files",
     "write_reactive_path": "writes files",
     "lift_path": "re-images existing ASE frames by lattice translations; builds no crystal",
+    "write_reactive_path_trajectory": "writes files",
 }
 
 # Public functions that belong in the matrix and are not in it yet.
@@ -652,6 +655,11 @@ NOT_YET_COVERED = {
             "path_to_ase_images",
             "compose_path_images",
             "refine_idpp_path",
+            "build_reactive_endpoints",
+            "interpolate_reactive_endpoints",
+            "reactive_path_to_ase_images",
+            "reactive_path_from_ase_images",
+            "read_reactive_path_trajectory",
         ),
         "path generation needs its own endpoints and settings",
     ),
