@@ -274,6 +274,60 @@ def _edit_molecule(crystal, molecule_index, operation):
     raise AssertionError(operation)
 
 
+@pytest.mark.parametrize("builder", ["supercell", "replicas", "slab"])
+@pytest.mark.parametrize(
+    "operation", ["translate_atom", "translate_molecule", "rotate_molecule"]
+)
+def test_editing_a_replica_keeps_its_own_bond_endpoints(builder, operation):
+    from molcrys_kit.operations import (
+        assemble_replica_supercell, generate_topological_slab,
+    )
+
+    unit = MolecularCrystal.from_ase(
+        Atoms("OH", positions=[[1, 5, 5], [2, 5, 5]], cell=[10] * 3, pbc=True)
+    )
+    if builder == "supercell":
+        crystal = unit.get_supercell(2, 1, 1)
+    elif builder == "replicas":
+        crystal = assemble_replica_supercell([unit], (2, 1, 1), [0, 0])
+    else:
+        crystal = generate_topological_slab(unit, (0, 0, 1), layers=2)
+
+    # Populate a lazy graph before the edit, as a renderer or writer can do.
+    first, second = crystal.get_bond_records()
+    assert (second.left_global_index, second.right_global_index) == (2, 3)
+    edited = _edit_molecule(crystal, 1, operation)
+
+    unchanged, changed = edited.get_bond_records()
+    assert unchanged == first
+    _assert_public_contacts_follow_positions(crystal, edited, 1)
+    edge = edited.molecules[1].graph.edges[0, 1]
+    np.testing.assert_allclose(edge["vector"], changed.vector_A, atol=1e-8)
+    assert edge["distance"] == pytest.approx(changed.distance_A)
+
+
+@pytest.mark.parametrize("cached_vector", [True, False])
+def test_translation_preserves_a_graph_only_contact_across_the_cell(cached_vector):
+    crystal = MolecularCrystal.from_ase(
+        Atoms("OH", positions=[[1, 5, 5], [2, 5, 5]], cell=[10] * 3, pbc=True)
+    )
+    (molecule,) = crystal.molecules
+    molecule.info.pop("bond_records")
+    molecule.positions[1] += crystal.lattice[0]
+    molecule.graph.edges[0, 1]["image_shift"] = np.array([-1, 0, 0])
+    if not cached_vector:
+        del molecule.graph.edges[0, 1]["vector"]
+
+    edited = translate_atom(crystal, 0, 0, [0, 0.1, 0])
+
+    (bond,) = edited.get_bond_records()
+    assert bond.vector_A == pytest.approx((1, -0.1, 0))
+    edge = edited.molecules[0].graph.edges[0, 1]
+    assert tuple(edge["image_shift"]) == (-1, 0, 0)
+    np.testing.assert_allclose(edge["vector"], bond.vector_A, atol=1e-8)
+    assert edge["distance"] == pytest.approx(bond.distance_A)
+
+
 @pytest.mark.parametrize(
     "operation",
     ["translate_atom", "translate_molecule", "rotate_molecule"],

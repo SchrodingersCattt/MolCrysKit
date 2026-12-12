@@ -91,7 +91,8 @@ def _refresh_contiguous_bond_geometry(
     ``image_shifts`` captured before a coordinate edit so a motion that crosses
     a cell face does not rebase those contacts onto a different lattice image.
     When it is omitted, stored images or the floors of the current coordinates
-    are used. A missing record list is filled from the cached graph.
+    are used. A missing record list is filled from the cached graph when
+    the molecule has an atom index map or stands alone.
     """
     positions = np.asarray(molecule.get_positions(), dtype=float)
     legacy_records = molecule.info.get("bond_records")
@@ -123,6 +124,10 @@ def _refresh_contiguous_bond_geometry(
                 }
             )
         if not legacy_records:
+            if molecule.crystal is not None and molecule.info.get("atom_indices") is None:
+                # Only the owning crystal knows the flat ordering of a replica.
+                # Its public records already read the refreshed graph directly.
+                return
             molecule.info["bond_records"] = sorted(
                 records,
                 key=lambda record: (record["left"], record["right"]),
@@ -222,6 +227,10 @@ def _set_positions_carrying_bonds(
                 edge_data["vector"] = vector
             else:
                 vector = new_positions[right] - new_positions[left]
+                if "image_shift" in edge_data:
+                    cell = old_cell if new_cell is None else new_cell
+                    vector = vector + np.asarray(edge_data["image_shift"]) @ cell
+                    edge_data["vector"] = vector
             edge_data["distance"] = float(np.linalg.norm(vector))
 
     records = molecule.info.get("bond_records")
@@ -255,10 +264,16 @@ def _move_contiguous_atoms(
 ) -> None:
     """:func:`_set_positions_carrying_bonds` for an edited contiguous molecule.
 
-    A molecule that has a graph but no records also gets them from the graph.
+    A graph-only contact can reach a different image of a stored atom.
+    Keep that graph after carrying its vectors instead of making it contiguous.
     """
     _set_positions_carrying_bonds(molecule, positions)
     if not molecule.info.get("bond_records"):
+        if molecule._graph is not None and any(
+            np.any(data.get("image_shift", 0))
+            for *_, data in molecule._graph.edges(data=True)
+        ):
+            return
         _refresh_contiguous_bond_geometry(molecule)
 
 
