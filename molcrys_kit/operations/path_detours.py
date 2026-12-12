@@ -15,21 +15,26 @@ Each unit ``u`` has its own image list: every lattice shift whose centroid
 displacement is no longer than the shortest image plus a configured extra
 length (a fraction of the shortest periodic cell vector of the mean cell),
 with the periodic neighbour tolerance as slack on the boundary.
-The list is ranked by the metric on the unit's atoms, ties broken by the
-lexicographic shift, and cut to ``max_images_per_unit``. The *base* assignment
-puts every unit on its best image. The searched family is every assignment in
+The list is ranked by the metric on the unit's atoms and cut to
+``max_images_per_unit``. Images whose cost is within the tie tolerance of the
+lowest remaining cost are tied and listed by lexicographic shift, the rule
+that :func:`~molcrys_kit.operations.lift_path` uses to choose among them, so
+round-off cannot reorder a tie. The *base* assignment puts every unit on its
+first image, which is therefore the default choice of ``lift_path`` for that
+segment. The searched family is every assignment in
 which at most ``max_changed_units`` units leave their best image for another
 listed image. Its exact size is reported; members are visited in a fixed
 order, which is the number of changed units, then the unit indices, then the
 image ranks.
 
 Whole assignments are scored by the metric on the entire structure, so a
-non-additive metric ranks them correctly. At most ``max_evaluations`` members
+non-additive metric ranks them correctly; assignments tied within the same
+tolerance are listed by image order. At most ``max_evaluations`` members
 are scored; if the family is larger the report says so. At most
 ``max_candidates`` best members are returned.
 
 No candidate is selected. The result is a ranked list; ranks are not a
-recommendation. Ties, units whose two best images are tied, and the extent of
+recommendation. Ties, units whose best images are tied, and the extent of
 the search are all in the report.
 """
 
@@ -58,6 +63,7 @@ from .path_lifting import (
     _score,
     _segment_points,
     _shortest_periodic_vector,
+    _tie_ordered,
     _unit_candidates,
 )
 
@@ -119,7 +125,9 @@ class DetourCandidate:
     configured metric of the whole segment from the start frame.
     ``changed_units`` lists the units that are not on their best image.
     ``tied_with_best`` marks a cost within the tie tolerance of the lowest
-    returned cost. The rank is a position in a sorted list, not a choice.
+    evaluated cost; such candidates are listed in image order, so the rank
+    among them is not a preference. The rank is a position in a list, not a
+    choice.
     """
 
     rank: int
@@ -156,7 +164,10 @@ class DetourSearchResult:
     ``max_candidates``. ``evaluation_truncated`` is true when the scoring
     budget ended the walk through the family early.
     ``search_complete_within_family`` is true only when every member was
-    scored. Nothing outside the family was searched.
+    scored. ``ambiguous_units`` lists the units with more than one image tied,
+    within the tie tolerance, with their lowest cost, counted over every image
+    considered, before the per-unit cap. Nothing outside the family was
+    searched.
     """
 
     candidates: tuple[DetourCandidate, ...]
@@ -262,10 +273,15 @@ def search_path_detours(
                 convention,
             )
             scored.append((_score(metric, first, second), np.asarray(shift, dtype=int)))
-        scored.sort(key=lambda item: (item[0], tuple(int(v) for v in item[1])))
+        ordered = _tie_ordered(
+            [(cost, tuple(int(v) for v in shift), shift) for cost, shift in scored],
+            lifting.tie_tolerance,
+        )
+        scored = [(cost, shift) for cost, _key, shift in ordered]
         considered = len(scored)
         kept = scored[: detour.max_images_per_unit]
-        if len(kept) > 1 and kept[1][0] - kept[0][0] <= lifting.tie_tolerance:
+        lowest = min(cost for cost, _shift in scored)
+        if sum(cost <= lowest + lifting.tie_tolerance for cost, _shift in scored) > 1:
             ambiguous.append(index)
         ranked.append(kept)
         unit_reports.append(
@@ -319,9 +335,8 @@ def search_path_detours(
         evaluated.append(
             (assignment_cost(images), tuple(int(v) for v in images.ravel()), units, images)
         )
-    evaluated.sort(key=lambda item: (item[0], item[1]))
-    chosen = evaluated[: detour.max_candidates]
-    best_cost = chosen[0][0]
+    best_cost = min(item[0] for item in evaluated)
+    chosen = _tie_ordered(evaluated, lifting.tie_tolerance)[: detour.max_candidates]
     candidates = []
     for rank, (cost, _key, units, images) in enumerate(chosen):
         displacement = 0.0
