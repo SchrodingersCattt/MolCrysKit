@@ -1110,6 +1110,30 @@ def test_synthetic_self_image_ladder_topology(cif_data_dir: str):
     lengths = Counter(round(r.distance_A, 3) for r in supercell.get_bond_records())
     assert lengths == Counter({1.45: 6, 1.5: 3})
 
+
+def test_reoriented_ladder_topology(cif_data_dir: str):
+    """The rotated self contacts count periods in the new stacking direction."""
+    from molcrys_kit.chemistry import annotate_chemistry
+    from molcrys_kit.io.cif import read_mol_crystal
+    from molcrys_kit.operations import reorient_crystal
+
+    crystal = read_mol_crystal(os.path.join(cif_data_dir, "synthetic_self_image_ladder.cif"))
+    annotate_chemistry(crystal)
+    with pytest.warns(UserWarning, match="chemistry"):
+        result, info = reorient_crystal(crystal, (1, 0, 0))
+    assert Counter(m.get_chemical_formula() for m in result.molecules) == {"C2": 1}
+    assert result.chemistry is None
+    assert result.molecules[0].chemical_entity is None
+    assert crystal.chemistry is not None
+    own = [r for r in result.get_bond_records() if r.left_local_index == r.right_local_index]
+    assert len(own) == 2
+    for bond in own:
+        assert np.abs(bond.right_image_shift).tolist() == [0, 0, 1]
+        np.testing.assert_allclose(
+            bond.vector_A, bond.right_image_shift @ info.rotated_lattice, atol=1e-8
+        )
+
+
 def test_synthetic_zigzag_chain_topology(cif_data_dir: str):
     """Chemistry of a chain follows a change of basis made by transform_cell."""
     from molcrys_kit.chemistry.annotation import annotate_chemistry

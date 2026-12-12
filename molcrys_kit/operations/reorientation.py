@@ -10,11 +10,13 @@ a specific axis alignment.
 
 from __future__ import annotations
 
-import numpy as np
+import warnings
 from dataclasses import dataclass
 
-from ..structures.crystal import MolecularCrystal
-from ..structures.molecule import _rotate_bond_vectors
+import numpy as np
+
+from ..constants.config import KEY_IMAGE_SHIFT
+from ..structures.crystal import MolecularCrystal, _refresh_legacy_bond_records
 from ..utils.geometry import orient_lattice
 from .surface import get_surface_basis
 
@@ -67,7 +69,8 @@ def reorient_crystal(
     The operation constructs a (generally supercell) unit cell whose stacking
     vector points along *target_axis*, with in-plane vectors spanning the
     complementary plane.  All molecular positions are rigidly rotated; no
-    bonds are broken.
+    bonds are broken. Site and bond shifts count images in the new basis.
+    Attached chemistry is omitted with a UserWarning.
 
     Parameters
     ----------
@@ -134,12 +137,16 @@ def reorient_crystal(
     d_spacing = abs(np.dot(stacking_vector, normal))
 
     # 5. Apply rotation to all molecule positions
+    # A translation n in the input basis becomes n @ inv(T.T) in the
+    # surface basis. The Cartesian rotation does not change these integers.
+    renumber = np.rint(np.linalg.inv(transformation_matrix.T)).astype(int)
     unwrapped_mols = crystal.get_unwrapped_molecules()
     rotated_mols = []
     for mol in unwrapped_mols:
         mol_copy = mol.copy()
         mol_copy.positions = mol.get_positions() @ M
-        _rotate_bond_vectors(mol_copy, M)
+        _refresh_legacy_bond_records(mol_copy, mol.get_positions(), M, renumber)
+        mol_copy.arrays[KEY_IMAGE_SHIFT] = mol.arrays[KEY_IMAGE_SHIFT] @ renumber
         rotated_mols.append(mol_copy)
 
     # 6. Wrap molecular centroids into the new unit cell [0, 1)
@@ -149,9 +156,10 @@ def reorient_crystal(
         centroid = mol.get_centroid()
         frac = centroid @ inv_lattice
         # Shift whole molecule so centroid fractional coords are in [0, 1)
-        shift = -np.floor(frac) @ rotated_lattice
+        shift = -np.floor(frac).astype(int)
         mol_wrapped = mol.copy()
-        mol_wrapped.positions = mol.get_positions() + shift
+        mol_wrapped.positions = mol.get_positions() + shift @ rotated_lattice
+        mol_wrapped.arrays[KEY_IMAGE_SHIFT] += shift
         wrapped_mols.append(mol_wrapped)
 
     # 7. Construct reoriented crystal
@@ -170,4 +178,13 @@ def reorient_crystal(
         supercell_factor=supercell_factor,
     )
 
+    if crystal.chemistry is not None or any(
+        mol.chemical_entity is not None for mol in crystal.molecules
+    ):
+        warnings.warn(
+            "reorient_crystal omits attached chemistry. Re-annotate the result "
+            "before using chemical entities.",
+            UserWarning,
+            stacklevel=2,
+        )
     return reoriented, info
