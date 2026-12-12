@@ -35,13 +35,13 @@ Named outcomes (``NEBReport.status``):
 ``calculator_error``
     the calculator raised while evaluating an image;
 ``missing_endpoints``
-    the first and last image are not the declared endpoints;
+    the band lacks an interior image or a declared endpoint;
 ``unsupported_electronic_state``
     the state is charged or open shell and the calculator factory does not
     declare support for it;
 ``restart_mismatch``
-    a restart was requested with another path, calculator, calculator
-    settings, electronic state or fixed atoms than the stored run;
+    the restart checkpoint is missing, incomplete or belongs to a
+    different path, reaction, calculator or constraints;
 ``constraint_conflict``
     constraints carried by the images differ between images or leave no atom
     free.
@@ -75,13 +75,16 @@ except ImportError:  # pragma: no cover - older ASE
 
 from molcrys_kit.operations import (
     ReactiveHandoff,
+    ReactiveHandoffError,
+    ReactiveHandoffFormatError,
     check_reactive_bond_invariant,
+    check_reactive_neb_band,
     reactive_path_from_ase_images,
     read_reactive_path_trajectory,
     write_reactive_path_trajectory,
 )
 
-LOG_SCHEMA = "reactive_neb_driver.log.v2"
+LOG_SCHEMA = "reactive_neb_driver.log.v3"
 LOG_NAME = "neb_log.json"
 BAND_NAME = "neb_band.extxyz"
 REPORT_NAME = "neb_report.txt"
@@ -317,16 +320,57 @@ class NEBReport:
 
 
 def _load(source: Any) -> ReactiveHandoff:
-    if isinstance(source, ReactiveHandoff):
-        return source
     if isinstance(source, (str, Path)):
         return read_reactive_path_trajectory(source)
-    return reactive_path_from_ase_images(list(source))
+    frames = source.images if isinstance(source, ReactiveHandoff) else source
+    return reactive_path_from_ase_images(frames)
 
 
 def _fingerprint(name: str, parameters: dict[str, Any]) -> str:
     text = json.dumps({"calculator": name, "parameters": parameters}, sort_keys=True, default=repr)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _read_restart(
+    log_path: Path, band_path: Path, binding: dict[str, Any]
+) -> tuple[ReactiveHandoff, list[dict[str, Any]], int]:
+    if not log_path.is_file() or not band_path.is_file():
+        raise NEBRestartMismatchError(f"restart requires both {LOG_NAME} and {BAND_NAME}")
+    try:
+        previous = json.loads(log_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise NEBRestartMismatchError(f"invalid restart log: {error}") from None
+    if not isinstance(previous, dict) or previous.get("schema") != LOG_SCHEMA:
+        raise NEBRestartMismatchError("missing or unsupported restart log schema")
+
+    stored_binding = previous.get("binding")
+    steps = previous.get("steps")
+    restarts = previous.get("restarts")
+    band_sha256 = previous.get("band_sha256")
+    if (
+        not isinstance(stored_binding, dict)
+        or not isinstance(steps, list)
+        or not all(isinstance(step, dict) for step in steps)
+        or type(restarts) is not int
+        or restarts < 0
+        or not isinstance(band_sha256, str)
+    ):
+        raise NEBRestartMismatchError("incomplete restart log")
+    different = sorted(
+        key
+        for key, value in binding.items()
+        if key not in stored_binding or value != stored_binding[key]
+    )
+    if different:
+        raise NEBRestartMismatchError(f"the restart binding differs in {different}")
+
+    try:
+        if hashlib.sha256(band_path.read_bytes()).hexdigest() != band_sha256:
+            raise NEBRestartMismatchError(f"{BAND_NAME} does not match the restart log")
+        stored = read_reactive_path_trajectory(band_path)
+    except (OSError, ReactiveHandoffError) as error:
+        raise NEBRestartMismatchError(f"invalid restart band: {error}") from None
+    return stored, steps, restarts + 1
 
 
 def _image_fixed_atoms(images: Sequence[Atoms]) -> tuple[list[int] | None, str]:
@@ -437,12 +481,11 @@ def run_neb(
 
     With ``restart=True`` the band stored in ``workdir`` by an earlier run
     replaces the geometry of ``source`` and the step log continues. The
-    restart is bound to the stored run: the exported path hash, the
-    calculator name and settings fingerprint, the electronic state and the
-    fixed atoms of ``source`` and of this call must equal the stored ones.
-    Otherwise the outcome is ``restart_mismatch`` and no file is touched.
+    restart requires a complete checkpoint and matching initial path,
+    reaction declaration, calculator, parameters, and constraints.
+    A restart refused during validation leaves the run files untouched.
 
-    For every other outcome the log, the band and a text report are written.
+    A new run writes the log, the band and a text report.
     Nothing is raised for a failed run unless
     :meth:`NEBReport.raise_for_status` is called.
     """
@@ -450,7 +493,6 @@ def run_neb(
     if settings.optimizer not in _OPTIMIZERS:
         raise ValueError(f"optimizer must be one of {sorted(_OPTIMIZERS)}")
     target = Path(workdir)
-    target.mkdir(parents=True, exist_ok=True)
     log_path, band_path = target / LOG_NAME, target / BAND_NAME
 
     handoff = _load(source)
@@ -462,43 +504,56 @@ def run_neb(
         name, factory = getattr(calculator, "__name__", "custom"), calculator
         state_aware = bool(getattr(calculator, "supports_electronic_state", False))
     image_fixed, constraint_message = _image_fixed_atoms(handoff.images)
-    fixed = sorted(set(image_fixed or ()) | {int(index) for index in settings.fixed_atoms})
+    settings_fixed = sorted({int(index) for index in settings.fixed_atoms})
+    fixed = sorted(set(image_fixed or ()) | set(settings_fixed))
+    factory_type = type(factory)
+    factory_module = getattr(factory, "__module__", factory_type.__module__)
+    if factory_module == __name__:
+        factory_module = Path(__file__).stem
+    factory_name = getattr(factory, "__qualname__", factory_type.__qualname__)
+    endpoint_provenance = handoff.provenance.get("endpoints")
+    source_mapping = (
+        endpoint_provenance.get("source_product_index_by_reactant")
+        if isinstance(endpoint_provenance, dict)
+        else None
+    )
     binding = {
         "path_sha256": handoff.provenance.get("path_sha256"),
+        "initial_geometry_sha256": handoff.geometry_sha256,
+        "path_lambdas": list(handoff.lambdas),
+        "bond_changes": sorted(
+            [
+                min(change.atom_i, change.atom_j),
+                max(change.atom_i, change.atom_j),
+                change.reactant_bonded,
+                change.product_bonded,
+            ]
+            for change in handoff.bond_changes
+        ),
+        "bond_scale": handoff.bond_scale,
+        "product_index_by_reactant": list(handoff.result.product_index_by_reactant),
+        "product_image_shifts": [list(row) for row in handoff.result.product_image_shifts],
+        "source_product_index_by_reactant": source_mapping,
         "calculator": str(name),
+        "calculator_factory": f"{factory_module}.{factory_name}",
         "calculator_fingerprint": _fingerprint(str(name), settings.calculator_parameters),
+        "calculator_supports_electronic_state": state_aware,
         "charge": declared.charge,
         "multiplicity": declared.multiplicity,
         "electronic_state": declared.record,
         "fixed_atoms": fixed,
+        "fixed_atoms_from_images": image_fixed,
+        "settings_fixed_atoms": settings_fixed,
     }
 
     previous_steps: list[dict[str, Any]] = []
     restarts = 0
     refusal: tuple[str, str] | None = None
-    write_files = True
-    if restart and band_path.exists() and log_path.exists():
-        previous = json.loads(log_path.read_text(encoding="utf-8"))
-        stored = read_reactive_path_trajectory(band_path)
-        stored_binding = dict(previous.get("binding", {}))
-        stored_binding.setdefault("path_sha256", None)
-        different = sorted(
-            key for key in binding if json.loads(json.dumps(binding[key])) != stored_binding.get(key)
-        )
-        if stored.provenance.get("path_sha256") != binding["path_sha256"]:
-            different = sorted(set(different) | {"path_sha256"})
-        if different:
-            refusal = (
-                STATUS_RESTART_MISMATCH,
-                f"the stored run in {target.name} differs in {different}; a restart "
-                "must use the same exported path, calculator, calculator settings, "
-                "electronic state and fixed atoms",
-            )
-            write_files = False
-        else:
-            previous_steps = list(previous.get("steps", []))
-            restarts = int(previous.get("restarts", 0)) + 1
-            handoff = stored
+    if restart:
+        try:
+            handoff, previous_steps, restarts = _read_restart(log_path, band_path, binding)
+        except NEBRestartMismatchError as error:
+            refusal = (STATUS_RESTART_MISMATCH, str(error))
 
     images = [image.copy() for image in handoff.images]
     original_constraints = [list(image.constraints) for image in images]
@@ -506,7 +561,7 @@ def run_neb(
         image.set_constraint(FixAtoms(indices=fixed) if fixed else None)
     start_positions = [image.positions.copy() for image in images]
     cell = np.asarray(images[0].cell, dtype=float).copy()
-    state_on_images = _apply_declared_state(images, handoff.lambdas, declared)
+    state_on_images: dict[str, Any] = {}
 
     steps: list[dict[str, Any]] = list(previous_steps)
     state: dict[str, Any] = {"final_fmax": None, "steps": 0}
@@ -521,12 +576,17 @@ def run_neb(
             STATUS_CONSTRAINT_CONFLICT,
             "the constraints on the images and settings.fixed_atoms leave no atom free",
         )
-    if refusal is None and (handoff.lambdas[0] != 0.0 or handoff.lambdas[-1] != 1.0):
-        refusal = (
-            STATUS_MISSING_ENDPOINTS,
-            f"the band runs from path_lambda {handoff.lambdas[0]} to {handoff.lambdas[-1]}; "
-            "a barrier needs the declared endpoints at 0 and 1 as first and last image",
-        )
+    if refusal is None:
+        try:
+            invariant = check_reactive_neb_band(handoff)
+        except ReactiveHandoffFormatError as error:
+            refusal = (STATUS_MISSING_ENDPOINTS, str(error))
+        else:
+            if not invariant["satisfied"]:
+                refusal = (
+                    STATUS_BROKEN_CONSTRAINT,
+                    "input band: " + "; ".join(invariant["violations"]),
+                )
     if refusal is None and not declared.is_neutral_closed_shell and not state_aware:
         refusal = (
             STATUS_UNSUPPORTED_STATE,
@@ -534,14 +594,10 @@ def run_neb(
             f"the handoff declares charge {declared.charge}, multiplicity "
             f"{declared.multiplicity}, unrestricted {declared.unrestricted}",
         )
-    if refusal is None:
-        problems, invariant = _constraint_problems(images, start_positions, cell, fixed, handoff)
-        if problems:
-            refusal = (STATUS_BROKEN_CONSTRAINT, "input band: " + "; ".join(problems))
-
     if refusal is not None:
         status, message = refusal
     else:
+        state_on_images = _apply_declared_state(images, handoff.lambdas, declared)
         try:
             for image in images:
                 image.calc = factory(declared, **settings.calculator_parameters)
@@ -634,7 +690,7 @@ def run_neb(
         fixed_atoms=list(fixed),
         fixed_atoms_from_images=list(image_fixed or []),
     )
-    if not write_files:
+    if restart and refusal is not None:
         return report
 
     stored_images = []
@@ -651,6 +707,7 @@ def run_neb(
         "handoff_version": handoff.version,
         "settings": asdict(settings),
         "binding": binding,
+        "band_sha256": hashlib.sha256(band_path.read_bytes()).hexdigest(),
         "restarts": restarts,
         "report": {k: v for k, v in report.to_dict().items() if k not in {"log_path", "band_path"}},
         "steps": steps,

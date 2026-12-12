@@ -67,6 +67,7 @@ from ..constants.reactive_handoff import (
     REACTIVE_HANDOFF_LAMBDA_TOLERANCE,
     REACTIVE_HANDOFF_SCHEMA,
     REACTIVE_HANDOFF_VERSION,
+    REACTIVE_NEB_MIN_IMAGES,
     REACTIVE_PROVENANCE_DIGEST_DECIMALS,
 )
 from ._path_core import materialize_atoms_frame, validate_path_frames
@@ -127,6 +128,11 @@ class ReactiveHandoff:
     version: str
     lambdas: tuple[float, ...]
     bond_scale: float
+
+    @property
+    def geometry_sha256(self) -> str:
+        """Hash the current image geometry independently of export provenance."""
+        return _path_digest(self.images)
 
 
 def electron_count(numbers: Sequence[int], charge: int) -> int:
@@ -205,9 +211,40 @@ def _as_int(value: Any, name: str) -> int:
     try:
         if float(value) != int(value):
             raise ValueError
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         raise ReactiveHandoffFormatError(f"{name} must be an integer") from None
     return int(value)
+
+
+def _validate_electron_count(
+    state: Mapping[str, Any], numbers: Sequence[int], charge: int
+) -> None:
+    field = "electronic_state.n_electrons"
+    expected = electron_count(numbers, charge)
+    if _as_int(state.get("n_electrons"), field) != expected:
+        raise ReactiveHandoffFormatError(
+            f"{field} disagrees with the atomic numbers and charge (expected {expected})"
+        )
+
+
+def _decode_image_shifts(
+    records: Any, count: int, pbc: Sequence[bool]
+) -> tuple[tuple[int, ...], ...]:
+    try:
+        shifts = tuple(
+            tuple(_as_int(value, "product_image_shifts") for value in row)
+            for row in records
+        )
+    except TypeError:
+        raise ReactiveHandoffFormatError("product_image_shifts must be one triple per atom") from None
+    if len(shifts) != count or any(len(row) != 3 for row in shifts):
+        raise ReactiveHandoffFormatError("product_image_shifts must be one triple per atom")
+    for axis, periodic in enumerate(pbc):
+        if not periodic and any(row[axis] != 0 for row in shifts):
+            raise ReactiveHandoffFormatError(
+                f"product_image_shifts must be zero along non-periodic axis {axis}"
+            )
+    return shifts
 
 
 def _require_fixed_cell(images: Sequence[Atoms], error: type[Exception]) -> None:
@@ -257,6 +294,7 @@ def _resolve_electronic_state(
     state.setdefault(
         "n_electrons", electron_count(result.images[0].numbers, state["charge"])
     )
+    _validate_electron_count(state, result.images[0].numbers, state["charge"])
     return state
 
 
@@ -289,9 +327,9 @@ def reactive_path_to_ase_images(
     _require_fixed_cell(result.images, ReactiveHandoffError)
     count = len(result.images[0])
     mapping = [int(index) for index in result.product_index_by_reactant]
-    shifts = [[int(value) for value in row] for row in result.product_image_shifts]
-    if sorted(mapping) != list(range(count)) or len(shifts) != count:
+    if sorted(mapping) != list(range(count)):
         raise ReactiveHandoffError("the path result has no complete atom mapping")
+    shifts = _decode_image_shifts(result.product_image_shifts, count, result.images[0].pbc)
 
     state = _resolve_electronic_state(result, charge, multiplicity)
     metadata = dict(result.metadata)
@@ -301,6 +339,8 @@ def reactive_path_to_ase_images(
     if not isinstance(diagnostics, list) or len(diagnostics) != len(result.images):
         diagnostics = [{} for _ in result.images]
 
+    bond_changes = _json_ready(metadata.get("bond_changes", []))
+    _decode_bond_changes(bond_changes, count)
     payload = {
         "schema": REACTIVE_HANDOFF_SCHEMA,
         "version": REACTIVE_HANDOFF_VERSION,
@@ -313,7 +353,7 @@ def reactive_path_to_ase_images(
             "product_index_by_reactant": mapping,
             "product_image_shifts": shifts,
         },
-        "bond_changes": metadata.get("bond_changes", []),
+        "bond_changes": bond_changes,
         "bond_scale": float(metadata.get("bond_scale", 1.0)),
         "path": metadata,
         "provenance": {
@@ -389,6 +429,7 @@ def _decode_bond_changes(records: Any, n_atoms: int) -> tuple[BondChange, ...]:
     if not isinstance(records, list):
         raise ReactiveHandoffFormatError("bond_changes must be a list")
     changes: list[BondChange] = []
+    seen: dict[tuple[int, int], tuple[bool, bool]] = {}
     for record in records:
         try:
             atom_i, atom_j = (_as_int(value, "bond change atom") for value in record["atoms"])
@@ -402,6 +443,11 @@ def _decode_bond_changes(records: Any, n_atoms: int) -> tuple[BondChange, ...]:
             raise ReactiveHandoffFormatError(f"malformed bond change record: {record!r}")
         if atom_i == atom_j or min(atom_i, atom_j) < 0 or max(atom_i, atom_j) >= n_atoms:
             raise ReactiveHandoffFormatError(f"bond change atoms out of range: {record!r}")
+        pair = (min(atom_i, atom_j), max(atom_i, atom_j))
+        if pair in seen:
+            problem = "duplicate" if seen[pair] == (before, after) else "contradictory"
+            raise ReactiveHandoffFormatError(f"bond_changes has {problem} declarations for {pair}")
+        seen[pair] = (before, after)
         changes.append(BondChange(atom_i, atom_j, before, after))
     return tuple(changes)
 
@@ -460,18 +506,14 @@ def reactive_path_from_ase_images(images: Sequence[Atoms]) -> ReactiveHandoff:
         mapping = tuple(
             _as_int(value, "atom mapping") for value in mapping_record["product_index_by_reactant"]
         )
-        shifts = tuple(
-            tuple(_as_int(value, "image shift") for value in row)
-            for row in mapping_record["product_image_shifts"]
-        )
+        shift_records = mapping_record["product_image_shifts"]
     except (KeyError, TypeError):
         raise ReactiveHandoffFormatError("handoff payload has no atom mapping") from None
     if sorted(mapping) != list(range(count)):
         raise ReactiveHandoffFormatError(
             "atom mapping is not a permutation of all atom indices"
         )
-    if len(shifts) != count or any(len(row) != 3 for row in shifts):
-        raise ReactiveHandoffFormatError("product image shifts must be one triple per atom")
+    shifts = _decode_image_shifts(shift_records, count, frames[0].pbc)
     bond_changes = _decode_bond_changes(payload["bond_changes"], count)
     try:
         bond_scale = float(payload["bond_scale"])
@@ -488,6 +530,7 @@ def reactive_path_from_ase_images(images: Sequence[Atoms]) -> ReactiveHandoff:
                 f"payload electronic_state.{name} = {state.get(name)!r} disagrees "
                 f"with payload {name} = {expected}"
             )
+    _validate_electron_count(state, frames[0].numbers, charge)
     duplicated_in_path = (
         ("product_index_by_reactant", [int(value) for value in mapping]),
         ("product_image_shifts", [list(row) for row in shifts]),
@@ -740,24 +783,46 @@ def check_reactive_bond_invariant(
         len(frames) > 1 and first is not None and last is not None
         and float(first) == 0.0 and float(last) == 1.0
     )
+    endpoint_violations: list[str] = []
     if endpoints_checked:
         for pair, change in sorted(declared.items()):
             if (pair in bonded_by_image[0]) != bool(change.reactant_bonded):
-                violations.append(
+                endpoint_violations.append(
                     f"image 0: declared pair {list(pair)} is not in its reactant state"
                 )
             if (pair in bonded_by_image[-1]) != bool(change.product_bonded):
-                violations.append(
+                endpoint_violations.append(
                     f"image {len(frames) - 1}: declared pair {list(pair)} is not in its product state"
                 )
     return {
-        "satisfied": not violations,
+        "satisfied": not (violations or endpoint_violations),
         "bond_scale": scale,
         "declared_pairs": [list(pair) for pair in sorted(declared)],
         "endpoint_states_checked": endpoints_checked,
         "images": records,
-        "violations": violations,
+        "violations": violations + endpoint_violations,
+        "endpoint_violations": endpoint_violations,
     }
+
+
+def check_reactive_neb_band(handoff: ReactiveHandoff) -> dict[str, Any]:
+    """Require endpoints and an interior image, then report bond violations.
+
+    Raises :class:`ReactiveHandoffFormatError` for fewer than three images or
+    missing lambda 0 and 1 endpoints. Consumers must reject any
+    ``endpoint_violations`` in the returned invariant report. Generic handoffs
+    may carry paths without both endpoints.
+    """
+    if len(handoff.images) < REACTIVE_NEB_MIN_IMAGES:
+        raise ReactiveHandoffFormatError("a NEB band needs at least three images")
+    if handoff.lambdas[0] != 0.0 or handoff.lambdas[-1] != 1.0:
+        raise ReactiveHandoffFormatError(
+            f"the band runs from path_lambda {handoff.lambdas[0]} to {handoff.lambdas[-1]}; "
+            "NEB requires the declared endpoints at 0 and 1"
+        )
+    return check_reactive_bond_invariant(
+        handoff.images, handoff.bond_changes, bond_scale=handoff.bond_scale
+    )
 
 
 __all__ = [
@@ -766,6 +831,7 @@ __all__ = [
     "ReactiveHandoffFormatError",
     "ReactiveHandoffVersionError",
     "check_reactive_bond_invariant",
+    "check_reactive_neb_band",
     "reactive_path_from_ase_images",
     "reactive_path_to_ase_images",
     "read_reactive_path_trajectory",

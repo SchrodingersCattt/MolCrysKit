@@ -22,6 +22,7 @@ from molcrys_kit.operations import (
     MissingAtomMappingError,
     ReactiveElectronicState,
     ReactiveEndpointError,
+    ReactiveHandoffFormatError,
     ReactivePathConfig,
     UnbalancedChargeError,
     UndeclaredTopologyChangeError,
@@ -425,6 +426,23 @@ def test_cleavage_without_a_product_frame_is_refused_not_guessed():
         electronic_state=ReactiveElectronicState(0, 1),
     )
     assert "product_frame" in str(error)
+
+
+@pytest.mark.parametrize("before, after", [(True, False), (False, True)])
+def test_endpoint_builder_rejects_repeated_bond_pairs_in_reverse_order(before, after):
+    reaction = DeclaredReaction(
+        (*TRANSFER.bond_changes, BondChange(2, 0, before, after))
+    )
+    error = _refused(ReactiveEndpointError, "invalid_declaration", reaction=reaction)
+    assert "duplicate BondChange for atom pair (0, 2)" in str(error)
+
+
+def test_endpoint_handoff_checks_recorded_electron_count_before_export():
+    endpoints = build_reactive_endpoints(_transfer_frame(), TRANSFER, electronic_state=TRANSFER_STATE)
+    result = interpolate_reactive_endpoints(endpoints, config=ReactivePathConfig(n_images=3))
+    result.metadata["electronic_state"]["n_electrons"] += 2
+    with pytest.raises(ReactiveHandoffFormatError, match=r"electronic_state\.n_electrons.*expected 42"):
+        reactive_path_to_ase_images(result)
 
 
 def test_invalid_declarations_are_refused():

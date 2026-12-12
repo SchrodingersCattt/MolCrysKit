@@ -209,8 +209,11 @@ without decoding JSON. The copies and their authority:
 | schema, version, path kind | payload `schema`, `version` | `info['mck_handoff_schema']`, `info['mck_handoff_version']`, `info['path_kind']` on every image |
 | payload itself | image 0 | the payload of every other image |
 
-Any disagreement raises `ReactiveHandoffFormatError` and the message names the
-field and the image.
+A disagreement raises `ReactiveHandoffFormatError` and names the affected
+field. On export and import, `electronic_state.n_electrons` must equal the
+sum of the atomic numbers minus the declared total charge.
+`product_image_shifts` must be zero along each non-periodic axis, and
+`bond_changes` may declare each unordered atom pair only once.
 
 What it may not assume: that the images are relaxed, that the endpoints are
 minima, that the declared state is the ground state, or that bonds outside
@@ -263,13 +266,13 @@ multiplicity other than one or is marked unrestricted is refused with
 `register_calculator(name, factory, supports_electronic_state=True)`, or a
 `supports_electronic_state = True` attribute on a factory passed directly.
 
-**Endpoints.** Barriers are energy differences to the first and the last
-image. They are reported only when those images are the declared endpoints
-(`path_lambda` 0 and 1). A band exported with `include_endpoints=False`, or
-any other band without them, ends as `missing_endpoints` and is not
-optimized. Endpoint energies are single points of the supplied endpoint
-geometries. The driver does not relax endpoints, and the report states this
-next to the barrier.
+**Endpoints.** The ASE and CP2K examples share
+`check_reactive_neb_band(handoff)`. It requires at least three images with
+`path_lambda` 0 and 1 at the ends. Both examples refuse bands with incorrect
+declared endpoint bonds. The ASE driver also checks for undeclared bond
+changes. Generic handoff export and import support interior-only paths.
+The ASE driver reports forward and reverse barriers relative to single-point
+energies of the supplied endpoint geometries.
 
 **Constraints.** `FixAtoms` constraints already on the images are kept and
 combined with `NEBSettings.fixed_atoms`. The report lists the combined set and
@@ -279,22 +282,23 @@ type, or constraints that leave no atom free end as `constraint_conflict`.
 
 Each run writes three files to `workdir`:
 
-- `neb_log.json`: settings, the report, a `binding` record (SHA-256 of the
-  exported path, calculator name, a fingerprint of the calculator name and
-  parameters, charge, multiplicity, the electronic-state record and the fixed
-  atoms), and for every optimizer step the energy and the largest atomic force
-  of every image and the band force. It has no time stamp.
+- `neb_log.json`: settings, the report, the initial run identity
+  (`binding`), a SHA-256 digest of the saved band, and per-step energies and
+  forces. The record is deterministic.
 - `neb_band.extxyz`: the current band as contract images.
 - `neb_report.txt`: the convergence report.
 
-**Restart.** `restart=True` continues from the stored band and appends to the
-step log. It is bound to the stored run: the `binding` record of the new call
-must equal the stored one field by field. A different path, calculator name,
-calculator parameters, charge, multiplicity, electronic-state record or set of
-fixed atoms ends as `restart_mismatch`; the message names the fields and the
-stored log and band are left untouched. The calculator fingerprint covers the
-name and the parameters given to the factory. It cannot see changes inside a
-factory that keeps its name.
+**Restart.** `restart=True` requires both `neb_log.json` and
+`neb_band.extxyz` from the same run. It checks the saved band against the
+log's digest before continuing from that band and appending to the step log.
+The identity covers the initial geometry and lambdas, unordered bond
+changes, bond scale, product mapping and image shifts, declared electronic
+state, calculator and parameters, and fixed atoms from the images and
+settings. Calculator identity uses the registered name or declared factory
+name, its module and qualified name, and the supplied parameters. Changes
+inside a factory with the same identity are outside that comparison.
+Missing, incomplete, older or mismatched checkpoints produce
+`restart_mismatch` and leave the existing files untouched.
 
 `NEBReport.status` is one of:
 
@@ -304,9 +308,9 @@ factory that keeps its name.
 | `unconverged` | the step budget ran out; no barrier is reported | `NEBUnconvergedError` |
 | `broken_constraint` | an undeclared bond formed or broke in the input or the optimized band, the cell changed, or a fixed atom moved | `NEBConstraintError` |
 | `calculator_error` | the calculator raised | `NEBCalculatorError` |
-| `missing_endpoints` | first and last image are not at `path_lambda` 0 and 1; not optimized, no barrier | `NEBMissingEndpointsError` |
+| `missing_endpoints` | the band lacks an interior image or a `path_lambda` 0 or 1 endpoint | `NEBMissingEndpointsError` |
 | `unsupported_electronic_state` | charged or open-shell handoff and a calculator without declared support; not run | `NEBElectronicStateError` |
-| `restart_mismatch` | restart with another path, calculator, parameters, state or fixed atoms; nothing written | `NEBRestartMismatchError` |
+| `restart_mismatch` | missing, incomplete or mismatched restart checkpoint | `NEBRestartMismatchError` |
 | `constraint_conflict` | image constraints differ between images, are not `FixAtoms`, or leave no atom free | `NEBConstraintConflictError` |
 
 ## Input decks for other engines
@@ -345,6 +349,8 @@ write_neb_input(images, "run", engine="my-code", title="band")
 `examples/neb_input_cp2k.py` is a complete worked example for one code. It
 lives outside the package, registers itself through `register_cp2k_writer()`,
 writes a small `BAND` deck with the cell, `CHARGE`, `MULTIPLICITY` and one
-`&REPLICA` per image, and includes a parser that reads the deck back for a dry
-run. It has not been run through that code; treat its keywords and numerical
-settings as a starting point.
+`&REPLICA` per image, and includes a parser for inspection. The writer
+requires full periodicity, rejects ASE image constraints and site-specific
+electronic states, and requires any `unrestricted` option to agree with the
+declared spin treatment. Its numerical settings are starting values. The
+example has been tested by reading the generated deck back in Python.

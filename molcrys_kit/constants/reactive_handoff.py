@@ -31,6 +31,9 @@ HANDOFF_ARRAY_REACTANT_INDEX = "reactant_index"
 HANDOFF_ARRAY_PRODUCT_INDEX = "product_index"
 HANDOFF_ARRAY_PRODUCT_IMAGE_SHIFT = "product_image_shift"
 
+#: Two endpoints and at least one interior image.
+REACTIVE_NEB_MIN_IMAGES = 3
+
 # -- Tolerances --------------------------------------------------------------
 #: Entrywise cell agreement required between endpoints and between images of a
 #: fixed-cell path. Angstrom. Same value the reactive interpolator applies.

@@ -21,7 +21,7 @@ Register one with :func:`register_neb_input_writer`; the repository's
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 NEBInputWriter = Callable[..., "list[Path]"]
 
@@ -75,10 +75,8 @@ def write_neb_input(
     from ..operations.reactive_handoff import ReactiveHandoff, reactive_path_from_ase_images
 
     writer = _resolve_writer(engine)
-    handoff = images if isinstance(images, ReactiveHandoff) else None
-    if handoff is None:
-        frames: Sequence[Any] = list(images)
-        handoff = reactive_path_from_ase_images(frames)
+    frames = images.images if isinstance(images, ReactiveHandoff) else images
+    handoff = reactive_path_from_ase_images(frames)
     target = Path(directory)
     target.mkdir(parents=True, exist_ok=True)
     return [Path(item) for item in writer(handoff, target, **options)]

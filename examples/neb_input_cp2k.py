@@ -30,6 +30,11 @@ from typing import Any, Mapping
 import numpy as np
 
 from molcrys_kit.io import register_neb_input_writer
+from molcrys_kit.operations import (
+    ReactiveHandoff,
+    ReactiveHandoffFormatError,
+    check_reactive_neb_band,
+)
 
 ENGINE_NAME = "cp2k"
 # Starting values only. Convergence with respect to them is the caller's task.
@@ -59,8 +64,37 @@ def _write_xyz(path: Path, symbols: list[str], positions: np.ndarray, comment: s
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
+def _cp2k_unrestricted(handoff: ReactiveHandoff, override: bool | None) -> bool:
+    """Check that the deck can represent the declared electronic state."""
+    state = handoff.electronic_state
+    open_shell = handoff.multiplicity != 1
+    unrestricted = state.get("unrestricted", open_shell)
+    if not isinstance(unrestricted, bool) or (open_shell and not unrestricted):
+        raise ValueError("CP2K cannot represent this electronic_state.unrestricted declaration")
+    if override is not None and override != unrestricted:
+        raise ValueError("CP2K unrestricted option conflicts with the declared electronic state")
+    for side in ("reactant", "product"):
+        record = state.get(side) or {}
+        if (
+            record.get("formal_charges")
+            or record.get("radical_sites")
+            or any(record.get("fragment_charges", ()))
+            or record.get("radical_count")
+        ):
+            raise ValueError(
+                f"CP2K example cannot represent electronic_state.{side} "
+                "site-specific charges or radical sites"
+            )
+    if any(
+        image.get_initial_charges().any() or image.get_initial_magnetic_moments().any()
+        for image in handoff.images
+    ):
+        raise ValueError("CP2K example cannot represent initial atomic charges or magnetic moments")
+    return unrestricted
+
+
 def write_cp2k_band_input(
-    handoff: Any,
+    handoff: ReactiveHandoff,
     directory: str | Path,
     *,
     project: str = "reactive_band",
@@ -79,19 +113,26 @@ def write_cp2k_band_input(
 
     ``handoff`` is a ``molcrys_kit.operations.ReactiveHandoff``. Its
     charge and multiplicity are written as ``CHARGE`` and ``MULTIPLICITY``.
-    ``UKS`` is switched on when the multiplicity is not one or the bookkeeping
-    record marks the path as open shell; ``unrestricted`` overrides that.
+    ``UKS`` follows the declared spin treatment. If given, ``unrestricted``
+    must agree with it. Site-specific electronic states and ASE image
+    constraints are refused because this example does not encode them.
     ``basis_sets`` and ``potentials`` map element symbols to names; missing
     elements use one default basis and potential family. ``basis_set_file``
     and ``potential_file`` are written as ``BASIS_SET_FILE_NAME`` and
     ``POTENTIAL_FILE_NAME``; change them together with the names. ``k_spring`` is
     written only when given. Only fully periodic cells are supported.
     """
-    images = list(handoff.images)
-    if len(images) < 2:
-        raise ValueError("a band needs at least two images")
-    if not all(bool(value) for value in images[0].pbc):
+    invariant = check_reactive_neb_band(handoff)
+    if invariant["endpoint_violations"]:
+        raise ReactiveHandoffFormatError(
+            "input band: " + "; ".join(invariant["endpoint_violations"])
+        )
+    images = handoff.images
+    if not all(images[0].pbc):
         raise ValueError("the CP2K example writer supports fully periodic cells only")
+    if any(image.constraints for image in images):
+        raise ValueError("the CP2K example writer does not support ASE image constraints")
+    unrestricted = _cp2k_unrestricted(handoff, unrestricted)
     if band_type not in _BAND_TYPES:
         raise ValueError(f"band_type must be one of {_BAND_TYPES}")
     if not str(project) or any(character.isspace() for character in str(project)):
@@ -102,10 +143,6 @@ def write_cp2k_band_input(
     cell = np.asarray(images[0].cell, dtype=float)
     charge = int(handoff.charge)
     multiplicity = int(handoff.multiplicity)
-    if unrestricted is None:
-        unrestricted = bool(
-            multiplicity != 1 or handoff.electronic_state.get("unrestricted", False)
-        )
 
     replica_files: list[Path] = []
     width = max(2, len(str(len(images) - 1)))
