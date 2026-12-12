@@ -40,6 +40,12 @@
   component differently no longer place two atoms on one site.
 - `to_ase` and `from_ase_atoms` keep the contacts that cross a cell boundary.
   They were kept only for molecules that also had a self or parallel contact.
+- `from_ase_atoms` keeps the bonds of molecules wrapped into the cell, for
+  example by `atoms.wrap()`, when they have no stored bond records or their
+  atoms have left them. A bond across a cell face was lost without a warning.
+  The molecule graph now stores the lattice image shift and leaves coordinates
+  unchanged. Distance inference applies `bond_scale` both inside and across
+  the cell and warns when it omits contacts that would close a period.
 - `write_cif` names the bonded periodic image in the `_geom_bond` rows of
   periodic components. It used to point at the image nearest in the stored
   molecule, so reading the file back added bonds many angstroms long.

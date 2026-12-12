@@ -218,6 +218,11 @@ CASES: list[CifCase] = [
         "synthetic_face_split_pair.cif", 4,
         expected_element_totals={"C": 1, "O": 1, "N": 2}, minimum_random_replicas=1,
     ),
+    CifCase(
+        "synthetic-face-split-water",
+        "synthetic_face_split_water.cif", 3,
+        expected_element_totals={"O": 1, "H": 2}, minimum_random_replicas=1,
+    ),
     # --- locked baseline (currently green on main) ---
     CifCase(
         "olex2-embedded-fcf", "olex2_embedded_fcf.cif", 1,
@@ -978,7 +983,9 @@ def test_synthetic_face_crossing_methanol_topology(cif_data_dir: str):
 
 def test_synthetic_periodic_methylene_chain_topology(cif_data_dir: str):
     """A bond across a cell face counts towards both carbons' coordination."""
+    from molcrys_kit.constants.config import KEY_BOND_RECORDS_INFO
     from molcrys_kit.operations import add_hydrogens
+    from molcrys_kit.structures import MolecularCrystal
 
     path = os.path.join(cif_data_dir, "synthetic_periodic_methylene_chain.cif")
     crystal, n_atoms, _, formulas = _resolve(path)
@@ -998,6 +1005,17 @@ def test_synthetic_periodic_methylene_chain_topology(cif_data_dir: str):
     assert Counter(molecule.get_chemical_symbols()) == Counter({"C": 2, "H": 4})
     # Two C-C contacts (one in the cell, one across it) and four C-H.
     assert len(completed.get_bond_records()) == 6
+
+    # Both contacts now leave the stored positions. Only one can be kept
+    # without the records, even though both join separate pieces.
+    atoms = crystal.to_ase()
+    atoms.positions[1] += 2 * atoms.cell[0]
+    del atoms.info[KEY_BOND_RECORDS_INFO]
+    with pytest.warns(UserWarning, match="1 periodic contact"):
+        finite = MolecularCrystal.from_ase_atoms(atoms)
+    (bond,) = finite.get_bond_records()
+    assert bond.distance_A == pytest.approx(crystal.get_bond_records()[0].distance_A)
+    assert any(finite.molecules[0].graph.edges[0, 1]["image_shift"])
 
 
 def test_synthetic_periodic_carbon_layer_topology(cif_data_dir: str):
@@ -1097,6 +1115,49 @@ def test_synthetic_face_split_pair_topology(cif_data_dir: str):
         {"CO": 2, "N2": 2}
     )
     assert [round(r.distance_A, 3) for r in supercell.get_bond_records()] == [1.1] * 4
+
+
+def test_synthetic_face_split_water_topology(cif_data_dir: str):
+    """A water that ASE wraps across a face keeps both bonds."""
+    from ase import Atoms
+
+    from molcrys_kit.constants.config import KEY_BOND_RECORDS_INFO
+    from molcrys_kit.io.cif import read_mol_crystal
+    from molcrys_kit.structures import MolecularCrystal
+
+    path = os.path.join(cif_data_dir, "synthetic_face_split_water.cif")
+    _, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 3
+    assert formulas == Counter({"H2O1": 1})
+
+    # Bonds perceived from geometry, as for any structure that is not a CIF.
+    flat = read_mol_crystal(path).to_ase()
+    crystal = MolecularCrystal.from_ase(
+        Atoms(flat.get_chemical_symbols(), flat.positions, cell=flat.cell, pbc=True)
+    )
+    atoms = crystal.to_ase()
+    assert KEY_BOND_RECORDS_INFO not in atoms.info
+    contiguous = atoms.positions.copy()
+    atoms.wrap()
+    assert not np.allclose(atoms.positions, contiguous)
+    restored = MolecularCrystal.from_ase_atoms(atoms)
+
+    assert Counter(m.get_chemical_formula() for m in restored.molecules) == Counter(
+        {"H2O": 1}
+    )
+    lengths = sorted(round(r.distance_A, 3) for r in restored.get_bond_records())
+    assert lengths == [0.854, 0.943]
+    # A second read uses the saved records. Its graph must keep the same
+    # short edges even though the caller's atoms are still far apart.
+    again = MolecularCrystal.from_ase_atoms(restored.to_ase())
+    assert sorted(
+        round(data["distance"], 3)
+        for _, _, data in again.molecules[0].graph.edges(data=True)
+    ) == lengths
+
+    # Only the shorter, direct O-H is below the reduced distance threshold.
+    reduced = MolecularCrystal.from_ase_atoms(atoms, bond_scale=0.7)
+    assert [round(r.distance_A, 3) for r in reduced.get_bond_records()] == [0.854]
 
 
 def test_synthetic_self_image_ladder_topology(cif_data_dir: str):
