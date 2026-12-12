@@ -349,7 +349,55 @@ def _max_bond_relative_error(
     return float(max(errors, default=0.0))
 
 
-def _periodic_fit(source, target, source_contacts, target_contacts, lattice, config):
+def _mapped_positions(target, order, source_contacts, target_contacts, lattice):
+    """Express target atoms in the source contact convention after mapping.
+
+    If atom j moves by q[j] cells, every i -> j image loses q[j] - q[i].
+    Parallel contacts therefore differ by a common translation, obtained by
+    comparing their lexicographically first shifts. Solve on a spanning tree
+    and verify every contact, including parallel edges and self images.
+    """
+    positions = target.positions[order]
+    if not source_contacts:
+        return positions
+    mapped = {
+        (order[i], order[j], shift, role) for i, j, shift, role in source_contacts
+    }
+    if mapped == target_contacts:
+        return positions
+
+    def first_shifts(contacts):
+        first = {}
+        for i, j, shift, _ in contacts:
+            if i < j:
+                first[i, j] = min(first.get((i, j), shift), shift)
+        return first
+
+    left, right = first_shifts(mapped), first_shifts(target_contacts)
+    if left.keys() != right.keys():
+        return None
+    differences = [
+        (i, j, np.subtract(right[i, j], shift), None) for (i, j), shift in left.items()
+    ]
+    images = unwrap_contact_images(len(order), differences)
+    adjusted = {
+        (i, j, tuple(images[j] - images[i] + shift), role)
+        for i, j, shift, role in mapped
+    }
+    if adjusted != target_contacts:
+        return None
+    return positions + images[order] @ lattice
+
+
+def _periodic_fit(
+    source,
+    target,
+    source_contacts,
+    target_contacts,
+    crystal,
+    config,
+    preferred_rotation,
+):
     """Fit only mappings that preserve the oriented contacts in the lifted cell.
 
     Include the independent cycle translations as fixed vectors in the fit.
@@ -357,35 +405,60 @@ def _periodic_fit(source, target, source_contacts, target_contacts, lattice, con
     generators separately so the fit cannot trade a turn of the period for a
     smaller position error.
     """
+    lattice = crystal.lattice
     generators = independent_translations(shift for _, _, shift, _ in source_contacts)
     periods = np.asarray(generators) @ lattice
-    start = source.positions - source.get_center_of_mass()
-    end = target.positions - target.get_center_of_mass()
+    source_com = source.get_center_of_mass()
+    start = source.positions - source_com
+    masses = target.get_masses()
     candidates = _iter_isomorphism_mappings(source.get_graph(), target.get_graph())
     best = None
+    best_score = None
     for mapping in islice(candidates, int(config.max_isomorphisms)):
-        mapped = {
-            (mapping[i], mapping[j], shift, role)
-            for i, j, shift, role in source_contacts
-        }
-        if mapped != target_contacts:
-            continue
         order = np.array([mapping[i] for i in range(len(source))])
         if not np.array_equal(source.numbers, target.numbers[order]):
             continue
+        positions = _mapped_positions(
+            target, order, source_contacts, target_contacts, lattice
+        )
+        if positions is None:
+            continue
+        center = np.average(positions, axis=0, weights=masses[order])
+        end = positions - center
         rotation, _ = kabsch_align(
-            np.vstack((start, periods)), np.vstack((end[order], periods))
+            np.vstack((start, periods)), np.vstack((end, periods))
         )
         errors = np.linalg.norm(periods @ rotation.T - periods, axis=1)
         if np.any(errors > config.correspondence_tolerance_angstrom):
             continue
-        rmsd = np.linalg.norm(start @ rotation.T - end[order]) / np.sqrt(len(start))
-        if best is None or rmsd < best[2]:
-            best = order, rotation, rmsd
+        rmsd = np.linalg.norm(start @ rotation.T - end) / np.sqrt(len(start))
+        # Resolve numerically tied fits independently of the stored images.
+        # Prefer the requested proper turn, or a slide for an improper one.
+        translation, _ = minimum_image_displacement(
+            center - source_com, lattice, crystal.pbc
+        )
+        displacement = np.max(np.linalg.norm(end + translation - start, axis=1))
+        score = (
+            max(rmsd, AFFINE_METRIC_TOLERANCE),
+            displacement > config.correspondence_tolerance_angstrom,
+            max(np.linalg.norm(rotation - preferred_rotation), AFFINE_METRIC_TOLERANCE),
+            np.linalg.norm(translation),
+        )
+        if best_score is None or score < best_score:
+            best_score = score
+            best = order, rotation, rmsd, positions, center
     return best
 
 
-def _candidate_match(source, target, source_contacts, target_contacts, lattice, config):
+def _candidate_match(
+    source,
+    target,
+    source_contacts,
+    target_contacts,
+    crystal,
+    config,
+    preferred_rotation,
+):
     if (
         len(source) != len(target)
         or source.get_chemical_formula() != target.get_chemical_formula()
@@ -394,21 +467,28 @@ def _candidate_match(source, target, source_contacts, target_contacts, lattice, 
         return None
     if source_contacts:
         fit = _periodic_fit(
-            source, target, source_contacts, target_contacts, lattice, config
+            source,
+            target,
+            source_contacts,
+            target_contacts,
+            crystal,
+            config,
+            preferred_rotation,
         )
         if fit is None:
             return None
-        mapping, rotation, unweighted_rmsd = fit
+        mapping, rotation, unweighted_rmsd, target_positions, target_com = fit
     else:
         mapping = best_atom_mapping(
             source, target, max_isomorphisms=config.max_isomorphisms
         )
+        target_positions = target.positions[mapping]
+        target_com = target.get_center_of_mass()
         rotation, unweighted_rmsd = kabsch_align(
             source.positions - source.get_center_of_mass(),
-            target.positions[mapping] - target.get_center_of_mass(),
+            target_positions - target_com,
         )
     source_positions = source.get_positions()
-    target_positions = target.positions[mapping]
     weighted_rmsd = _mass_weighted_rmsd(
         source_positions,
         target_positions,
@@ -416,9 +496,16 @@ def _candidate_match(source, target, source_contacts, target_contacts, lattice, 
         rotation,
     )
     bond_error = _max_bond_relative_error(
-        source, target_positions, source_contacts, lattice
+        source, target_positions, source_contacts, crystal.lattice
     )
-    return mapping, rotation, float(unweighted_rmsd), weighted_rmsd, bond_error
+    return (
+        mapping,
+        rotation,
+        float(unweighted_rmsd),
+        weighted_rmsd,
+        bond_error,
+        target_com,
+    )
 
 
 def _build_correspondence(
@@ -427,6 +514,7 @@ def _build_correspondence(
     source_contacts: dict,
     target_contacts: dict,
     config: SymmetryPathConfig,
+    operation: FractionalAffineOperation | None = None,
 ) -> CrystalCorrespondence:
     if len(start.molecules) != len(target.molecules):
         raise ValueError("start and target must contain the same number of molecules")
@@ -436,6 +524,11 @@ def _build_correspondence(
         np.asarray(start.pbc, dtype=bool), np.asarray(target.pbc, dtype=bool)
     ):
         raise ValueError("strict rigid symmetry paths require identical PBC flags")
+    preferred_rotation = (
+        operation.cartesian_linear(start.lattice)
+        if operation is not None and operation.is_proper
+        else np.eye(3)
+    )
     count = len(start.molecules)
     costs = np.full((count, count), ASSIGNMENT_INFEASIBLE_COST, dtype=float)
     candidates = {}
@@ -447,16 +540,16 @@ def _build_correspondence(
                 target_molecule,
                 source_contacts.get(source_index),
                 target_contacts.get(target_index),
-                start.lattice,
+                start,
                 config,
+                preferred_rotation,
             )
             if candidate is None:
                 continue
-            target_com = np.asarray(target_molecule.get_center_of_mass(), dtype=float)
+            _, _, unweighted_rmsd, _, _, target_com = candidate
             com_translation, _ = minimum_image_displacement(
                 target_com - source_com, start.lattice, start.pbc
             )
-            _mapping, _rotation, unweighted_rmsd, _weighted, _bond = candidate
             costs[source_index, target_index] = (
                 ASSIGNMENT_ATOM_RMSD_WEIGHT * unweighted_rmsd
                 + ASSIGNMENT_COM_DISTANCE_WEIGHT * np.linalg.norm(com_translation)
@@ -474,12 +567,10 @@ def _build_correspondence(
     matches = []
     for source_index, target_index in zip(source_indices, target_indices):
         source = start.molecules[source_index]
-        target_molecule = target.molecules[target_index]
-        mapping, rotation, unweighted_rmsd, weighted_rmsd, bond_error = candidates[
-            source_index, target_index
-        ]
+        mapping, rotation, unweighted_rmsd, weighted_rmsd, bond_error, target_com = (
+            candidates[source_index, target_index]
+        )
         source_com = np.asarray(source.get_center_of_mass(), dtype=float)
-        target_com = np.asarray(target_molecule.get_center_of_mass(), dtype=float)
         com_translation, image_shift = minimum_image_displacement(
             target_com - source_com, start.lattice, start.pbc
         )
@@ -513,22 +604,37 @@ def _build_correspondence(
     return CrystalCorrespondence(tuple(matches))
 
 
+def _target_positions(target, match, source_contacts, target_contacts):
+    source_index = match.source_molecule_index
+    target_index = match.target_molecule_index
+    positions = _mapped_positions(
+        target.molecules[target_index],
+        match.atom_correspondence.source_to_target,
+        source_contacts.get(source_index),
+        target_contacts.get(target_index),
+        target.lattice,
+    )
+    if positions is None:
+        raise RigidReachabilityError("periodic contacts changed after planning")
+    return positions + match.target_image_shift_fractional @ target.lattice
+
+
 def _maximum_correspondence_error(
     source: MolecularCrystal,
     target: MolecularCrystal,
     correspondence: CrystalCorrespondence,
+    source_contacts: dict,
+    target_contacts: dict,
 ) -> float:
     """Return maximum mapped atom distance between two equivalent endpoints."""
     maximum = 0.0
-    lattice = np.asarray(target.lattice, dtype=float)
     for match in correspondence.molecule_matches:
         source_positions = np.asarray(
             source.molecules[match.source_molecule_index].get_positions(), dtype=float
         )
-        target_positions = np.asarray(
-            target.molecules[match.target_molecule_index].get_positions(), dtype=float
-        )[match.atom_correspondence.source_to_target]
-        target_positions += match.target_image_shift_fractional @ lattice
+        target_positions = _target_positions(
+            target, match, source_contacts, target_contacts
+        )
         maximum = max(
             maximum,
             float(np.linalg.norm(target_positions - source_positions, axis=1).max()),
@@ -589,7 +695,11 @@ def build_symmetry_path_plan(
             generated_fit, target_fit, generated_contacts, target_contacts, config
         )
         endpoint_error = _maximum_correspondence_error(
-            generated_fit, target_fit, endpoint_correspondence
+            generated_fit,
+            target_fit,
+            endpoint_correspondence,
+            generated_contacts,
+            target_contacts,
         )
         if endpoint_error > config.correspondence_tolerance_angstrom:
             raise ValueError(
@@ -598,10 +708,10 @@ def build_symmetry_path_plan(
                 f"{config.correspondence_tolerance_angstrom:.6g} Å"
             )
     correspondence = _build_correspondence(
-        start_fit, target_fit, source_contacts, target_contacts, config
+        start_fit, target_fit, source_contacts, target_contacts, config, operation
     )
     maximum_displacement = _maximum_correspondence_error(
-        start_fit, target_fit, correspondence
+        start_fit, target_fit, correspondence, source_contacts, target_contacts
     )
     if (
         config.minimum_nontrivial_displacement_angstrom > 0.0
@@ -636,8 +746,8 @@ def interpolate_symmetry_path(
         raise ValueError("n_images must be at least 1")
     lambdas = path_lambda_values(count, endpoints)
     matches = plan.provenance.correspondence.molecule_matches
-    start_fit, _ = _rigid_geometry(plan.start)
-    target_fit, _ = _rigid_geometry(plan.target)
+    start_fit, source_contacts = _rigid_geometry(plan.start)
+    target_fit, target_contacts = _rigid_geometry(plan.target)
     frames = []
     for frame_index, lambda_value in enumerate(lambdas):
         if endpoints and frame_index == 0:
@@ -649,9 +759,9 @@ def interpolate_symmetry_path(
                 index = match.source_molecule_index
                 molecule = start_fit.molecules[index]
                 if last:
-                    target = target_fit.molecules[match.target_molecule_index]
-                    moved = target.positions[match.atom_correspondence.source_to_target]
-                    moved += match.target_image_shift_fractional @ target_fit.lattice
+                    moved = _target_positions(
+                        target_fit, match, source_contacts, target_contacts
+                    )
                 else:
                     moved = interpolate_rigid_positions(
                         molecule.get_positions(),

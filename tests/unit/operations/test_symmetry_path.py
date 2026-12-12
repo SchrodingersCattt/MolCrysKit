@@ -338,10 +338,25 @@ def test_two_site_chain_fit_uses_its_period_to_resolve_the_rotation(symbols):
                 [b.distance_A for b in frame.get_bond_records()], initial
             )
     if symbols == "CO":
-        # Unlike the two carbon sites, these atoms cannot be interchanged.
+        # At half a period the oxygen can use the other image to realize
+        # inversion by a turn around x. Off the midpoint no image works.
         inversion = FractionalAffineOperation(-np.eye(3), [0.3, 0.1, 0])
+        frames = generate_collective_symmetry_path(source, inversion)
+        for frame in frames:
+            np.testing.assert_allclose(
+                [b.distance_A for b in frame.get_bond_records()], initial
+            )
+        asymmetric = MolecularCrystal.from_ase(
+            Atoms(
+                "CO",
+                positions=[[0, 5, 5], [1.175, 5.8, 5]],
+                cell=[2.55, 10, 10],
+                pbc=True,
+            )
+        )
+        assert len(asymmetric.get_bond_records()) == 2
         with pytest.raises(RigidReachabilityError, match="periodic"):
-            build_symmetry_path_plan(source, inversion)
+            build_symmetry_path_plan(asymmetric, inversion)
 
 
 def test_explicit_target_must_keep_the_mapped_periodic_contacts():
@@ -357,3 +372,58 @@ def test_explicit_target_must_keep_the_mapped_periodic_contacts():
     assert build_symmetry_path_plan(start, slide, target=expected)
     with pytest.raises(RigidReachabilityError, match="periodic"):
         build_symmetry_path_plan(start, slide, target=wrong)
+
+
+@pytest.mark.parametrize(
+    "symbols, positions, period",
+    [
+        ("CO", [[0, 5, 5], [1.275, 5.8, 5]], 2.55),
+        ("CC", [[0, 5, 5], [1.275, 5.8, 5]], 2.55),
+        ("CNO", [[0, 5, 5], [1.25, 5.8, 5], [2.5, 5, 5]], 3.8),
+    ],
+)
+def test_periodic_path_can_match_an_independently_wrapped_target(
+    symbols, positions, period
+):
+    source = MolecularCrystal.from_ase(
+        Atoms(symbols, positions=positions, cell=[period, 10, 10], pbc=True)
+    )
+    slide = FractionalAffineOperation.from_xyz("x,y,z+1/4")
+    target = transform_crystal_fractional(source, slide)
+    atoms = target.to_ase()
+    atoms.wrap()
+    wrapped = MolecularCrystal.from_ase_atoms(atoms)
+    assert not np.allclose(
+        wrapped.molecules[0].positions, target.molecules[0].positions
+    )
+    expected = generate_collective_symmetry_path(source, slide, target=target)
+    actual = generate_collective_symmetry_path(source, slide, target=wrapped)
+    for frame, reference in zip(actual, expected):
+        np.testing.assert_allclose(
+            frame.molecules[0].positions, reference.molecules[0].positions, atol=1e-10
+        )
+        np.testing.assert_allclose(
+            [b.vector_A for b in frame.get_bond_records()],
+            [b.vector_A for b in reference.get_bond_records()],
+            atol=1e-10,
+        )
+
+
+def test_chain_reflection_can_exchange_sites_independently_of_atom_order():
+    atoms = Atoms(
+        "CCO",
+        positions=[[1.3, 5.5, 5], [2.6, 5.5, 5], [0, 5, 5]],
+        cell=[3.9, 10, 10],
+        pbc=True,
+    )
+    mirror = FractionalAffineOperation.from_xyz("-x+1/8,y,z")
+    for ordered in (atoms, atoms[[2, 0, 1]]):
+        source = MolecularCrystal.from_ase(ordered)
+        frames = generate_collective_symmetry_path(source, mirror)
+        for frame in frames:
+            slide = np.array([3.9 / 8, 0, 0]) * frame.metadata["path_lambda"]
+            np.testing.assert_allclose(
+                frame.molecules[0].positions,
+                source.molecules[0].positions + slide,
+                atol=1e-10,
+            )
