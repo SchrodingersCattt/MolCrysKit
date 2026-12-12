@@ -341,21 +341,23 @@ def _checked_image_shift(value, periodic: np.ndarray, label: str) -> np.ndarray:
     return shift.astype(int, copy=False)
 
 
-def _bond_basis_change(source, lattice, periodic: np.ndarray):
+def _bond_basis_change(source, source_periodic, lattice, periodic):
     """Renumber serialized images only for a change of periodic basis."""
     from ..constants.config import PERIODIC_NEIGHBOR_TOLERANCE_A
     from .symmetry import LatticeBasisChange
 
-    if source is None or not periodic.any() or np.array_equal(source, lattice):
+    if (
+        not periodic.any()
+        or periodic.sum() != source_periodic.sum()
+        or (np.array_equal(source, lattice) and np.array_equal(source_periodic, periodic))
+    ):
         return None
-    source = np.asarray(source, dtype=float)
-    if source.shape != (3, 3) or not np.isfinite(source).all():
-        raise ValueError("Invalid cell for serialized bond records.")
     # Open cell vectors can change with the vacuum or be absent entirely.
     # The pseudoinverse gives only a projection, so verify every old vector.
-    basis = np.eye(3)
-    basis[np.ix_(periodic, periodic)] = source[periodic] @ np.linalg.pinv(
-        lattice[periodic]
+    basis = np.zeros((3, 3))
+    basis[~source_periodic, ~periodic] = 1
+    basis[np.ix_(source_periodic, periodic)] = (
+        source[source_periodic] @ np.linalg.pinv(lattice[periodic])
     )
     try:
         change = LatticeBasisChange(basis)
@@ -363,7 +365,7 @@ def _bond_basis_change(source, lattice, periodic: np.ndarray):
         return None  # A strained cell keeps its integer image labels.
     renumber = np.rint(change.matrix).astype(int)
     if not np.allclose(
-        renumber[periodic] @ lattice, source[periodic],
+        renumber[source_periodic] @ lattice, source[source_periodic],
         atol=PERIODIC_NEIGHBOR_TOLERANCE_A, rtol=0,
     ):
         return None
@@ -2088,7 +2090,10 @@ class MolecularCrystal:
         ):
             bond_records = self.get_bond_records()
             if bond_records:
-                atoms.info[KEY_BOND_CELL_INFO] = np.asarray(self.lattice).tolist()
+                atoms.info[KEY_BOND_CELL_INFO] = {
+                    "cell": np.asarray(self.lattice).tolist(),
+                    "pbc": np.asarray(self.pbc, dtype=bool).tolist(),
+                }
             # The stable IDs find the atoms again after a reorder or deletion.
             atom_ids = atoms.arrays.get(KEY_ATOM_ID)
             atoms.info[KEY_BOND_RECORDS_INFO] = [
@@ -2179,11 +2184,22 @@ class MolecularCrystal:
 
         info = dict(atoms.info)
         serialized_bonds = info.pop(KEY_BOND_RECORDS_INFO, ())
-        source_cell = info.pop(KEY_BOND_CELL_INFO, None)
+        basis = info.pop(KEY_BOND_CELL_INFO, None)
         periodic = np.asarray(atoms.get_pbc(), dtype=bool)
-        renumber = _bond_basis_change(
-            source_cell if len(serialized_bonds) else None, atoms.get_cell().array, periodic
-        )
+        renumber = None
+        if basis is not None and len(serialized_bonds):
+            if not isinstance(basis, dict):
+                raise ValueError("Invalid cell for serialized bond records.")
+            source_cell = np.asarray(basis.get("cell"), dtype=float)
+            source_periodic = np.asarray(basis.get("pbc"))
+            if (
+                source_cell.shape != (3, 3) or not np.isfinite(source_cell).all()
+                or source_periodic.shape != (3,) or source_periodic.dtype != bool
+            ):
+                raise ValueError("Invalid cell or PBC for serialized bond records.")
+            renumber = _bond_basis_change(
+                source_cell, source_periodic, atoms.get_cell().array, periodic
+            )
         calc = getattr(atoms, "calc", None)
         if renumber is not None:
             # The same cells have different integer labels in the new basis.
@@ -2194,7 +2210,7 @@ class MolecularCrystal:
             keys = (KEY_FRAC_X, KEY_FRAC_Y, KEY_FRAC_Z)
             if all(key in atoms.arrays for key in keys):
                 fractional = np.column_stack([atoms.arrays[key] for key in keys])
-                cartesian = fractional @ np.asarray(source_cell)
+                cartesian = fractional @ source_cell
                 shifted = cartesian @ np.linalg.pinv(atoms.get_cell().array)
                 atoms.arrays.update(zip(keys, shifted.T))
 
@@ -2256,7 +2272,10 @@ class MolecularCrystal:
                 continue
             if vector.shape != (3,) or not np.isfinite(vector).all():
                 raise ValueError(f"Malformed vector in serialized bond record {number}.")
-            shift = _checked_image_shift(raw_shift, periodic, f"Bond record {number}")
+            shift = _checked_image_shift(
+                raw_shift, source_periodic if renumber is not None else periodic,
+                f"Bond record {number}",
+            )
             if renumber is not None:
                 shift = shift @ renumber
             if left > right:
