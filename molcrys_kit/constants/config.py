@@ -568,3 +568,17 @@ KINEMATICS_CONTINUATION_MAX_SUBDIVISIONS = 8
 # Dimensionless Frobenius radius of the frozen-screen strain ball.
 # It is a coverage bound, not a chemical strain limit.
 KINEMATICS_CELL_CONTACT_STRAIN_SKIN = 1e-2
+
+# Cell-deformation constraints (docs/kinematics.md, section 7.2).
+# Hard-constraint tolerance of a dimensionless cell residual handed to a solver;
+# the established dimensionless cell class of the layer.
+KINEMATICS_CELL_CONSTRAINT_TOL = KINEMATICS_POSITION_TOL_A
+# Largest progress gap of the declared sampling used for a curve or chord that
+# has no analytic bound. It is a stated density, never a continuity proof.
+KINEMATICS_CELL_SAMPLING_MAX_GAP = 0.05
+# Dykstra budget and stopping tolerance for a cell strain outside the
+# intersection of several constraints (dimensionless Frobenius units).
+KINEMATICS_CELL_PROJECTION_MAX_ITERATIONS = 500
+KINEMATICS_CELL_PROJECTION_TOL = 1e-12
+# Orthonormality tolerance of a declared reference-axes frame.
+KINEMATICS_CELL_AXES_TOL = 1e-10

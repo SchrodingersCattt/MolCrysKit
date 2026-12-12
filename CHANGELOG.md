@@ -126,6 +126,18 @@
 
 ### Added
 
+- Composable cell-deformation constraints in `molcrys_kit.kinematics`
+  (`VolumeRatioBound`, `TotalLogStrainBound`, `PrincipalStrainBound`,
+  `ReferenceAxisShear`, `ReferencePathDeviation`, `CellConstraintSet`). One
+  definition gives a state check, a projection that reports whether a feasible
+  point was reached, `KinematicConstraint` rows with analytic derivatives for
+  the existing optimizers, and serializable diagnostics. `check_path` verifies a
+  cell curve separately over the control nodes, the continuous curve and the
+  derived chords of one chart (log strain or lattice), and every verdict states
+  its evidence (nodes, analytic, or sampled with the declared gap and tolerance)
+  and what it does not imply. `IntervalContactOptions.volume_ratio_bounds` keeps
+  its behaviour and options and now uses the shared `VolumeRatioBound`. See
+  `docs/kinematics.md` section 7.2.
 - `MolecularCrystal.transform_cell` and `mck operate transform-cell` accept
   `position_mode="rigid_fractional_com"`: each finite molecule or ion keeps its
   intramolecular Cartesian vectors and its mass-weighted fractional centre of

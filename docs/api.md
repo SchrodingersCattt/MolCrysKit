@@ -85,6 +85,7 @@
 | Build a kinematic model | `KinematicModel.from_structure`, `KinematicModel.from_structure_pair` | structure or mapped endpoint pair | rigid or bounded-flexibility model | [Kinematics](kinematics.md) |
 | Build a reaction model | `KinematicModel.from_structure_pair` with `topology_mode="conserved_skeleton"`, `ConservedSkeleton`, `ConservedBond` | explicitly mapped endpoint structures and declared periodic covalent graphs | bounded-exact conserved skeleton and image-specific contact rules | [Kinematics](kinematics.md) |
 | Vary a kinematic crystal cell | `CellChart`, `CellPolicy` | reference row lattice + bounded Cartesian strain | deformed lattice and tangent derivatives | [Kinematics](kinematics.md) |
+| Constrain a kinematic cell deformation | `CellConstraintSet`, `VolumeRatioBound`, `TotalLogStrainBound`, `PrincipalStrainBound`, `ReferenceAxisShear`, `ReferencePathDeviation`, `CellCurve`, `AcceptanceScope` | model or chart + bounds on volume, log strain, principal strain, reference-axis shear or deviation from a reference cell path | state check, projection with a reached/unreached status, optimizer `KinematicConstraint` rows, and per-scope path verdicts (control nodes, continuous curve, derived chords) with serializable diagnostics | [Kinematics](kinematics.md) |
 | Fit generalized coordinates | `fit_state`, `KinematicModel.fit` | model + target structure or explicit coordinates | `FitResult` with residuals and distinct structure/positional status | [Kinematics](kinematics.md) |
 | Constrain a periodic distance | `DistanceConstraint` | model + atom IDs + optional declared image offset | distance residual and state-lattice derivative | [Kinematics](kinematics.md) |
 | Constrain kinematic symmetry | `SymmetryCouplingConstraint` | model + affine operation + mapped atom pairs | position and state-lattice metric residuals | [Kinematics](kinematics.md) |
@@ -341,6 +342,12 @@ Geometry-only kinematic intermediate representation: how a structure is allowed 
   `CellChart` uses right-acting Cartesian logarithmic strain, with its strain bound
   measured by the tensor Frobenius norm; cell mismatch uses the Cartesian
   deformation residual described in the kinematics contracts.
+- Cell-deformation constraints (section 7.2 of the kinematics contracts): `CellDeformationConstraint`, `VolumeRatioBound`, `TotalLogStrainBound`, `PrincipalStrainBound`, `ReferenceAxisShear`, `ReferencePathDeviation`, `ReferenceCellPath`, `CellConstraintSet`, `CellKinematicConstraint`, `CellCurve`, `SamplingSpec`, `AcceptanceScope`, `ChordChart`, `EvidenceKind`, `VerdictStatus`, `ProjectionStatus`, `ComponentDiagnostic`, `CellStateReport`, `CellProjection`, `ScopeVerdict`, `CellPathReport`
+  A set checks a cell state, projects it into the feasible set and reports
+  whether it got there, hands the members to the optimizers as
+  `KinematicConstraint` rows, and verifies a cell curve over three separate
+  acceptance scopes. `VolumeRatioBound` is the implementation behind
+  `IntervalContactOptions.volume_ratio_bounds`.
 - Forward kinematics and tangent derivatives: `evaluate_positions`, `body_transforms`, `current_lattice`, `JointFrame`, `joint_world_frame`, `jvp`, `vjp`, `materialize_jacobian`, `apply_tangent`, `tangent_size`, `tangent_slices`, `finite_difference_positions`, `local_mode_displacements`, `validate_state`
 - Constraints: `KinematicConstraint`, `ConstraintKind`, `ConstraintResidual`, `FixedAtomsConstraint`, `DistanceConstraint`, `RingClosureConstraint`, `SymmetryCouplingConstraint`, `evaluate_constraint`, `constraint_residuals`, `constraint_jacobian`, `constraints_satisfied`, `ring_closure_constraints`
   Image offsets are integer triples restricted to periodic axes; distance
