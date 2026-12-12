@@ -3,16 +3,27 @@
 ``IntervalContactOptions.volume_ratio_bounds`` used to be implemented by a private
 guard inside ``operations.kinematic_interval``. Its bound, acceptance test and
 trace retraction now live in ``kinematics.cell_constraints.VolumeRatioBound``.
-This module is the regression for that move. Two kinds of evidence:
+This module is the regression for that move. Three kinds of evidence:
 
 * an independent restatement of the original retraction (``_legacy_retract``) is
   compared with the shared implementation over a seeded battery;
+* the original guard class itself (``_PreMoveVolumeGuard``, a verbatim copy) is
+  swapped in for the shared one and the restoring runs are executed twice in the
+  same process, so the comparison holds on every platform;
 * numbers recorded by running the *unmodified* module (main before the move) on the
-  same synthetic scenarios: retractions, the seeded restoration, three restoring
-  runs, the option validation messages and the fixed-knot refusal. Solver outputs
-  are compared with a tolerance far below any behavioural change but above
-  platform round-off; discrete outcomes (status, cycles, labels, messages) are
-  compared exactly.
+  same synthetic scenarios: retractions, the seeded restoration, the option
+  validation messages and the fixed-knot refusal. Solver outputs are compared with
+  a tolerance far below any behavioural change but above platform round-off;
+  discrete outcomes (status, cycles, labels, messages) are compared exactly.
+
+The restoring runs with ``height=0.4`` are only a feasibility search: any point of
+a feasible set ends it, and which one depends on round-off. Changing the height by
+``1e-13`` already moves the final curve volume ratio by about ``1e-5`` to ``1e-4``
+in the unmodified code, and the unmodified code on CI's Linux ends at ``1.00143``
+where the Windows recording has ``1.00174``. Their final cells are therefore not
+recorded values to pin; the same-environment comparison above is the oracle for
+them, and the recorded run keeps only what holds on every platform (see
+``ROUND_OFF_SENSITIVE_HEIGHTS``).
 """
 
 import numpy as np
@@ -24,6 +35,7 @@ from molcrys_kit.kinematics import (
     tangent_size,
     tangent_slices,
 )
+from molcrys_kit.kinematics._feasibility import BOUND_TOLERANCE
 from molcrys_kit.kinematics.coordinates import KinematicState, clip_state
 from molcrys_kit.kinematics.errors import KinematicError
 from molcrys_kit.operations import (
@@ -31,12 +43,116 @@ from molcrys_kit.operations import (
     optimize_kinematic_path,
     path_from_states,
 )
+from molcrys_kit.operations import kinematic_interval
 from molcrys_kit.operations.kinematic_interval import _VolumeGuard
 
 from .test_interval_budget import _crossing
 
 SEED = 20261212
 SOLVER_ABS = 1e-6
+SAME_ENVIRONMENT_ABS = 1e-12
+
+
+class _PreMoveVolumeGuard:
+    """The private guard exactly as it was before ``VolumeRatioBound`` (verbatim)."""
+
+    instances = 0
+
+    # Columns are the isotropic and two traceless orthonormal stretch axes.
+    _STRETCH_AXES = np.column_stack(
+        (
+            np.array([1.0, 1.0, 1.0]) / np.sqrt(3.0),
+            np.array([1.0, -1.0, 0.0]) / np.sqrt(2.0),
+            np.array([1.0, 1.0, -2.0]) / np.sqrt(6.0),
+        )
+    )
+
+    def __init__(self, model, bounds):
+        if model.view.lattice is None or np.linalg.det(model.view.lattice) <= 0.0:
+            raise KinematicError(
+                "volume_ratio_bounds requires a positive-volume model lattice"
+            )
+        type(self).instances += 1
+        self.model = model
+        self.bounds = bounds
+        self.log_bounds = np.log(bounds)
+        self.chart = (
+            model.cell_chart
+            if model.cell_chart and model.cell_chart.max_strain
+            else None
+        )
+        self.cell = model.layout.slice_for("cell") if self.chart is not None else None
+
+    def trace(self, state):
+        return (
+            0.0
+            if self.cell is None
+            else float(np.sum(state.values[self.cell.start : self.cell.start + 3]))
+        )
+
+    def accepts(self, state):
+        lo, hi = self.log_bounds
+        return lo - BOUND_TOLERANCE <= self.trace(state) <= hi + BOUND_TOLERANCE
+
+    def retract(self, original, clipped):
+        if self.cell is None or self.accepts(clipped):
+            return clipped
+        trace = float(np.clip(self.trace(clipped), *self.log_bounds))
+        values = clipped.as_array()
+        strain = original.values[self.cell].copy()
+        strain[:3] -= np.mean(strain[:3])
+        transverse_limit = np.sqrt(max(0.0, self.chart.max_strain**2 - trace**2 / 3.0))
+        norm = self.chart.strain_norm(strain)
+        if norm > transverse_limit:
+            strain *= transverse_limit / norm
+        strain[:3] += trace / 3.0
+        values[self.cell] = strain
+        return KinematicState(values)
+
+    def initial_states(self, path, free):
+        states = list(path.states)
+        movable = frozenset(free)
+        for index, state in enumerate(states):
+            if self.accepts(state):
+                continue
+            if index not in movable:
+                raise KinematicError(f"fixed knot {index} violates volume_ratio_bounds")
+            states[index] = self.retract(state, state)
+        return tuple(states)
+
+    def step_coordinates(self, matrix, bounds, path, free):
+        from scipy.sparse import eye
+
+        if self.cell is None:
+            return matrix, bounds, None
+        size = tangent_size(self.model)
+        cell = tangent_slices(self.model)["cell"].start
+        transform = eye(matrix.shape[1], format="lil")
+        limit = self.chart.max_strain
+        scaled_volume_bounds = self.log_bounds / np.sqrt(3.0)
+        for slot, index in enumerate(free):
+            start = slot * size + cell
+            stretch = slice(start, start + 3)
+            transform[stretch, stretch] = self._STRETCH_AXES
+            current = (
+                path.states[index].values[self.cell.start : self.cell.start + 3]
+                @ self._STRETCH_AXES
+            )
+            bounds[stretch] = np.column_stack((-limit - current, limit - current))
+            bounds[start] = np.clip(scaled_volume_bounds, -limit, limit) - current[0]
+        transform = transform.tocsr()
+        return matrix @ transform, bounds, transform
+
+    def report(self, states):
+        traces = [self.trace(state) for state in states]
+        return {
+            "bounds_ratio": list(self.bounds),
+            "curve_ratio_range": [
+                float(np.exp(min(traces))),
+                float(np.exp(max(traces))),
+            ],
+            "scope": "interpolated_log_cell",
+        }
 
 
 def _legacy_retract(chart, bounds, cell, original, clipped):
@@ -343,6 +459,57 @@ RECORDED_RESTORATIONS = [
 ]
 
 
+#: Heights whose restoring search ends at a round-off dependent feasible point.
+#: In the unmodified code a ``1e-13`` change of the height moves the final curve
+#: volume ratio by about ``1e-5`` to ``1e-4``. The unmodified code on CI's Linux
+#: (Python 3.11, NumPy 2.4.6, SciPy 1.17.1, the versions of the recording
+#: environment) ends at ``1.0014294187`` and ``1.0014224834`` for the two
+#: ``0.4`` cases where the Windows recording has ``1.0017350727`` and
+#: ``1.0017293250``; the ``0.8`` case agrees to ``1e-15`` on both.
+ROUND_OFF_SENSITIVE_HEIGHTS = (0.4,)
+
+
+def _restoring_run(height, bounds):
+    path = _crossing(height, periodic=True)
+    settings = IntervalContactOptions(
+        0.1, feasibility_only=True, volume_ratio_bounds=bounds
+    )
+    run = optimize_kinematic_path(path, interval_contacts=settings)
+    detail = run.solver.contact_report["interval_contacts"]
+    return run.solver.status.value, detail, [state.values for state in run.path.states]
+
+
+@pytest.mark.parametrize(
+    "height,bounds",
+    [(0.4, (0.97, 1.03)), (0.4, (0.995, 1.005)), (0.8, (0.98, 1.02))],
+)
+def test_restoring_runs_equal_the_pre_move_guard_in_the_same_environment(
+    monkeypatch, height, bounds
+):
+    status, detail, states = _restoring_run(height, bounds)
+    monkeypatch.setattr(kinematic_interval, "_VolumeGuard", _PreMoveVolumeGuard)
+    created = _PreMoveVolumeGuard.instances
+    old_status, old_detail, old_states = _restoring_run(height, bounds)
+    assert _PreMoveVolumeGuard.instances > created  # the original guard really ran
+    assert status == old_status == "converged"
+    for key in ("status", "restoration_cycles", "accepted_step_models"):
+        assert detail[key] == old_detail[key]
+    assert detail["volume_guard"]["scope"] == old_detail["volume_guard"]["scope"]
+    assert (
+        detail["volume_guard"]["bounds_ratio"]
+        == old_detail["volume_guard"]["bounds_ratio"]
+    )
+    assert detail["volume_guard"]["curve_ratio_range"] == pytest.approx(
+        old_detail["volume_guard"]["curve_ratio_range"], rel=0, abs=SAME_ENVIRONMENT_ABS
+    )
+    assert detail["restoration_loss_A2"] == pytest.approx(
+        old_detail["restoration_loss_A2"], rel=0, abs=SAME_ENVIRONMENT_ABS
+    )
+    assert len(states) == len(old_states)
+    for new, old in zip(states, old_states, strict=True):
+        np.testing.assert_allclose(new, old, rtol=0, atol=SAME_ENVIRONMENT_ABS)
+
+
 @pytest.mark.parametrize(
     "height,bounds,ratio_range,loss,interior", RECORDED_RESTORATIONS
 )
@@ -362,16 +529,26 @@ def test_restoring_runs_match_the_runs_recorded_before_the_move(
     assert detail["accepted_step_models"] == ["hinge"]
     assert detail["volume_guard"]["scope"] == "interpolated_log_cell"
     assert detail["volume_guard"]["bounds_ratio"] == list(bounds)
-    assert detail["volume_guard"]["curve_ratio_range"] == pytest.approx(
-        ratio_range, abs=SOLVER_ABS
-    )
     assert detail["restoration_loss_A2"] == pytest.approx(loss, abs=SOLVER_ABS)
     cells = [state.values[cell] for state in run.path.states]
     np.testing.assert_allclose(cells[0], np.zeros(6), atol=SOLVER_ABS)
-    np.testing.assert_allclose(cells[1:3], interior, rtol=0, atol=SOLVER_ABS)
     np.testing.assert_allclose(
         cells[3], [0.0, 0.0, 0.0, 0.08, 0.0, 0.0], atol=SOLVER_ABS
     )
+    if height in ROUND_OFF_SENSITIVE_HEIGHTS:
+        # Which feasible point the search stops at depends on round-off, so the
+        # recorded final cells are not portable (see the module docstring). What
+        # holds on every platform is the bound itself, with the knots inside it.
+        low, high = bounds
+        observed = detail["volume_guard"]["curve_ratio_range"]
+        assert 1.0 - SOLVER_ABS <= observed[0] <= observed[1] <= high + SOLVER_ABS
+        ratios = [np.exp(np.sum(values[:3])) for values in cells]
+        assert all(low - SOLVER_ABS <= ratio <= high + SOLVER_ABS for ratio in ratios)
+        return
+    assert detail["volume_guard"]["curve_ratio_range"] == pytest.approx(
+        ratio_range, abs=SOLVER_ABS
+    )
+    np.testing.assert_allclose(cells[1:3], interior, rtol=0, atol=SOLVER_ABS)
 
 
 @pytest.mark.parametrize(
