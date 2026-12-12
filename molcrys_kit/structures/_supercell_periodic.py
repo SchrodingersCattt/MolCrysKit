@@ -29,6 +29,7 @@ from ..constants.config import (
     PERIODIC_NEIGHBOR_TOLERANCE_A,
     RESTORED_CONTACT_MAX_CHANGE_A,
 )
+from ..utils.geometry import unwrap_positions_along_bonds
 from ..utils.lattice_mic import minimum_image_cartesian
 from .molecule import CrystalMolecule
 
@@ -170,6 +171,29 @@ def periodic_contacts(crystal: Any) -> dict[int, list[tuple]]:
         if any(any(shift) for _, _, shift, _ in contacts):
             periodic[index] = contacts
     return periodic
+
+
+def unwrap_contact_images(n_atoms: int, contacts: list[tuple]) -> np.ndarray:
+    """Integer images to add to stored positions along a spanning forest.
+
+    Use rows from :func:`periodic_contacts`. Prefer unshifted contacts so
+    contiguous pieces stay together. In a finite component, all contacts now
+    join the chosen atoms. In a periodic one, subtract the image difference
+    from each contact offset to find its residual cycle translation.
+    """
+    forest = nx.Graph()
+    groups = nx.utils.UnionFind()
+    for left, right, shift, _ in sorted(contacts, key=lambda row: any(row[2])):
+        if groups[left] == groups[right]:
+            continue
+        groups.union(left, right)
+        vector = np.asarray(shift)
+        forest.add_edge(left, right, vector=vector if left < right else -vector)
+    images = np.zeros((n_atoms, 3), dtype=int)
+    for component in nx.connected_components(forest):
+        nodes = sorted(component)
+        images[nodes], _ = unwrap_positions_along_bonds(forest, nodes, images)
+    return images
 
 
 def join_replicas(

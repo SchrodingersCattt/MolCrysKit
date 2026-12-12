@@ -1324,10 +1324,10 @@ def test_synthetic_zigzag_chain_contacts_topology(cif_data_dir: str):
     from molcrys_kit.chemistry.annotation import annotate_chemistry
     from molcrys_kit.io.cif import read_mol_crystal
     from molcrys_kit.operations import (
-        RigidReachabilityError,
         assemble_replica_supercell,
         build_symmetry_path_plan,
         generate_topological_slab,
+        interpolate_symmetry_path,
         transform_crystal_fractional,
     )
     from molcrys_kit.structures import MolecularCrystal
@@ -1347,9 +1347,21 @@ def test_synthetic_zigzag_chain_contacts_topology(cif_data_dir: str):
 
     inversion = FractionalAffineOperation(-np.eye(3), np.array([0.3, 0.1, 0.0]))
     assert lengths(transform_crystal_fractional(crystal, inversion)) == [1.505] * 2
-    # A rigid path would turn the period of the chain out of the lattice.
-    with pytest.raises(RigidReachabilityError, match="periodic"):
-        build_symmetry_path_plan(crystal, inversion)
+    # Exchanging the equivalent carbon sites realizes this inversion as a
+    # slide. The two parallel contacts must keep their individual images.
+    plan = build_symmetry_path_plan(crystal, inversion)
+    match = plan.provenance.correspondence.molecule_matches[0]
+    np.testing.assert_array_equal(match.atom_correspondence.source_to_target, [1, 0])
+    np.testing.assert_allclose(match.proper_rotation, np.eye(3), atol=1e-10)
+    initial = crystal.get_bond_records()
+    for frame in interpolate_symmetry_path(plan, n_images=3):
+        rows = frame.get_bond_records()
+        assert [b.right_image_shift for b in rows] == [
+            b.right_image_shift for b in initial
+        ]
+        np.testing.assert_allclose(
+            [b.vector_A for b in rows], [b.vector_A for b in initial], atol=1e-10
+        )
 
     along = generate_topological_slab(crystal, (0, 0, 1), layers=2)
     assert formulas(along) == Counter({"C2": 2})

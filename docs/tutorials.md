@@ -402,24 +402,30 @@ plan = build_symmetry_path_plan(
 frames = interpolate_symmetry_path(plan)
 ```
 
-The operation defines the exact transformed endpoint.  Every accepted molecule
-must also be reachable by a proper rigid rotation and translation.  The default
-limits are a mass-weighted fit RMSD of 0.05 脜 and a maximum covalent-bond length
-error of 2%; both are configurable through `RigidReachabilityTolerance`.  If an
-improper crystal operation or a relaxed target requires real intramolecular
-deformation, planning raises `RigidReachabilityError` rather than compressing
-bonds or adding a discontinuous final frame. It does the same when the rotation
-would turn the period of a chain, layer or framework, since the lattice stays
-fixed along the path: a chain may turn about the direction it repeats along,
-a layer or framework only slides, and a finite molecule is never refused for
-lying across a cell face. `transform_crystal_fractional` still gives the
-endpoint, with the bonds across the cell turned along with the atoms. For an
-inversion or mirror the endpoint is a mirror image, so the stored tetrahedral
-parity tokens (`@` and `@@`) of the chemistry are swapped; double-bond tokens,
-which describe cis or trans, are kept. An operation that carries a periodic
-axis onto a non-periodic one, such as swapping the open axis of a slab with a
-periodic axis, raises `ValueError`: the result would have lattice images along
-an axis that has none.
+The operation defines the exact transformed endpoint. Every accepted molecule
+must be reachable by a proper rigid rotation and translation. The default limits
+are a mass-weighted fit RMSD of 0.05 Å and a maximum covalent-bond length error
+of 2%. Both are configurable through `RigidReachabilityTolerance`. An endpoint
+that requires deformation beyond these limits raises `RigidReachabilityError`.
+
+The planner uses the recorded contacts to unwrap bonded pieces for the rigid
+fit. It keeps the original coordinates in the first frame and applies the same
+per-atom image convention throughout. The final coordinates can therefore
+differ from `plan.target` by lattice translations on periodic axes. A finite
+molecule split across a cell face can rotate freely. A periodic chain can turn
+about its repeat direction. A layer or framework can only slide. The fitted
+rotation must preserve each independent translation around a bond cycle, and
+the mapped periodic contacts must agree with the target. For example, the two
+equivalent sites of a zigzag chain can sometimes exchange places to realize
+an inversion by a slide.
+
+`transform_crystal_fractional` gives the endpoint directly, including the
+transformed bond images. Inversion and reflection swap the stored tetrahedral
+parity tokens (`@` and `@@`) and keep the cis/trans double-bond tokens. An
+operation that mixes periodic axes with open ones raises `ValueError`. The
+molecular center is shifted back only along periodic axes. For a slab open
+along z, reflecting a site at z = 8 Å gives z = −8 Å.
+
 If an operation merely permutes symmetry-equivalent molecules already present
 in the full cell, the default planner rejects it as a zero-displacement relabeling
 rather than writing many identical trajectory frames.
