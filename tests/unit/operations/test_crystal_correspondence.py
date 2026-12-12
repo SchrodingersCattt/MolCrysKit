@@ -15,6 +15,9 @@ from scipy.linalg import expm
 from scipy.optimize import linear_sum_assignment
 from scipy.spatial.transform import Rotation
 
+from molcrys_kit.constants.cell_correspondence import (
+    CELL_CORRESPONDENCE_ORDER_DECIMALS,
+)
 from molcrys_kit.constants.symmetry_path import ASSIGNMENT_INFEASIBLE_COST
 from molcrys_kit.operations import (
     CellCorrespondenceConfig,
@@ -178,12 +181,32 @@ def test_equal_cell_control_with_a_proper_rotation_and_explicit_basis():
         )
 
 
-def variable_cell_pair(shift_images=((1, 0, -1), (0, 0, 0), (-1, 1, 0)), offset=0.0):
-    """A target built from the source by a known basis, strain, turn and relabeling."""
+def seeded_rotation(seed):
+    """A reproducible proper rotation with a generic axis and angle."""
+    rng = np.random.default_rng(seed)
+    axis = rng.normal(size=3)
+    axis /= np.linalg.norm(axis)
+    return turn(axis * rng.uniform(0.1, np.pi - 0.1))
+
+
+def hencky_norm(source_lattice, candidate_lattice):
+    """Norm of the principal Hencky strains between two cells, from the lattices alone."""
+    deformation = np.linalg.solve(source_lattice, candidate_lattice)
+    return float(np.linalg.norm(np.log(np.linalg.svd(deformation, compute_uv=False))))
+
+
+def variable_cell_pair(
+    shift_images=((1, 0, -1), (0, 0, 0), (-1, 1, 0)), offset=0.0, frame=None
+):
+    """A target built from the source by a known basis, strain, turn and relabeling.
+
+    ``frame`` is the global rotation of the target's Cartesian frame relative to
+    the source's; the default is one fixed generic turn.
+    """
     source, fractional, rotations = three_molecule_crystal()
     strain = np.array([[0.03, 0.012, 0.0], [0.012, -0.02, 0.006], [0.0, 0.006, 0.015]])
     stretch = expm(strain)
-    frame = turn([0.35, -0.5, 0.6])
+    frame = turn([0.35, -0.5, 0.6]) if frame is None else np.asarray(frame, dtype=float)
     candidate_lattice = TRICLINIC @ stretch @ frame
     basis = np.array([[1, 1, 0], [0, 1, 0], [1, 0, 1]])
     own_lattice = np.rint(np.linalg.inv(basis)) @ candidate_lattice
@@ -253,9 +276,11 @@ def test_variable_cell_recovers_basis_strain_assignment_atoms_and_images():
         np.testing.assert_allclose(match.com_translation_cartesian, 0.0, atol=1e-8)
         assert match.mass_weighted_rmsd_angstrom < 1e-8
         assert match.max_bond_relative_error < 1e-8
-    # Every other cell candidate has a larger strain.
+    # Cells are ordered by the strain rounded to the ordering decimals, so two raw
+    # values inside one rounding bucket may differ in either direction.
     strains = [item.cell.strain_norm for item in result.candidates]
-    assert strains == sorted(strains)
+    slack = 10.0**-CELL_CORRESPONDENCE_ORDER_DECIMALS
+    assert all(b >= a - slack for a, b in zip(strains, strains[1:]))
 
 
 def test_com_displacement_is_measured_in_the_mean_of_source_and_aligned_lattice():
@@ -304,7 +329,14 @@ def test_search_leaves_both_crystals_unchanged():
 
 
 def test_canonical_basis_alignment_of_periodic_path_is_a_candidate_cell():
-    """The single basis the periodic-path module aligns to is one of the candidates."""
+    """The single basis the periodic-path module aligns to is one of the candidates.
+
+    The claim is for the one relative orientation that ``variable_cell_pair``
+    builds, with both endpoints given in a common Cartesian frame. It is not a
+    claim for every global rotation of one endpoint: ``canonical_periodic_basis``
+    breaks sign ties with Cartesian components, so its choice depends on the
+    frame. The enumerator's own independence of the frame is tested separately.
+    """
     source, target, truth = variable_cell_pair()
     pbc = (True, True, True)
     _, first = canonical_periodic_basis(source.lattice, pbc)
@@ -314,6 +346,43 @@ def test_canonical_basis_alignment_of_periodic_path_is_a_candidate_cell():
     matrices = [np.rint(item.cell.matrix).astype(int) for item in result.candidates]
     assert any(np.array_equal(aligned, matrix) for matrix in matrices)
     np.testing.assert_array_equal(aligned, truth["basis"])
+    # Compared by the strain it implies as well as by the matrix.
+    strain = hencky_norm(source.lattice, aligned @ target.lattice)
+    assert strain <= result.config.max_cell_strain
+    for item in result.candidates:
+        if np.array_equal(np.rint(item.cell.matrix).astype(int), aligned):
+            assert item.cell.strain_norm == pytest.approx(strain, abs=1e-9)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 4, 9, 11, 14, 20, 24])
+def test_variable_cell_search_does_not_depend_on_the_cartesian_frame(seed):
+    """A global rotation of the target does not change which cell the search finds.
+
+    The cell search reads the lattice metrics only. Under each seeded rotation the
+    true basis is among the candidates, with the strain the lattices imply and the
+    rotation that undoes the frame; ``canonical_periodic_basis`` offers no such
+    guarantee because it breaks ties with Cartesian components.
+    """
+    frame = seeded_rotation(seed)
+    source, target, truth = variable_cell_pair(frame=frame)
+    config = CellCorrespondenceConfig()
+    implied = hencky_norm(source.lattice, truth["basis"] @ target.lattice)
+    assert implied <= config.max_cell_strain
+    result = enumerate_crystal_correspondences(source, target, config=config)
+    assert all(
+        item.cell.strain_norm <= config.max_cell_strain for item in result.candidates
+    )
+    matching = [
+        item
+        for item in result.candidates
+        if np.array_equal(np.rint(item.cell.matrix).astype(int), truth["basis"])
+    ]
+    assert matching
+    for item in matching:
+        assert item.cell.within_strain_tolerance
+        assert item.cell.strain_norm == pytest.approx(implied, abs=1e-9)
+        np.testing.assert_allclose(item.cell.lattice_rotation, frame, atol=1e-8)
+    assert matching[0].rigid_reachable
 
 
 def test_symmetric_atoms_report_every_equally_good_mapping():
