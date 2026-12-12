@@ -345,7 +345,7 @@ the second what was broken, the third what happened.
 | `io/test_cif_without_desktop_deps.py`, `test_write_cif_without_desktop_stack.py`, `test_asu_first_molecule_identification.py` | a 0.05 A shift; occupancy + 1e-6; a group change; an injected duplicate molecule; a 1e-4 A move | each fails (the old vacuous duplicate check passed with a duplicate); permutation, lattice translation and 1e-13 jitter pass |
 | `cli/test_cli.py` path quoting | no quoting; basename only | 4 and 6 tests fail |
 | elapsed-time splits (`utils/test_lattice_mic.py`, `periodic/test_compatibility.py`, `operations/test_idpp_scaling.py`, `analysis/test_disorder_shell_policy.py`, `test_disorder_symmetry_audit.py`) | shell padding 6 A (1,044 shells); degree-two adjacency broken so the slow walk runs; ordered instead of unordered pairs (60 against 30); an all-pairs class scan (479,996 rows) and quadratic contact building (145,280); the general box path (108 einsum calls) | each work budget fails. Not caught: a 32% constant-factor loosening of the enumeration margin in `io/test_compat_carrier.py` stays under its budget, by design of a budget with margin |
-| `kinematics/test_interval_reference_environment.py` | a recorded distance moved by 1e-6 A; a changed environment key | the comparison fails; without `MCK_REFERENCE_ENVIRONMENT=1` all 14 skip |
+| `kinematics/test_reference_environment.py` | a recorded coordinate moved by 1e-6 A; a changed environment key; a changed status | the comparison fails (always-on control `test_the_comparison_notices_a_moved_value`, and against the recorded file); without `MCK_REFERENCE_ENVIRONMENT=1` the pinned-job tests skip |
 | `contracts/test_numerical_test_hygiene.py` | scanner given an unseeded draw, a stdlib draw, a clock read, a bare `perf_counter` | each flagged; seeded, `default_rng` and `performance`-marked files are not |
 
 Mutations that no test caught are reported rather than hidden. On the volume
@@ -361,3 +361,22 @@ python scripts/mutation_probe.py `
     --patch "molcrys_kit.operations.kinematic_interval:_restoration_loss=lambda scanner: 0.0" `
     -- tests/unit/kinematics/test_interval_numerical_stability.py -m numerical_stability
 ```
+
+## What this change's own CI showed
+
+The first version of the fixed-environment reference recorded the end state of
+a feasibility-only restoration, with the libraries pinned (numpy 2.2.6, scipy
+1.15.3, ase 3.26.0). The job reproduced its recording in one run and failed in
+the next on the three periodic cases: closest-pair distance 1.00866 A against
+1.00792 A recorded, a difference of 7.4e-4 A, with identical library versions on
+the same runner image. Both end states are valid; the independent validator
+accepts them. Forcing other OpenBLAS kernels on one machine changed the same
+end state by 1e-14 A, so the jump comes from the search amplifying a
+different instruction set, not from a change of the arithmetic alone.
+
+The reference therefore records only unique results now (the fitted state of a
+rigid chain: at most 6e-11 A change under a 1e-13 A jitter, tolerance 1e-8 A),
+and the environment record names the CPU model and SIMD level so such a
+difference can be attributed. The finding is the practical argument for the
+rule in the policy: a recorded value pins an environment only for a result that
+is unique.

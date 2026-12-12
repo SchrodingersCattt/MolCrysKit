@@ -183,25 +183,41 @@ missing test.
 |---|---|---|
 | Full suite | `unit-tests` job, Ubuntu, Python 3.10 to 3.12 | everything, under the default dependency resolution |
 | Numerical stability | `numerical-stability` job, Ubuntu, Windows and macOS | the tests marked `numerical_stability` hold on every operating system and BLAS: lightweight scenarios with perturbation and an independent validator |
-| Fixed-environment reference | `reference-environment` job, pinned versions | the tests marked `reference_environment` reproduce recorded values to near round-off in the one environment they were recorded in; they detect change, they do not certify science |
+| Fixed-environment reference | `reference-environment` job, pinned versions | the tests marked `reference_environment` reproduce recorded values of *unique* results (well-posed fits) in the one software environment they were recorded in; they detect change, they do not certify science |
 | Performance | `performance` job, report only | the tests marked `performance` keep their elapsed-time limits; a miss is a warning, never a correctness failure |
 
 **Environment record.** Every pytest run prints the platform, Python, NumPy,
 SciPy, ASE, NetworkX, spglib and SymPy versions, the BLAS and LAPACK NumPy was
-built against, the threads configuration and the CPU count in the report
-header. Set `MCK_NUMERICAL_ENV_JSON=<file>` to write the same record as JSON
-(CI uploads it with each numerical job). A numerical failure report without
-this record cannot be compared with another.
+built against, the threads configuration, the CPU count, and the CPU model with
+its SIMD level in the report header. Set `MCK_NUMERICAL_ENV_JSON=<file>` to
+write the same record as JSON (CI uploads it with each numerical job). A
+numerical failure report without this record cannot be compared with another.
 
 **Reference tests.** A reference test compares a computed value with one stored
 in `tests/data/numerical_reference/`. The file carries the record of the
 environment it was generated in. The tests run only when
 `MCK_REFERENCE_ENVIRONMENT=1`, which only the pinned job sets; there they fail
 if the environment record differs from the stored one (somebody changed a pin
-without regenerating), and otherwise compare at a tolerance of a few ulp. To
+without regenerating), and otherwise compare at a stated tolerance. To
 regenerate after a deliberate environment change, run the pinned job's
 recording step and commit the artifact it uploads; never generate reference
 values on a laptop.
+
+**Record only unique results.** Pinning the libraries does not pin a
+non-unique result. The first version of the reference test recorded the end
+state of a feasibility-only restoration. With numpy 2.2.6, scipy 1.15.3,
+ase 3.26.0 and one runner image, one CI run reproduced the recording and the
+next landed on another valid answer (closest pair 1.0087 Å instead of
+1.0079 Å, 7e-4 Å away): hosted runners of one image differ in CPU, a different
+instruction set changes round-off, and a search that stops at the first
+feasible point amplifies it. Forcing other OpenBLAS kernels on one machine
+moved the same end state by only 1e-14 Å, so the jump is a property of the
+search, not of the arithmetic alone. That result is accepted by an independent
+validator (section 5); the reference test records what is well-posed instead,
+the fitted state of a rigid chain, which moves by at most 6e-11 Å under a
+1e-13 Å jitter of its input. Its tolerance (1e-8 Å) is about 170 times that
+spread and 2e6 times below the perturbation the second case fits. Add a value to
+a reference file only after measuring its spread this way.
 
 **Performance.** A test that asserts elapsed time carries
 `@pytest.mark.performance` and still asserts the result it times. Its

@@ -80,9 +80,10 @@ tests/unit/           Pytest regression suite
     work budgets or a patched clock.
   - A recorded value from one machine is a change detector for the pinned
     `reference-environment` CI job (`reference_environment` marker), never an
-    acceptance criterion elsewhere. A same-environment old-versus-new
-    comparison is the oracle for a pure refactor and never replaces a test of
-    the scientific property.
+    acceptance criterion elsewhere, and only for a unique result: pinned
+    libraries do not pin a non-unique one, because runner CPUs differ. A
+    same-environment old-versus-new comparison is the oracle for a pure
+    refactor and never replaces a test of the scientific property.
   - Show that a new criterion fails when the algorithm is wrong
     (`scripts/mutation_probe.py` or a negative control in the test) and say in
     the pull request how.

@@ -24,6 +24,7 @@ EXPECTED_KEYS = {
     "threads",
     "cpu_count",
     "usable_cpus",
+    "cpu",
 }
 
 
@@ -39,6 +40,8 @@ def test_record_names_platform_libraries_blas_threads_and_cpus(
         record["threads"]
     )
     assert record["usable_cpus"] >= 1
+    assert set(record["cpu"]) == {"model", "simd"}
+    assert isinstance(record["cpu"]["simd"], list)
     assert json.loads(json.dumps(record)) == record  # plain JSON types only
 
 
@@ -66,6 +69,7 @@ def test_header_and_json_file_are_written_by_a_pytest_run(tmp_path):
     assert "numerical environment:" in completed.stdout
     assert "numerical libraries:" in completed.stdout
     assert "numerical blas:" in completed.stdout
+    assert "numerical cpu:" in completed.stdout
     written = json.loads(target.read_text(encoding="utf-8"))
     assert set(written) == EXPECTED_KEYS
     assert written["libraries"]["numpy"] == np.__version__

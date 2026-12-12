@@ -166,9 +166,11 @@ jobs:
           path: numerical-environment-${{ matrix.os }}.json
           if-no-files-found: warn
 
-  # Recorded end states in one pinned environment: a change detector, not a
-  # correctness proof. The first step always records the current values so a
-  # deliberate environment change can be re-baselined from the artifact.
+  # Recorded results of well-posed (unique) fits in one pinned software
+  # environment: a change detector, not a correctness proof. Never record a
+  # non-unique result here; runner CPUs differ and the answer moves. The first
+  # step always records the current values so a deliberate environment change
+  # can be re-baselined from the artifact.
   reference-environment:
     name: Fixed-environment reference
     runs-on: ubuntu-latest
@@ -195,8 +197,8 @@ jobs:
 
       - name: Record the current values
         env:
-          MCK_RECORD_NUMERICAL_REFERENCE: interval_restoration.recorded.json
-        run: pytest tests/unit/kinematics/test_interval_reference_environment.py -k record -v --timeout=180
+          MCK_RECORD_NUMERICAL_REFERENCE: rigid_chain_fit.recorded.json
+        run: pytest tests/unit/kinematics/test_reference_environment.py -k record -v --timeout=180
 
       - name: Upload the recorded values
         if: always()
@@ -204,7 +206,7 @@ jobs:
         with:
           name: numerical-reference-recorded
           path: |
-            interval_restoration.recorded.json
+            rigid_chain_fit.recorded.json
             numerical-environment-reference.json
           if-no-files-found: warn
 

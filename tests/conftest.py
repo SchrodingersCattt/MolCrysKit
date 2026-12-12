@@ -74,8 +74,41 @@ def _blas_backends():
     return record
 
 
+#: Instruction-set levels worth naming in a one-line header, strongest first.
+SIMD_HEADLINE = ("AVX512F", "AVX2", "ASIMD", "NEON", "SSE41")
+
+
+def _cpu():
+    """CPU model and the SIMD features numpy enabled on it.
+
+    Hosted runners of one image are not one machine: a different instruction set
+    changes round-off, and a non-unique numerical result can land on another
+    valid answer (docs/numerical-testing.md, section 6).
+    """
+    model = platform.processor() or None
+    try:
+        with open("/proc/cpuinfo", encoding="utf-8") as handle:
+            for line in handle:
+                if line.lower().startswith("model name"):
+                    model = line.split(":", 1)[1].strip()
+                    break
+    except OSError:  # no /proc: Windows and macOS keep platform.processor()
+        pass
+    features = {}
+    for module in ("numpy._core._multiarray_umath", "numpy.core._multiarray_umath"):
+        try:
+            features = __import__(module, fromlist=["__cpu_features__"]).__cpu_features__
+            break
+        except (ImportError, AttributeError):
+            continue
+    return {
+        "model": model,
+        "simd": sorted(name for name, enabled in features.items() if enabled),
+    }
+
+
 def numerical_environment():
-    """Platform, library versions, BLAS backend and thread configuration."""
+    """Platform, library versions, BLAS backend, thread configuration and CPU."""
     try:
         usable_cpus = len(os.sched_getaffinity(0))
     except AttributeError:  # not available on Windows or macOS
@@ -89,6 +122,7 @@ def numerical_environment():
         "threads": {name: os.environ.get(name) for name in THREAD_VARIABLES},
         "cpu_count": os.cpu_count(),
         "usable_cpus": usable_cpus,
+        "cpu": _cpu(),
     }
 
 
@@ -103,6 +137,7 @@ def pytest_report_header(config):
     threads = ", ".join(
         f"{name}={value}" for name, value in record["threads"].items() if value
     )
+    simd = next((name for name in SIMD_HEADLINE if name in record["cpu"]["simd"]), "none")
     return [
         f"numerical environment: {record['platform']} ({record['machine']}), "
         f"python {record['python']}",
@@ -110,6 +145,7 @@ def pytest_report_header(config):
         f"numerical blas: {build.get('name')} {build.get('version')}; "
         f"cpus {record['usable_cpus']}/{record['cpu_count']}; "
         f"threads: {threads or 'unset'}",
+        f"numerical cpu: {record['cpu']['model']} ({simd})",
     ]
 
 
