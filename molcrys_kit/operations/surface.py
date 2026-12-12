@@ -6,7 +6,6 @@ while preserving molecular topology during the cutting process.  It also
 provides termination enumeration and Tasker-aware termination selection.
 """
 
-import copy
 import warnings
 import numpy as np
 from dataclasses import dataclass, field, replace
@@ -15,6 +14,7 @@ from math import gcd
 from functools import reduce
 
 from ..structures._supercell_periodic import (
+    _contact_graph,
     assemble_contacts,
     periodic_contacts,
     unwrap_contact_images,
@@ -141,29 +141,34 @@ class _FrameData:
     contacts: dict = field(default_factory=dict)  # of periodic components
 
 
-def _surface_molecules(crystal, contacts):
-    """Unwrap from the source contacts before orienting or cutting a cell."""
+def _surface_molecules(crystal):
+    """Lift bonded fragments before reorientation and identify layer contacts."""
     molecules = crystal.get_unwrapped_molecules()
-    for index, molecule in enumerate(molecules):
+    periodic = {}
+    for index, rows in periodic_contacts(crystal, include_direct=True).items():
+        # A custom bond scale can give a different spanning forest from
+        # the default distance search. Use the actual bonds in either case.
         source = crystal.molecules[index]
-        if index in contacts:
-            # A custom bond scale can give a different spanning forest from
-            # the default distance search. Lift whole finite components first.
-            images = unwrap_contact_images(len(source), contacts[index])
-            molecule.positions[:] = source.positions + images @ crystal.lattice
-            molecule.arrays[KEY_IMAGE_SHIFT] = images + source.arrays.get(
-                KEY_IMAGE_SHIFT, 0
-            )
-        # ASE can supply a graph without records. Its edges may be outside
-        # the default distance threshold, even within a single image.
-        if source.info.get("bond_records") or source._graph is None:
-            continue
-        molecule._graph = copy.deepcopy(source._graph)
-        if index in contacts:
-            for first, second, data in molecule.graph.edges(data=True):
-                i, j = sorted((first, second))
-                data["image_shift"] = images[i] - images[j] + data.get("image_shift", 0)
-    return molecules
+        molecule = molecules[index]
+        images = np.zeros((len(source), 3), dtype=int)
+        if any(any(shift) for _, _, shift, _ in rows):
+            images = unwrap_contact_images(len(source), rows)
+            periodic[index] = rows
+        molecule.positions[:] = source.positions + images @ crystal.lattice
+        molecule.arrays[KEY_IMAGE_SHIFT] = images + source.arrays.get(KEY_IMAGE_SHIFT, 0)
+        graph = source.graph
+        molecule._graph = _contact_graph(
+            graph.graph,
+            [graph.nodes.get(i, {}) for i in range(len(source))],
+            [
+                (
+                    i, j, images[i] + shift - images[j], record.vector_A,
+                    {**(graph.get_edge_data(i, j) or {}), "role": record.role},
+                )
+                for i, j, shift, record in rows
+            ],
+        )
+    return molecules, periodic
 
 
 def _join_contacts(
@@ -413,8 +418,7 @@ class TopologicalSlabGenerator:
         surface_area = np.linalg.norm(np.cross(a_vec, b_vec))
 
         # 5. Get unwrapped molecules and rotate their positions
-        contacts = periodic_contacts(self.crystal)
-        rotated_mols = _surface_molecules(self.crystal, contacts)
+        rotated_mols, contacts = _surface_molecules(self.crystal)
         for mol in rotated_mols:
             mol.positions = mol.get_positions() @ M
             _rotate_bond_vectors(mol, M)

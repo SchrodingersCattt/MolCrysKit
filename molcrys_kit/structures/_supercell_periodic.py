@@ -128,20 +128,30 @@ def crossing_contacts(crystal: Any) -> dict[int, dict]:
     return crossing
 
 
-def periodic_contacts(crystal: Any) -> dict[int, list[tuple]]:
+def periodic_contacts(
+    crystal: Any, *, include_direct: bool = False
+) -> dict[int, list[tuple]]:
     """Return ``(left, right, offset, record)`` rows for molecules to rejoin.
 
     ``left`` and ``right`` are local atom indices and ``offset`` is the lattice
     translation from the stored position of ``right`` to the image it contacts.
     A molecule is listed when a contact leaves its stored atoms: that of every
     chain, layer and framework, and of a finite molecule stored in pieces.
+    Surface operations also need direct contacts to rebuild the rotated graph.
     """
     lattice = np.asarray(crystal.lattice, dtype=float)
     inverse = np.linalg.pinv(lattice)
     pbc = np.asarray(crystal.pbc, dtype=bool)
 
+    if include_direct:
+        stored = {}
+        for record in crystal.get_bond_records():
+            stored.setdefault(record.molecule_index, []).append(record)
+    else:
+        stored = _stored_contacts(crystal)
+
     periodic = {}
-    for index, records in _stored_contacts(crystal).items():
+    for index, records in stored.items():
         molecule = crystal.molecules[index]
         contacts = [
             (
@@ -168,7 +178,7 @@ def periodic_contacts(crystal: Any) -> dict[int, list[tuple]]:
                 stacklevel=3,
             )
             continue
-        if any(any(shift) for _, _, shift, _ in contacts):
+        if include_direct or any(any(shift) for _, _, shift, _ in contacts):
             periodic[index] = contacts
     return periodic
 

@@ -314,17 +314,11 @@ def assemble_replica_supercell(
             new_atoms.info["source_replica_index"] = replica_index
             new_atoms.info["source_molecule_index"] = source_molecule_index
             new_atoms.info["unit_cell_translation"] = list(translation)
-            new_atoms.positions += np.dot(np.asarray(translation), reference_lattice)
-            displacement = None
+            steps = np.asarray(translation)
             if source_molecule_index not in replica_contacts[replica_index]:
-                new_atoms.positions -= np.dot(
-                    images[replica_index][source_molecule_index], reference_lattice
-                )
-                displacement = np.dot(
-                    np.asarray(translation)
-                    - images[replica_index][source_molecule_index],
-                    reference_lattice,
-                )
+                steps = steps - images[replica_index][source_molecule_index]
+            displacement = steps @ reference_lattice
+            new_atoms.positions += displacement
             origins.append((replica_index, source_molecule_index, displacement))
             new_atoms.set_array(
                 KEY_IMAGE_SHIFT,
@@ -395,16 +389,17 @@ def assemble_replica_supercell(
             new_lattice,
             reference_pbc,
         )
-        # A joined molecule is a new object; its first atom names a source.
-        origins = [
-            origins[
-                position[id(molecule)]
-                if id(molecule) in position
-                else np.searchsorted(starts, molecule.info["atom_indices"][0], "right")
-                - 1
-            ]
-            for molecule in new_molecules
-        ]
+        # A contact may cross an axis that was not replicated. Only a
+        # genuinely reassembled molecule loses its one-to-one source.
+        def origin(molecule):
+            if id(molecule) in position:
+                return origins[position[id(molecule)]]
+            first = molecule.info["atom_indices"][0]
+            index = np.searchsorted(starts, first, "right") - 1
+            replica, source, _ = origins[index]
+            return replica, source, None
+
+        origins = [origin(molecule) for molecule in new_molecules]
         if left_out:
             metadata["replica_supercell"]["contacts_left_out"] = left_out
             warnings.warn(

@@ -16,8 +16,7 @@ from dataclasses import dataclass
 import numpy as np
 
 from ..constants.config import KEY_IMAGE_SHIFT
-from ..structures._supercell_periodic import periodic_contacts
-from ..structures.crystal import MolecularCrystal, _refresh_legacy_bond_records
+from ..structures.crystal import MolecularCrystal
 from ..structures.molecule import _rotate_bond_vectors
 from ..utils.geometry import orient_lattice
 from .surface import _surface_molecules, get_surface_basis
@@ -143,17 +142,19 @@ def reorient_crystal(
     # Express the rotated original vectors in the actual output basis.
     inv_lattice = np.linalg.inv(rotated_lattice)
     renumber = np.rint(crystal.lattice @ M @ inv_lattice).astype(int)
-    unwrapped_mols = _surface_molecules(crystal, periodic_contacts(crystal))
+    unwrapped_mols, _ = _surface_molecules(crystal)
     rotated_mols = []
     for mol in unwrapped_mols:
         mol_copy = mol.copy()
         mol_copy.positions = mol.get_positions() @ M
         mol_copy.set_cell(rotated_lattice)
         mol_copy.set_pbc(True)
-        if mol_copy.info.get("bond_records"):
-            _refresh_legacy_bond_records(mol_copy, mol.get_positions(), M, renumber)
-        elif mol_copy._graph is not None:
-            _rotate_bond_vectors(mol_copy, M)
+        _rotate_bond_vectors(mol_copy, M)
+        for record in mol_copy.info.get("bond_records", ()):
+            record["right_image_shift"] = (
+                np.asarray(record["right_image_shift"]) @ renumber
+            ).tolist()
+        if mol_copy._graph is not None:
             for _, _, data in mol_copy.graph.edges(data=True):
                 if "image_shift" in data:
                     data["image_shift"] = data["image_shift"] @ renumber

@@ -160,10 +160,12 @@ def test_symmetry_updates_alternative_chemical_embeddings():
 
 
 @pytest.mark.parametrize("x", [2.2, 8.0], ids=["direct", "wrapped"])
-def test_surface_operations_keep_ase_bond_scale(x):
+@pytest.mark.parametrize("records", [True, False])
+def test_surface_operations_keep_ase_bond_scale(x, records):
     atoms = Atoms("CC", positions=[[0.1, 5, 5], [x, 5, 5]], cell=[10] * 3, pbc=True)
     atoms.set_array("molecule_index", np.zeros(2, dtype=int))
-    crystal = MolecularCrystal.from_ase_atoms(atoms, bond_scale=1.2)
+    build = MolecularCrystal.from_ase if records else MolecularCrystal.from_ase_atoms
+    crystal = build(atoms, bond_scale=1.2)
     rotated, _ = ops.reorient_crystal(crystal, (1, 1, 1))
     slab = ops.generate_topological_slab(crystal, (1, 0, 0), layers=1)
     for result in (crystal, rotated, slab):
@@ -173,3 +175,31 @@ def test_surface_operations_keep_ase_bond_scale(x):
         np.testing.assert_allclose(
             molecule.graph[0][1]["vector"], bond.vector_A, atol=1e-8
         )
+
+
+@pytest.mark.parametrize("scale", [(1, 1, 1), (1, 2, 1), (2, 1, 1)])
+def test_replica_chemistry_depends_on_which_copies_are_joined(scale):
+    atoms = Atoms(
+        "OHH",
+        positions=[[0.1, 5, 5], [0.9, 5.3, 5], [9.6, 5.8, 5]],
+        cell=[10, 10, 10],
+        pbc=True,
+    )
+    atoms.set_array("molecule_index", np.zeros(3, dtype=int))
+    crystal = MolecularCrystal.from_ase_atoms(atoms)
+    annotate_chemistry(crystal)
+    count = int(np.prod(scale))
+    replicas = ops.assemble_replica_supercell([crystal], scale, [0] * count)
+    expected = crystal.get_supercell(*scale)
+    key = "molcrys_supercell_chemistry"
+    assert (
+        replicas.metadata[key]["finite_graphs"]
+        == expected.metadata[key]["finite_graphs"]
+    )
+    assert len(replicas.get_bond_records()) == 2 * count
+    for molecule in replicas.molecules:
+        assert (molecule.chemical_entity is not None) == (scale[0] == 1)
+    assert (replicas.chemistry is not None) == (scale[0] == 1)
+    if scale[0] == 1:
+        restored = MolecularCrystal.from_ase_atoms(replicas.to_ase())
+        assert len(restored.get_bond_records()) == 2 * count
