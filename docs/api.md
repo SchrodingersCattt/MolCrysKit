@@ -215,7 +215,10 @@ Structure-changing workflows. Prefer functional helpers for simple tasks and cla
 - Perturb/rotate: `apply_gaussian_displacement_molecule`, `apply_gaussian_displacement_crystal`, `apply_directional_displacement`, `apply_random_rotation`, `rotate_molecule_at_center`, `rotate_molecule_at_com`
 - Chemical editing: `ChemicalAtomMapping`, `ChemicalEdit`, `CrystalEditSpec`, `CrystalInventory`, `PlacementPolicy`, `MoleculeInsertion`, `StoichiometryPolicy`, `PackingTransferPlan`, `CounterfactualStatus`, `CounterfactualResult`, `RelaxationProtocol`, `apply_chemical_edit`, `transfer_packing`, `periodic_clash_diagnostics`, `write_cf0`; see [placement, inventories, refusals and protocols](chemical_edit.md). These symbols are also lazy attributes of the top-level package.
 - Build/edit: `assemble_replica_supercell`, `create_supercell`, `translate_atom`, `translate_molecule`, `rotate_molecule`, `replace_molecule`, `MoleculeManipulator`, `MoleculeClashError`
-  - Translation preserves bond images. To rotate a finite molecule split
+  - `translate_atom`, `translate_molecule` and `rotate_molecule` keep graph-only
+    contacts and their lattice translations. The crystal assigns global endpoints
+    when reading the updated graph of a replica without an atom index map.
+    To rotate a finite molecule split
     across a cell face, the rotation helpers first place its atoms together,
     rotate around the requested centre, then restore the stored images.
   - `create_supercell` preserves the chemistry report from `MolecularCrystal.get_supercell`

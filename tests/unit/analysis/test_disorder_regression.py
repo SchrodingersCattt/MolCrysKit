@@ -904,12 +904,20 @@ def test_synthetic_kinematic_water_pair_topology(cif_data_dir, tmp_path):
 
 def test_synthetic_face_crossing_triangle_topology(cif_data_dir: str):
     """All three relative site images have to agree around a closed ring."""
+    from molcrys_kit.operations import translate_molecule
+
     path = os.path.join(cif_data_dir, "synthetic_face_crossing_triangle.cif")
     crystal, n_atoms, _, formulas = _resolve(path)
     assert n_atoms == 3
     assert formulas == Counter({"C3": 1})
     assert len(crystal.get_bond_records()) == 3
     assert crystal.get_connectivity_report().max_rank == 0
+
+    repeated = crystal.get_supercell(2, 1, 1)
+    moved = translate_molecule(repeated, 1, [0, 0.1, 0])
+    assert Counter(bond.molecule_index for bond in moved.get_bond_records()) == {
+        0: 3, 1: 3,
+    }
 
     broken = crystal.copy()
     record = broken.molecules[0].info["bond_records"][0]
