@@ -587,12 +587,22 @@ class MolecularCrystal:
             saved = molecule.info.get("atom_indices")
             records = molecule.info.get("bond_records")
             # With fewer atoms than before, which ones are gone is unknown.
-            if saved is None or not records or len(saved) > len(indices):
+            if saved is None or len(saved) > len(indices):
                 continue
             saved = [int(index) for index in saved]
             if saved == indices:
                 continue
             new_index = dict(zip(saved, indices))
+            molecule.info["atom_indices"] = list(indices)
+            if not records:
+                # Graph-only molecules may acquire records on a later edit.
+                # Their saved numbering must already match this crystal.
+                if molecule.info.get("bond_pairs"):
+                    molecule.info["bond_pairs"] = [
+                        (new_index[left], new_index[right])
+                        for left, right in molecule.info["bond_pairs"]
+                    ]
+                continue
             kept = []
             for record in records:
                 try:
@@ -601,7 +611,6 @@ class MolecularCrystal:
                 except (KeyError, TypeError, ValueError):
                     continue
                 kept.append({**record, "left": left, "right": right})
-            molecule.info["atom_indices"] = list(indices)
             molecule.info["bond_records"] = kept
             molecule.info["bond_pairs"] = sorted(
                 {(r["left"], r["right"]) for r in kept if r["left"] != r["right"]}
