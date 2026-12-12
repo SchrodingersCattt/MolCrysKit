@@ -110,6 +110,48 @@ split molecular components, so it does not claim that the reactant's
 `molecule_index` partition remains chemically valid. That input partition is
 retained only as the `reactant_molecule_index` provenance array.
 
+### Declared endpoints and the handoff to an external engine
+
+When only one frame exists, `build_reactive_endpoints` applies a declared
+reaction to it: explicit bond changes plus the total charge, the multiplicity,
+formal charges and radical sites. It returns two mapped endpoints or refuses
+with a named state. `write_reactive_path_trajectory` then writes images that
+follow a versioned contract, so an external NEB engine receives the atom
+mapping, the bond changes and the declared electronic state with the
+coordinates.
+
+```python
+from molcrys_kit.io import write_neb_input
+from molcrys_kit.operations import (
+  DeclaredReaction,
+  ReactiveElectronicState,
+  build_reactive_endpoints,
+  interpolate_reactive_endpoints,
+  read_reactive_path_trajectory,
+  write_reactive_path_trajectory,
+)
+
+endpoints = build_reactive_endpoints(
+  reactant,
+  DeclaredReaction.proton_transfer(donor=0, hydrogen=4, acceptor=5),
+  electronic_state=ReactiveElectronicState(
+    total_charge=0, multiplicity=1, formal_charges={0: 1, 5: -1}
+  ),
+)
+result = interpolate_reactive_endpoints(endpoints)
+write_reactive_path_trajectory(result, "band.extxyz")
+
+handoff = read_reactive_path_trajectory("band.extxyz")
+# Input decks: register a writer for your code first; the package ships none.
+# write_neb_input(handoff, "run", engine="my-code")  # text only
+```
+
+`examples/reactive_neb_driver.py` runs ASE's NEB over the same file with a
+pluggable calculator and reports named outcomes. MolCrysKit itself does not
+optimize paths, and the energy of an initial path says nothing about the
+minimum-energy path. The contract keys, the refusal states and the driver are
+described in [Reactive handoff](reactive-handoff.md).
+
 ## Kinematic Paths for Rigid and Articulated Structures
 
 A kinematic model records *how* a structure may move: which atoms form rigid
