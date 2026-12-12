@@ -597,6 +597,7 @@ OUT_OF_SCOPE = {
             "read_statistical_disorder_companion",
             "legacy_workflow_targets",
             "path_restraint_target",
+            "search_path_detours",
             "check_reactive_bond_invariant",
             "check_reactive_neb_band",
         ),
@@ -620,6 +621,7 @@ OUT_OF_SCOPE = {
     ),
     "write_cf0": "writes files",
     "write_reactive_path": "writes files",
+    "lift_path": "re-images existing ASE frames by lattice translations; builds no crystal",
     "write_reactive_path_trajectory": "writes files",
 }
 

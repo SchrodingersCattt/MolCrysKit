@@ -127,6 +127,15 @@ does not infer a reaction mechanism, electronic state, or chemical target.
    electronic assumptions. Soft-residual diagnostics do not certify physical
    correctness or even exact restraint satisfaction. An external physical
    potential and path optimizer remain necessary for energy-based conclusions.
+6. `lift_path` and `search_path_detours` are the molecule-level lifting and
+   segment-geometry layer for frame sequences that already exist, in any
+   cell. A `LiftingPlan` takes its units and image gauge from the periodic
+   quotient graph (`analyze_periodic_graph` and its spanning potentials), not
+   from a second graph. Image choices a caller makes are kept verbatim; only
+   the continuation of an unpinned unit uses an injectable metric, which
+   defaults to `ArcLengthMetric`. The detour search lists a bounded, ranked
+   family of end images and selects none. Neither function interpolates,
+   optimizes, or computes an energy. See [periodic paths](periodic-path.md#molecular-path-lifting-and-segment-geometry).
 
 6. The boundary to an energy-based path optimizer is a data contract, not a
    solver. `operations.reactive_endpoints` turns one frame and a declared
