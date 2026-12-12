@@ -7,7 +7,12 @@ This module provides functions for rotating molecules and crystals.
 import numpy as np
 from ..structures._rigid_com import _stored_bonds
 from ..structures._supercell_periodic import _record_offset, unwrap_contact_images
-from ..structures.molecule import CrystalMolecule, _move_contiguous_atoms
+from ..constants.config import KEY_IMAGE_SHIFT
+from ..structures.molecule import (
+    CrystalMolecule,
+    _embedded_image_shifts,
+    _set_positions_carrying_bonds,
+)
 from ..utils.geometry import get_rotation_matrix
 
 
@@ -43,7 +48,7 @@ def _rotation_offsets(molecule, positions):
     return images @ cell
 
 
-def _rotate_about_center(molecule, axis, angle, center):
+def _rotated_positions(molecule, axis, angle, center):
     """Rotate about the intact molecule's pivot, then restore its storage images."""
     if center not in ("com", "centroid"):
         raise ValueError(f"Unknown center mode '{center}'. Use 'com' or 'centroid'.")
@@ -54,7 +59,17 @@ def _rotate_about_center(molecule, axis, angle, center):
     pivot = np.average(whole, axis=0, weights=masses)
     matrix = get_rotation_matrix(axis, np.radians(angle))
     rotated = (whole - pivot) @ matrix.T + pivot
-    _move_contiguous_atoms(molecule, rotated - offsets)
+    return rotated - offsets
+
+
+def _rotate_about_center(molecule, axis, angle, center):
+    """Keep an in-place graph-only edit independent of crystal-wide numbering."""
+    positions = _rotated_positions(molecule, axis, angle, center)
+    if molecule._graph is not None and not molecule.info.get("bond_records"):
+        # Keep the reference images before moving atoms through a cell face or
+        # dropping CIF fractions. The graph still owns its contact offsets.
+        molecule.set_array(KEY_IMAGE_SHIFT, _embedded_image_shifts(molecule))
+    _set_positions_carrying_bonds(molecule, positions)
 
 
 def rotate_molecule_at_center(

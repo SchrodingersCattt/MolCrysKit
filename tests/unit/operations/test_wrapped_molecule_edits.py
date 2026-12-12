@@ -133,6 +133,27 @@ def test_in_place_rotation_of_later_copies_keeps_global_endpoints(copies):
     np.testing.assert_allclose(mol.graph[0][1]["vector"], second.vector_A)
 
 
+def test_wrapped_molecule_extracted_from_larger_crystal_uses_its_new_indices():
+    atoms = Atoms(
+        "HeOH",
+        positions=[[5, 5, 5], [0.1, 5, 5], [9.35, 5, 5]],
+        cell=[10] * 3,
+        pbc=True,
+    )
+    atoms.set_array("molecule_index", np.array([0, 1, 1]))
+    original = MolecularCrystal.from_ase_atoms(atoms)
+    subset = MolecularCrystal(original.lattice, [original.molecules[1]])
+
+    ops.rotate_molecule_at_com(subset.molecules[0], _Z, 90)
+
+    (rotated,) = subset.get_bond_records()
+    assert (rotated.left_global_index, rotated.right_global_index) == (0, 1)
+    np.testing.assert_allclose(rotated.vector_A, [0, -0.75, 0], atol=1e-8)
+    (source,) = original.get_bond_records()
+    assert (source.left_global_index, source.right_global_index) == (1, 2)
+    np.testing.assert_allclose(source.vector_A, [-0.75, 0, 0], atol=1e-8)
+
+
 @pytest.mark.parametrize("vacuum", [0.0, 10.0])
 @pytest.mark.parametrize("source_fractions", [False, True])
 def test_graph_edit_uses_the_original_site_convention(vacuum, source_fractions):

@@ -23,7 +23,7 @@ from ..structures.molecule import (
 )
 from ..geometry.neighbors import minimum_cross_distance
 from ..utils.geometry import get_rotation_matrix
-from .rotation import _rotate_about_center
+from .rotation import _rotated_positions
 
 
 # ---------------------------------------------------------------------------
@@ -315,7 +315,9 @@ class MoleculeManipulator:
 
         mol_copy = self.crystal.molecules[molecule_index].copy()
 
-        _rotate_about_center(mol_copy, axis, angle, center)
+        _move_contiguous_atoms(
+            mol_copy, _rotated_positions(mol_copy, axis, angle, center)
+        )
 
         return _build_crystal_with_replaced_molecule(
             self.crystal, molecule_index, mol_copy, preserve_composition=True
