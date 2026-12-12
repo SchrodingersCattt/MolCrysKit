@@ -880,6 +880,7 @@ class MolecularCrystal:
         from .molecule import _strip_stale_frac_arrays
         from ._supercell_periodic import (
             attach_contacts,
+            copy_for_replica,
             join_replicas,
             periodic_contacts,
         )
@@ -922,7 +923,7 @@ class MolecularCrystal:
                     copy_translation = np.dot(translation, self.lattice)
                     if members is None:
                         # Create a copy of the ASE Atoms object
-                        new_atoms = molecule.copy()
+                        new_atoms = copy_for_replica(molecule)
                         displacement = copy_translation
                     else:
                         new_atoms = CrystalMolecule(
@@ -1721,10 +1722,9 @@ class MolecularCrystal:
                 right_site = site_records[(molecule_index, right_local)]
                 # An edge's ``image_shift`` names the bonded image of the stored
                 # atom, counted from the lower local index to the higher one.
+                edge = molecule.graph[left_local][right_local]
                 edge_shift = _checked_image_shift(
-                    (molecule.graph.get_edge_data(left_local, right_local) or {}).get(
-                        "image_shift", (0, 0, 0)
-                    ),
+                    edge.get("image_shift", (0, 0, 0)),
                     np.asarray(self.pbc, dtype=bool),
                     f"Graph edge {left_global}-{right_global}",
                 )
@@ -1755,7 +1755,7 @@ class MolecularCrystal:
                         vector_A=tuple(float(v) for v in vector),
                         distance_A=distance_A,
                         role=resolve_bond_role(
-                            None,
+                            edge.get("role"),
                             left_site.symbol,
                             right_site.symbol,
                             distance_A,

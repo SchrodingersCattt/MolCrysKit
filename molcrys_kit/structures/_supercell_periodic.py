@@ -144,9 +144,10 @@ def periodic_contacts(
     pbc = np.asarray(crystal.pbc, dtype=bool)
 
     if include_direct:
-        stored = {}
+        # A deliberately empty graph must survive without a new search.
+        stored = {i: [] for i in range(len(crystal.molecules))}
         for record in crystal.get_bond_records():
-            stored.setdefault(record.molecule_index, []).append(record)
+            stored[record.molecule_index].append(record)
     else:
         stored = _stored_contacts(crystal)
 
@@ -314,6 +315,28 @@ def _contact_graph(graph_attributes: dict, nodes: list, edges: list) -> nx.Graph
     return graph
 
 
+def copy_for_replica(source: CrystalMolecule) -> CrystalMolecule:
+    """Copy direct bond roles before a replica drops source atom numbering.
+
+    Bonds spanning replicas get their own roles from the rejoined contacts.
+    An unjoined pair must not change its classification just because a
+    translation puts its length on the other side of a numerical threshold.
+    """
+    molecule = source.copy()
+    records = molecule.info.get("bond_records")
+    if records:
+        indices = molecule.info.get("atom_indices", range(len(molecule)))
+        local = {index: i for i, index in enumerate(indices)}
+        for record in records:
+            if record.get("role") is None:
+                continue
+            left = local.get(record["left"])
+            right = local.get(record["right"])
+            if molecule.graph.has_edge(left, right):
+                molecule.graph[left][right]["role"] = record["role"]
+    return molecule
+
+
 def attach_contacts(
     target: Any,
     source: Any,
@@ -354,7 +377,10 @@ def attach_contacts(
                 right,
                 cell_shift,
                 record.vector_A,
-                original.get_edge_data(members[left][1], members[right][1]) or {},
+                {
+                    **(original.get_edge_data(members[left][1], members[right][1]) or {}),
+                    "role": record.role,
+                },
             )
             for left, right, cell_shift, record in bonds
         ],
@@ -581,8 +607,8 @@ def assemble_contacts(
             )
 
         edges = [
-            (left, right, shift, vector, edge_data(left, right))
-            for left, right, shift, vector, _ in stored
+            (left, right, shift, vector, {**edge_data(left, right), "role": role})
+            for left, right, shift, vector, role in stored
         ]
         nodes = [copies[i].graph.nodes.get(atom, {}) for i, atom in sources]
         attributes = copies[index].graph.graph
@@ -875,7 +901,10 @@ def restore_contacts(
                 right,
                 offset,
                 record["vector"],
-                original.get_edge_data(left, right) or {},
+                {
+                    **(original.get_edge_data(left, right) or {}),
+                    **({"role": record["role"]} if "role" in record else {}),
+                },
             )
             for (left, right), offset, record in zip(pairs, offsets, records)
         ],

@@ -283,7 +283,11 @@ def assemble_replica_supercell(
     )
     from ..constants.config import KEY_IMAGE_SHIFT
     from ..structures._supercell_chemistry import attach_replica_chemistry
-    from ..structures._supercell_periodic import assemble_contacts, periodic_contacts
+    from ..structures._supercell_periodic import (
+        assemble_contacts,
+        copy_for_replica,
+        periodic_contacts,
+    )
 
     replica_contacts = {
         index: periodic_contacts(replica_list[index])
@@ -305,7 +309,7 @@ def assemble_replica_supercell(
                 copy_contacts[len(new_molecules)] = replica_contacts[replica_index][
                     source_molecule_index
                 ]
-            new_atoms = molecule.copy()
+            new_atoms = copy_for_replica(molecule)
             new_atoms.set_cell(new_lattice)
             new_atoms.set_pbc(reference_pbc)
             new_atoms.info.pop("atom_indices", None)

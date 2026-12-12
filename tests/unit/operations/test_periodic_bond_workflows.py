@@ -148,7 +148,7 @@ def test_symmetry_updates_alternative_chemical_embeddings():
     )
     infer_chemistry(crystal)
     alternatives = crystal.chemistry.alternatives
-    assert alternatives
+    assert any(alternatives)
     operation = FractionalAffineOperation.from_xyz("x,y,z+1/4")
     moved = ops.transform_crystal_fractional(crystal, operation)
     expected = {s.site_id: s.cartesian_position_A for s in moved.get_site_records()}
@@ -203,3 +203,51 @@ def test_replica_chemistry_depends_on_which_copies_are_joined(scale):
     if scale[0] == 1:
         restored = MolecularCrystal.from_ase_atoms(replicas.to_ase())
         assert len(restored.get_bond_records()) == 2 * count
+
+
+@pytest.mark.parametrize("x", [1.8, 8.4])
+def test_empty_ase_graph_stays_empty_across_surface_operations(x):
+    atoms = Atoms("CC", positions=[[0.1, 5, 5], [x, 5, 5]], cell=[10] * 3, pbc=True)
+    atoms.set_array("molecule_index", np.zeros(2, dtype=int))
+    crystal = MolecularCrystal.from_ase_atoms(atoms, bond_scale=0.7)
+    rotated, _ = ops.reorient_crystal(crystal, (1, 0, 0))
+    slab = ops.generate_topological_slab(crystal, (1, 0, 0), layers=1)
+    for result in (crystal, rotated, slab):
+        assert not result.get_bond_records()
+        assert not result.molecules[0].graph.edges
+
+
+def test_declared_role_survives_rotation_and_replication():
+    crystal = MolecularCrystal.from_ase(
+        Atoms("NaO", positions=[[2, 5, 5], [4.5, 5, 5]], cell=[10] * 3, pbc=True)
+    )
+    # Moving the atoms through a classification threshold must not change
+    # the stored bond role during subsequent rigid or replica operations.
+    moved = ops.translate_atom(crystal, 0, 1, np.array([-0.8, 0, 0]))
+    for result in (
+        moved,
+        ops.generate_topological_slab(moved, (1, 0, 1), layers=2),
+        moved.get_supercell(2, 1, 1),
+        ops.assemble_replica_supercell([moved], (2, 1, 1), [0, 0]),
+    ):
+        assert [r.role for r in result.get_bond_records()] == ["coordination"] * len(
+            result.molecules
+        )
+
+
+def test_parallel_roles_follow_the_contact_in_each_copy():
+    crystal = MolecularCrystal.from_ase(
+        Atoms("NaCl", positions=[[0.1, 5, 5], [2, 5, 5]], cell=[4.1, 10, 10], pbc=True),
+        bond_scale=1.2,
+    )
+    for result in (
+        ops.generate_topological_slab(crystal, (1, 0, 0), layers=2),
+        crystal.get_supercell(2, 1, 1),
+        ops.assemble_replica_supercell([crystal], (2, 1, 1), [0, 0]),
+    ):
+        records = result.get_bond_records()
+        assert {r.role for r in records} == {"covalent", "coordination"}
+        for record in records:
+            graph = result.molecules[record.molecule_index].graph
+            edge = graph[record.left_local_index][record.right_local_index]
+            assert edge["role"] == record.role

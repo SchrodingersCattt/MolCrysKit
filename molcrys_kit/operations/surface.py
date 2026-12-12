@@ -143,7 +143,12 @@ class _FrameData:
 
 def _surface_molecules(crystal):
     """Lift bonded fragments before reorientation and identify layer contacts."""
-    molecules = crystal.get_unwrapped_molecules()
+    molecules = [source.copy() for source in crystal.molecules]
+    for molecule in molecules:
+        _strip_stale_frac_arrays(molecule)
+        molecule.chemical_entity = None
+        if KEY_IMAGE_SHIFT not in molecule.arrays:
+            molecule.set_array(KEY_IMAGE_SHIFT, np.zeros((len(molecule), 3), dtype=int))
     periodic = {}
     for index, rows in periodic_contacts(crystal, include_direct=True).items():
         # A custom bond scale can give a different spanning forest from
@@ -155,7 +160,7 @@ def _surface_molecules(crystal):
             images = unwrap_contact_images(len(source), rows)
             periodic[index] = rows
         molecule.positions[:] = source.positions + images @ crystal.lattice
-        molecule.arrays[KEY_IMAGE_SHIFT] = images + source.arrays.get(KEY_IMAGE_SHIFT, 0)
+        molecule.arrays[KEY_IMAGE_SHIFT] = images + molecule.arrays[KEY_IMAGE_SHIFT]
         graph = source.graph
         molecule._graph = _contact_graph(
             graph.graph,
