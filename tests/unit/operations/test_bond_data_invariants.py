@@ -414,6 +414,9 @@ OPERATIONS = {
     "transform_cell basis": Operation(
         None, lambda c: c.transform_cell(matrix=_PERMUTE)
     ),
+    "apply_cell_basis": Operation(
+        "apply_cell_basis", lambda c: ops.apply_cell_basis(c, _PERMUTE)
+    ),
     "transform_cell strain": Operation(
         None, lambda c: c.transform_cell(matrix=_STRAIN), rigid=False
     ),
@@ -585,6 +588,7 @@ OUT_OF_SCOPE = {
             "resolve_desolvation_targets",
             "periodic_clash_diagnostics",
             "build_symmetry_path_plan",
+            "enumerate_crystal_correspondences",
             "best_atom_mapping",
             "find_flipping_molecules",
             "match_molecules",
@@ -871,6 +875,7 @@ def _run(name, topology):
         # of our fixtures (the chain lies along a).
         change = {
             "transform_cell basis": np.asarray(_PERMUTE).T,
+            "apply_cell_basis": np.asarray(_PERMUTE).T,
             "transform_crystal_fractional": _TWOFOLD.rotation.T,
         }.get(name, np.eye(3, dtype=int))
         rigid = operation.rigid is True or (

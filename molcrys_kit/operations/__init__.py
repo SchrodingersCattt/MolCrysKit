@@ -84,6 +84,18 @@ from .symmetry_path import (
     transform_crystal_fractional,
 )
 
+from .crystal_correspondence import (
+    CellBasisCandidate,
+    CellCorrespondenceConfig,
+    CellRejection,
+    CorrespondenceSearchReport,
+    CrystalCorrespondenceCandidate,
+    CrystalCorrespondenceSet,
+    MoleculeAlternatives,
+    apply_cell_basis,
+    enumerate_crystal_correspondences,
+)
+
 from .interpolation import (
     InterpolationConfig,
     InterpolationMethod,
@@ -328,6 +340,15 @@ __all__ = [
     "generate_collective_symmetry_path",
     "interpolate_symmetry_path",
     "transform_crystal_fractional",
+    "CellBasisCandidate",
+    "CellCorrespondenceConfig",
+    "CellRejection",
+    "CorrespondenceSearchReport",
+    "CrystalCorrespondenceCandidate",
+    "CrystalCorrespondenceSet",
+    "MoleculeAlternatives",
+    "apply_cell_basis",
+    "enumerate_crystal_correspondences",
     "InterpolationConfig",
     "InterpolationMethod",
     "MoleculeMatch",

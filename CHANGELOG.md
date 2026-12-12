@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Added
+
+- `enumerate_crystal_correspondences` relates two fully periodic molecular
+  crystals whose cells differ in setting or shape, and returns a bounded,
+  ordered set of candidates at four levels: integer cell basis changes (with
+  Hencky strain and the aligning rotation), global molecule assignments (the k
+  best), equally good atom mappings, and nearby periodic images. Each candidate
+  carries its errors and whether it meets the rigid tolerance, and
+  `CorrespondenceSearchReport` states every bound that truncated the list. It
+  selects no path. With equal cells and the identity basis the first candidate
+  equals the correspondence `build_symmetry_path_plan` builds.
+  `apply_cell_basis` renumbers a crystal into a candidate basis. See
+  `docs/variable-cell-correspondence.md`.
+
+### Changed
+
+- The molecule fit, the lifting of molecules bonded across cell faces and the
+  assignment cost that `build_symmetry_path_plan` defined privately moved to
+  the private module `operations/_correspondence_core.py`, which the new
+  enumeration also uses. Behavior and public signatures are unchanged.
+
 ### Fixed
 
 - Molecule and atom edits keep the graph offsets of bonds recovered
