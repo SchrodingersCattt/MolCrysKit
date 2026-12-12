@@ -70,7 +70,8 @@
 | Packing/polyhedra | `find_polyhedra`, `detect_coordination_number` | crystal/ASE atoms | records/CN | `disorder_policy="major"` keeps the highest-occupancy orientation before a molecule-level shell is built |
 | Polyhedron network | `molecular_polyhedron_network`, `polyhedron_network_from_shells` | crystal + central/ligand moieties, or explicit shells | one network per ordered replica | integer image shifts, Hermite translation basis, and an independent shell-boundary diff; `exclusive` stays a set of local networks |
 | Collective symmetry path | `build_symmetry_path_plan`, `generate_collective_symmetry_path` | crystal + affine operation | validated rigid path | [Tutorials](tutorials.md) |
-| Interpolation | `interpolate_crystal`, `interpolate_molecule`, `interpolate_pose` | two states | path/frames | source docstring |
+| CoFrame path initialization | `interpolate_coframe`, `CoFrameMode`, `CoFrameResidualPolicy`, `CoFrameStereoPolicy` | two `MolecularCrystal` endpoints, fixed or variable cell, optional explicit correspondence | rigid frames identical to the existing interpolators, or conformational frames that reproduce the mapped end structure; each frame records algorithm, mode, and correspondence | geometric initializer, not a path optimizer; unsupported inputs raise `CoFrameError` subclasses. [CoFrame](coframe.md) |
+| Interpolation | `interpolate_crystal`, `interpolate_crystal_vc`, `interpolate_molecule`, `interpolate_pose` | two states | path/frames | rigid CoFrame and VC-CoFrame; unchanged. [CoFrame](coframe.md) |
 | Sample path output | `sample_path_frames`, `UniformIndexSampling`, `UniformProgressSampling`, `PathSampling` | existing frames or a native path plus an export count | selected frames or evaluated native samples | [Path output sampling](kinematics.md#path-output-sampling) |
 | Composite conformational interpolation | `interpolate_molecule_with_internal_dofs` | two `CrystalMolecule` conformers | legacy rigid + bridge-torsion/Cremer–Pople frames, or opt-in constrained isolated ring frames | [Kinematics](kinematics.md#71-flexible-monocyclic-rings-and-general-geometry-tasks) |
 | Reactive initial path | `interpolate_reactive_path` | atom-mapped endpoints + rigid groups | flat ASE frames + result metadata | [Tutorials](tutorials.md) |
@@ -98,6 +99,23 @@
 | Share kinematic contact rules | `ContactPolicy` | atom-ID pair and image-specific thresholds, graph and image exclusions | same rules for trajectory objectives and independent validation | [Kinematics](kinematics.md) |
 | Optimize a kinematic path (optional) | `optimize_kinematic_path`, `IntervalContactOptions`, `trajectory_objective_gradient`, `bounded_branch_search` | path + objective + budget, optional interval search, or explicit seeds | analytic geometric gradient, variable-cell contact inside a coverage bound, and a budgeted local multi-start or direct planner | [Kinematics](kinematics.md) |
 | Describe an existing trajectory | `describe_trajectory` | model + frames | joint/mode/cell coordinates and fit residuals | [Kinematics](kinematics.md) |
+
+### CoFrame names for existing interpolation symbols
+
+CoFrame (Co-rotating Molecular-Frame Interpolation) names the molecule-wise
+path initializer; VC-CoFrame is its variable-cell form. Existing symbols are
+neither renamed nor deprecated. The full table, the inventory, and the
+behaviour for unsupported inputs are in [CoFrame](coframe.md).
+
+| Existing symbol | CoFrame name and mode | Status |
+|---|---|---|
+| `interpolate_crystal` | CoFrame, rigid: `interpolate_coframe(..., mode="rigid")` | stable, unchanged |
+| `interpolate_crystal_vc` | VC-CoFrame, rigid: `interpolate_coframe(..., mode="rigid", variable_cell=True)` | stable, unchanged |
+| `interpolate_molecule` | CoFrame, rigid, one molecule: `molecule_indices=[i]` | stable, unchanged |
+| `match_molecules`, `match_molecules_vc` | CoFrame and VC-CoFrame correspondence: `matches=` | stable, unchanged |
+| `best_atom_mapping` | atom mapping of one pair; an explicit order goes in `atom_mappings=` | stable, unchanged |
+| none | conformational mode: `interpolate_coframe(..., mode="conformational")` | new |
+| `interpolate_molecule_with_internal_dofs`, symmetry, reactive, periodic, IDPP, and kinematic paths | not part of CoFrame; names unchanged | stable, unchanged |
 
 ## Module Index
 
@@ -191,6 +209,7 @@ Structure-changing workflows. Prefer functional helpers for simple tasks and cla
 - Symmetry paths: `RigidReachabilityTolerance`, `SymmetryPathConfig`, `AtomCorrespondence`, `SymmetryMoleculeMatch`, `CrystalCorrespondence`, `SymmetryPathProvenance`, `SymmetryPathPlan`, `RigidReachabilityError`, `transform_crystal_fractional`, `build_symmetry_path_plan`, `interpolate_symmetry_path`, `generate_collective_symmetry_path`
 - Interpolation: `InterpolationConfig`, `InterpolationMethod`, `MoleculeMatch`, `VCMoleculeMatch`, `best_atom_mapping`, `find_flipping_molecules`, `interpolate_crystal`, `interpolate_crystal_vc`, `interpolate_molecule`, `interpolate_pose`, `match_molecules`, `match_molecules_vc`
 - Internal DOF interpolation: `interpolate_molecule_with_internal_dofs`
+- CoFrame path initialization: `interpolate_coframe`, `CoFrameMode`, `CoFrameResidualPolicy`, `CoFrameStereoPolicy`, `CoFrameResidualContext`, `CoFrameError`, `CoFrameCellError`, `CoFrameCorrespondenceError`, `CoFrameAmbiguousMappingError`, `CoFrameConnectivityError`, `CoFrameStereoError`, `CoFrameEndpointError`, `CoFrameResidualPolicyError`; see [CoFrame](coframe.md).
 - Reactive paths: `RigidGroup`, `BondChange`, `FreeAtomArc`, `ReactivePathConfig`, `ReactivePathResult`, `interpolate_reactive_path`, `write_reactive_path`
 - Path composition: `PathLayer`, `ComposedPathResult`, `compose_path_images`; see [path coordinates](path-coordinates.md).
 - Composable path coordinates: `PathCoordinate`, `DistanceCoordinate`, `AngleCoordinate`, `SignedVolumeCoordinate`, `SignedPlaneDistanceCoordinate`, `LinearCombinationCoordinate`, `PathRestraint`, `PathCoordinateObservable`, `path_restraint_target`, `legacy_workflow_targets`; see [path coordinates](path-coordinates.md). legacy_workflow_targets keeps soft fixed-cell restraints as the default and refuses variable-cell, contact, and unsupported ring combinations.
@@ -352,3 +371,4 @@ Material-agnostic net topology, linking, and duality on the shared quotient grap
 - Exact function signatures: source docstrings
 - Periodic quotient graphs: [Periodic quotient graphs](periodic-graph.md)
 - Periodic net topology: [Periodic net topology](net-topology.md)
+- CoFrame path initialization: [CoFrame](coframe.md)
