@@ -358,3 +358,30 @@ def test_records_made_from_a_graph_name_crystal_atoms():
     (record,) = moved.molecules[1].info["bond_records"]
     assert (record["left"], record["right"]) == (1, 3)
     _assert_records_match_atoms(moved)
+
+
+@pytest.mark.parametrize("saved_pairs", [False, True])
+def test_detaching_a_graph_only_molecule_rebases_its_saved_indices(saved_pairs):
+    atoms = Atoms(
+        "HeOH", positions=[[5, 5, 5], [0.1, 5, 5], [1, 5, 5]], cell=[10] * 3, pbc=True
+    )
+    atoms.set_array("molecule_index", np.array([0, 1, 1]))
+    source = MolecularCrystal.from_ase_atoms(atoms)
+    pair = source.molecules[1]
+    assert pair.info["atom_indices"] == [1, 2]
+    assert "bond_records" not in pair.info
+    if saved_pairs:
+        pair.info["bond_pairs"] = [(1, 2)]
+
+    alone = MolecularCrystal(source.lattice, [pair])
+    (molecule,) = alone.molecules
+    assert molecule.info["atom_indices"] == [0, 1]
+    if saved_pairs:
+        assert molecule.info["bond_pairs"] == [(0, 1)]
+    molecule.get_graph()
+    rotate_molecule_at_com(molecule, Z_AXIS, 90)
+    assert "bond_records" not in molecule.info
+    (bond,) = alone.get_bond_records()
+    assert (bond.left_global_index, bond.right_global_index) == (0, 1)
+    np.testing.assert_allclose(bond.vector_A, [0, 0.9, 0], atol=1e-8)
+    assert pair.info["atom_indices"] == [1, 2]
