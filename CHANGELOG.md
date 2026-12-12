@@ -4,6 +4,9 @@
 
 ### Fixed
 
+- Molecule and atom edits keep the graph offsets of bonds recovered
+  after ASE wrapping. Rotations use the intact finite molecule's centroid
+  or centre of mass. Bond roles survive coordinate changes and replication.
 - `generate_vacancy` and `carve_void` keep the periodic contacts of the
   molecules they leave. Removing a guest used to drop the bonds of a chain
   across the cell.

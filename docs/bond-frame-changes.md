@@ -36,6 +36,10 @@ source labels and lattice translations through replication and cutting.
 A finite molecule can have nonzero offsets. Only residual translations around
 cycles constrain a rigid rotation in a fixed cell. The symmetry path lifts
 the molecule for fitting and returns each atom to its source image convention.
+Molecule rotations also compute the centre of mass or centroid on the intact
+finite molecule. During edits the graph retains its contact offsets and roles,
+including contacts recovered by distance after ASE wrapping. Replicating a
+contact at the covalent distance limit preserves its original classification.
 Fractional symmetry operations move the alternative chemical assignments
 along with the selected components. Open axes keep their absolute coordinates.
 
