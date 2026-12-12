@@ -98,7 +98,9 @@ metadata on one side is refused. Bonds may change through the prebuilt target;
 there is no hidden graph edit or charge/stereo reassignment. Existing target
 chemistry records are copied with remapped stable IDs and a refreshed coordinate
 embedding; bonds, charges, stereo labels and evidence are preserved. Finite
-molecular bond images are rebased to zero in the contiguous output geometry. The result records
+molecular bond images are rebased to zero in the contiguous output geometry.
+Replacement and insertion bonds use the atom indices of the final crystal,
+including when an edit changes the size of an earlier molecule. The result records
 source/target indices, the output molecule index, retained stable IDs, deleted IDs, created IDs and rotations.
 
 NH4+ to NH3OH+ is supported with a shared N anchor and sampled orientation.

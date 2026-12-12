@@ -4,6 +4,43 @@
 
 ### Fixed
 
+- Molecule and atom edits keep the graph offsets of bonds recovered
+  after ASE wrapping. Rotations use the intact finite molecule's centroid
+  or centre of mass. Bond roles survive coordinate changes and replication.
+- `generate_vacancy` and `carve_void` keep the periodic contacts of the
+  molecules they leave. Removing a guest used to drop the bonds of a chain
+  across the cell.
+- Slabs keep the contacts of periodic components that stay inside them, and the
+  layers those join form one molecule. Bonds ending at a surface are left out
+  with a warning; `metadata["slab_dangling_bonds"]` counts the bond ends this
+  leaves open on atoms kept in the slab, one for each contact a surface cuts.
+  Slab generation and crystal reorientation warn when they omit chemistry.
+  Both keep finite contacts recovered with custom ASE bonding thresholds.
+- `transform_crystal_fractional` turns the contacts, graphs and chemical
+  entities with the molecules. A rotated chain used to keep the old lattice
+  translation, which stretched its bonds across the cell. For an inversion or
+  mirror it also swaps the stored tetrahedral parity tokens (`@` and `@@`), which
+  used to describe the mirror image's opposite hand. An operation that carries a
+  periodic axis onto a non-periodic one now raises `ValueError`; it used to
+  leave bond images on an axis the crystal is not periodic along.
+  Open coordinates remain unfolded. Alternative chemical assignments follow
+  the same symmetry operation as their molecules.
+  `build_symmetry_path_plan` now refuses a rotation that would turn the period
+  of a periodic component: a chain may still turn about the direction it
+  repeats along, a layer or framework may not turn. Finite molecules can
+  rotate across a cell face after the planner unwraps them for the fit.
+- `assemble_replica_supercell` replicates chemical entities as `get_supercell`
+  does, under the atom IDs of the copies, and reports those it leaves out. The
+  entities used to keep the IDs of the source, so the result could not be read
+  back from `to_ase`. `create_supercell` keeps the chemistry report alongside
+  the input metadata and build history.
+- `SiteRecord.image_shift` agrees with `BondRecord.right_image_shift`. With
+  atoms outside the home cell, as from `from_ase` input, or after atoms were
+  moved across a cell face, the two could not rebuild the bond vector.
+  Contradictory image constraints now raise an error, and stale vectors
+  produce a warning. Serialized contacts follow ASE lattice basis changes.
+  Standalone fragments and asymmetric-unit copies keep independent bond
+  endpoints after insertion, extraction and edits in a larger crystal.
 - `annotate_chemistry` no longer counts a lattice vector twice for a bond that
   crosses a cell face. `ChemicalBond.atom2_image_shift` is now counted from the
   unwrapped `Embedding` instead of copied from `BondRecord.right_image_shift`,
@@ -33,6 +70,12 @@
   component differently no longer place two atoms on one site.
 - `to_ase` and `from_ase_atoms` keep the contacts that cross a cell boundary.
   They were kept only for molecules that also had a self or parallel contact.
+- `from_ase_atoms` keeps the bonds of molecules wrapped into the cell, for
+  example by `atoms.wrap()`, when they have no stored bond records or their
+  atoms have left them. A bond across a cell face was lost without a warning.
+  The molecule graph now stores the lattice image shift and leaves coordinates
+  unchanged. Distance inference applies `bond_scale` both inside and across
+  the cell and warns when it omits contacts that would close a period.
 - `write_cif` names the bonded periodic image in the `_geom_bond` rows of
   periodic components. It used to point at the image nearest in the stored
   molecule, so reading the file back added bonds many angstroms long.

@@ -35,3 +35,11 @@ in a caller.
 stages for callers that manage their own trajectory state. Axis-aligned
 orthogonal cells use a periodic cKDTree fast path; rotated or triclinic cells
 use the ASE neighbour-list path.
+
+## Stored periodic contacts
+
+After ASE restoration or supercell construction, a simple molecule graph
+represents one contact per distinct atom pair. Its vector and image offset
+point from the lower local index to the higher one. If a direct contact is
+available it takes precedence. Use `get_bond_records()` for the full set of
+parallel and self-image contacts.

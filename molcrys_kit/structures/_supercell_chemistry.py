@@ -213,20 +213,9 @@ def _effective_bonds(
     return tuple(converted)
 
 
-def attach_supercell_chemistry(
-    source: Any,
-    target: Any,
-    copies: list[tuple[int, np.ndarray | None]],
-    repeats: tuple[int, int, int],
-) -> None:
-    """Rebuild finite graphs for every replica, recording any refused copies."""
+def _prepare_source(source: Any, repeats: np.ndarray) -> list[tuple]:
+    """``(entity, bonds, refusal)`` for every molecule of ``source``."""
     chemistry = source.chemistry
-    if chemistry is None and all(
-        molecule.chemical_entity is None for molecule in source.molecules
-    ):
-        return
-    new_lattice = np.asarray(target.lattice, dtype=float)
-    repeats_array = np.asarray(repeats, dtype=int)
     source_components = tuple(chemistry.components) if chemistry is not None else ()
     complete_source_partition = chemistry is None or (
         len(source_components) == len(source.molecules)
@@ -272,18 +261,59 @@ def attach_supercell_chemistry(
                 raise _UnsafeChemistry("finite source chemistry is unavailable")
             if candidates and _graph_only(candidates[0]) != _graph_only(entity):
                 raise _UnsafeChemistry("molecule and crystal chemistry disagree")
-            bonds = _effective_bonds(source, index, entity, repeats_array)
+            bonds = _effective_bonds(source, index, entity, repeats)
             prepared.append((entity, bonds, None))
         except (ValueError, TypeError, KeyError, IndexError) as exc:
             prepared.append((None, (), str(exc)))
+    return prepared
+
+
+def attach_supercell_chemistry(
+    source: Any,
+    target: Any,
+    copies: list[tuple[int, np.ndarray | None]],
+    repeats: tuple[int, int, int],
+) -> None:
+    """Rebuild finite graphs for every replica, recording any refused copies."""
+    attach_replica_chemistry(
+        {0: source},
+        target,
+        [(0, index, translation) for index, translation in copies],
+        repeats,
+    )
+
+
+def attach_replica_chemistry(
+    sources: dict[int, Any],
+    target: Any,
+    copies: list[tuple[int, int, np.ndarray | None]],
+    repeats: tuple[int, int, int],
+) -> None:
+    """:func:`attach_supercell_chemistry` for molecules from several crystals.
+
+    ``copies`` gives, per molecule of ``target``, the key of its source in
+    ``sources``, the index of the source molecule and the translation from it,
+    or ``None`` when its contacts leave it no finite counterpart.
+    """
+    if all(
+        source.chemistry is None
+        and all(molecule.chemical_entity is None for molecule in source.molecules)
+        for source in sources.values()
+    ):
+        return
+    new_lattice = np.asarray(target.lattice, dtype=float)
+    repeats_array = np.asarray(repeats, dtype=int)
+    prepared = {
+        key: _prepare_source(source, repeats_array) for key, source in sources.items()
+    }
 
     missing = []
     entities = []
-    for replica_index, (molecule, (source_index, translation)) in enumerate(
+    for replica_index, (molecule, (key, source_index, translation)) in enumerate(
         zip(target.molecules, copies)
     ):
-        original = source.molecules[source_index]
-        entity, bonds, reason = prepared[source_index]
+        original = sources[key].molecules[source_index]
+        entity, bonds, reason = prepared[key][source_index]
         if entity is not None and translation is None:
             entity, reason = None, "contacts join the replicas of this molecule"
         if entity is not None:
@@ -345,23 +375,36 @@ def attach_supercell_chemistry(
         "unavailable": missing,
         "source_alternatives_preserved": False,
     }
-    if not missing and chemistry is not None:
-        target._set_chemistry(
-            CrystalChemistry(
-                components=tuple(entities),
-                atom_ids_by_global_index=tuple(
-                    str(atom_id)
-                    for molecule in target.molecules
-                    for atom_id in molecule.arrays[KEY_ATOM_ID]
-                ),
-                status=chemistry.status,
-                evidence=chemistry.evidence
-                + (Evidence(EvidenceSource.INFERRED, "supercell graph replication"),),
-                warnings=chemistry.warnings
-                + (
-                    ("Source chemistry alternatives were not replicated.",)
-                    if chemistry.alternatives
-                    else ()
-                ),
-            )
+    chemistries = [source.chemistry for source in sources.values()]
+    # One status describes the whole crystal, so sources that differ get none.
+    if missing or any(
+        chemistry is None or chemistry.status != chemistries[0].status
+        for chemistry in chemistries
+    ):
+        return
+
+    def joined(name: str) -> tuple:
+        values = []
+        for chemistry in chemistries:
+            values += [v for v in getattr(chemistry, name) if v not in values]
+        return tuple(values)
+
+    target._set_chemistry(
+        CrystalChemistry(
+            components=tuple(entities),
+            atom_ids_by_global_index=tuple(
+                str(atom_id)
+                for molecule in target.molecules
+                for atom_id in molecule.arrays[KEY_ATOM_ID]
+            ),
+            status=chemistries[0].status,
+            evidence=joined("evidence")
+            + (Evidence(EvidenceSource.INFERRED, "supercell graph replication"),),
+            warnings=joined("warnings")
+            + (
+                ("Source chemistry alternatives were not replicated.",)
+                if any(chemistry.alternatives for chemistry in chemistries)
+                else ()
+            ),
         )
+    )
