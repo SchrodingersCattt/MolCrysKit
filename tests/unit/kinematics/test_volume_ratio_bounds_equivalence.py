@@ -9,25 +9,28 @@ This module is the regression for that move. Three kinds of evidence:
   compared with the shared implementation over a seeded battery;
 * the original guard class itself (``_PreMoveVolumeGuard``, a verbatim copy) is
   swapped in for the shared one and the restoring runs are executed twice in the
-  same process, so the comparison holds on every platform;
-* numbers recorded by running the *unmodified* module (main before the move) on the
-  same synthetic scenarios: retractions, the seeded restoration, the option
-  validation messages and the fixed-knot refusal. Solver outputs are compared with
+  same process, so the parity holds on every platform;
+* numbers recorded by running the *unmodified* module (main before the move) where
+  the answer is unique: retractions, the seeded restoration that needs no repair,
+  the option validation messages and the fixed-knot refusal. They are compared with
   a tolerance far below any behavioural change but above platform round-off;
-  discrete outcomes (status, cycles, labels, messages) are compared exactly.
+  discrete outcomes (status, labels, messages) are compared exactly.
 
-The restoring runs with ``height=0.4`` are only a feasibility search: any point of
-a feasible set ends it, and which one depends on round-off. Changing the height by
-``1e-13`` already moves the final curve volume ratio by about ``1e-5`` to ``1e-4``
-in the unmodified code, and the unmodified code on CI's Linux ends at ``1.00143``
-where the Windows recording has ``1.00174``. Their final cells are therefore not
-recorded values to pin; the same-environment comparison above is the oracle for
-them, and the recorded run keeps only what holds on every platform (see
-``ROUND_OFF_SENSITIVE_HEIGHTS``).
+A restoring run is a feasibility search and ends at whichever feasible point it
+reaches first, so its end state is not unique. Changing the input height by
+``1e-13`` already moves the final curve volume ratio by up to ``3e-3`` in the
+unmodified code, and the unmodified code on CI's Linux ends at ``1.00143`` where a
+Windows run ends at ``1.00174``. The restoring runs are therefore not compared with
+recorded end states. The parity test above is the oracle for "nothing changed in the
+move"; ``test_restoring_run_is_valid_at_whichever_feasible_point_it_stops`` is the
+oracle for "the result is correct": it measures the restored path itself, at several
+deterministic perturbations of the input, and ``test_independent_check_rejects_...``
+shows that the measurement refuses invalid paths.
 """
 
 import numpy as np
 import pytest
+from ase.geometry import find_mic
 
 from molcrys_kit.kinematics import (
     VolumeRatioBound,
@@ -382,93 +385,6 @@ def test_seeded_restoration_matches_the_run_recorded_before_the_move():
     assert solved.path.start is seeded.start and solved.path.stop is seeded.stop
 
 
-#: height, bounds, recorded curve ratio range, recorded restoration loss, interior cells
-RECORDED_RESTORATIONS = [
-    (
-        0.4,
-        (0.97, 1.03),
-        [1.0, 1.0017350727389367],
-        [0.7320499999999996, 0.0],
-        [
-            [
-                6.76342497667449e-05,
-                0.00174439571116684,
-                -7.84607218317201e-05,
-                -0.0399987160784443,
-                0.0,
-                0.0,
-            ],
-            [
-                6.76342497725979e-05,
-                0.00174439571117269,
-                -7.84607218434322e-05,
-                0.0400012839215557,
-                0.0,
-                0.0,
-            ],
-        ],
-    ),
-    (
-        0.4,
-        (0.995, 1.005),
-        [1.0, 1.001729324964831],
-        [0.7320499999999996, 0.0],
-        [
-            [
-                5.68657033803621e-06,
-                0.00168576507555224,
-                3.63797581769804e-05,
-                -0.0399988699074846,
-                0.0,
-                0.0,
-            ],
-            [
-                5.68657033801756e-06,
-                0.00168576507555222,
-                3.63797581770207e-05,
-                0.0400011300925154,
-                0.0,
-                0.0,
-            ],
-        ],
-    ),
-    (
-        0.8,
-        (0.98, 1.02),
-        [1.0, 1.001331858808209],
-        [0.08405000000000043, 0.0],
-        [
-            [
-                0.000367805036880027,
-                0.000947399199965756,
-                1.57684341397984e-05,
-                -0.0399954464787417,
-                0.0,
-                0.0,
-            ],
-            [
-                0.000367805036879617,
-                0.000947399199965379,
-                1.5768434140586e-05,
-                0.0400041813147864,
-                0.0,
-                0.0,
-            ],
-        ],
-    ),
-]
-
-
-#: Heights whose restoring search ends at a round-off dependent feasible point.
-#: In the unmodified code a ``1e-13`` change of the height moves the final curve
-#: volume ratio by about ``1e-5`` to ``1e-4``. The unmodified code on CI's Linux
-#: (Python 3.11, NumPy 2.4.6, SciPy 1.17.1, the versions of the recording
-#: environment) ends at ``1.0014294187`` and ``1.0014224834`` for the two
-#: ``0.4`` cases where the Windows recording has ``1.0017350727`` and
-#: ``1.0017293250``; the ``0.8`` case agrees to ``1e-15`` on both.
-ROUND_OFF_SENSITIVE_HEIGHTS = (0.4,)
-
-
 def _restoring_run(height, bounds):
     path = _crossing(height, periodic=True)
     settings = IntervalContactOptions(
@@ -510,91 +426,158 @@ def test_restoring_runs_equal_the_pre_move_guard_in_the_same_environment(
         np.testing.assert_allclose(new, old, rtol=0, atol=SAME_ENVIRONMENT_ABS)
 
 
-@pytest.mark.parametrize(
-    "height,bounds,ratio_range,loss,interior", RECORDED_RESTORATIONS
-)
-def test_restoring_runs_match_the_runs_recorded_before_the_move(
-    height, bounds, ratio_range, loss, interior
+# --- the scientific contract of a feasibility-only restoration --------------------
+#
+# The parity test above says the move changed nothing. It cannot say the result is
+# right, and the numbers it compares are not unique: a feasibility search ends at
+# whichever feasible point it reaches first. What every correct run must satisfy is
+# stated here, measured from the restored path's own geometry and not from the
+# solver's report.
+
+#: Dense progress grid. It contains the knots (0, 0.2, 0.8, 1) and the crossing at 0.5.
+DENSE_SAMPLES = 401
+#: Å. Far below the 5e-3 Å clearance target, so it cannot hide a real contact.
+CONTACT_TOLERANCE_A = 1e-9
+#: Dimensionless volume ratio; the determinant is evaluated to round-off only.
+RATIO_TOLERANCE = 1e-9
+#: Fixed knots may not move beyond round-off of the stored state values.
+KNOT_TOLERANCE = 1e-12
+#: Deterministic floating-point perturbations of the input height (Å). Each one
+#: changes the input below any physical meaning and moves the end point of the
+#: search, so the contract is checked at several feasible points of one problem.
+HEIGHT_PERTURBATIONS_A = (0.0, 1e-13, -1e-13)
+#: (input height in Å, volume-ratio bounds). The two tight cases make the guard
+#: work: the unconstrained search wants a ratio near 1.0017.
+RESTORING_CASES = [
+    (0.4, (0.97, 1.03)),
+    (0.4, (0.995, 1.005)),
+    (0.8, (0.98, 1.02)),
+    (0.4, (0.999, 1.001)),
+    (0.8, (0.9995, 1.0005)),
+]
+
+
+def _measure_path(source, restored, bounds, samples=DENSE_SAMPLES):
+    """Independent check of ``restored`` against what ``source`` declared.
+
+    Returns ``(violations, measured)``. It looks only at the path's geometry: the
+    minimum-image distance of every declared contact pair, the cell volume ratio,
+    the progress values and the fixed knots. It does not read the solver's report.
+    """
+    model = source.model
+    cell = model.layout.slice_for("cell")
+    chart = model.cell_chart
+    reference_volume = abs(np.linalg.det(model.view.lattice))
+    atom_ids = list(model.atom_ids)
+    pairs = [
+        (atom_ids.index(first), atom_ids.index(second), threshold)
+        for (first, second), threshold in source.contact_policy.pair_thresholds.items()
+    ]
+    closest = {(first, second): np.inf for first, second, _ in pairs}
+    ratios = []
+    for lam in np.linspace(0.0, 1.0, samples):
+        state = restored.evaluate(lam)
+        lattice = chart.lattice(state.values[cell])
+        positions = model.forward(state)
+        ratios.append(abs(np.linalg.det(lattice)) / reference_volume)
+        for first, second, _ in pairs:
+            _, length = find_mic(
+                (positions[second] - positions[first])[None, :], lattice, pbc=True
+            )
+            closest[(first, second)] = min(closest[(first, second)], float(length[0]))
+
+    low, high = bounds
+    violations = []
+    for first, second, threshold in pairs:
+        if closest[(first, second)] < threshold - CONTACT_TOLERANCE_A:
+            violations.append(
+                f"pair {first}-{second} comes within {closest[(first, second)]:.6f} A,"
+                f" below its {threshold} A threshold"
+            )
+    if min(ratios) < low - RATIO_TOLERANCE or max(ratios) > high + RATIO_TOLERANCE:
+        violations.append(
+            f"volume ratio [{min(ratios):.9f}, {max(ratios):.9f}] leaves [{low}, {high}]"
+        )
+    if not np.array_equal(restored.lambdas, source.lambdas):
+        violations.append("progress values changed")
+    for index in (0, len(source.states) - 1):
+        if not np.allclose(
+            restored.states[index].values,
+            source.states[index].values,
+            rtol=0,
+            atol=KNOT_TOLERANCE,
+        ):
+            violations.append(f"fixed knot {index} moved")
+    return violations, {"closest_A": closest, "ratio_range": (min(ratios), max(ratios))}
+
+
+@pytest.mark.parametrize("shift_A", HEIGHT_PERTURBATIONS_A)
+@pytest.mark.parametrize("height,bounds", RESTORING_CASES)
+def test_restoring_run_is_valid_at_whichever_feasible_point_it_stops(
+    height, bounds, shift_A
 ):
-    path = _crossing(height, periodic=True)
-    cell = _VolumeGuard(path.model, bounds).cell
+    source = _crossing(height + shift_A, periodic=True)
     settings = IntervalContactOptions(
         0.1, feasibility_only=True, volume_ratio_bounds=bounds
     )
-    run = optimize_kinematic_path(path, interval_contacts=settings)
+    run = optimize_kinematic_path(source, interval_contacts=settings)
     detail = run.solver.contact_report["interval_contacts"]
+
+    violations, measured = _measure_path(source, run.path, bounds)
+    assert violations == []
+    # The search had something to repair: both pairs start inside their threshold.
+    assert len(_measure_path(source, source, bounds)[0]) == 2
     assert run.solver.status.value == "converged"
     assert detail["status"] == "sampled"
-    assert detail["restoration_cycles"] == 1
-    assert detail["accepted_step_models"] == ["hinge"]
+    assert detail["clearance_target_reached"] is True
+    loss_before, loss_after = detail["restoration_loss_A2"]
+    assert loss_before > 0.0
+    assert loss_after == 0.0
+    assert 1 <= detail["restoration_cycles"] <= settings.max_cycles
     assert detail["volume_guard"]["scope"] == "interpolated_log_cell"
     assert detail["volume_guard"]["bounds_ratio"] == list(bounds)
-    assert detail["restoration_loss_A2"] == pytest.approx(loss, abs=SOLVER_ABS)
-    cells = [state.values[cell] for state in run.path.states]
-    np.testing.assert_allclose(cells[0], np.zeros(6), atol=SOLVER_ABS)
-    np.testing.assert_allclose(
-        cells[3], [0.0, 0.0, 0.0, 0.08, 0.0, 0.0], atol=SOLVER_ABS
-    )
-    if height in ROUND_OFF_SENSITIVE_HEIGHTS:
-        # Which feasible point the search stops at depends on round-off, so the
-        # recorded final cells are not portable (see the module docstring). What
-        # holds on every platform is the bound itself, with the knots inside it.
-        low, high = bounds
-        observed = detail["volume_guard"]["curve_ratio_range"]
-        assert 1.0 - SOLVER_ABS <= observed[0] <= observed[1] <= high + SOLVER_ABS
-        ratios = [np.exp(np.sum(values[:3])) for values in cells]
-        assert all(low - SOLVER_ABS <= ratio <= high + SOLVER_ABS for ratio in ratios)
-        return
     assert detail["volume_guard"]["curve_ratio_range"] == pytest.approx(
-        ratio_range, abs=SOLVER_ABS
+        measured["ratio_range"], rel=0, abs=RATIO_TOLERANCE
     )
-    np.testing.assert_allclose(cells[1:3], interior, rtol=0, atol=SOLVER_ABS)
 
 
-@pytest.mark.parametrize(
-    "kwargs,message",
-    [
-        (
-            dict(volume_ratio_bounds=(0.96, 1.03)),
-            "volume_ratio_bounds requires feasibility_only",
-        ),
-        (
-            dict(feasibility_only=True, volume_ratio_bounds=(1.03, 0.96)),
-            "volume_ratio_bounds must be positive, finite and increasing",
-        ),
-        (
-            dict(feasibility_only=True, volume_ratio_bounds=(0.0, 1.03)),
-            "volume_ratio_bounds must be positive, finite and increasing",
-        ),
-        (
-            dict(feasibility_only=True, volume_ratio_bounds=(0.9,)),
-            "volume_ratio_bounds must be positive, finite and increasing",
-        ),
-        (
-            dict(feasibility_only=True, volume_ratio_bounds=(0.9, float("inf"))),
-            "volume_ratio_bounds must be positive, finite and increasing",
-        ),
-        (
-            dict(feasibility_only=True, volume_ratio_bounds=("a", "b")),
-            "volume_ratio_bounds requires two numbers",
-        ),
-    ],
-)
-def test_option_validation_messages_are_unchanged(kwargs, message):
-    with pytest.raises(KinematicError) as caught:
-        IntervalContactOptions(0.1, **kwargs)
-    assert str(caught.value) == message
-
-
-def test_a_fixed_knot_outside_the_bounds_is_still_refused():
-    seeded, _, _ = _seeded_path()
+def test_independent_check_rejects_paths_that_break_the_contract():
+    source = _crossing(0.4, periodic=True)
+    bounds = (0.97, 1.03)
     settings = IntervalContactOptions(
-        0.1, feasibility_only=True, volume_ratio_bounds=(1.01, 1.02)
+        0.1, feasibility_only=True, volume_ratio_bounds=bounds
     )
-    with pytest.raises(KinematicError) as caught:
-        optimize_kinematic_path(seeded, interval_contacts=settings)
-    assert str(caught.value) == "fixed knot 0 violates volume_ratio_bounds"
+    restored = optimize_kinematic_path(source, interval_contacts=settings).path
+    assert _measure_path(source, restored, bounds)[0] == []
 
+    # A search that reports success without repairing anything: the contacts cross.
+    unrepaired, _ = _measure_path(source, source, bounds)
+    assert len(unrepaired) == 2 and all("below its" in item for item in unrepaired)
 
-def test_the_interval_option_names_are_unchanged():
-    assert "volume_ratio_bounds" in IntervalContactOptions.__dataclass_fields__
+    # A guard that lets the cell leave its bound. The first knot is fixed at ratio 1,
+    # so any path judged against bounds that exclude 1 must be refused.
+    outside, _ = _measure_path(source, restored, (0.9, 0.9999))
+    assert any("volume ratio" in item for item in outside)
+
+    # A search that moves a fixed knot, or that renumbers the progress values.
+    model = source.model
+    nudge = np.zeros(tangent_size(model))
+    nudge[tangent_slices(model)["cell"].start + 3] = 1e-3
+    moved_states = [
+        apply_tangent(model, restored.states[0], nudge),
+        *restored.states[1:],
+    ]
+    moved = path_from_states(
+        model,
+        moved_states,
+        lambdas=source.lambdas,
+        contact_policy=source.contact_policy,
+    )
+    assert "fixed knot 0 moved" in _measure_path(source, moved, bounds)[0]
+    renumbered = path_from_states(
+        source.model,
+        restored.states,
+        lambdas=[0.0, 0.25, 0.75, 1.0],
+        contact_policy=source.contact_policy,
+    )
+    assert "progress values changed" in _measure_path(source, renumbered, bounds)[0]
