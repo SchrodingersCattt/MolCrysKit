@@ -408,7 +408,18 @@ limits are a mass-weighted fit RMSD of 0.05 脜 and a maximum covalent-bond leng
 error of 2%; both are configurable through `RigidReachabilityTolerance`.  If an
 improper crystal operation or a relaxed target requires real intramolecular
 deformation, planning raises `RigidReachabilityError` rather than compressing
-bonds or adding a discontinuous final frame.
+bonds or adding a discontinuous final frame. It does the same when the rotation
+would turn the period of a chain, layer or framework, since the lattice stays
+fixed along the path: a chain may turn about the direction it repeats along,
+a layer or framework only slides, and a finite molecule is never refused for
+lying across a cell face. `transform_crystal_fractional` still gives the
+endpoint, with the bonds across the cell turned along with the atoms. For an
+inversion or mirror the endpoint is a mirror image, so the stored tetrahedral
+parity tokens (`@` and `@@`) of the chemistry are swapped; double-bond tokens,
+which describe cis or trans, are kept. An operation that carries a periodic
+axis onto a non-periodic one, such as swapping the open axis of a slab with a
+periodic axis, raises `ValueError`: the result would have lattice images along
+an axis that has none.
 If an operation merely permutes symmetry-equivalent molecules already present
 in the full cell, the default planner rejects it as a zero-displacement relabeling
 rather than writing many identical trajectory frames.
@@ -531,6 +542,13 @@ slab = generate_topological_slab(
 )
 
 print(f"Generated slab with {len(slab.molecules)} molecules")
+
+# Chains, layers and frameworks cannot be kept whole: the slab keeps their
+# bonds inside it, warns about the ones that end at a surface and counts them
+# in slab.metadata["slab_dangling_bonds"]. The count is of bond ends left open
+# on atoms kept in the slab, one for each contact a surface cuts; it is not a
+# count of atoms. A kept bond has two ends, so twice the kept bonds plus this
+# count equals the bond ends those atoms had in the crystal.
 
 # Save the slab as a MolecularCrystal to a CIF file
 write_cif(slab, 'slab.cif')

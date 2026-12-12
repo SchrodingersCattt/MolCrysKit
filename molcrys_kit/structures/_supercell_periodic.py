@@ -161,7 +161,7 @@ def periodic_contacts(crystal: Any) -> dict[int, list[tuple]]:
         if any(shift is None for _, _, shift, _ in contacts):
             warnings.warn(
                 f"Bond records of molecule {index} do not match its coordinates; "
-                "the supercell perceives its bonds from geometry.",
+                "its bonds are perceived from geometry.",
                 UserWarning,
                 stacklevel=3,
             )

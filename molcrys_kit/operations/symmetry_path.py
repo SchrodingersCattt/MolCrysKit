@@ -17,6 +17,7 @@ from scipy.optimize import linear_sum_assignment
 
 from ..constants import get_atomic_mass
 from ..constants.symmetry_path import (
+    AFFINE_METRIC_TOLERANCE,
     ASSIGNMENT_ATOM_RMSD_WEIGHT,
     ASSIGNMENT_COM_DISTANCE_WEIGHT,
     ASSIGNMENT_INFEASIBLE_COST,
@@ -25,7 +26,11 @@ from ..constants.symmetry_path import (
     RIGID_MASS_WEIGHTED_RMSD_TOLERANCE_ANGSTROM,
     RIGID_MAX_BOND_RELATIVE_ERROR,
 )
-from ..structures.crystal import MolecularCrystal
+from ..structures.crystal import (
+    MolecularCrystal,
+    _adopt_molecule_entities,
+    _move_by_lattice_symmetry,
+)
 from ..structures.symmetry import FractionalAffineOperation
 from ..utils.geometry import (
     cart_to_frac,
@@ -226,14 +231,45 @@ def _copy_crystal(
     return frame
 
 
+def _require_periodic_axes_kept(
+    operation: FractionalAffineOperation, pbc: Sequence[bool]
+) -> None:
+    """Refuse an operation that carries a periodic axis onto an open one.
+
+    Contacts across the cell are counted on periodic axes only. A crystal that
+    is periodic along some axes only (a slab, a chain) is mapped onto itself by
+    an operation that keeps those axes apart from the open ones, and by no other.
+    """
+    periodic = np.asarray(pbc, dtype=bool)
+    rotation = np.asarray(operation.rotation, dtype=float)
+    crossing = np.concatenate(
+        [
+            rotation[np.ix_(periodic, ~periodic)].ravel(),
+            rotation[np.ix_(~periodic, periodic)].ravel(),
+        ]
+    )
+    if np.any(np.abs(crossing) > AFFINE_METRIC_TOLERANCE):
+        raise ValueError(
+            "operation carries a periodic axis onto a non-periodic one "
+            f"(pbc={tuple(bool(flag) for flag in periodic)}); the result would "
+            "have lattice images along an axis that has none"
+        )
+
+
 def transform_crystal_fractional(
     crystal: MolecularCrystal,
     operation: FractionalAffineOperation,
     *,
     molecule_indices: Sequence[int] | None = None,
 ) -> MolecularCrystal:
-    """Apply one fractional affine operation without atom-wise wrapping."""
+    """Apply one fractional affine operation without atom-wise wrapping.
+
+    Bond records, graphs and chemical entities of the moved molecules turn with
+    them, so contacts that cross the cell keep their lengths. An operation that
+    carries a periodic axis onto a non-periodic one raises ``ValueError``.
+    """
     operation.validate_metric(crystal.lattice)
+    _require_periodic_axes_kept(operation, crystal.pbc)
     selected = (
         set(range(len(crystal.molecules)))
         if molecule_indices is None
@@ -250,9 +286,8 @@ def transform_crystal_fractional(
         transformed_center = operation.apply(source_center, wrap=False)
         transformed -= np.round(transformed_center - source_center)
         positions[index] = frac_to_cart(transformed, crystal.lattice)
-    return _copy_crystal(
+    result = _copy_crystal(
         crystal,
-        positions_by_molecule=positions,
         metadata_update={
             "fractional_affine_operation": {
                 "rotation": operation.rotation.tolist(),
@@ -261,6 +296,12 @@ def transform_crystal_fractional(
             }
         },
     )
+    for index, moved in positions.items():
+        _move_by_lattice_symmetry(
+            result.molecules[index], moved, operation.rotation, result.lattice
+        )
+    _adopt_molecule_entities(result)
+    return result
 
 
 def _mass_weighted_rmsd(
@@ -420,6 +461,42 @@ def _maximum_correspondence_error(
     return maximum
 
 
+def _require_fixed_contact_translations(
+    crystal: MolecularCrystal,
+    correspondence: CrystalCorrespondence,
+    config: SymmetryPathConfig,
+) -> None:
+    """Refuse a rigid rotation that turns a periodic component's own period.
+
+    A path rotates each molecule while the lattice stays, so a contact that
+    leaves the molecule's atoms keeps its length only when its lattice
+    translation lies on the rotation axis.
+    """
+    rotations = {
+        match.source_molecule_index: np.asarray(match.proper_rotation, dtype=float)
+        for match in correspondence.molecule_matches
+    }
+    lattice = np.asarray(crystal.lattice, dtype=float)
+    inverse = np.linalg.pinv(lattice)
+    tolerance = config.correspondence_tolerance_angstrom
+    for record in crystal.get_bond_records():
+        positions = crystal.molecules[record.molecule_index].get_positions()
+        translation = np.asarray(record.vector_A, dtype=float) - (
+            positions[record.right_local_index] - positions[record.left_local_index]
+        )
+        # A record that misses the coordinates says nothing about a period.
+        images = np.rint(translation @ inverse)
+        if np.linalg.norm(translation - images @ lattice) > tolerance:
+            continue
+        turned = translation @ rotations[record.molecule_index].T
+        if np.linalg.norm(turned - translation) > tolerance:
+            raise RigidReachabilityError(
+                f"molecule {record.molecule_index} is periodic and the rigid "
+                "rotation of this path would turn its lattice translation; use "
+                "transform_crystal_fractional for the endpoint"
+            )
+
+
 def build_symmetry_path_plan(
     crystal: MolecularCrystal,
     operation: FractionalAffineOperation,
@@ -449,6 +526,7 @@ def build_symmetry_path_plan(
                 f"{config.correspondence_tolerance_angstrom:.6g} Å"
             )
     correspondence = _build_correspondence(crystal, resolved_target, config)
+    _require_fixed_contact_translations(crystal, correspondence, config)
     maximum_displacement = 0.0
     lattice = np.asarray(resolved_target.lattice, dtype=float)
     for match in correspondence.molecule_matches:

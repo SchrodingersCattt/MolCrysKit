@@ -8,11 +8,12 @@ provides termination enumeration and Tasker-aware termination selection.
 
 import warnings
 import numpy as np
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Tuple, List, Dict, Optional
 from math import gcd
 from functools import reduce
 
+from ..structures._supercell_periodic import assemble_contacts, periodic_contacts
 from ..structures.crystal import MolecularCrystal
 from ..structures.molecule import _strip_stale_frac_arrays
 from ..constants.config import KEY_IMAGE_SHIFT
@@ -132,6 +133,71 @@ class _FrameData:
     surface_area: float               # Angstrom^2
     shifted_mols: list                # molecules with centroid z_frac in [0, 1)
     inv_rotated_lattice: np.ndarray   # (3, 3)
+    contacts: dict = field(default_factory=dict)  # of periodic components
+
+
+def _join_contacts(
+    frame: _FrameData, molecules: list, layers: int, output_lattice: np.ndarray
+) -> Tuple[list, int]:
+    """Rejoin the contacts of periodic components across the stacked layers.
+
+    ``molecules`` hold ``layers`` copies of the unit, layer by layer. Returns
+    them with the layers a contact joins made into one molecule, and the number
+    of bonds left dangling at the two surfaces.
+    """
+    per_layer = len(molecules) // layers
+    contacts = {
+        layer * per_layer + index: [
+            (
+                left,
+                right,
+                offset,
+                replace(
+                    record,
+                    vector_A=tuple(np.asarray(record.vector_A) @ frame.rotation_matrix),
+                ),
+            )
+            for left, right, offset, record in rows
+        ]
+        for layer in range(layers)
+        for index, rows in frame.contacts.items()
+    }
+    # ``assemble_contacts`` reads the cell of each copy.
+    saved = {id(mol): mol.info.get("unit_cell_translation") for mol in molecules}
+    for number, mol in enumerate(molecules):
+        mol.info["unit_cell_translation"] = [0, 0, number // per_layer]
+    joined, cut = assemble_contacts(
+        molecules,
+        contacts,
+        frame.rotated_lattice,
+        output_lattice,
+        (True, True, False),
+    )
+    for mol in joined:
+        mol.info.pop("unit_cell_translation", None)
+        if saved.get(id(mol)) is not None:
+            mol.info["unit_cell_translation"] = saved[id(mol)]
+    return joined, cut
+
+
+def _count_from_images(molecule, images: np.ndarray) -> None:
+    """Count each record's shift from the atoms' own lattice ``images``."""
+    records = molecule.info.get("bond_records")
+    if not records:
+        return
+    local = {index: i for i, index in enumerate(molecule.info["atom_indices"])}
+    molecule.info["bond_records"] = [
+        {
+            **record,
+            "right_image_shift": [
+                int(value)
+                for value in np.asarray(record["right_image_shift"])
+                + images[local[record["right"]]]
+                - images[local[record["left"]]]
+            ],
+        }
+        for record in records
+    ]
 
 
 def get_surface_basis(
@@ -246,6 +312,12 @@ class TopologicalSlabGenerator:
     no intramolecular bonds are broken during the cutting process. Molecules are
     treated as rigid units, and their inclusion in a layer is determined by their
     centroid position.
+
+    Chains, layers and frameworks cannot be rigid units. They keep the contacts
+    inside the slab, and the layers a contact joins form one molecule. Bonds
+    that would reach beyond a surface are left out with a ``UserWarning``, and
+    ``metadata["slab_dangling_bonds"]`` counts the bond ends this leaves open
+    on atoms kept in the slab, one for each contact a surface cuts (not atoms).
     """
 
     def __init__(self, crystal: MolecularCrystal):
@@ -340,6 +412,7 @@ class TopologicalSlabGenerator:
             surface_area=surface_area,
             shifted_mols=shifted_mols,
             inv_rotated_lattice=inv_rotated_lattice,
+            contacts=periodic_contacts(self.crystal),
         )
 
     def _build_with_shift(
@@ -462,21 +535,40 @@ class TopologicalSlabGenerator:
         # the slab lattice is completely different from the bulk CIF lattice.
         for mol in all_mols:
             _strip_stale_frac_arrays(mol)
+            mol.info.pop("atom_indices", None)
+            mol.info.pop("bond_records", None)
+            mol.info.pop("bond_pairs", None)
+
+        # Chains, layers and frameworks keep the contacts inside the slab.
+        metadata = {}
+        if frame.contacts:
+            all_mols, dangling = _join_contacts(
+                frame, all_mols, layers, output_lattice
+            )
+            if dangling:
+                metadata["slab_dangling_bonds"] = dangling
+                warnings.warn(
+                    f"{dangling} bonds of periodic components end at the slab "
+                    "surfaces and are left out.",
+                    UserWarning,
+                    stacklevel=3,
+                )
+
+        for mol in all_mols:
             fractional = mol.get_positions() @ inv_output_lattice
             image_shifts = np.zeros((len(mol), 3), dtype=int)
             image_shifts[:, :2] = np.floor(
                 fractional[:, :2] + 1e-10
             ).astype(int)
             mol.set_array(KEY_IMAGE_SHIFT, image_shifts)
-            mol.info.pop("atom_indices", None)
-            mol.info.pop("bond_records", None)
-            mol.info.pop("bond_pairs", None)
+            _count_from_images(mol, image_shifts)
 
         # Assemble final MolecularCrystal
         slab = MolecularCrystal(
             lattice=output_lattice,
             molecules=all_mols,
             pbc=(True, True, False),
+            metadata=metadata,
         )
         return slab
 
@@ -1041,6 +1133,7 @@ def _apply_tasker2_correction(
         lattice=new_lattice,
         molecules=corrected_mols,
         pbc=slab.pbc,
+        metadata=slab.metadata,
     )
     return corrected_slab
 

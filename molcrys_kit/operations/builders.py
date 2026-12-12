@@ -280,6 +280,7 @@ def assemble_replica_supercell(
         dtype=float,
     )
     from ..constants.config import KEY_IMAGE_SHIFT
+    from ..structures._supercell_chemistry import attach_replica_chemistry
     from ..structures._supercell_periodic import assemble_contacts, periodic_contacts
 
     replica_contacts = {
@@ -293,6 +294,7 @@ def assemble_replica_supercell(
     }
     new_molecules = []
     copy_contacts = {}
+    origins = []  # (replica, molecule, translation) of each copy
     provenance_cells = []
     for translation, replica_index in zip(translations, selected_indices):
         replica = replica_list[replica_index]
@@ -309,10 +311,17 @@ def assemble_replica_supercell(
             new_atoms.info["source_molecule_index"] = source_molecule_index
             new_atoms.info["unit_cell_translation"] = list(translation)
             new_atoms.positions += np.dot(np.asarray(translation), reference_lattice)
+            displacement = None
             if source_molecule_index not in replica_contacts[replica_index]:
                 new_atoms.positions -= np.dot(
                     images[replica_index][source_molecule_index], reference_lattice
                 )
+                displacement = np.dot(
+                    np.asarray(translation)
+                    - images[replica_index][source_molecule_index],
+                    reference_lattice,
+                )
+            origins.append((replica_index, source_molecule_index, displacement))
             new_atoms.set_array(
                 KEY_IMAGE_SHIFT,
                 np.zeros((len(new_atoms), 3), dtype=int),
@@ -369,6 +378,8 @@ def assemble_replica_supercell(
         "cells": copy.deepcopy(provenance_cells),
     }
     if copy_contacts:
+        position = {id(molecule): i for i, molecule in enumerate(new_molecules)}
+        starts = np.cumsum([0] + [len(molecule) for molecule in new_molecules])
         new_molecules, left_out = assemble_contacts(
             new_molecules,
             copy_contacts,
@@ -376,6 +387,16 @@ def assemble_replica_supercell(
             new_lattice,
             reference_pbc,
         )
+        # A joined molecule is a new object; its first atom names a source.
+        origins = [
+            origins[
+                position[id(molecule)]
+                if id(molecule) in position
+                else np.searchsorted(starts, molecule.info["atom_indices"][0], "right")
+                - 1
+            ]
+            for molecule in new_molecules
+        ]
         if left_out:
             metadata["replica_supercell"]["contacts_left_out"] = left_out
             warnings.warn(
@@ -385,7 +406,7 @@ def assemble_replica_supercell(
                 stacklevel=2,
             )
 
-    return MolecularCrystal(
+    result = MolecularCrystal(
         new_lattice,
         new_molecules,
         reference_pbc,
@@ -393,6 +414,13 @@ def assemble_replica_supercell(
         metadata=metadata,
         extra_arrays=extra_arrays,
     )
+    attach_replica_chemistry(
+        {index: replica_list[index] for index in dict.fromkeys(selected_indices)},
+        result,
+        origins,
+        scale,
+    )
+    return result
 
 
 __all__ = ["assemble_replica_supercell", "create_supercell"]

@@ -158,6 +158,7 @@ def _entity_in_new_cell(
     renumber: np.ndarray,
     position_map: np.ndarray,
     lattice: np.ndarray,
+    translation: np.ndarray | float = 0.0,
 ):
     """``entity`` after a cell change, counted as its molecule's records are.
 
@@ -166,7 +167,9 @@ def _entity_in_new_cell(
     basis when the lattice itself stays, and the identity when it is deformed,
     which carries each translation along with its basis vectors. ``wraps`` are
     the translations each atom was then moved by. Embedded coordinates are
-    mapped by ``position_map`` and moved with their atoms.
+    mapped by ``position_map``, shifted by ``translation`` and moved with
+    their atoms. A symmetry of the lattice is the same change with the turned
+    lattice vectors as ``renumber``.
     """
     if getattr(entity, "bonds", None) is None:
         return entity
@@ -206,6 +209,7 @@ def _entity_in_new_cell(
                     tuple(
                         float(value)
                         for value in np.asarray(position) @ position_map
+                        + translation
                         - wrap.get(atom_id, still) @ lattice
                     ),
                 )
@@ -214,6 +218,112 @@ def _entity_in_new_cell(
             cell_A=tuple(tuple(float(value) for value in row) for row in lattice),
         )
     return replace(entity, **changes)
+
+
+def _mirrored_entity(entity):
+    """``entity`` after a reflection of its geometry.
+
+    A stored tetrahedral parity token describes the handedness of the neighbours
+    in a fixed order, so a mirror image swaps ``@`` and ``@@``. A double-bond
+    token describes cis or trans, which a reflection keeps.
+    """
+    atoms = getattr(entity, "atoms", None)
+    if not atoms or all(atom.stereochemistry is None for atom in atoms):
+        return entity
+    swapped = {"@": "@@", "@@": "@"}
+    return replace(
+        entity,
+        atoms=tuple(
+            replace(
+                atom,
+                stereochemistry=swapped.get(atom.stereochemistry, atom.stereochemistry),
+            )
+            for atom in atoms
+        ),
+    )
+
+
+def _move_by_lattice_symmetry(
+    molecule: "CrystalMolecule",
+    positions: np.ndarray,
+    rotation: np.ndarray,
+    lattice: np.ndarray,
+) -> None:
+    """Move ``molecule`` by a symmetry of ``lattice``, contacts and all.
+
+    ``rotation`` is the fractional linear part ``R`` of the operation and
+    ``positions`` are the old ones under ``f @ R.T`` plus one translation. A
+    contact turns with its atoms: its vector rotates, and the lattice
+    translation ``n`` in it becomes ``n @ R.T``. When ``R`` has determinant
+    -1 (inversion, mirror) the atoms' stored tetrahedral parity is mirrored too.
+    """
+    from ..constants.config import KEY_IMAGE_SHIFT
+    from .molecule import _rotate_bond_vectors, _strip_stale_frac_arrays
+
+    lattice = np.asarray(lattice, dtype=float)
+    coefficients = np.rint(rotation).astype(int).T
+    cartesian = np.linalg.solve(lattice, np.asarray(rotation).T @ lattice)
+    old = molecule.get_positions()
+    molecule.set_positions(np.asarray(positions, dtype=float))
+    _strip_stale_frac_arrays(molecule)
+    translation = molecule.get_positions()[0] - old[0] @ cartesian
+
+    def turned(shift) -> list:
+        return [int(value) for value in np.asarray(shift) @ coefficients]
+
+    _rotate_bond_vectors(molecule, cartesian)
+    graph = getattr(molecule, "_graph", None)
+    if graph is not None:
+        for _, _, data in graph.edges(data=True):
+            if "image_shift" in data:
+                data["image_shift"] = np.asarray(turned(data["image_shift"]))
+    if molecule.info.get("bond_records"):
+        molecule.info["bond_records"] = [
+            {**record, "right_image_shift": turned(record["right_image_shift"])}
+            if "right_image_shift" in record
+            else record
+            for record in molecule.info["bond_records"]
+        ]
+    if KEY_IMAGE_SHIFT in molecule.arrays:
+        molecule.arrays[KEY_IMAGE_SHIFT] = (
+            molecule.arrays[KEY_IMAGE_SHIFT] @ coefficients
+        )
+    molecule.chemical_entity = _entity_in_new_cell(
+        molecule.chemical_entity,
+        molecule.arrays.get(KEY_ATOM_ID, ()),
+        np.zeros((len(molecule), 3), dtype=int),
+        coefficients,
+        cartesian,
+        lattice,
+        translation,
+    )
+    if np.linalg.det(cartesian) < 0:
+        molecule.chemical_entity = _mirrored_entity(molecule.chemical_entity)
+
+
+def _adopt_molecule_entities(crystal: "MolecularCrystal") -> None:
+    """Give ``crystal.chemistry`` the entities its molecules now carry."""
+    if crystal.chemistry is None:
+        return
+    # Components are matched by atom identity: entity ids need not be unique
+    # across identical molecules.
+    entities = {
+        frozenset(atom.atom_id for atom in entity.atoms): entity
+        for entity in (molecule.chemical_entity for molecule in crystal.molecules)
+        if entity is not None
+    }
+    crystal._set_chemistry(
+        replace(
+            crystal.chemistry,
+            components=tuple(
+                entities.get(
+                    frozenset(atom.atom_id for atom in getattr(part, "atoms", ())),
+                    part,
+                )
+                for part in crystal.chemistry.components
+            ),
+        )
+    )
 
 
 class MolecularCrystal:
@@ -1053,28 +1163,7 @@ class MolecularCrystal:
                             translation @ inverse_new
                         ).astype(int)
 
-        if result.chemistry is not None:
-            # Components are matched by atom identity: entity ids need not be
-            # unique across identical molecules.
-            entities = {
-                frozenset(atom.atom_id for atom in entity.atoms): entity
-                for entity in (m.chemical_entity for m in result.molecules)
-                if entity is not None
-            }
-            result._set_chemistry(
-                replace(
-                    result.chemistry,
-                    components=tuple(
-                        entities.get(
-                            frozenset(
-                                atom.atom_id for atom in getattr(component, "atoms", ())
-                            ),
-                            component,
-                        )
-                        for component in result.chemistry.components
-                    ),
-                )
-            )
+        _adopt_molecule_entities(result)
 
         result.metadata["cell_transform"] = {
             "source_hash": source_hash,
