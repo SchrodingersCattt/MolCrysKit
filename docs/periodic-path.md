@@ -221,8 +221,12 @@ built, and the single-component winding family of that function is not used.
   `search_complete_within_family` is true only when every member was scored.
   Nothing outside the family is searched.
 - **No choice is made.** Candidates are sorted by whole-structure metric cost
-  (ties by shift) and carry a rank that is a list position, not a
-  recommendation. `tied_with_best` and `ambiguous_units` flag ties.
+  and carry a rank that is a list position, not a recommendation. Costs within
+  `tie_tolerance` of the lowest remaining cost are tied and are listed in image
+  order, not in round-off order, so a perturbation of the inputs far below the
+  tolerance does not reorder them. The same rule picks each unit's first image,
+  so the base candidate is the image `lift_path` chooses by default for that
+  segment. `tied_with_best` and `ambiguous_units` flag ties.
   `DetourCandidate.pinned_images()` produces the `pinned` mapping that
   `lift_path` takes, so a chosen candidate becomes an explicit branch.
 

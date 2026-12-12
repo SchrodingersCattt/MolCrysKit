@@ -670,6 +670,29 @@ def _unit_candidates(
     return found if found else [np.zeros(3, dtype=int)]
 
 
+def _tie_ordered(rows: Sequence[tuple], tolerance: float) -> list[tuple]:
+    """Order ``(cost, key, ...)`` rows by cost, with ties ordered by ``key``.
+
+    A row is tied with the lowest remaining cost when its cost is within
+    ``tolerance`` of it; the tied rows are listed by ``key``, whatever their
+    round-off order, and the next tie group starts at the lowest cost left.
+    The first group is therefore exactly the rows from which
+    :func:`lift_path` takes the smallest ``key`` (its ``_choose_image`` rule),
+    so a ranked list agrees with the default lifting up to round-off.
+    """
+    ranked = sorted(rows, key=lambda row: (row[0], row[1]))
+    ordered: list[tuple] = []
+    start = 0
+    while start < len(ranked):
+        limit = ranked[start][0] + tolerance
+        stop = start + 1
+        while stop < len(ranked) and ranked[stop][0] <= limit:
+            stop += 1
+        ordered.extend(sorted(ranked[start:stop], key=lambda row: row[1]))
+        start = stop
+    return ordered
+
+
 def _choose_image(
     previous: np.ndarray,
     fresh: np.ndarray,

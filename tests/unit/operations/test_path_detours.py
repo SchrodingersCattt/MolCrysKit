@@ -7,6 +7,7 @@ import numpy as np
 import pytest
 from ase import Atoms
 
+from molcrys_kit.constants.config import LATTICE_MIC_SHELL_PADDING_A
 from molcrys_kit.operations import (
     ArcLengthMetric,
     DetourConfig,
@@ -33,15 +34,16 @@ def _plan(n_molecules, pbc=(True, True, True)):
     return LiftingPlan.from_edges(3 * n_molecules, edges, pbc)
 
 
-SLACK_A = 1.0e-8  # the periodic neighbour tolerance the image ball is padded by
+def _images_inside(displacement, cell, radius, slack=LATTICE_MIC_SHELL_PADDING_A, reach=4):
+    """Brute force: lattice shifts whose displaced vector is within the ball.
 
-
-def _images_inside(displacement, cell, radius, reach=4):
-    """Brute force: lattice shifts whose displaced vector is within the ball."""
+    ``slack`` is the padding the library adds to the radius, so that an image
+    exactly on the boundary is kept whatever the rounding.
+    """
     found = []
     for shift in product(range(-reach, reach + 1), repeat=3):
         vector = np.asarray(displacement) + np.asarray(shift) @ cell
-        if np.linalg.norm(vector) < radius + SLACK_A:
+        if np.linalg.norm(vector) < radius + slack:
             found.append(shift)
     return found
 
@@ -61,7 +63,7 @@ def test_images_listed_for_a_unit_are_exactly_those_inside_the_extra_length():
     assert [c.unit_images for c in wide.candidates] == [((0, 0, 0),), ((-1, 0, 0),)]
     assert wide.units[0]["images_considered"] == 2
 
-    for extra in (0.0, 2.5, 7.0, 10.0):
+    for extra in (0.0, 2.5, 7.0, 9.5):
         result = search_path_detours(
             start,
             end,
@@ -76,12 +78,61 @@ def test_images_listed_for_a_unit_are_exactly_those_inside_the_extra_length():
         assert not result.truncated and result.search_complete_within_family
 
 
+MARGIN_A = 2.0e-6  # two orders of magnitude above the padding the library gives the ball
+
+
+def test_the_margin_used_below_is_decisive_whatever_the_padding():
+    assert MARGIN_A > 100 * LATTICE_MIC_SHELL_PADDING_A
+
+
+@pytest.mark.parametrize(
+    "margin_A, listed",
+    [
+        pytest.param(-MARGIN_A, False, id="strictly-outside"),
+        pytest.param(0.0, True, id="on-the-boundary"),
+        pytest.param(MARGIN_A, True, id="strictly-inside"),
+    ],
+)
+def test_the_image_at_the_ball_boundary_is_kept_and_one_just_outside_is_not(margin_A, listed):
+    # Nearest image 4 A along +x; the image (1, 0, 0) is 14 A away, i.e. 10 A farther.
+    start, end = _pair([1.0, 5.0, 5.0], [5.0, 5.0, 5.0])
+    result = search_path_detours(
+        start,
+        end,
+        _plan(1),
+        detour=DetourConfig(
+            max_extra_length_A=10.0 + margin_A, max_images_per_unit=500, max_candidates=500
+        ),
+    )
+    images = {c.unit_images[0] for c in result.candidates}
+    assert ((1, 0, 0) in images) is listed
+    radius = 4.0 + 10.0 + margin_A
+    assert images == set(_images_inside([4.0, 0.0, 0.0], CUBE, radius))
+    if margin_A:
+        # Away from the boundary the padding plays no part.
+        assert images == set(_images_inside([4.0, 0.0, 0.0], CUBE, radius, slack=0.0))
+
+
+def test_the_default_extra_length_is_one_shortest_cell_vector_with_the_padding():
+    start, end = _pair([1.0, 5.0, 5.0], [4.0, 5.0, 5.0])
+    result = search_path_detours(
+        start, end, _plan(1), detour=DetourConfig(max_candidates=50, max_images_per_unit=50)
+    )
+    radius = 3.0 + DetourConfig().extra_length_cell_fraction * 10.0  # (1, 0, 0) lies exactly on it
+    expected = _images_inside([3.0, 0.0, 0.0], CUBE, radius)
+    assert (1, 0, 0) in expected
+    assert len(expected) == len(_images_inside([3.0, 0.0, 0.0], CUBE, radius, slack=0.0)) + 1
+    assert result.units[0]["images_considered"] == len(expected) == 11
+    assert {c.unit_images[0] for c in result.candidates} == set(expected)
+
+
 def test_candidates_are_sorted_bounded_and_never_hide_a_truncation():
     start, end = _pair([1.0, 5.0, 5.0], [4.0, 5.0, 5.0])
     plan = _plan(1)
-    size = len(_images_inside([3.0, 0.0, 0.0], CUBE, 3.0 + 10.0))  # default extra: one cell
-    assert size == 11
-    config = DetourConfig(max_candidates=5, max_images_per_unit=12)
+    extra = 9.5  # every listed image is at least 0.5 A inside the ball, every other one outside
+    size = len(_images_inside([3.0, 0.0, 0.0], CUBE, 3.0 + extra))
+    assert size == len(_images_inside([3.0, 0.0, 0.0], CUBE, 3.0 + extra, slack=0.0)) == 10
+    config = DetourConfig(max_candidates=5, max_images_per_unit=12, max_extra_length_A=extra)
     result = search_path_detours(start, end, plan, detour=config)
     assert result.returned_count == 5 <= result.max_candidates
     assert result.truncated and result.family_unique_count == size
@@ -97,13 +148,19 @@ def test_candidates_are_sorted_bounded_and_never_hide_a_truncation():
     assert "at most 12 images per unit" in result.family_scope
 
     complete = search_path_detours(
-        start, end, plan, detour=DetourConfig(max_candidates=50, max_images_per_unit=12)
+        start,
+        end,
+        plan,
+        detour=DetourConfig(max_candidates=50, max_images_per_unit=12, max_extra_length_A=extra),
     )
     assert not complete.truncated and complete.returned_count == size
 
-    # A cap below the family size is itself reported: 11 images, 4 kept per unit.
+    # A cap below the family size is itself reported: 10 images, 4 kept per unit.
     capped = search_path_detours(
-        start, end, plan, detour=DetourConfig(max_candidates=50, max_images_per_unit=4)
+        start,
+        end,
+        plan,
+        detour=DetourConfig(max_candidates=50, max_images_per_unit=4, max_extra_length_A=extra),
     )
     assert capped.units[0]["images_considered"] == size
     assert capped.units[0]["images_kept"] == 4 and capped.units[0]["truncated"]
@@ -136,9 +193,11 @@ def test_the_family_size_is_exact_for_one_and_two_changed_units():
 def test_the_family_is_cut_by_the_evaluation_budget_and_says_so():
     start, end = _pair([1.0, 5.0, 5.0], [4.0, 5.0, 5.0])
     plan = _plan(1)
-    detour = DetourConfig(max_candidates=20, max_images_per_unit=12, max_evaluations=4)
+    detour = DetourConfig(
+        max_candidates=20, max_images_per_unit=12, max_evaluations=4, max_extra_length_A=9.5
+    )
     result = search_path_detours(start, end, plan, detour=detour)
-    assert result.family_unique_count == 11
+    assert result.family_unique_count == 10
     assert result.evaluated_count == 4 and result.returned_count == 4
     assert result.evaluation_truncated and not result.search_complete_within_family
     assert result.to_dict()["search_complete_within_family"] is False
@@ -147,17 +206,78 @@ def test_the_family_is_cut_by_the_evaluation_budget_and_says_so():
     assert result.family_unique_count > result.evaluated_count
 
 
-def test_a_half_cell_tie_is_reported_not_resolved():
-    start, end = _pair([2.0, 5.0, 5.0], [7.0, 5.0, 5.0])  # +5 A or -5 A: identical cost
+# Round-off sized changes of the end frame: far below the tie tolerance, but enough to
+# change which of two mathematically equal costs is the smaller float.
+ROUND_OFF = 1.0e-13
+PERTURBATION_SCALES = {  # name: (end coordinates scale, end cell scale)
+    "exact": (1.0, 1.0),
+    "cell-up": (1.0, 1.0 + ROUND_OFF),
+    "cell-down": (1.0, 1.0 - ROUND_OFF),
+    "coordinates-and-cell-up": (1.0 + ROUND_OFF, 1.0 + ROUND_OFF),
+    "coordinates-and-cell-down": (1.0 - ROUND_OFF, 1.0 - ROUND_OFF),
+}
+PERTURBATIONS = [pytest.param(*scales, id=name) for name, scales in PERTURBATION_SCALES.items()]
+
+
+def _perturbed_pair(first_center, second_center, coordinate_scale, cell_scale):
+    start = _molecules([first_center])
+    end = _molecules([second_center], CUBE * cell_scale)
+    end.set_positions(end.positions * coordinate_scale)
+    return start, end
+
+
+def _tuples(rows):
+    return tuple(tuple(int(v) for v in row) for row in rows)
+
+
+@pytest.mark.parametrize("coordinate_scale, cell_scale", PERTURBATIONS)
+def test_a_half_cell_tie_is_reported_not_resolved(coordinate_scale, cell_scale):
+    # +5 A or -5 A: equal cost up to round-off, which the perturbation changes.
+    start, end = _perturbed_pair([2.0, 5.0, 5.0], [7.0, 5.0, 5.0], coordinate_scale, cell_scale)
+    plan = _plan(1)
+    tolerance = LiftingConfig().tie_tolerance
     result = search_path_detours(
-        start, end, _plan(1), detour=DetourConfig(max_extra_length_A=0.5, max_candidates=4)
+        start, end, plan, detour=DetourConfig(max_extra_length_A=0.5, max_candidates=4)
     )
+    first, second = result.candidates[:2]
+    assert result.returned_count == 2
+    # What is unique: the two tied images, both reported as tied with the best.
+    assert {first.unit_images[0], second.unit_images[0]} == {(-1, 0, 0), (0, 0, 0)}
+    assert first.tied_with_best and second.tied_with_best
+    assert abs(first.cost - second.cost) <= tolerance
     assert result.ambiguous_units == (0,)
-    assert [c.unit_images[0] for c in result.candidates[:2]] == [(-1, 0, 0), (0, 0, 0)]
-    assert all(c.tied_with_best for c in result.candidates[:2])
-    assert result.candidates[0].cost == pytest.approx(result.candidates[1].cost)
-    # Only the lexicographic order separates them, and the record shows that.
-    assert result.candidates[0].rank == 0 and result.candidates[1].rank == 1
+    # Ties are listed in image order, never in round-off order.
+    assert [first.unit_images[0], second.unit_images[0]] == [(-1, 0, 0), (0, 0, 0)]
+    assert (first.rank, second.rank) == (0, 1)
+    # The base candidate is the image that lift_path chooses by default, and lift_path
+    # reports the same two images as its own tie.
+    lifted = lift_path([start, end], plan)
+    base = next(c for c in result.candidates if c.is_base)
+    assert base.unit_images == _tuples(lifted.unit_images[1])
+    (step,) = lifted.ambiguous_steps
+    assert {tuple(image) for image in step["tied_images"]} == {(-1, 0, 0), (0, 0, 0)}
+    assert tuple(step["chosen"]) == base.unit_images[0]
+
+
+def test_every_tie_group_in_the_list_is_in_image_order_whatever_the_round_off():
+    # The two nearest images (+/-5 A) are one tie group; the eight images that also move
+    # one cell along y or z (11.18 A) are the next one. Neither group may be reordered.
+    displacement = np.array([5.0, 0.0, 0.0])
+    inside = _images_inside(displacement, CUBE, 5.0 + 7.0, slack=0.0)
+    assert len(inside) == 10
+    expected = sorted(
+        inside, key=lambda s: (round(float(np.linalg.norm(displacement + np.asarray(s) @ CUBE)), 6), s)
+    )
+    detour = DetourConfig(max_extra_length_A=7.0, max_images_per_unit=16, max_candidates=16)
+    reports = []
+    for coordinate_scale, cell_scale in PERTURBATION_SCALES.values():
+        start, end = _perturbed_pair([2.0, 5.0, 5.0], [7.0, 5.0, 5.0], coordinate_scale, cell_scale)
+        result = search_path_detours(start, end, _plan(1), detour=detour)
+        assert [c.unit_images[0] for c in result.candidates] == expected
+        assert [c.tied_with_best for c in result.candidates] == [True, True] + [False] * 8
+        assert result.ambiguous_units == (0,)
+        reports.append([c.unit_images for c in result.candidates])
+    assert all(report == reports[0] for report in reports)
 
 
 def test_a_candidate_is_the_pinned_lift_of_the_same_segment():
