@@ -10,6 +10,7 @@ from ..structures._supercell_periodic import _record_offset, unwrap_contact_imag
 from ..constants.config import KEY_IMAGE_SHIFT
 from ..structures.molecule import (
     CrystalMolecule,
+    _bond_frame,
     _embedded_image_shifts,
     _set_positions_carrying_bonds,
 )
@@ -18,13 +19,12 @@ from ..utils.geometry import get_rotation_matrix
 
 def _rotation_offsets(molecule, positions):
     """Lift a wrapped finite molecule without changing its stored images."""
-    pbc = np.asarray(molecule.get_pbc(), dtype=bool)
+    cell, pbc = _bond_frame(molecule)
     if not pbc.any() or (
         molecule._graph is None and not molecule.info.get("bond_records")
     ):
         return np.zeros_like(positions)
 
-    cell = np.asarray(molecule.get_cell(), dtype=float)
     inverse = np.linalg.pinv(cell)
     contacts = []
     for left, right, vector, _, record in _stored_bonds(

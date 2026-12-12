@@ -50,6 +50,20 @@ def _strip_stale_frac_arrays(atoms_obj) -> None:
             del atoms_obj.arrays[key]
 
 
+def _bond_frame(molecule: "CrystalMolecule") -> tuple[np.ndarray, np.ndarray]:
+    """Select the same lattice and periodic axes as the public bond records.
+
+    A molecule constructed from bare ASE atoms may lack its own cell.
+    Standalone fragments use the cell and PBC they carry themselves.
+    """
+    crystal = molecule.crystal
+    if crystal is None:
+        cell, periodic = molecule.get_cell(), molecule.get_pbc()
+    else:
+        cell, periodic = crystal.lattice, crystal.pbc
+    return np.asarray(cell, dtype=float), np.asarray(periodic, dtype=bool)
+
+
 def _embedded_image_shifts(molecule: "CrystalMolecule") -> np.ndarray:
     """Return per-atom lattice images used to rebase legacy bond vectors.
 
@@ -57,8 +71,7 @@ def _embedded_image_shifts(molecule: "CrystalMolecule") -> np.ndarray:
     CIF fractional coordinates. Only periodic axes contribute images, even in
     a slab whose open cell vector is zero.
     """
-    periodic = np.asarray(molecule.get_pbc(), dtype=bool)
-    cell = np.asarray(molecule.get_cell(), dtype=float)
+    cell, periodic = _bond_frame(molecule)
     stored = molecule.arrays.get("image_shift")
     if stored is not None and np.asarray(stored).shape == (len(molecule), 3):
         images = np.asarray(stored, dtype=int).copy()
@@ -105,7 +118,7 @@ def _refresh_contiguous_bond_geometry(
     """
     positions = np.asarray(molecule.get_positions(), dtype=float)
     legacy_records = molecule.info.get("bond_records")
-    cell = np.asarray(molecule.get_cell(), dtype=float)
+    cell, _ = _bond_frame(molecule)
     if image_shifts is not None:
         image_shifts = np.asarray(image_shifts, dtype=int)
         if image_shifts.shape != (len(molecule), 3):

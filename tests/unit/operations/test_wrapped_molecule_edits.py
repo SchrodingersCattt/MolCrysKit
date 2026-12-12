@@ -133,6 +133,23 @@ def test_in_place_rotation_of_later_copies_keeps_global_endpoints(copies):
     np.testing.assert_allclose(mol.graph[0][1]["vector"], second.vector_A)
 
 
+@pytest.mark.parametrize("in_place", [True, False])
+def test_rotation_uses_the_lattice_of_the_owning_crystal(in_place):
+    crystal = MolecularCrystal(
+        np.diag([10.0] * 3), [Atoms("CO", positions=[[0, 5, 5], [8.7, 5, 5]])]
+    )
+    crystal.molecules[0].graph.add_edge(0, 1, image_shift=[-1, 0, 0])
+    if in_place:
+        ops.rotate_molecule_at_com(crystal.molecules[0], _Z, 90)
+    else:
+        crystal = ops.rotate_molecule(crystal, 0, _Z, 90)
+    (bond,) = crystal.get_bond_records()
+    np.testing.assert_allclose(bond.vector_A, [0, -1.3, 0], atol=1e-8)
+    edge = crystal.molecules[0].graph[0][1]
+    np.testing.assert_allclose(edge["vector"], bond.vector_A, atol=1e-8)
+    assert edge["distance"] == pytest.approx(1.3)
+
+
 def test_wrapped_molecule_extracted_from_larger_crystal_uses_its_new_indices():
     atoms = Atoms(
         "HeOH",
