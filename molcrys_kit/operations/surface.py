@@ -297,9 +297,12 @@ def get_surface_basis(
         v1 = np.array([k // g_hk, -h // g_hk, 0], dtype=int)
         v2 = np.array([p * l, q * l, -g_hk], dtype=int)
 
-    # Find the stacking vector via Bezout's identity
+    # Find the stacking vector via Bezout's identity. ``g_hk`` carries the sign
+    # of the extended Euclid recursion (negative for a negative ``h`` with
+    # ``k == 0`` or ``|k|`` a multiple of ``|h|``), so the search bound must use
+    # its magnitude: l * w = 1 (mod |g_hk|) always has a solution below |g_hk|.
     stacking_vector = None
-    for w in range(max(abs(l), g_hk) + 1):
+    for w in range(max(abs(l), abs(g_hk)) + 1):
         rhs = 1 - l * w
         if h == 0:
             if rhs % k == 0:
