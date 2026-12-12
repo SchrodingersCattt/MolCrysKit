@@ -128,6 +128,10 @@ def _refresh_contiguous_bond_geometry(
                 # Only the owning crystal knows the flat ordering of a replica.
                 # Its public records already read the refreshed graph directly.
                 return
+            if records:
+                # A standalone fragment may be inserted after other atoms.
+                # Record its current numbering so the crystal can rebase it.
+                molecule.info["atom_indices"] = list(names)
             molecule.info["bond_records"] = sorted(
                 records,
                 key=lambda record: (record["left"], record["right"]),
@@ -228,7 +232,10 @@ def _set_positions_carrying_bonds(
             else:
                 vector = new_positions[right] - new_positions[left]
                 if "image_shift" in edge_data:
-                    cell = old_cell if new_cell is None else new_cell
+                    # Bare ASE molecules need not carry their parent's cell.
+                    cell = new_cell
+                    if cell is None:
+                        cell = getattr(molecule.crystal, "lattice", old_cell)
                     vector = vector + np.asarray(edge_data["image_shift"]) @ cell
                     edge_data["vector"] = vector
             edge_data["distance"] = float(np.linalg.norm(vector))

@@ -11,8 +11,6 @@ Tests cover:
 """
 
 import copy
-import os
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -304,6 +302,41 @@ def test_editing_a_replica_keeps_its_own_bond_endpoints(builder, operation):
     edge = edited.molecules[1].graph.edges[0, 1]
     np.testing.assert_allclose(edge["vector"], changed.vector_A, atol=1e-8)
     assert edge["distance"] == pytest.approx(changed.distance_A)
+
+
+def test_graph_only_edge_without_a_cached_vector_uses_the_crystal_lattice():
+    crystal = MolecularCrystal(
+        np.diag([10.0] * 3), [Atoms("CO", positions=[[0, 5, 5], [8.7, 5, 5]])]
+    )
+    crystal.molecules[0].graph.add_edge(0, 1, image_shift=[-1, 0, 0])
+
+    edited = translate_atom(crystal, 0, 0, [0, 0.1, 0])
+
+    (bond,) = edited.get_bond_records()
+    assert bond.vector_A == pytest.approx((-1.3, -0.1, 0))
+    edge = edited.molecules[0].graph[0][1]
+    np.testing.assert_allclose(edge["vector"], bond.vector_A, atol=1e-8)
+    assert edge["distance"] == pytest.approx(bond.distance_A)
+
+
+def test_an_edited_standalone_fragment_can_follow_another_molecule():
+    from molcrys_kit.operations import rotate_fragment_about_bond
+
+    fragment = CrystalMolecule(
+        Atoms("CCC", positions=[[1, 1, 1], [2.5, 1, 1], [3, 2.4, 1]]),
+        check_pbc=False,
+    )
+    fragment.get_graph()
+    edited = rotate_fragment_about_bond(fragment, 0, 1, 45)
+    crystal = MolecularCrystal(
+        np.diag([10.0] * 3), [Atoms("He", positions=[[5, 5, 5]]), edited]
+    )
+
+    endpoints = [
+        (b.left_global_index, b.right_global_index) for b in crystal.get_bond_records()
+    ]
+    assert endpoints == [(1, 2), (2, 3)]
+    assert "atom_indices" not in fragment.info
 
 
 @pytest.mark.parametrize("cached_vector", [True, False])
