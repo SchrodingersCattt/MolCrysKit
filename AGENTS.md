@@ -19,8 +19,15 @@ molcrys_kit/
   io/                 Structural parser
   operations/         Cluster carving, surface, hydrogens, perturbation, …
   structures/         MolecularCrystal, Molecule, CrystalCluster types
+  chemistry/          Chemical identity, typed bonds, perception
+  kinematics/         Molecular motion, constraints, FK/JVP/VJP and solvers
+  geometry/           Pair/image search, contact rules, implicit regions (NumPy only)
   periodic/           Domain-neutral periodic quotient multigraph
   nets/               Periodic-net topology, linking, and duality on that graph
+  model_building/     Crystallographic observations and reviewable candidate models
+  refinement/         Optional refinement project adapters
+  utils/              Exact lattice minimum images and small shared helpers
+  compat/             Private fallbacks for the core install (no ASE/pymatgen)
   constants/          Element radii, bond lengths, config thresholds
 examples/             
 scripts/              Best practice; one-off diagnosis scripts
@@ -60,13 +67,27 @@ tests/unit/           Pytest regression suite
 - **Read the module docstring first.** Most modules document their design
   constraints (two-path architecture, solver modes, carve invariants, etc.)
   in the module or class docstring. Respect those constraints.
-- **Prefer additive changes.** Extend existing code paths rather than
-  rewriting core logic; the regression suite is brittle to rewrites.
-  Separate refactor PRs with full test validation are fine when needed.
+- **Prefer incremental, regression-tested changes, not additive duplication.**
+  Extend the canonical implementation. Compatibility wrappers may preserve
+  old APIs but should not preserve independent algorithmic logic. Refactor in
+  separately reviewable PRs when needed.
 - **No magic numbers.** Put thresholds and constants in
   `molcrys_kit/constants/`; reuse existing ones before adding new ones.
-- **Reuse before reinventing.** Check existing modules and utilities
-  before writing new logic.
+- **Find the canonical owner before implementing.** Read the
+  [capability ownership map](docs/architecture.md#capability-ownership-and-dependency-direction)
+  and inspect the existing implementations and callers. Reuse or extend the
+  owning module; do not add a competing mathematical or chemical authority.
+- **Migrate, then remove.** When extracting a shared implementation, identify
+  existing callers, their compatibility contracts, and the migration/removal
+  gate. Any temporary parallel production path must have an explicit tracking
+  issue, owner, reason and exit criterion. Independent reference verifiers or
+  measured optimized backends are allowed under the same semantic contract.
+- **Keep dependencies pointing downward.** `periodic/` and `geometry/` import
+  no domain package, and `kinematics/` does not import `operations/`. Do not
+  add a reverse dependency or a new exception to the architecture contract;
+  put the domain adapter beside its consumer instead. Run
+  `pytest tests/unit/contracts/test_architecture_layers.py` for changes to
+  shared kernels or cross-module imports. See CONTRIBUTING.md for review gates.
 - **Do not hardcode version strings.** Version is derived from git tags
   via `setuptools_scm` → `molcrys_kit/_version.py` (gitignored).
 
