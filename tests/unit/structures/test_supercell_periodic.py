@@ -115,6 +115,31 @@ def test_cif_round_trip_keeps_the_periodic_contacts(net, grow, tmp_path):
     assert _contacts(read_mol_crystal(path), 3) == _contacts(crystal, 3)
 
 
+@pytest.mark.parametrize("build", ["get_supercell", "assemble", "ase"])
+def test_simple_edges_represent_an_actual_contact(build):
+    unit = _build(*NETS["chain"])
+    if build == "assemble":
+        result = assemble_replica_supercell([unit], (3, 1, 1), [0, 0, 0])
+    else:
+        result = unit.get_supercell(3, 1, 1)
+        if build == "ase":
+            result = MolecularCrystal.from_ase_atoms(result.to_ase())
+    (molecule,) = result.molecules
+    assert molecule.graph.number_of_edges() == len(result.get_bond_records()) == 6
+    for bond in result.get_bond_records():
+        i, j = bond.left_local_index, bond.right_local_index
+        edge = molecule.graph[i][j]
+        vector = np.asarray(bond.vector_A) if i < j else -np.asarray(bond.vector_A)
+        np.testing.assert_allclose(edge["vector"], vector, atol=1e-8)
+        assert edge["distance"] == pytest.approx(bond.distance_A)
+        np.testing.assert_allclose(
+            molecule.positions[max(i, j)] - molecule.positions[min(i, j)]
+            + edge["image_shift"] @ result.lattice,
+            vector,
+            atol=1e-8,
+        )
+
+
 def test_supercell_of_a_supercell_matches_one_step():
     unit = _build(*NETS["chain"])
 

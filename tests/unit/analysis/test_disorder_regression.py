@@ -168,6 +168,10 @@ CASES: list[CifCase] = [
         expected_element_totals={"H": 4, "O": 2}, minimum_random_replicas=1,
     ),
     CifCase(
+        "synthetic-face-crossing-triangle", "synthetic_face_crossing_triangle.cif", 3,
+        expected_element_totals={"C": 3}, minimum_random_replicas=1,
+    ),
+    CifCase(
         "synthetic-conserved-carbonyl-pair", "synthetic_conserved_carbonyl_pair.cif", 4,
         expected_element_totals={"C": 2, "O": 2}, minimum_random_replicas=1,
     ),
@@ -210,9 +214,25 @@ CASES: list[CifCase] = [
         expected_element_totals={"C": 2}, minimum_random_replicas=1,
     ),
     CifCase(
+        "synthetic-mixed-zigzag-chain",
+        "synthetic_mixed_zigzag_chain.cif", 3,
+        expected_element_totals={"C": 2, "O": 1}, minimum_random_replicas=1,
+    ),
+    CifCase(
+        "synthetic-chiral-methane",
+        "synthetic_chiral_methane.cif", 5,
+        expected_element_totals={"C": 1, "H": 1, "F": 1, "Cl": 1, "Br": 1},
+        minimum_random_replicas=1,
+    ),
+    CifCase(
         "synthetic-face-split-pair",
         "synthetic_face_split_pair.cif", 4,
         expected_element_totals={"C": 1, "O": 1, "N": 2}, minimum_random_replicas=1,
+    ),
+    CifCase(
+        "synthetic-face-split-water",
+        "synthetic_face_split_water.cif", 3,
+        expected_element_totals={"O": 1, "H": 2}, minimum_random_replicas=1,
     ),
     # --- locked baseline (currently green on main) ---
     CifCase(
@@ -882,6 +902,30 @@ def test_synthetic_kinematic_water_pair_topology(cif_data_dir, tmp_path):
         assert Counter(mol.get_chemical_formula() for mol in frame.molecules) == Counter({"H2O": 2})
 
 
+def test_synthetic_face_crossing_triangle_topology(cif_data_dir: str):
+    """All three relative site images have to agree around a closed ring."""
+    from molcrys_kit.operations import translate_molecule
+
+    path = os.path.join(cif_data_dir, "synthetic_face_crossing_triangle.cif")
+    crystal, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 3
+    assert formulas == Counter({"C3": 1})
+    assert len(crystal.get_bond_records()) == 3
+    assert crystal.get_connectivity_report().max_rank == 0
+
+    repeated = crystal.get_supercell(2, 1, 1)
+    moved = translate_molecule(repeated, 1, [0, 0.1, 0])
+    assert Counter(bond.molecule_index for bond in moved.get_bond_records()) == {
+        0: 3, 1: 3,
+    }
+
+    broken = crystal.copy()
+    record = broken.molecules[0].info["bond_records"][0]
+    record["right_image_shift"] = [1, 0, 0] + np.asarray(record["right_image_shift"])
+    with pytest.raises(ValueError, match="inconsistent site images"):
+        broken.get_site_records()
+
+
 def test_synthetic_conserved_carbonyl_pair_topology(cif_data_dir):
     source = os.path.join(cif_data_dir, "synthetic_conserved_carbonyl_pair.cif")
     crystal, count, _, formulas = _resolve(source)
@@ -933,11 +977,26 @@ def test_synthetic_face_crossing_methanol_topology(cif_data_dir: str):
     assert molecule.graph.number_of_edges() == 5
     assert [molecule.graph.degree(i) for i, s in enumerate(symbols) if s == "H"] == [1] * 4
     assert len(completed.get_bond_records()) == 5
+    # Bond images count from the sites reported with them.
+    lattice = np.asarray(completed.lattice, dtype=float)
+    sources = [
+        np.asarray(site.cartesian_position_A) - np.asarray(site.image_shift) @ lattice
+        for site in completed.get_site_records()
+    ]
+    for record in completed.get_bond_records():
+        rebuilt = (
+            sources[record.right_global_index]
+            + np.asarray(record.right_image_shift) @ lattice
+            - sources[record.left_global_index]
+        )
+        np.testing.assert_allclose(rebuilt, record.vector_A, atol=1e-8)
 
 
 def test_synthetic_periodic_methylene_chain_topology(cif_data_dir: str):
     """A bond across a cell face counts towards both carbons' coordination."""
+    from molcrys_kit.constants.config import KEY_BOND_RECORDS_INFO
     from molcrys_kit.operations import add_hydrogens
+    from molcrys_kit.structures import MolecularCrystal
 
     path = os.path.join(cif_data_dir, "synthetic_periodic_methylene_chain.cif")
     crystal, n_atoms, _, formulas = _resolve(path)
@@ -957,6 +1016,17 @@ def test_synthetic_periodic_methylene_chain_topology(cif_data_dir: str):
     assert Counter(molecule.get_chemical_symbols()) == Counter({"C": 2, "H": 4})
     # Two C-C contacts (one in the cell, one across it) and four C-H.
     assert len(completed.get_bond_records()) == 6
+
+    # Both contacts now leave the stored positions. Only one can be kept
+    # without the records, even though both join separate pieces.
+    atoms = crystal.to_ase()
+    atoms.positions[1] += 2 * atoms.cell[0]
+    del atoms.info[KEY_BOND_RECORDS_INFO]
+    with pytest.warns(UserWarning, match="1 periodic contact"):
+        finite = MolecularCrystal.from_ase_atoms(atoms)
+    (bond,) = finite.get_bond_records()
+    assert bond.distance_A == pytest.approx(crystal.get_bond_records()[0].distance_A)
+    assert any(finite.molecules[0].graph.edges[0, 1]["image_shift"])
 
 
 def test_synthetic_periodic_carbon_layer_topology(cif_data_dir: str):
@@ -998,11 +1068,21 @@ def test_synthetic_two_pairs_inversion_topology(cif_data_dir: str, tmp_path):
     """The asymmetric-unit export keeps the bond of every molecule."""
     from molcrys_kit.io.cif import read_mol_crystal
     from molcrys_kit.io.output import write_cif_asu
+    from molcrys_kit.structures import MolecularCrystal
 
     path = os.path.join(cif_data_dir, "synthetic_two_pairs_inversion.cif")
     _, n_atoms, _, formulas = _resolve(path)
     assert n_atoms == 8
     assert formulas == Counter({"C1O1": 2, "N2": 2})
+
+    # Every standalone ASU copy starts with local bond endpoints. The final
+    # crystal must number the copies independently before validating images.
+    expanded = MolecularCrystal.from_cif(path, use_asu_first=True)
+    bonds = expanded.get_bond_records()
+    assert {b.molecule_index for b in bonds} == set(range(4))
+    assert sorted(b.distance_A for b in bonds) == pytest.approx([1.10, 1.10, 1.13, 1.13])
+    endpoints = [i for b in bonds for i in (b.left_global_index, b.right_global_index)]
+    assert sorted(endpoints) == list(range(8))
 
     crystal = read_mol_crystal(path)
     target = tmp_path / "asu.cif"
@@ -1048,6 +1128,49 @@ def test_synthetic_face_split_pair_topology(cif_data_dir: str):
     assert [round(r.distance_A, 3) for r in supercell.get_bond_records()] == [1.1] * 4
 
 
+def test_synthetic_face_split_water_topology(cif_data_dir: str):
+    """A water that ASE wraps across a face keeps both bonds."""
+    from ase import Atoms
+
+    from molcrys_kit.constants.config import KEY_BOND_RECORDS_INFO
+    from molcrys_kit.io.cif import read_mol_crystal
+    from molcrys_kit.structures import MolecularCrystal
+
+    path = os.path.join(cif_data_dir, "synthetic_face_split_water.cif")
+    _, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 3
+    assert formulas == Counter({"H2O1": 1})
+
+    # Bonds perceived from geometry, as for any structure that is not a CIF.
+    flat = read_mol_crystal(path).to_ase()
+    crystal = MolecularCrystal.from_ase(
+        Atoms(flat.get_chemical_symbols(), flat.positions, cell=flat.cell, pbc=True)
+    )
+    atoms = crystal.to_ase()
+    assert KEY_BOND_RECORDS_INFO not in atoms.info
+    contiguous = atoms.positions.copy()
+    atoms.wrap()
+    assert not np.allclose(atoms.positions, contiguous)
+    restored = MolecularCrystal.from_ase_atoms(atoms)
+
+    assert Counter(m.get_chemical_formula() for m in restored.molecules) == Counter(
+        {"H2O": 1}
+    )
+    lengths = sorted(round(r.distance_A, 3) for r in restored.get_bond_records())
+    assert lengths == [0.854, 0.943]
+    # A second read uses the saved records. Its graph must keep the same
+    # short edges even though the caller's atoms are still far apart.
+    again = MolecularCrystal.from_ase_atoms(restored.to_ase())
+    assert sorted(
+        round(data["distance"], 3)
+        for _, _, data in again.molecules[0].graph.edges(data=True)
+    ) == lengths
+
+    # Only the shorter, direct O-H is below the reduced distance threshold.
+    reduced = MolecularCrystal.from_ase_atoms(atoms, bond_scale=0.7)
+    assert [round(r.distance_A, 3) for r in reduced.get_bond_records()] == [0.854]
+
+
 def test_synthetic_self_image_ladder_topology(cif_data_dir: str):
     """Bonds of atoms with their own images follow a reordered cell basis."""
     from molcrys_kit.chemistry.annotation import annotate_chemistry
@@ -1076,6 +1199,30 @@ def test_synthetic_self_image_ladder_topology(cif_data_dir: str):
     )
     lengths = Counter(round(r.distance_A, 3) for r in supercell.get_bond_records())
     assert lengths == Counter({1.45: 6, 1.5: 3})
+
+
+def test_reoriented_ladder_topology(cif_data_dir: str):
+    """The rotated self contacts count periods in the new stacking direction."""
+    from molcrys_kit.chemistry import annotate_chemistry
+    from molcrys_kit.io.cif import read_mol_crystal
+    from molcrys_kit.operations import reorient_crystal
+
+    crystal = read_mol_crystal(os.path.join(cif_data_dir, "synthetic_self_image_ladder.cif"))
+    annotate_chemistry(crystal)
+    with pytest.warns(UserWarning, match="chemistry"):
+        result, info = reorient_crystal(crystal, (1, 0, 0))
+    assert Counter(m.get_chemical_formula() for m in result.molecules) == {"C2": 1}
+    assert result.chemistry is None
+    assert result.molecules[0].chemical_entity is None
+    assert crystal.chemistry is not None
+    own = [r for r in result.get_bond_records() if r.left_local_index == r.right_local_index]
+    assert len(own) == 2
+    for bond in own:
+        assert np.abs(bond.right_image_shift).tolist() == [0, 0, 1]
+        np.testing.assert_allclose(
+            bond.vector_A, bond.right_image_shift @ info.rotated_lattice, atol=1e-8
+        )
+
 
 def test_synthetic_zigzag_chain_topology(cif_data_dir: str):
     """Chemistry of a chain follows a change of basis made by transform_cell."""
@@ -1120,6 +1267,155 @@ def test_synthetic_zigzag_chain_topology(cif_data_dir: str):
     assert Counter(m.get_chemical_formula() for m in supercell.molecules) == Counter(
         {"C6": 1}
     )
+
+
+def test_synthetic_chiral_methane_topology(cif_data_dir: str):
+    """A reflection mirrors the stored parity of a stereocentre, a rotation keeps it."""
+    from dataclasses import replace
+
+    from molcrys_kit.chemistry.annotation import annotate_chemistry
+    from molcrys_kit.io.cif import read_mol_crystal
+    from molcrys_kit.operations import transform_crystal_fractional
+    from molcrys_kit.structures.symmetry import FractionalAffineOperation
+
+    path = os.path.join(cif_data_dir, "synthetic_chiral_methane.cif")
+    _, n_atoms, _, formulas = _resolve(path)
+    assert n_atoms == 5
+    assert formulas == Counter({"Br1C1Cl1F1H1": 1})
+
+    crystal = read_mol_crystal(path)
+    annotate_chemistry(crystal)
+    molecule = crystal.molecules[0]
+    entity = molecule.chemical_entity
+    molecule.chemical_entity = replace(
+        entity,
+        atoms=tuple(
+            replace(atom, stereochemistry="@") if atom.element == "C" else atom
+            for atom in entity.atoms
+        ),
+    )
+    crystal._set_chemistry(
+        replace(crystal.chemistry, components=(molecule.chemical_entity,))
+    )
+
+    def parity(structure):
+        found = {
+            atom.stereochemistry
+            for atom in structure.molecules[0].chemical_entity.atoms
+            if atom.stereochemistry
+        }
+        assert found == {
+            atom.stereochemistry
+            for atom in structure.chemistry.components[0].atoms
+            if atom.stereochemistry
+        }
+        return found.pop()
+
+    turn = FractionalAffineOperation(np.diag([-1, -1, 1]), np.zeros(3))
+    inversion = FractionalAffineOperation(-np.eye(3), np.zeros(3))
+    mirror = FractionalAffineOperation(np.diag([1, 1, -1]), np.zeros(3))
+    assert parity(transform_crystal_fractional(crystal, turn)) == "@"
+    for operation in (inversion, mirror):
+        image = transform_crystal_fractional(crystal, operation)
+        assert parity(image) == "@@"
+        assert parity(transform_crystal_fractional(image, operation)) == "@"
+
+
+def test_synthetic_mixed_zigzag_chain_topology(cif_data_dir: str):
+    """The (100) surface cuts the C2 to O1 contact between adjacent cells."""
+    from molcrys_kit.io.cif import read_mol_crystal
+    from molcrys_kit.operations import generate_topological_slab
+
+    path = os.path.join(cif_data_dir, "synthetic_mixed_zigzag_chain.cif")
+    source = read_mol_crystal(path)
+    assert Counter(m.get_chemical_formula() for m in source.molecules) == {"C2O": 1}
+    assert source.get_connectivity_report().max_rank == 1
+    with pytest.warns(UserWarning, match="end at the slab surfaces"):
+        cut = generate_topological_slab(source, (1, 0, 0), layers=3)
+    assert Counter(m.get_chemical_formula() for m in cut.molecules) == {"C6O3": 1}
+    assert cut.get_connectivity_report().max_rank == 0
+    assert cut.metadata["slab_dangling_bonds"] == 2
+
+
+def test_synthetic_zigzag_chain_contacts_topology(cif_data_dir: str):
+    """Symmetry moves, slabs and replica assembly keep the bonds of a chain."""
+    from molcrys_kit.chemistry.annotation import annotate_chemistry
+    from molcrys_kit.io.cif import read_mol_crystal
+    from molcrys_kit.operations import (
+        assemble_replica_supercell,
+        build_symmetry_path_plan,
+        generate_topological_slab,
+        interpolate_symmetry_path,
+        transform_crystal_fractional,
+    )
+    from molcrys_kit.structures import MolecularCrystal
+    from molcrys_kit.structures.symmetry import FractionalAffineOperation
+
+    path = os.path.join(cif_data_dir, "synthetic_zigzag_chain.cif")
+    crystal = read_mol_crystal(path)
+    annotate_chemistry(crystal)
+
+    def lengths(structure):
+        return sorted(round(r.distance_A, 3) for r in structure.get_bond_records())
+
+    def formulas(structure):
+        return Counter(m.get_chemical_formula() for m in structure.molecules)
+
+    assert lengths(crystal) == [1.505, 1.505]
+
+    inversion = FractionalAffineOperation(-np.eye(3), np.array([0.3, 0.1, 0.0]))
+    assert lengths(transform_crystal_fractional(crystal, inversion)) == [1.505] * 2
+    # Exchanging the equivalent carbon sites realizes this inversion as a
+    # slide. The two parallel contacts must keep their individual images.
+    plan = build_symmetry_path_plan(crystal, inversion)
+    match = plan.provenance.correspondence.molecule_matches[0]
+    np.testing.assert_array_equal(match.atom_correspondence.source_to_target, [1, 0])
+    np.testing.assert_allclose(match.proper_rotation, np.eye(3), atol=1e-10)
+    initial = crystal.get_bond_records()
+    for frame in interpolate_symmetry_path(plan, n_images=3):
+        rows = frame.get_bond_records()
+        assert [b.right_image_shift for b in rows] == [
+            b.right_image_shift for b in initial
+        ]
+        np.testing.assert_allclose(
+            [b.vector_A for b in rows], [b.vector_A for b in initial], atol=1e-10
+        )
+
+    along = generate_topological_slab(crystal, (0, 0, 1), layers=2)
+    assert formulas(along) == Counter({"C2": 2})
+    assert lengths(along) == [1.505] * 4
+    with pytest.warns(UserWarning, match="end at the slab surfaces"):
+        across = generate_topological_slab(crystal, (1, 0, 0), layers=3)
+    assert formulas(across) == Counter({"C6": 1})
+    assert lengths(across) == [1.505] * 5
+    assert across.metadata["slab_dangling_bonds"] == 2
+
+    assembled = assemble_replica_supercell([crystal, crystal.copy()], (2, 1, 1), [0, 1])
+    restored = MolecularCrystal.from_ase_atoms(assembled.to_ase())
+    assert formulas(restored) == Counter({"C4": 1})
+    assert lengths(restored) == [1.505] * 4
+
+
+def test_synthetic_periodic_chain_guest_removal_topology(cif_data_dir: str):
+    """Removing a guest keeps the contacts of the chain beside it."""
+    from molcrys_kit.operations import generate_vacancy
+
+    path = os.path.join(
+        cif_data_dir, "synthetic_periodic_chain_disordered_guest.cif"
+    )
+    crystal, _, _, formulas = _resolve(path)
+    assert formulas == Counter({"C2": 1, "Cl1": 1})
+    chain = [r for r in crystal.get_bond_records() if r.distance_A > 0]
+
+    result = generate_vacancy(crystal, [{"species_id": "Cl_1", "count": 1}])
+
+    assert Counter(m.get_chemical_formula() for m in result.molecules) == Counter(
+        {"C2": 1}
+    )
+    assert sorted(r.distance_A for r in result.get_bond_records()) == pytest.approx(
+        sorted(r.distance_A for r in chain)
+    )
+    assert len(chain) == 2
 
 
 def test_olex2_embedded_fcf_topology(cif_data_dir: str):

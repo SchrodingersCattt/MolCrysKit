@@ -15,6 +15,7 @@ import numpy as np
 
 from ..constants.config import (
     KEY_ASSEMBLY,
+    KEY_ATOM_ID,
     KEY_DISORDER_GROUP,
     KEY_OCCUPANCY,
     REPLICA_SITE_MATCH_TOLERANCE_A,
@@ -56,7 +57,8 @@ def create_supercell(
     """
     input_disorder = _warn_if_unresolved_disorder(crystal)
     result = crystal.get_supercell(*scaling_factors)
-    result.metadata = copy.deepcopy(crystal.metadata)
+    # Keep reports generated for these copies ahead of any old source report.
+    result.metadata = {**copy.deepcopy(crystal.metadata), **result.metadata}
     result.metadata["input_disorder"] = input_disorder
     supercell_info = {
         "scaling_factors": [int(value) for value in scaling_factors],
@@ -280,7 +282,12 @@ def assemble_replica_supercell(
         dtype=float,
     )
     from ..constants.config import KEY_IMAGE_SHIFT
-    from ..structures._supercell_periodic import assemble_contacts, periodic_contacts
+    from ..structures._supercell_chemistry import attach_replica_chemistry
+    from ..structures._supercell_periodic import (
+        assemble_contacts,
+        copy_for_replica,
+        periodic_contacts,
+    )
 
     replica_contacts = {
         index: periodic_contacts(replica_list[index])
@@ -293,6 +300,7 @@ def assemble_replica_supercell(
     }
     new_molecules = []
     copy_contacts = {}
+    origins = []  # (replica, molecule, translation) of each copy
     provenance_cells = []
     for translation, replica_index in zip(translations, selected_indices):
         replica = replica_list[replica_index]
@@ -301,18 +309,21 @@ def assemble_replica_supercell(
                 copy_contacts[len(new_molecules)] = replica_contacts[replica_index][
                     source_molecule_index
                 ]
-            new_atoms = molecule.copy()
+            new_atoms = copy_for_replica(molecule)
+            new_atoms.set_cell(new_lattice)
+            new_atoms.set_pbc(reference_pbc)
             new_atoms.info.pop("atom_indices", None)
             new_atoms.info.pop("bond_records", None)
             new_atoms.info.pop("bond_pairs", None)
             new_atoms.info["source_replica_index"] = replica_index
             new_atoms.info["source_molecule_index"] = source_molecule_index
             new_atoms.info["unit_cell_translation"] = list(translation)
-            new_atoms.positions += np.dot(np.asarray(translation), reference_lattice)
+            steps = np.asarray(translation)
             if source_molecule_index not in replica_contacts[replica_index]:
-                new_atoms.positions -= np.dot(
-                    images[replica_index][source_molecule_index], reference_lattice
-                )
+                steps = steps - images[replica_index][source_molecule_index]
+            displacement = steps @ reference_lattice
+            new_atoms.positions += displacement
+            origins.append((replica_index, source_molecule_index, displacement))
             new_atoms.set_array(
                 KEY_IMAGE_SHIFT,
                 np.zeros((len(new_atoms), 3), dtype=int),
@@ -332,6 +343,10 @@ def assemble_replica_supercell(
 
     extra_arrays = {}
     for key in reference.extra_arrays:
+        # ASE may also have retained the source IDs in a fixed-width string
+        # array. Only the molecule arrays have the new, potentially longer IDs.
+        if key == KEY_ATOM_ID:
+            continue
         cell_arrays = []
         for replica_index in selected_indices:
             replica = replica_list[replica_index]
@@ -369,6 +384,8 @@ def assemble_replica_supercell(
         "cells": copy.deepcopy(provenance_cells),
     }
     if copy_contacts:
+        position = {id(molecule): i for i, molecule in enumerate(new_molecules)}
+        starts = np.cumsum([0] + [len(molecule) for molecule in new_molecules])
         new_molecules, left_out = assemble_contacts(
             new_molecules,
             copy_contacts,
@@ -376,6 +393,17 @@ def assemble_replica_supercell(
             new_lattice,
             reference_pbc,
         )
+        # A contact may cross an axis that was not replicated. Only a
+        # genuinely reassembled molecule loses its one-to-one source.
+        def origin(molecule):
+            if id(molecule) in position:
+                return origins[position[id(molecule)]]
+            first = molecule.info["atom_indices"][0]
+            index = np.searchsorted(starts, first, "right") - 1
+            replica, source, _ = origins[index]
+            return replica, source, None
+
+        origins = [origin(molecule) for molecule in new_molecules]
         if left_out:
             metadata["replica_supercell"]["contacts_left_out"] = left_out
             warnings.warn(
@@ -385,7 +413,7 @@ def assemble_replica_supercell(
                 stacklevel=2,
             )
 
-    return MolecularCrystal(
+    result = MolecularCrystal(
         new_lattice,
         new_molecules,
         reference_pbc,
@@ -393,6 +421,13 @@ def assemble_replica_supercell(
         metadata=metadata,
         extra_arrays=extra_arrays,
     )
+    attach_replica_chemistry(
+        {index: replica_list[index] for index in dict.fromkeys(selected_indices)},
+        result,
+        origins,
+        scale,
+    )
+    return result
 
 
 __all__ = ["assemble_replica_supercell", "create_supercell"]

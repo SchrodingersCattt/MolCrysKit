@@ -11,8 +11,6 @@ Tests cover:
 """
 
 import copy
-import os
-import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -272,6 +270,95 @@ def _edit_molecule(crystal, molecule_index, operation):
     if operation == "rotate_molecule":
         return rotate_molecule(crystal, molecule_index, [0.0, 0.0, 1.0], 90.0)
     raise AssertionError(operation)
+
+
+@pytest.mark.parametrize("builder", ["supercell", "replicas", "slab"])
+@pytest.mark.parametrize(
+    "operation", ["translate_atom", "translate_molecule", "rotate_molecule"]
+)
+def test_editing_a_replica_keeps_its_own_bond_endpoints(builder, operation):
+    from molcrys_kit.operations import (
+        assemble_replica_supercell, generate_topological_slab,
+    )
+
+    unit = MolecularCrystal.from_ase(
+        Atoms("OH", positions=[[1, 5, 5], [2, 5, 5]], cell=[10] * 3, pbc=True)
+    )
+    if builder == "supercell":
+        crystal = unit.get_supercell(2, 1, 1)
+    elif builder == "replicas":
+        crystal = assemble_replica_supercell([unit], (2, 1, 1), [0, 0])
+    else:
+        crystal = generate_topological_slab(unit, (0, 0, 1), layers=2)
+
+    # Populate a lazy graph before the edit, as a renderer or writer can do.
+    first, second = crystal.get_bond_records()
+    assert (second.left_global_index, second.right_global_index) == (2, 3)
+    edited = _edit_molecule(crystal, 1, operation)
+
+    unchanged, changed = edited.get_bond_records()
+    assert unchanged == first
+    _assert_public_contacts_follow_positions(crystal, edited, 1)
+    edge = edited.molecules[1].graph.edges[0, 1]
+    np.testing.assert_allclose(edge["vector"], changed.vector_A, atol=1e-8)
+    assert edge["distance"] == pytest.approx(changed.distance_A)
+
+
+def test_graph_only_edge_without_a_cached_vector_uses_the_crystal_lattice():
+    crystal = MolecularCrystal(
+        np.diag([10.0] * 3), [Atoms("CO", positions=[[0, 5, 5], [8.7, 5, 5]])]
+    )
+    crystal.molecules[0].graph.add_edge(0, 1, image_shift=[-1, 0, 0])
+
+    edited = translate_atom(crystal, 0, 0, [0, 0.1, 0])
+
+    (bond,) = edited.get_bond_records()
+    assert bond.vector_A == pytest.approx((-1.3, -0.1, 0))
+    edge = edited.molecules[0].graph[0][1]
+    np.testing.assert_allclose(edge["vector"], bond.vector_A, atol=1e-8)
+    assert edge["distance"] == pytest.approx(bond.distance_A)
+
+
+def test_an_edited_standalone_fragment_can_follow_another_molecule():
+    from molcrys_kit.operations import rotate_fragment_about_bond
+
+    fragment = CrystalMolecule(
+        Atoms("CCC", positions=[[1, 1, 1], [2.5, 1, 1], [3, 2.4, 1]]),
+        check_pbc=False,
+    )
+    fragment.get_graph()
+    edited = rotate_fragment_about_bond(fragment, 0, 1, 45)
+    crystal = MolecularCrystal(
+        np.diag([10.0] * 3), [Atoms("He", positions=[[5, 5, 5]]), edited]
+    )
+
+    endpoints = [
+        (b.left_global_index, b.right_global_index) for b in crystal.get_bond_records()
+    ]
+    assert endpoints == [(1, 2), (2, 3)]
+    assert "atom_indices" not in fragment.info
+
+
+@pytest.mark.parametrize("cached_vector", [True, False])
+def test_translation_preserves_a_graph_only_contact_across_the_cell(cached_vector):
+    crystal = MolecularCrystal.from_ase(
+        Atoms("OH", positions=[[1, 5, 5], [2, 5, 5]], cell=[10] * 3, pbc=True)
+    )
+    (molecule,) = crystal.molecules
+    molecule.info.pop("bond_records")
+    molecule.positions[1] += crystal.lattice[0]
+    molecule.graph.edges[0, 1]["image_shift"] = np.array([-1, 0, 0])
+    if not cached_vector:
+        del molecule.graph.edges[0, 1]["vector"]
+
+    edited = translate_atom(crystal, 0, 0, [0, 0.1, 0])
+
+    (bond,) = edited.get_bond_records()
+    assert bond.vector_A == pytest.approx((1, -0.1, 0))
+    edge = edited.molecules[0].graph.edges[0, 1]
+    assert tuple(edge["image_shift"]) == (-1, 0, 0)
+    np.testing.assert_allclose(edge["vector"], bond.vector_A, atol=1e-8)
+    assert edge["distance"] == pytest.approx(bond.distance_A)
 
 
 @pytest.mark.parametrize(
