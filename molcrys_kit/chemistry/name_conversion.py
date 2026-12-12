@@ -40,7 +40,7 @@ from .naming import (
 )
 from .reference_naming import lookup_reference_name, lookup_reference_smiles
 from .representation import normalize_kekule_aromatic
-from .stereo import assign_stereochemistry
+from .stereo import StereoKind, assign_stereochemistry
 from .systematic_name import NamingParseError, SystematicName
 
 
@@ -678,33 +678,50 @@ def _parse_decorated(name: str):
                 ]
                 if not left or not right:
                     raise NamingParseError("stereo descriptor has no matching double bond")
-                # A conjugated polyene shares the single bond between two
-                # double bonds. Keep a marker that is already set and choose
-                # the free side so equal markers read back as E.
-                left_mark = bonds[left[0]].stereochemistry
-                right_mark = bonds[right[0]].stereochemistry
-
-                def _opposite(marker: str) -> str:
-                    return "\\" if marker == "/" else "/"
-
-                if left_mark not in {"/", "\\"} and right_mark not in {"/", "\\"}:
-                    bonds[left[0]] = replace(bonds[left[0]], stereochemistry="/")
-                    bonds[right[0]] = replace(
-                        bonds[right[0]],
-                        stereochemistry="/" if descriptor == "E" else "\\",
-                    )
-                elif left_mark in {"/", "\\"} and right_mark not in {"/", "\\"}:
-                    bonds[right[0]] = replace(
-                        bonds[right[0]],
-                        stereochemistry=left_mark if descriptor == "E" else _opposite(left_mark),
-                    )
-                elif right_mark in {"/", "\\"} and left_mark not in {"/", "\\"}:
-                    bonds[left[0]] = replace(
-                        bonds[left[0]],
-                        stereochemistry=right_mark if descriptor == "E" else _opposite(right_mark),
-                    )
-                entity = replace(entity, bonds=tuple(bonds))
+                entity = _encode_double_bond_descriptor(
+                    entity, bonds, chosen, left, right, descriptor
+                )
     return entity
+
+
+def _encode_double_bond_descriptor(entity, bonds, chosen, left, right, descriptor):
+    """Write directional bonds that read back as ``descriptor`` on ``chosen``.
+
+    The descriptor is defined on the CIP-senior ligands, which need not be the
+    bonds that carry the markers. Candidate markers are therefore checked with
+    the same assignment the forward namer uses. A conjugated polyene shares
+    the single bond between two double bonds; a marker that is already set is
+    kept and only the free side is chosen.
+    """
+    ends = {chosen.atom1_id, chosen.atom2_id}
+    directional = ("/", "\\")
+    for left_index in left:
+        for right_index in right:
+            free = [
+                index
+                for index in (left_index, right_index)
+                if bonds[index].stereochemistry not in directional
+            ]
+            options = [()]
+            for _index in free:
+                options = [(*head, marker) for head in options for marker in directional]
+            for markers in options:
+                trial = list(bonds)
+                for index, marker in zip(free, markers):
+                    trial[index] = replace(trial[index], stereochemistry=marker)
+                candidate = replace(entity, bonds=tuple(trial))
+                found = next(
+                    (
+                        item
+                        for item in assign_stereochemistry(candidate).descriptors
+                        if item.kind == StereoKind.DOUBLE_BOND
+                        and item.center_atom_id in ends
+                    ),
+                    None,
+                )
+                if found is not None and found.descriptor == descriptor:
+                    return candidate
+    raise NamingParseError("stereo descriptor could not be encoded")
 
 
 def _parse_functional_acyclic(name: str):
