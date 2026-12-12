@@ -209,7 +209,9 @@ components of the log strain, constrains the trace in both linear step
 models, and retracts trials onto the intersection with the strain ball.
 Log volume interpolates linearly on each curve interval, so extrema at knots
 bound the entire kinematic curve. The report gives that curve's volume range.
-Exported Cartesian chord cells also need their own volume check.
+Exported Cartesian chord cells also need their own volume check; section 7.2
+states which acceptance scope each such verdict covers. The bound and its trace
+retraction are the shared `VolumeRatioBound` of that section.
 On the volume-constrained route, each previous contact witness is also a
 lower bound on the next trial's full sampled contact loss. Restoration can
 reject a trial through those witnesses before spending another periodic
@@ -762,6 +764,117 @@ sample when each positive-weight soft target satisfies its component tolerances
 and the norm of the contact overlaps is within the kinematics position
 tolerance. The per-term costs retain their computed values.
 It is a local numerical method: failure to converge does not prove infeasibility.
+
+## 7.2 Cell-deformation constraints and acceptance scopes
+
+`molcrys_kit.kinematics.cell_constraints` bounds functions of the cell strain of
+a model with a variable cell: the six Cartesian log-strain coordinates `s` of
+`CellChart`, `L(s) = L_ref @ expm(S(s))`, with `ln(V / V_ref) = s_0 + s_1 + s_2`.
+It reuses `CellChart` (strain tensor, Frobenius norm, derivatives), `clip_state`
+(the strain-ball projection), the `KinematicConstraint` protocol and
+`BOUND_TOLERANCE`; it adds only the constraint family and the scoped acceptance
+below.
+
+| Constraint | Bounded quantity | Projection onto its own set |
+| --- | --- | --- |
+| `VolumeRatioBound(lower, upper)` | `V / V_ref` | trace shift, exact |
+| `TotalLogStrainBound(max_norm=None)` | `‖S‖_F` (default: the chart's `max_strain`) | radial scaling of `clip_state`, exact |
+| `PrincipalStrainBound(lower, upper)` | every eigenvalue of `S` | eigenvalue clipping, exact |
+| `ReferenceAxisShear(bounds, pairs, axes)` | engineering shear `2 S'_pq` in an orthonormal axis frame | clip in the frame, exact |
+| `ReferencePathDeviation(reference, max_norm)` | `‖S - S_ref(progress)‖_F` against a `ReferenceCellPath` | ball around the reference strain, exact |
+
+`VolumeRatioBound` is the implementation behind
+`IntervalContactOptions.volume_ratio_bounds`. The deviation is a difference of
+log strains in the shared reference chart; it is not the log strain of the
+relative deformation `F_ref^-1 F`, and the two agree only when the strains
+commute.
+
+A `CellConstraintSet` composes any number of members on one chart and offers
+four views of the same definitions:
+
+* **State check** (`check`): per component value, bounds, margin
+  (`min(value - lower, upper - value)`, negative when violated), violation and
+  a satisfied flag, for a `KinematicState`, a strain vector or a lattice. The
+  chart's own strain ball is a member (`chart_max_strain`) unless switched off.
+* **Projection** (`project`): the result says whether a feasible point was
+  reached. `unchanged`: nothing was violated. `exact`: projecting onto one
+  violated member already satisfies all of them, so the result is the
+  Frobenius-nearest feasible strain. `converged`: Dykstra alternating
+  projection reached feasibility, nearest up to its tolerance. `unreached`: no
+  feasible point inside the iteration budget; this is not a proof that the
+  intersection is empty. Only the cell block of a `KinematicState` changes.
+  `VolumeRatioBound.retract` keeps the restoration's single-pass retraction,
+  which is feasible but not necessarily the nearest strain.
+* **Optimizer constraints** (`kinematic_constraints`): one `CellKinematicConstraint`
+  per member, an inequality `KinematicConstraint` with one row per finite bound
+  and an analytic Jacobian on the `cell` block, for `solve_kinematic_ik`,
+  `optimize_kinematic_states` and `validate_kinematic_path`. The optimizers apply
+  one shared constraint to every free frame and refuse a request whose frozen
+  frame already violates it (`infeasible_constraints`). A constraint that reads
+  the progress of its state (`ReferencePathDeviation`) is therefore bound to a
+  single progress, which suits IK and single-state checks; whole-path
+  acceptance is `check_path`. The eigenvalue derivative of
+  `PrincipalStrainBound` is not unique where the extreme eigenvalue is
+  repeated.
+* **Diagnostics**: `CellStateReport`, `CellProjection`, `CellPathReport` and
+  `ScopeVerdict` all provide `to_dict()` with JSON-serializable content.
+
+### Acceptance scopes
+
+A bound can hold in three different senses. `CellConstraintSet.check_path`
+verifies each member over each requested scope and names the scope in every
+verdict (`ScopeVerdict.scope`), together with what the verdict does *not*
+imply (`not_implied`) and a plain-language `claim`.
+
+| Scope | Verified over | Implies nothing about |
+| --- | --- | --- |
+| `control_nodes` | the stored control nodes only | the curve, any chord |
+| `continuous_curve` | every progress value of the curve | chords |
+| `derived_chords` | straight segments between consecutive nodes in one `ChordChart` | the curve; chords of the other chart |
+
+The curve of a `KinematicPath` is linear in the log-strain chart between its
+control knots, so its chord in the `log_strain` chart is the curve itself. An
+exporter that interpolates cells instead draws the `lattice` chord
+(`(1 - t) L_0 + t L_1`, fractional coordinates fixed). The two chords differ and
+so do their verdicts. A `CellCurve` can also carry an arbitrary continuous
+`function` through the same nodes; the nodes and the node-derived chords are
+then unaffected.
+
+Each verdict also names its evidence (`ScopeVerdict.evidence`):
+
+* `nodes`: every node was evaluated (exhaustive for that scope).
+* `analytic`: a bound that holds on the whole scope. Every member's margin is a
+  concave function of the log strain (affine, norm, or extreme eigenvalue), and a
+  curve that is linear in log strain between breakpoints attains its minimum
+  margin at a breakpoint. Evaluating the nodes (plus the knots of a
+  `ReferenceCellPath.piecewise_linear` reference) therefore decides the whole
+  native curve and every log-strain chord. The determinant along a lattice chord
+  is a cubic in the chord parameter, so the volume ratio on lattice chords is
+  also bounded exactly; the cubic's extrema are located analytically.
+* `sampled`: declared points only. The verdict records the declared progress
+  gap, the realized gap and the tolerance (`ScopeVerdict.sampling`), is
+  `sampled_satisfied` when no sample violates, and claims nothing between the
+  samples. A violated sample is a real witness and stays `violated`.
+
+| Member | nodes | native curve | log-strain chords | lattice chords |
+| --- | --- | --- | --- | --- |
+| `VolumeRatioBound` | nodes | analytic | analytic | analytic |
+| total strain, principal strain, shear | nodes | analytic | analytic | sampled |
+| `ReferencePathDeviation`, reference with knots | nodes | analytic | analytic | sampled |
+| `ReferencePathDeviation`, reference without knots | nodes | sampled | sampled | sampled |
+| any member on a `CellCurve` with a custom `function` | nodes | sampled | analytic | per member as above |
+
+The same constraint can therefore pass at the nodes and fail between them. Two
+nodes with equal volume `(1.2, 0.85, 1)` and `(0.85, 1.2, 1)` (stretch factors)
+satisfy `VolumeRatioBound(0.96, 1.03)` at the nodes, on the native curve and on
+log-strain chords, while the lattice chord between them reaches `V / V_ref =
+1.0506` at its midpoint and violates the bound. A reference that touches the
+curve at both nodes but leaves it in between makes `ReferencePathDeviation` pass
+at the nodes and fail on the curve. `validate_kinematic_path(constraints=...)`
+evaluates constraints at the stored states, which is the `control_nodes` scope.
+
+This module checks and projects cell strains. It does not generate paths, run an
+NEB optimizer, or evaluate energies or forces.
 
 ## 8. Continuous paths
 
