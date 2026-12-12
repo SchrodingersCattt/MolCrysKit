@@ -301,11 +301,13 @@ def transform_crystal_fractional(
             }
         },
     )
-    for index, moved in positions.items():
-        _move_by_lattice_symmetry(
+    motions = {
+        index: _move_by_lattice_symmetry(
             result.molecules[index], moved, operation.rotation, result.lattice
         )
-    _adopt_molecule_entities(result)
+        for index, moved in positions.items()
+    }
+    _adopt_molecule_entities(result, motions)
     return result
 
 

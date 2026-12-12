@@ -11,7 +11,7 @@ import hashlib
 import warnings
 
 from dataclasses import replace
-from typing import List, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 try:
     from ase import Atoms
@@ -248,8 +248,8 @@ def _move_by_lattice_symmetry(
     positions: np.ndarray,
     rotation: np.ndarray,
     lattice: np.ndarray,
-) -> None:
-    """Move ``molecule`` by a symmetry of ``lattice``, contacts and all.
+) -> Callable:
+    """Move a molecule and return the same operation for alternative entities.
 
     ``rotation`` is the fractional linear part ``R`` of the operation and
     ``positions`` are the old ones under ``f @ R.T`` plus one translation. A
@@ -288,20 +288,26 @@ def _move_by_lattice_symmetry(
         molecule.arrays[KEY_IMAGE_SHIFT] = (
             molecule.arrays[KEY_IMAGE_SHIFT] @ coefficients
         )
-    molecule.chemical_entity = _entity_in_new_cell(
-        molecule.chemical_entity,
-        molecule.arrays.get(KEY_ATOM_ID, ()),
-        np.zeros((len(molecule), 3), dtype=int),
-        coefficients,
-        cartesian,
-        lattice,
-        translation,
-    )
-    if np.linalg.det(cartesian) < 0:
-        molecule.chemical_entity = _mirrored_entity(molecule.chemical_entity)
+
+    def moved_entity(entity):
+        moved = _entity_in_new_cell(
+            entity,
+            molecule.arrays.get(KEY_ATOM_ID, ()),
+            np.zeros((len(molecule), 3), dtype=int),
+            coefficients,
+            cartesian,
+            lattice,
+            translation,
+        )
+        return _mirrored_entity(moved) if np.linalg.det(cartesian) < 0 else moved
+
+    molecule.chemical_entity = moved_entity(molecule.chemical_entity)
+    return moved_entity
 
 
-def _adopt_molecule_entities(crystal: "MolecularCrystal") -> None:
+def _adopt_molecule_entities(
+    crystal: "MolecularCrystal", motions: dict[int, Callable] | None = None
+) -> None:
     """Give ``crystal.chemistry`` the entities its molecules now carry."""
     if crystal.chemistry is None:
         return
@@ -312,9 +318,26 @@ def _adopt_molecule_entities(crystal: "MolecularCrystal") -> None:
         for entity in (molecule.chemical_entity for molecule in crystal.molecules)
         if entity is not None
     }
+    alternatives = crystal.chemistry.alternatives
+    if motions and alternatives:
+        # Each candidate has its own bond orders, images and parity. Carry
+        # those through the same motion without replacing the candidate.
+        by_atoms = {
+            frozenset(crystal.molecules[i].arrays[KEY_ATOM_ID]): move
+            for i, move in motions.items()
+        }
+
+        def moved_alternative(part):
+            ids = frozenset(atom.atom_id for atom in getattr(part, "atoms", ()))
+            return by_atoms[ids](part) if ids in by_atoms else part
+
+        alternatives = tuple(
+            tuple(moved_alternative(part) for part in option) for option in alternatives
+        )
     crystal._set_chemistry(
         replace(
             crystal.chemistry,
+            alternatives=alternatives,
             components=tuple(
                 entities.get(
                     frozenset(atom.atom_id for atom in getattr(part, "atoms", ())),

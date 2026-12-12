@@ -6,6 +6,7 @@ while preserving molecular topology during the cutting process.  It also
 provides termination enumeration and Tasker-aware termination selection.
 """
 
+import copy
 import warnings
 import numpy as np
 from dataclasses import dataclass, field, replace
@@ -13,9 +14,13 @@ from typing import Tuple, List, Dict, Optional
 from math import gcd
 from functools import reduce
 
-from ..structures._supercell_periodic import assemble_contacts, periodic_contacts
+from ..structures._supercell_periodic import (
+    assemble_contacts,
+    periodic_contacts,
+    unwrap_contact_images,
+)
 from ..structures.crystal import MolecularCrystal
-from ..structures.molecule import _strip_stale_frac_arrays
+from ..structures.molecule import _rotate_bond_vectors, _strip_stale_frac_arrays
 from ..constants.config import KEY_IMAGE_SHIFT
 from ..utils.geometry import reduce_surface_lattice, orient_lattice
 
@@ -134,6 +139,31 @@ class _FrameData:
     shifted_mols: list                # molecules with centroid z_frac in [0, 1)
     inv_rotated_lattice: np.ndarray   # (3, 3)
     contacts: dict = field(default_factory=dict)  # of periodic components
+
+
+def _surface_molecules(crystal, contacts):
+    """Unwrap from the source contacts before orienting or cutting a cell."""
+    molecules = crystal.get_unwrapped_molecules()
+    for index, molecule in enumerate(molecules):
+        source = crystal.molecules[index]
+        if index in contacts:
+            # A custom bond scale can give a different spanning forest from
+            # the default distance search. Lift whole finite components first.
+            images = unwrap_contact_images(len(source), contacts[index])
+            molecule.positions[:] = source.positions + images @ crystal.lattice
+            molecule.arrays[KEY_IMAGE_SHIFT] = images + source.arrays.get(
+                KEY_IMAGE_SHIFT, 0
+            )
+        # ASE can supply a graph without records. Its edges may be outside
+        # the default distance threshold, even within a single image.
+        if source.info.get("bond_records") or source._graph is None:
+            continue
+        molecule._graph = copy.deepcopy(source._graph)
+        if index in contacts:
+            for first, second, data in molecule.graph.edges(data=True):
+                i, j = sorted((first, second))
+                data["image_shift"] = images[i] - images[j] + data.get("image_shift", 0)
+    return molecules
 
 
 def _join_contacts(
@@ -318,6 +348,7 @@ class TopologicalSlabGenerator:
     that would reach beyond a surface are left out with a ``UserWarning``, and
     ``metadata["slab_dangling_bonds"]`` counts the bond ends this leaves open
     on atoms kept in the slab, one for each contact a surface cuts (not atoms).
+    A UserWarning reports when slab construction omits attached chemistry.
     """
 
     def __init__(self, crystal: MolecularCrystal):
@@ -382,13 +413,11 @@ class TopologicalSlabGenerator:
         surface_area = np.linalg.norm(np.cross(a_vec, b_vec))
 
         # 5. Get unwrapped molecules and rotate their positions
-        unwrapped_molecules = self.crystal.get_unwrapped_molecules()
-        rotated_mols = []
-        for mol in unwrapped_molecules:
-            positions = mol.get_positions() @ M  # right-mult
-            mol_rot = mol.copy()
-            mol_rot.positions = positions
-            rotated_mols.append(mol_rot)
+        contacts = periodic_contacts(self.crystal)
+        rotated_mols = _surface_molecules(self.crystal, contacts)
+        for mol in rotated_mols:
+            mol.positions = mol.get_positions() @ M
+            _rotate_bond_vectors(mol, M)
 
         # 6. Compute inverse lattice for fractional coordinates
         inv_rotated_lattice = np.linalg.inv(rotated_lattice)
@@ -412,7 +441,7 @@ class TopologicalSlabGenerator:
             surface_area=surface_area,
             shifted_mols=shifted_mols,
             inv_rotated_lattice=inv_rotated_lattice,
-            contacts=periodic_contacts(self.crystal),
+            contacts=contacts,
         )
 
     def _build_with_shift(
@@ -541,6 +570,15 @@ class TopologicalSlabGenerator:
 
         # Chains, layers and frameworks keep the contacts inside the slab.
         metadata = {}
+        if self.crystal.chemistry is not None or any(
+            mol.chemical_entity is not None for mol in self.crystal.molecules
+        ):
+            warnings.warn(
+                "Slab construction omits attached chemistry. Re-annotate the "
+                "slab before using chemical entities.",
+                UserWarning,
+                stacklevel=3,
+            )
         if frame.contacts:
             all_mols, dangling = _join_contacts(
                 frame, all_mols, layers, output_lattice
@@ -555,6 +593,8 @@ class TopologicalSlabGenerator:
                 )
 
         for mol in all_mols:
+            mol.set_cell(output_lattice)
+            mol.set_pbc((True, True, False))
             fractional = mol.get_positions() @ inv_output_lattice
             image_shifts = np.zeros((len(mol), 3), dtype=int)
             image_shifts[:, :2] = np.floor(
@@ -1128,6 +1168,7 @@ def _apply_tasker2_correction(
     z_shift = original_min_z - min_z_corr
     for mol in corrected_mols:
         mol.positions[:, 2] += z_shift
+        mol.set_cell(new_lattice)
 
     corrected_slab = MolecularCrystal(
         lattice=new_lattice,

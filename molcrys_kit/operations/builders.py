@@ -15,6 +15,7 @@ import numpy as np
 
 from ..constants.config import (
     KEY_ASSEMBLY,
+    KEY_ATOM_ID,
     KEY_DISORDER_GROUP,
     KEY_OCCUPANCY,
     REPLICA_SITE_MATCH_TOLERANCE_A,
@@ -56,7 +57,8 @@ def create_supercell(
     """
     input_disorder = _warn_if_unresolved_disorder(crystal)
     result = crystal.get_supercell(*scaling_factors)
-    result.metadata = copy.deepcopy(crystal.metadata)
+    # Keep reports generated for these copies ahead of any old source report.
+    result.metadata = {**copy.deepcopy(crystal.metadata), **result.metadata}
     result.metadata["input_disorder"] = input_disorder
     supercell_info = {
         "scaling_factors": [int(value) for value in scaling_factors],
@@ -304,6 +306,8 @@ def assemble_replica_supercell(
                     source_molecule_index
                 ]
             new_atoms = molecule.copy()
+            new_atoms.set_cell(new_lattice)
+            new_atoms.set_pbc(reference_pbc)
             new_atoms.info.pop("atom_indices", None)
             new_atoms.info.pop("bond_records", None)
             new_atoms.info.pop("bond_pairs", None)
@@ -341,6 +345,10 @@ def assemble_replica_supercell(
 
     extra_arrays = {}
     for key in reference.extra_arrays:
+        # ASE may also have retained the source IDs in a fixed-width string
+        # array. Only the molecule arrays have the new, potentially longer IDs.
+        if key == KEY_ATOM_ID:
+            continue
         cell_arrays = []
         for replica_index in selected_indices:
             replica = replica_list[replica_index]

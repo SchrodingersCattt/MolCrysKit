@@ -1,7 +1,8 @@
 # Bond data under frame changes
 
-**Status: proposal. Nothing here is implemented.** The current behaviour is
-pinned by `tests/unit/operations/test_bond_data_invariants.py`.
+The regression matrix in `tests/unit/operations/test_bond_data_invariants.py`
+checks the current contracts. The shared frame-change operation proposed
+below is future work.
 
 ## The problem
 
@@ -24,14 +25,30 @@ shifts and coordinates stored beside them.
 
 ## What the matrix finds
 
-The gaps recorded in `KNOWN_GAPS` come from a few causes.
+The matrix normalises a record to the stored atom positions with
+`n = right_image_shift - site_image_j + site_image_i`. It compares oriented
+atom IDs, the integer offset, bond role, vector and length. Reversing a bond
+reverses both its vector and offset. A simple graph must represent every
+distinct non-self pair and may choose one of its parallel contacts. Full
+records keep self contacts and all parallel images. Replica tests follow
+source labels and lattice translations through replication and cutting.
+
+A finite molecule can have nonzero offsets. Only residual translations around
+cycles constrain a rigid rotation in a fixed cell. The symmetry path lifts
+the molecule for fitting and returns each atom to its source image convention.
+Fractional symmetry operations move the alternative chemical assignments
+along with the selected components. Open axes keep their absolute coordinates.
+
+The remaining gaps in `KNOWN_GAPS` have two causes.
 
 | Cause | Operations |
 |---|---|
 | The shared position setter moves records and graph vectors, not embedded coordinates | translations, rotations, perturbations, interpolations |
 | A new `MolecularCrystal` is built without `chemistry` | molecule edits, removals, chemical edit, `interpolate_crystal_vc` |
-| Chemistry, or the report that it was left out, is dropped silently | `reorient_crystal`, slab generation, `create_supercell` |
-| Supercell graph edges keep the unwrapped separation | the supercell builders |
+
+Reorientation and slab construction warn when they omit attached chemistry.
+The supercell builders record unavailable copies in
+`metadata["molcrys_supercell_chemistry"]`.
 
 A partly annotated crystal cannot be read back from its own `to_ase`. That is
 deliberate, so the matrix lists it as intended. Direct writes (`set_positions`, `Atoms.rotate`) bypass every refresh and are
@@ -81,9 +98,7 @@ The strict `xfail` marks fail as soon as a gap closes, so the table cannot lag.
 
 1. Move embedded coordinates in the shared position setter.
 2. Assemble `crystal.chemistry` in the constructor.
-3. Keep the report of `get_supercell` in `create_supercell`, and give slabs
-   chemistry or a report.
-4. Add `coefficients` and `images` to the setter; use it from
+3. Extend the setter with `coefficients` and `images`. Use it from
    `transform_cell`, `transform_crystal_fractional` and `reorient_crystal`,
    replacing their separate refresh helpers.
 

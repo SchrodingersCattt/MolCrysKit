@@ -11,6 +11,8 @@
   layers those join form one molecule. Bonds ending at a surface are left out
   with a warning; `metadata["slab_dangling_bonds"]` counts the bond ends this
   leaves open on atoms kept in the slab, one for each contact a surface cuts.
+  Slab generation and crystal reorientation warn when they omit chemistry.
+  Both keep finite contacts recovered with custom ASE bonding thresholds.
 - `transform_crystal_fractional` turns the contacts, graphs and chemical
   entities with the molecules. A rotated chain used to keep the old lattice
   translation, which stretched its bonds across the cell. For an inversion or
@@ -18,13 +20,17 @@
   used to describe the mirror image's opposite hand. An operation that carries a
   periodic axis onto a non-periodic one now raises `ValueError`; it used to
   leave bond images on an axis the crystal is not periodic along.
+  Open coordinates remain unfolded. Alternative chemical assignments follow
+  the same symmetry operation as their molecules.
   `build_symmetry_path_plan` now refuses a rotation that would turn the period
   of a periodic component: a chain may still turn about the direction it
-  repeats along, a layer or framework may not turn.
+  repeats along, a layer or framework may not turn. Finite molecules can
+  rotate across a cell face after the planner unwraps them for the fit.
 - `assemble_replica_supercell` replicates chemical entities as `get_supercell`
   does, under the atom IDs of the copies, and reports those it leaves out. The
   entities used to keep the IDs of the source, so the result could not be read
-  back from `to_ase`.
+  back from `to_ase`. `create_supercell` keeps the chemistry report alongside
+  the input metadata and build history.
 - `SiteRecord.image_shift` agrees with `BondRecord.right_image_shift`. With
   atoms outside the home cell, as from `from_ase` input, or after atoms were
   moved across a cell face, the two could not rebuild the bond vector.

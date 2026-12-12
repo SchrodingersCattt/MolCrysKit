@@ -215,8 +215,15 @@ Structure-changing workflows. Prefer functional helpers for simple tasks and cla
 - Perturb/rotate: `apply_gaussian_displacement_molecule`, `apply_gaussian_displacement_crystal`, `apply_directional_displacement`, `apply_random_rotation`, `rotate_molecule_at_center`, `rotate_molecule_at_com`
 - Chemical editing: `ChemicalAtomMapping`, `ChemicalEdit`, `CrystalEditSpec`, `CrystalInventory`, `PlacementPolicy`, `MoleculeInsertion`, `StoichiometryPolicy`, `PackingTransferPlan`, `CounterfactualStatus`, `CounterfactualResult`, `RelaxationProtocol`, `apply_chemical_edit`, `transfer_packing`, `periodic_clash_diagnostics`, `write_cf0`; see [placement, inventories, refusals and protocols](chemical_edit.md). These symbols are also lazy attributes of the top-level package.
 - Build/edit: `assemble_replica_supercell`, `create_supercell`, `translate_atom`, `translate_molecule`, `rotate_molecule`, `replace_molecule`, `MoleculeManipulator`, `MoleculeClashError`
+  - `create_supercell` preserves the chemistry report from `get_supercell`
+    alongside the source metadata and build history. Both it and
+    `assemble_replica_supercell` identify unavailable copies in
+    `metadata["molcrys_supercell_chemistry"]` for annotated inputs.
   - `assemble_replica_supercell` keeps the contacts of periodic components. Where replicas unwrap a component differently, its atoms take one lattice image per site. A contact that leaves a cell is kept when the atom it reaches records it too, or when the replica there lacks the atom it came from. Contacts the replicas do not determine are left out with a warning and counted in `metadata['replica_supercell']['contacts_left_out']`. A finite molecule that one replica stores a lattice vector away from where the first selected replica has it is moved onto the same site.
 - Surface: `generate_topological_slab`, `TopologicalSlabGenerator`, `TerminationInfo`, `enumerate_terminations`, `generate_slabs_with_terminations`, `get_surface_basis`
+  - Slab construction keeps periodic bonds inside the cut, reports dangling
+    bond ends in `metadata["slab_dangling_bonds"]` when present, and warns
+    when it omits attached chemistry. Re-annotate the slab as needed.
 - Reorientation: `reorient_crystal`, `ReorientationInfo`. Site and bond images
   use the reoriented lattice basis. The operation warns when it omits attached
   chemistry. Re-annotate the result before using chemical entities.
