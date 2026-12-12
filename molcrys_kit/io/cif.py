@@ -451,6 +451,7 @@ def _build_molecule_graph(
     exclude_indices: Optional[set[int]] = None,
     bond_scale: float = 1.0,
     explicit_bonds: Optional[List[Tuple[int, int]]] = None,
+    explicit_bonds_only: bool = False,
 ) -> nx.Graph:
     """Build molecule membership and periodic-image bond provenance.
 
@@ -558,6 +559,8 @@ def _build_molecule_graph(
         compatible &= sym_op_indices[i_list].astype(int, copy=False) == sym_op_indices[
             j_list
         ].astype(int, copy=False)
+    if explicit_bonds_only:
+        compatible[:] = False
 
     i_list = i_list[compatible]
     j_list = j_list[compatible]
@@ -630,6 +633,9 @@ def _build_molecule_graph(
     # additive within each symmetry image, while a long or unusual template
     # bond cannot disappear merely because it exceeds the heuristic cutoff.
     if explicit_bonds:
+        # The simple graph holds the first published contact of each pair; the
+        # records keep them all.
+        published_edges: set[Tuple[int, int]] = set()
         for raw_edge in explicit_bonds:
             try:
                 left, right = int(raw_edge[0]), int(raw_edge[1])
@@ -643,9 +649,10 @@ def _build_molecule_graph(
             if not (
                 0 <= left < len(atoms)
                 and 0 <= right < len(atoms)
-                and left != right
                 and left not in excluded
                 and right not in excluded
+                # An atom bonds itself only through another image.
+                and (left != right or np.any(edge_attributes.get("image_shift", 0)))
             ):
                 continue
             if left > right:
@@ -696,7 +703,9 @@ def _build_molecule_graph(
                 "order_known": bool(edge_attributes.get("order_known")),
                 "kind": edge_attributes.get("kind"),
             }
-            crystal_graph.add_edge(left, right, **edge_payload)
+            if left != right and (left, right) not in published_edges:
+                published_edges.add((left, right))
+                crystal_graph.add_edge(left, right, **edge_payload)
             key = (
                 min(left, right),
                 max(left, right),
@@ -805,6 +814,7 @@ def identify_molecules(
     explicit_bonds: Optional[List[Tuple[int, int]]] = None,
     *,
     disorder_policy: str = "as_refined",
+    explicit_bonds_only: bool = False,
 ) -> List[CrystalMolecule]:
     """
     Identify discrete molecular units using robust vector-based unwrapping.
@@ -831,6 +841,9 @@ def identify_molecules(
     orientation, copying ordered atoms into each. Shell construction applies
     ``"major"`` itself; pass it here only when the molecules should already
     be occupied states. See :mod:`molcrys_kit.analysis.disorder.policy`.
+
+    ``explicit_bonds_only=True`` skips distance-based perception, so only
+    ``explicit_bonds`` connect atoms.
     """
     from ..constants.config import (
         KEY_ASSEMBLY,
@@ -847,6 +860,7 @@ def identify_molecules(
         exclude_indices=exclude_indices,
         bond_scale=bond_scale,
         explicit_bonds=explicit_bonds,
+        explicit_bonds_only=explicit_bonds_only,
     )
     components = _component_atom_indices(
         crystal_graph,
@@ -2564,6 +2578,11 @@ def read_mol_crystal(
         Path to the CIF file.
     bond_thresholds : dict, optional
         Custom dictionary with atom pairs as keys and bonding thresholds as values.
+        A CIF written from a ``rigid_fractional_com`` transform is normally read
+        with its own bond table; passing a dictionary, even an empty one, or a
+        ``bond_scale`` other than 1 perceives bonds from distances instead.
+        Without either, such a file is refused when its table does not reproduce
+        the molecules it declares.
     max_atoms : int, optional
         Optional maximum molecule size passed to molecule identification.
     bond_scale : float
@@ -2730,6 +2749,8 @@ def read_mol_crystal(
             return not (left_group and right_group and left_group != right_group)
 
         pairs: list[tuple] = []
+        # One entry per contact: two atoms may meet through several images.
+        seen_contacts: set[tuple] = set()
 
         def _append_image_pair(left, right, expected_left, expected_right, attributes):
             # Retained sites may be wrapped independently by expansion, but the
@@ -2741,9 +2762,18 @@ def read_mol_crystal(
             ).astype(int)
             if left > right:
                 left, right, shift = right, left, -shift
-            pair = (int(left), int(right))
-            if pair not in {(item[0], item[1]) for item in pairs}:
-                pairs.append((*pair, {**attributes, "image_shift": shift}))
+            elif left == right:
+                # An atom bonded to its own image. Of ``s`` and ``-s``, the one
+                # whose first non-zero component is negative is kept.
+                first = next((value for value in shift if value), 0)
+                if first == 0:
+                    return
+                if first > 0:
+                    shift = -shift
+            key = (int(left), int(right), tuple(int(value) for value in shift))
+            if key not in seen_contacts:
+                seen_contacts.add(key)
+                pairs.append((key[0], key[1], {**attributes, "image_shift": shift}))
 
         for record in records:
             bond_attributes = _bond_attributes_from_record(record)
@@ -2804,8 +2834,6 @@ def read_mol_crystal(
                                         for right in _matching_candidates(
                                             expected_right, right_images
                                         ):
-                                            if left == right:
-                                                continue
                                             _append_image_pair(
                                                 left,
                                                 right,
@@ -2854,8 +2882,6 @@ def read_mol_crystal(
                                     for right in _matching_candidates(
                                         expected_right, right_candidates
                                     ):
-                                        if left == right:
-                                            continue
                                         _append_image_pair(
                                             left,
                                             right,
@@ -3044,14 +3070,43 @@ def read_mol_crystal(
         else (),
         lattice_matrix=disorder_info.lattice_matrix,
     )
-    molecules = identify_molecules(
-        atoms,
-        bond_thresholds=bond_thresholds,
-        max_atoms=max_atoms,
-        bond_scale=bond_scale,
-        explicit_bonds=explicit_bonds,
-        disorder_policy=disorder_policy,
+    perception = {
+        "bond_thresholds": bond_thresholds,
+        "max_atoms": max_atoms,
+        "bond_scale": bond_scale,
+        "explicit_bonds": explicit_bonds,
+        "disorder_policy": disorder_policy,
+    }
+    # A rigid cell transform keeps the molecules it was given however close the
+    # new cell packs them, and writes their full bond table.  Perceiving bonds
+    # from distances again would turn those contacts into chemistry, so a table
+    # that does not reproduce the declared molecules is refused.  Files without
+    # that record, and callers who ask for their own perception, keep the
+    # ordinary path.
+    transform = disorder_info.cif_chemistry.get("cell_transform") or {}
+    declared = list(disorder_info.molecule_ids)
+    authoritative = (
+        transform.get("position_mode") == "rigid_fractional_com"
+        and bool(disorder_info.cif_chemistry.get("molcrys_provenance"))
+        and bond_thresholds is None
+        and bond_scale == 1.0
+        and len(declared) == len(atoms)
+        and all(value >= 0 for value in declared)
     )
+    if authoritative:
+        molecules = identify_molecules(atoms, explicit_bonds_only=True, **perception)
+        found = [
+            {declared[index] for index in molecule.info["atom_indices"]}
+            for molecule in molecules
+        ]
+        if len(found) != len(set(declared)) or any(len(ids) != 1 for ids in found):
+            raise ValueError(
+                "The CIF bond table does not reproduce the molecules the file "
+                "declares. To perceive bonds from distances instead, pass "
+                "bond_thresholds={} to read_mol_crystal."
+            )
+    else:
+        molecules = identify_molecules(atoms, **perception)
 
     pbc = (True, True, True)
     cif_chemistry = dict(disorder_info.cif_chemistry)
@@ -3329,6 +3384,9 @@ def _parse_cif_asu(
     atoms.set_array(KEY_SITE_SYMMETRY_ORDER, np.array(site_sym_orders, dtype=int))
     atoms.set_array(KEY_UISO, asu_uiso)
     atoms.set_array(KEY_U_CART, asu_u_cart)
+    transform = _extract_cif_chemistry(data_block).get("cell_transform")
+    if transform:
+        atoms.info["cell_transform"] = transform
 
     return atoms, sym_ops, lattice
 
@@ -3382,6 +3440,18 @@ def _identify_molecules_asu_first(
 
     # Parse CIF to get only the asymmetric unit atoms
     asu_atoms, sym_ops, lattice = _parse_cif_asu(filepath, cif_text=cif_text)
+
+    transform = asu_atoms.info.get("cell_transform") or {}
+    if transform.get("position_mode") == "rigid_fractional_com":
+        # Only the standard reader applies the bond table such a file carries.
+        return read_mol_crystal(
+            filepath,
+            cif_text=cif_text,
+            bond_thresholds=bond_thresholds,
+            max_atoms=max_atoms,
+            bond_scale=bond_scale,
+            disorder_policy=disorder_policy,
+        )
 
     # Identify molecules on the asymmetric unit
     asu_molecules = identify_molecules(

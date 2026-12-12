@@ -32,10 +32,13 @@ boundary flags. Everything else stays in provenance.
 | `PolyhedronNetwork` / `SharedContact` / `PolyhedronComponent` | centre ids, `right_image_shift`, `pbc` | shells, shared vertices, contact relation, ambiguity, disorder policy, boundary diff |
 | Caller-supplied nodes and edges | ids, endpoints, image shift, `pbc` | JSON-scalar node and edge attributes |
 
-`analyze_periodic_topology` and `integer_translation_basis` remain the exact
-rank and Hermite implementations. The new algorithms call them. They do not
-reimplement the Hermite reduction. `PeriodicGraph.winding_cycles` is a
-separate optimized path and is not called.
+The periodic core owns exact quotient connectivity, cycle translations and
+Hermite reduction. The chemistry entry points delegate to that core.
+Coordination-shell analysis uses the same algorithms for its component and
+cycle records. Fragment chains keep a degree-two traversal in the core to
+preserve their signed winding and avoid building full quotient records.
+Domain-specific conversion lives in `molcrys_kit.periodic_adapters`, with
+lazy compatibility exports from `molcrys_kit.periodic`.
 
 ## Graph, embedding, and provenance
 
@@ -192,18 +195,17 @@ Each component then has a `TranslationSubgroup`:
 - `basis` is `integer_translation_basis` of those residuals. A lone
   `(2, 0, 0)` stays `(2, 0, 0)`. `(2, 0, 0)` together with `(3, 0, 0)`
   becomes `(1, 0, 0)`.
-- `independent_generators` is the subset selected by
-  `analyze_periodic_topology` on that component only. For the same pair the
-  independent generator is `(2, 0, 0)`. The two descriptions have the same
-  rank. They are not the same vectors.
-- `rank` is that common dimension, an integer from 0 to 3. The algorithm
-  raises if the Hermite rank and the topology rank disagree.
+- `independent_generators` is a deterministic independent subset of the
+  fundamental cycle translations. For the same pair the generator is
+  `(2, 0, 0)`. A different traversal may give different witnesses with the
+  same rank and Hermite basis.
+- `rank` is the dimension of the subgroup, from 0 to 3.
 
-`periodic_rank` is the maximum component rank. It is not the rank of the
-pooled translations. A chain along `a` and a separate chain along `b` have
-periodic rank 1. `analyze_periodic_topology`, called on a whole disconnected
-bond list, still pools those translations. Pass one component, or use
-`periodic_rank`, when the per-component answer is required.
+`periodic_rank` and `analyze_periodic_topology` take the maximum component
+rank. A chain along `a` and a separate chain along `b` have periodic rank 1.
+For a disconnected bond list, the chemistry adapter returns the witnesses
+of the first maximal-rank component in input order. The quotient API returns
+one subgroup for every component.
 
 `multiplicity` is the number of infinite-cover components of one quotient
 component. It is `None` when the rank is lower than the number of periodic
@@ -262,9 +264,10 @@ New root names, also available from `molcrys_kit.periodic`, are
 `molcrys_kit.periodic` exports the full surface listed in the
 `mck.periodic` section of [API & Capabilities](api.md).
 
-Large fragment-chain builds keep the disjoint-cycle fast path inside
-`winding_cycles`. Adapting a graph afterwards is a separate call. Do not
-replace a winding query in the builder with `analyze_periodic_graph`.
+Large fragment-chain builds call the core's degree-two traversal through
+`winding_cycles`. Chain orientation and original edge order decide the signed
+response. More general fragment graphs use the shared spanning-forest traversal
+with the legacy breadth-first ordering. Both preserve exact integer shifts.
 
 ## Out of scope for this contract
 

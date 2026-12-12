@@ -126,6 +126,7 @@ from .optimize import (
     optimize_kinematic_states,
 )
 from .contact_policy import ContactPolicy
+from .conserved_skeleton import ConservedBond, ConservedSkeleton
 from .tolerances import DEFAULT_TOLERANCES, KinematicTolerances
 from .attachments import (
     AttachmentFrame,
@@ -178,8 +179,22 @@ from .tasks import ObservableTarget, TaskReport
 from .joint_constraints import FixedJointConstraint
 from .transformed_observable import CosineObservable
 
+def __getattr__(name):
+    if name in {"TemplateKinematics", "materialize_molecular_instances"}:
+        from . import templates
+
+        value = getattr(templates, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
 __all__ = [
+    "TemplateKinematics",
+    "materialize_molecular_instances",
     "ContactPolicy",
+    "ConservedBond",
+    "ConservedSkeleton",
     "AttachmentFrame",
     "AtomDistance",
     "AtomPosition",

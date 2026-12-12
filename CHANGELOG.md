@@ -2,8 +2,107 @@
 
 ## Unreleased
 
+### Fixed
+
+- `annotate_chemistry` no longer counts a lattice vector twice for a bond that
+  crosses a cell face. `ChemicalBond.atom2_image_shift` is now counted from the
+  unwrapped `Embedding` instead of copied from `BondRecord.right_image_shift`,
+  which also corrects the bond lengths seen by `infer_chemistry`. A bond record
+  that does not match the coordinates now raises `ValueError`.
+- Stored bond vectors follow the atoms through perturbation, rotation,
+  translation, bond rotation, path interpolation, hydrogen conformer rotation,
+  replacement clash rotation, `reorient_crystal` and `transform_cell`, including
+  molecules whose coordinates lie outside the home cell.
+- Stored bond records are re-pointed when atoms are added or molecules dropped.
+  After `add_hydrogens` they could attach a contact vector to the wrong pair of
+  atoms.
+- Hydrogens added by `add_hydrogens` are bonded to the atom they were placed on,
+  in the molecule graph and in the bond records. Before, they had no bonds. The
+  result also keeps the input's bonds instead of perceiving them again from
+  geometry, which gave periodic components spurious contacts.
+- `add_hydrogens` no longer over-hydrogenates periodic components. H counts and
+  directions now include the contacts across cell boundaries, taken from the
+  bond records. In these components, cycles longer than 8 atoms are not treated
+  as rings, and `optimize_torsion` leaves the placed H alone.
+- `get_supercell` keeps the contacts of periodic components. Their replicas that
+  a contact joins now form one molecule, instead of one molecule per cell with
+  the bonds between cells missing.
+- `assemble_replica_supercell` keeps the contacts of periodic components in the
+  same way. A contact between two cells that the selected replicas do not
+  determine is left out with a warning. Replicas which unwrap a periodic
+  component differently no longer place two atoms on one site.
+- `to_ase` and `from_ase_atoms` keep the contacts that cross a cell boundary.
+  They were kept only for molecules that also had a self or parallel contact.
+- `write_cif` names the bonded periodic image in the `_geom_bond` rows of
+  periodic components. It used to point at the image nearest in the stored
+  molecule, so reading the file back added bonds many angstroms long.
+- `transform_cell` no longer moves a cached bond vector onto another periodic
+  contact of the same atom pair, as an identity transform could. A graph-only
+  bond across a cell boundary also keeps its vector and gets a re-counted
+  `image_shift` when the basis vectors are exchanged or sheared. Cached vectors
+  stay oriented from the lower atom index to the higher; some were reversed.
+- ASE/ExtXYZ chemistry metadata records how image shifts are counted. Graphs
+  saved by earlier releases are recounted from the coordinates, or rejected
+  when a bond could mean more than one periodic contact. Supercell replication
+  refuses the same ambiguity. A long bond is no longer replaced by its shorter
+  minimum image in that recount.
+- `get_bond_records` applies the `image_shift` of a bond held only by the
+  molecule graph. It used to report the separation of the stored atoms.
+- `write_cif` also writes contacts that only the bond records hold, such as an
+  atom bonded to its own image, and `read_mol_crystal` keeps every published
+  contact of an atom pair instead of the first.
+- `from_ase_atoms` no longer keeps records that miss the coordinates. Periodic
+  contacts follow slightly moved atoms; self or parallel contacts that cannot
+  follow raise `ValueError`. Reordered or deleted atoms are found by their IDs.
+- The ASE round trip keeps the bonds of disordered molecules. Perceiving them
+  again from geometry bonded the alternatives of one site to each other.
+- The ASE round trip of a structure annotated with periodic chemistry no longer
+  raises; the periodic graphs are carried like the finite ones.
+- `assemble_replica_supercell` no longer overlaps two molecules when replicas
+  store one molecule in different cells.
+- `transform_cell` refuses a change of basis that would move periodicity onto a
+  non-periodic lattice vector.
+- `transform_cell` renumbers the bond image shifts and translation generators
+  of attached chemistry after a change of basis, and moves embeddings into the
+  new cell. Only `rigid_fractional_com` used to update chemistry.
+- After a change of basis, `transform_cell` also renumbers
+  `BondRecord.right_image_shift` and `SiteRecord.image_shift`. Both kept the
+  old basis, so a record could name another contact than its vector.
+- `write_cif_asu` no longer drops bonds of a crystal read from a CIF. It took
+  crystal-wide atom numbers for molecule-local ones.
+- `get_supercell`, `assemble_replica_supercell`, `write_cif` and `to_ase` take
+  contacts from `get_bond_records`. A bond held only by a graph edge's
+  `image_shift`, or by a finite molecule stored on both sides of a cell face,
+  was stretched, misplaced or dropped.
+- `from_ase_atoms` counts the image of every chemical bond again from the atoms
+  it is given. After `atoms.wrap()` or any move by lattice vectors the attached
+  chemistry kept the old shifts. Bonds of atoms with their own images, and the
+  translation generators of periodic graphs, follow a change of cell basis. A
+  bond without one clear image now raises `ValueError`. `to_ase` stores the
+  bond records of annotated structures.
+
 ### Added
 
+- `MolecularCrystal.transform_cell` and `mck operate transform-cell` accept
+  `position_mode="rigid_fractional_com"`: each finite molecule or ion keeps its
+  intramolecular Cartesian vectors and its mass-weighted fractional centre of
+  mass. Periodic components, unresolved disorder, and malformed or
+  contradictory bond records are refused.
+  `check_cell_integrity` reports centre-of-mass drift, intramolecular change,
+  and short contacts for this mode. A CIF written from such a result is read
+  back with its bond table as the complete connectivity, so new contacts do not
+  merge molecules; if that table does not reproduce the declared molecules,
+  reading fails unless bond perception is requested. The two existing modes are
+  unchanged.
+- Experimental disorder decision model. `build_disorder_model` lists the
+  decisions, alternatives, and symmetry orbits that `method="enumerate"`
+  multiplies out. `DisorderModel.enumerate` applies `AllowedAlternatives`,
+  `ExcludedAlternatives`, `HomogeneousOrbit`, and `CoupleDecisions` before the
+  product is formed. Each replica records the requested assignment, the
+  assignment its kept sites realize, and whether the constraints still hold
+  (`DisorderProvenance.requested_assignment`, `realized_assignment`,
+  `constraint_status`). `optimal`, `random`, and `enumerate` are unchanged. See
+  `docs/disorder-decisions.md`.
 - Disorder policy for site-centred ligand shells and, when requested, for
   molecule identification. `disorder_realizations` exposes the same rules.
   `find_polyhedra` records `disorder_policy` and `disorder_component_ids`.
@@ -58,6 +157,20 @@
   (`N-propylformamide`, `(butylsulfanyl)pentane`, `hexyl hydroperoxide`).
 - Substitutive fragment naming reuses one CIP assignment per entity. Peptide-sized
   graphs no longer repeat that assignment once per substituent.
+- `E`/`Z` from OpenSMILES directional bonds is read on the CIP-senior ligand of
+  each alkene end. `C/C(F)=C/C` and `F/C(C)=C\C` are one stereoisomer and now
+  share `(2Z)-2-fluorobut-2-ene`; the first was previously labelled `E`. A name
+  with `E`/`Z` is parsed back with the same rule.
+- A chain with only prefix substituents keeps its double bonds in the parent.
+  `CC(F)=CC` is `2-fluorobut-2-ene`; the non-strict result was previously the
+  alkane name `2-fluorobutane`. A chain with a triple bond is refused instead
+  of being named as saturated.
+- N-substituted amides are named by one rule for any unbranched alkanamide
+  parent and any combination of unbranched alkyl, `alkan-n-yl`,
+  `hydroxymethyl`, and `phenyl` on nitrogen (`N-ethyl-N-methylformamide`,
+  `N,N-dimethylacetamide`, `N-phenylacetamide`). Two hydroxymethyl groups are
+  `N,N-bis(hydroxymethyl)`; `N-(propan-2-yl)formamide` replaces the earlier
+  aldehyde-style name `1-[[propan-2-yl]amino]methanal`.
 
 ### Notes
 

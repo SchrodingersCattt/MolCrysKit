@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 
+from ..constants.config import PERIODIC_NEIGHBOR_TOLERANCE_A
 from .models import (
     BondKind,
     ChemicalAtom,
@@ -13,8 +14,10 @@ from .models import (
     Evidence,
     EvidenceSource,
     FiniteChemicalEntity,
+    ImageShift,
     InferenceStatus,
     PeriodicChemicalEntity,
+    Vector3,
 )
 from .source import apply_published_bond_types
 from .topology import analyze_periodic_topology
@@ -22,6 +25,39 @@ from .topology import analyze_periodic_topology
 
 class ChemistryIndeterminateError(ValueError):
     """Raised when strict annotation encounters unresolved chemistry."""
+
+
+def _embedding_image_shift(
+    embedding: Embedding,
+    atom1_id: str,
+    atom2_id: str,
+    vector_A: Vector3,
+    periodic_axes: tuple[bool, bool, bool],
+) -> ImageShift:
+    """Return the image of ``atom2`` that realises ``vector_A`` in ``embedding``.
+
+    A bond record counts its image shift from the source sites, while the
+    embedding holds the unwrapped molecule. The shift is therefore read from
+    the contact vector, whichever source image each site was recorded in.
+
+    Raises ``ValueError`` when no lattice translation on the periodic axes
+    turns the embedded separation into ``vector_A``: the record then describes
+    other coordinates.
+    """
+    remainder = np.subtract(vector_A, embedding.vector(atom1_id, atom2_id))
+    images = np.zeros(3, dtype=int)
+    if embedding.cell_A is not None:
+        cell = np.asarray(embedding.cell_A, dtype=float)
+        images = np.rint(np.linalg.solve(cell.T, remainder)).astype(int)
+        images[~np.asarray(periodic_axes, dtype=bool)] = 0
+        remainder = remainder - images @ cell
+    if not np.allclose(remainder, 0.0, atol=PERIODIC_NEIGHBOR_TOLERANCE_A, rtol=0):
+        raise ValueError(
+            f"Bond record {atom1_id}-{atom2_id} does not match the current "
+            f"coordinates (off by {np.linalg.norm(remainder):.3g} A). Rebuild the "
+            "crystal from its coordinates after editing positions directly."
+        )
+    return tuple(int(image) for image in images)
 
 
 def annotate_chemistry(structure, *, strict: bool = False) -> CrystalChemistry:
@@ -55,6 +91,7 @@ def annotate_chemistry(structure, *, strict: bool = False) -> CrystalChemistry:
     if strict and (sites or bonds):
         raise ChemistryIndeterminateError(warning)
 
+    periodic_axes = tuple(bool(value) for value in structure.pbc)
     components = []
     bond_type_notes: list[str] = []
     for molecule_index, molecule in enumerate(structure.molecules):
@@ -80,24 +117,6 @@ def annotate_chemistry(structure, *, strict: bool = False) -> CrystalChemistry:
             )
             for site in molecule_sites
         )
-        entity_bonds = tuple(
-            ChemicalBond(
-                atom1_id=site_by_global[bond.left_global_index].site_id,
-                atom2_id=site_by_global[bond.right_global_index].site_id,
-                order=None,
-                kind=BondKind.UNKNOWN,
-                atom2_image_shift=bond.right_image_shift,
-                evidence=(evidence,),
-            )
-            for bond in bonds_by_molecule.get(molecule_index, ())
-        )
-        published = (getattr(structure, "metadata", {}) or {}).get("cif_chemistry", {})
-        entity_bonds, bond_type_warnings = apply_published_bond_types(
-            atoms,
-            entity_bonds,
-            published.get("published_bonds") if isinstance(published, dict) else None,
-        )
-        bond_type_notes.extend(bond_type_warnings)
         embedding = Embedding(
             coordinates_A=tuple(
                 (site.site_id, site.cartesian_position_A) for site in molecule_sites
@@ -111,6 +130,29 @@ def annotate_chemistry(structure, *, strict: bool = False) -> CrystalChemistry:
             else None,
             evidence=(evidence,),
         )
+        entity_bonds = []
+        for bond in bonds_by_molecule.get(molecule_index, ()):
+            atom1_id = site_by_global[bond.left_global_index].site_id
+            atom2_id = site_by_global[bond.right_global_index].site_id
+            entity_bonds.append(
+                ChemicalBond(
+                    atom1_id=atom1_id,
+                    atom2_id=atom2_id,
+                    order=None,
+                    kind=BondKind.UNKNOWN,
+                    atom2_image_shift=_embedding_image_shift(
+                        embedding, atom1_id, atom2_id, bond.vector_A, periodic_axes
+                    ),
+                    evidence=(evidence,),
+                )
+            )
+        published = (getattr(structure, "metadata", {}) or {}).get("cif_chemistry", {})
+        entity_bonds, bond_type_warnings = apply_published_bond_types(
+            atoms,
+            entity_bonds,
+            published.get("published_bonds") if isinstance(published, dict) else None,
+        )
+        bond_type_notes.extend(bond_type_warnings)
         net_charge = (
             sum(atom.formal_charge for atom in atoms if atom.formal_charge is not None)
             if atoms and all(atom.formal_charge is not None for atom in atoms)
@@ -119,7 +161,7 @@ def annotate_chemistry(structure, *, strict: bool = False) -> CrystalChemistry:
         topology = analyze_periodic_topology(
             tuple(atom.atom_id for atom in atoms),
             entity_bonds,
-            periodic_axes=tuple(bool(value) for value in structure.pbc),
+            periodic_axes=periodic_axes,
         )
         entity_warnings = (warning, *bond_type_warnings)
         if topology.rank:
@@ -146,8 +188,11 @@ def annotate_chemistry(structure, *, strict: bool = False) -> CrystalChemistry:
                 evidence=(evidence,),
                 warnings=entity_warnings,
             )
-        molecule.chemical_entity = entity
         components.append(entity)
+
+    # Attach only once every molecule has been accepted.
+    for molecule, entity in zip(structure.molecules, components):
+        molecule.chemical_entity = entity
 
     ordered_atom_ids = tuple(
         site.site_id for site in sorted(sites, key=lambda site: site.global_index)

@@ -23,10 +23,16 @@ import numpy as np
 
 from ..constants.config import (
     KEY_ATOM_ID,
+    KEY_FORMAL_CHARGE,
+    KEY_FORMAL_CHARGE_KNOWN,
     KEY_FRAC_X,
     KEY_FRAC_Y,
     KEY_FRAC_Z,
     KEY_IMAGE_SHIFT,
+    KINEMATICS_FRAME_CHORD_CONTACT_EVALUATIONS as _FRAME_INFO_CHORD_CONTACT_EVALUATIONS,
+    KINEMATICS_FRAME_CHORD_CONTACT_LOSS as _FRAME_INFO_CHORD_CONTACT_LOSS,
+    KINEMATICS_FRAME_CHORD_CONTACT_STATUS as _FRAME_INFO_CHORD_CONTACT_STATUS,
+    KINEMATICS_FRAME_CHORD_CV as _FRAME_INFO_CHORD_CV,
     KINEMATICS_FRAME_CONTACT_POLICY as _FRAME_INFO_CONTACT_POLICY,
     KINEMATICS_FRAME_CONTACT_POLICY_ORIGIN as _FRAME_INFO_CONTACT_POLICY_ORIGIN,
     KINEMATICS_FRAME_CONTACT_POLICY_SCOPE as _FRAME_INFO_CONTACT_POLICY_SCOPE,
@@ -38,6 +44,8 @@ from ._path_core import (
     copy_crystal_with_molecule_positions,
     materialize_atoms_frame,
 )
+from .kinematic_arc import ArcLengthSampling, ArcLengthSchedule
+from .path_sampling import PathSampling, UniformIndexSampling, _resolve_export_progress, sample_path_frames
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
     from ase import Atoms
@@ -46,7 +54,6 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from ..kinematics.inverse import FitResult
     from ..kinematics.model import KinematicModel
     from ..structures.crystal import MolecularCrystal
-    from .kinematic_arc import ArcLengthSampling, ArcLengthSchedule
     from .kinematic_path import KinematicPath
 
 #: Per-frame provenance recorded in ``Atoms.info`` and crystal ``metadata``.
@@ -55,6 +62,7 @@ _FRAME_INFO_LAMBDA = "kinematic_lambda"
 _FRAME_INFO_SOURCE = "kinematic_path_source"
 _FRAME_INFO_BRANCH = "kinematic_branch_policy"
 _FRAME_INFO_APPROXIMATE = "kinematic_approximate"
+_FRAME_INFO_REACTIVE_TOPOLOGY = "kinematic_reaction_topology"
 
 #: Coordinate-dependent arrays that must never reach an intermediate frame.
 _STALE_FRAME_ARRAYS = (
@@ -62,6 +70,10 @@ _STALE_FRAME_ARRAYS = (
     KEY_FRAC_Y,
     KEY_FRAC_Z,
     KEY_IMAGE_SHIFT,
+)
+_REACTIVE_FRAME_ARRAYS = (
+    "molecule_index", "mck_molecule_id", KEY_FORMAL_CHARGE, KEY_FORMAL_CHARGE_KNOWN,
+    "stereochemistry", "cip_code", "stereo",
 )
 
 #: Largest tolerated deviation of an exported frame cell from the state
@@ -273,29 +285,64 @@ def _refresh_atom_entity(
     atoms.info["kinematic_stereochemistry_verified"] = False
 
 
-def _export_records(path: "KinematicPath", nodes: str,
-                    sampling: ArcLengthSampling | ArcLengthSchedule | None = None) -> list[tuple[int, Any, float]]:
-    """Select stored samples for export.
+def _chord_contact_frame_info(schedule: "ArcLengthSchedule") -> dict[str, Any]:
+    """Schedule diagnostics exposed on exported trajectory frames."""
+    info = {
+        _FRAME_INFO_CHORD_CONTACT_STATUS: schedule.chord_contact_status(),
+        _FRAME_INFO_CHORD_CONTACT_EVALUATIONS: int(schedule.chord_contact_evaluations),
+        _FRAME_INFO_CHORD_CV: float(schedule.chord_cv),
+    }
+    if schedule.chord_contact_loss_A2 is not None:
+        info[_FRAME_INFO_CHORD_CONTACT_LOSS] = float(schedule.chord_contact_loss_A2)
+    return info
+
+
+def _enforce_chord_contact_strict(schedule: "ArcLengthSchedule", *, strict: bool) -> None:
+    if not strict:
+        return
+    status = schedule.chord_contact_status()
+    if status in {"incomplete", "violated"}:
+        raise KinematicError(f"export chord contacts are {status}")
+
+
+def _match_stored_progress(
+    lambdas: np.ndarray, lam: float, *, atol: float = 1e-12,
+) -> tuple[int | None, float]:
+    """Map a schedule progress value onto a stored waypoint index when close enough.
+
+    Exact ``float`` identity is too brittle for progress grids (for example a
+    stored ``0.1 + 0.2`` versus a grid value of ``0.3``), so matching uses an
+    absolute tolerance instead of a float-keyed dictionary.
+    """
+    matches = np.flatnonzero(np.isclose(lambdas, float(lam), rtol=0.0, atol=atol))
+    if matches.size == 0:
+        return None, float(lam)
+    return int(matches[0]), float(lam)
+
+
+def _export_records(
+    path: "KinematicPath",
+    nodes: str,
+    sampling: PathSampling | ArcLengthSchedule | None,
+    require_waypoints: bool,
+    *,
+    strict: bool = False,
+) -> tuple[
+    list[tuple[int | None, Any, float, dict[str, Any] | None]],
+    "ArcLengthSchedule | None",
+]:
+    """Resolve export states, retaining their original indices when available.
 
     ``output`` keeps requested samples, waypoints, and resampled knots.
     Waypoints are additional output nodes: they are not folded into
     ``n_images``. Internal correction nodes stay on the path for sampled
     validation and are omitted here. ``stored`` exports every node. A path
-    without role labels exports every state for either choice.
+    without role labels exports every state for either choice. When arc
+    sampling is supplied, the resolved schedule is returned alongside the
+    records so adapters can publish chord-contact diagnostics.
     """
     if nodes not in {"output", "stored"}:
         raise KinematicError("export nodes must be 'output' or 'stored'")
-    if sampling is not None:
-        if nodes != "output":
-            raise KinematicError("arc sampling and stored-node export are mutually exclusive")
-        from .kinematic_arc import ArcLengthSchedule, _arc_schedule
-
-        schedule = sampling if isinstance(sampling, ArcLengthSchedule) else _arc_schedule(path, sampling)
-        grid = np.asarray(schedule.s_grid, dtype=float)
-        if (grid.ndim != 1 or len(grid) < 2 or not np.isfinite(grid).all() or np.any(np.diff(grid) <= 0)
-                or grid[0] != path.lambdas[0] or grid[-1] != path.lambdas[-1]):
-            raise KinematicError("invalid export schedule for this path's progress interval")
-        return [(i, path.evaluate(s), float(s)) for i, s in enumerate(grid)]
     states = tuple(path.states)
     lambdas = np.asarray(getattr(path, "lambdas", None), dtype=float)
     if lambdas.shape != (len(states),):
@@ -303,25 +350,88 @@ def _export_records(path: "KinematicPath", nodes: str,
             "the path lambda array must match the stored number of states"
         )
     roles = getattr(path, "node_roles", None)
-    selected: list[tuple[int, Any, float]] = []
-    for index, (state, lam) in enumerate(zip(states, lambdas)):
-        if nodes == "output" and roles is not None and roles[index] == "internal":
-            continue
-        selected.append((index, state, float(lam)))
-    if not selected:
+    eligible = [
+        index for index in range(len(states))
+        if nodes == "stored" or roles is None or roles[index] != "internal"
+    ]
+    if not eligible:
         raise KinematicError("the path has no samples in the requested export")
-    return selected
+    if sampling is None:
+        return [
+            (index, states[index], float(lambdas[index]), None) for index in eligible
+        ], None
+
+    index_sampling = isinstance(sampling, UniformIndexSampling)
+    schedule = None
+    if index_sampling:
+        selected = sample_path_frames(eligible, sampling=sampling)
+        samples = [(index, float(lambdas[index])) for index in selected]
+        strategy, settings = "uniform-index", {}
+    else:
+        if nodes == "stored":
+            name = (
+                "arc"
+                if isinstance(sampling, (ArcLengthSampling, ArcLengthSchedule))
+                else "progress"
+            )
+            raise KinematicError(
+                f"{name} sampling and stored-node export are mutually exclusive"
+            )
+        grid, strategy, settings, schedule = _resolve_export_progress(
+            path, lambdas, sampling
+        )
+        if schedule is not None:
+            _enforce_chord_contact_strict(schedule, strict=strict)
+        samples = [_match_stored_progress(lambdas, float(lam)) for lam in grid]
+
+    if require_waypoints and roles is not None:
+        retained = {index for index, _ in samples}
+        if any(
+            role == "waypoint" and index not in retained
+            for index, role in enumerate(roles)
+        ):
+            raise KinematicError("the export schedule omits required waypoints")
+
+    provenance = getattr(path, "provenance", {}) or {}
+    requested = provenance.get(
+        "requested_progress_count",
+        provenance.get("requested_frame_count", provenance.get("n_images", len(states))),
+    )
+    summary = {
+        "strategy": strategy,
+        "requested_frame_count": int(requested),
+        "stored_frame_count": len(states),
+        "eligible_frame_count": len(eligible),
+        "export_frame_count": len(samples),
+        "nodes": nodes,
+        "require_waypoints": require_waypoints,
+        **settings,
+    }
+    records = [
+        (
+            index,
+            states[index] if index_sampling else path.evaluate(lam),
+            lam,
+            {**summary, "export_index": ordinal, "source_index": index, "progress": lam},
+        )
+        for ordinal, (index, lam) in enumerate(samples)
+    ]
+    return records, schedule
 
 
 def _frame_info(
-    path: "KinematicPath", index: int, lam: float, *, include_contact_policy: bool = True
+    path: "KinematicPath", source_index: int | None, lam: float,
+    sampling_info: dict[str, Any] | None, *, include_contact_policy: bool = True,
 ) -> dict[str, Any]:
     """Provenance recorded on every materialised frame."""
     from ..kinematics.model import _path_is_approximate
 
     approximate = _path_is_approximate(path.model, getattr(path, "approximate", False))
+    frame_index = source_index
+    if sampling_info is not None and sampling_info["strategy"] != "uniform-index":
+        frame_index = sampling_info["export_index"]
     info = {
-        _FRAME_INFO_INDEX: int(index),
+        _FRAME_INFO_INDEX: frame_index,
         _FRAME_INFO_LAMBDA: float(lam),
         _FRAME_INFO_SOURCE: str(getattr(path, "source", "unknown")),
         _FRAME_INFO_BRANCH: str(getattr(path, "branch_policy", "unknown")),
@@ -339,6 +449,9 @@ def _frame_info(
         contact_policy.bind(path.model)
         info[_FRAME_INFO_CONTACT_POLICY] = contact_policy.to_dict()
         info[_FRAME_INFO_CONTACT_POLICY_ORIGIN] = "path"
+    topology = getattr(path.model, "reactive_topology", None)
+    if include_contact_policy and topology is not None:
+        info[_FRAME_INFO_REACTIVE_TOPOLOGY] = topology.to_dict()
     model_provenance = getattr(path.model, "provenance", {}) or {}
     for field in (
         "stereochemistry_verified",
@@ -395,8 +508,10 @@ def _frame_info(
         info["kinematic_certificate"] = "sampled"
         info["kinematic_revalidation_requires_model"] = True
     roles = getattr(path, "node_roles", None)
-    if roles is not None:
-        info["kinematic_node_role"] = str(roles[index])
+    if roles is not None and source_index is not None:
+        info["kinematic_node_role"] = str(roles[source_index])
+    if sampling_info is not None:
+        info["path_sampling"] = copy.deepcopy(sampling_info)
     provenance = getattr(path, "provenance", {}) or {}
     certificate = provenance.get("certificate")
     if certificate is not None:
@@ -421,10 +536,15 @@ def path_to_ase_images(
     *,
     template: "Atoms | None" = None,
     nodes: str = "output",
-    sampling: ArcLengthSampling | ArcLengthSchedule | None = None,
+    sampling: PathSampling | ArcLengthSchedule | None = None,
+    require_waypoints: bool = False,
     contact_policy_storage: Literal["frame", "trajectory"] | None = None,
+    strict: bool = False,
 ) -> list["Atoms"]:
-    """Materialise stored or arc-length-sampled path states as ASE frames.
+    """Materialise stored or sampled path states as ASE frames.
+
+    Pass ``require_waypoints=True`` to reject any schedule omitting a stored
+    waypoint. Explicit sampling records source and export indices separately.
 
     The template defaults to the model's reference structure (via
     ``MolecularCrystal.to_ase`` or the molecule itself) and is reordered onto
@@ -453,46 +573,77 @@ def path_to_ase_images(
     ``"trajectory"`` for one policy payload. Trajectory frames carry
     ``kinematic_contact_policy_scope="trajectory"``. The payload records input
     rules; reconstructing a path still requires explicit policy application.
+    Arc sampling also writes chord-contact diagnostics on every frame:
+    ``kinematic_chord_contact_status`` is one of ``not_checked``,
+    ``incomplete``, ``violated`` or ``clear``, with the matching evaluation
+    count, chord CV and residual loss when available. ``strict=True`` keeps
+    refinement best-effort until export, then refuses ``incomplete`` or
+    ``violated`` schedules.
     """
     model = _model_of(path)
     resolved = _resolve_template_atoms(model, template)
+    topology = getattr(model, "reactive_topology", None)
     policy_keys = (
         _FRAME_INFO_CONTACT_POLICY,
         _FRAME_INFO_CONTACT_POLICY_ORIGIN,
         _FRAME_INFO_CONTACT_POLICY_SCOPE,
+        _FRAME_INFO_REACTIVE_TOPOLOGY,
     )
+    drop_arrays = _STALE_FRAME_ARRAYS
+    if topology is not None:
+        from ..structures._chemistry_metadata import CHEMISTRY_INFO_KEY
+
+        policy_keys = (*policy_keys, CHEMISTRY_INFO_KEY)
+        drop_arrays = (*drop_arrays, *_REACTIVE_FRAME_ARRAYS)
     if any(key in resolved.info for key in policy_keys):
         resolved = resolved.copy()
         for key in policy_keys:
             resolved.info.pop(key, None)
     if contact_policy_storage is None:
-        contact_policy_storage = "frame" if sampling is None else "trajectory"
+        contact_policy_storage = (
+            "trajectory" if isinstance(sampling, (ArcLengthSampling, ArcLengthSchedule)) else "frame"
+        )
     if contact_policy_storage not in ("frame", "trajectory"):
         raise KinematicError("contact_policy_storage must be 'frame' or 'trajectory'")
     trajectory_policy = (contact_policy_storage == "trajectory"
                          and getattr(path, "contact_policy", None) is not None)
-    records = _export_records(path, nodes, sampling)
-    last_index = records[-1][0]
+    records, schedule = _export_records(
+        path, nodes, sampling, require_waypoints, strict=strict,
+    )
+    chord_info = _chord_contact_frame_info(schedule) if schedule is not None else None
     images: list[Atoms] = []
-    for index, state, lam in records:
+    fragments = np.empty(len(model.atom_ids), dtype=int) if topology is not None else None
+    if fragments is not None:
+        for component in model.view.components:
+            fragments[list(component.global_indices)] = component.index
+    for ordinal, (index, state, lam, sampling_info) in enumerate(records):
         positions = np.asarray(model.forward(state), dtype=float)
         info = _frame_info(
-            path, index, float(lam), include_contact_policy=not trajectory_policy or index == last_index
+            path, index, lam, sampling_info,
+            include_contact_policy=not trajectory_policy or ordinal == len(records) - 1,
         )
         if trajectory_policy:
             info[_FRAME_INFO_CONTACT_POLICY_SCOPE] = "trajectory"
+        if chord_info is not None:
+            info.update(chord_info)
         frame = materialize_atoms_frame(
             resolved,
             positions,
             info_updates=info,
-            drop_arrays=_STALE_FRAME_ARRAYS,
+            drop_arrays=drop_arrays,
         )
+        if sampling_info is not None and "kinematic_node_role" not in info:
+            frame.info.pop("kinematic_node_role", None)
         cell, pbc = _frame_cell(
             model, state, template_cell=resolved.cell, template_pbc=resolved.pbc
         )
         if cell is not None:
             frame.cell = cell
         frame.pbc = pbc
+        if fragments is not None:
+            frame.set_array("kinematic_fragment_index", fragments.copy())
+            if getattr(frame, "chemical_entity", None) is not None:
+                frame.chemical_entity = None
         _refresh_atom_entity(frame, cell, model.atom_ids)
         images.append(frame)
     return images
@@ -676,9 +827,13 @@ def crystal_frames_from_path(
     *,
     template: "MolecularCrystal | None" = None,
     nodes: str = "output",
-    sampling: ArcLengthSampling | ArcLengthSchedule | None = None,
+    sampling: PathSampling | ArcLengthSchedule | None = None,
+    require_waypoints: bool = False,
+    strict: bool = False,
 ) -> list["MolecularCrystal"]:
-    """Materialise stored or arc-length-sampled states as crystal frames.
+    """Materialise stored or sampled states as crystal frames.
+
+    Sampling and waypoint requirements have the same semantics as ASE export.
 
     A ``MolecularCrystal`` template is required (default:
     ``path.model.structure``). Flat forward-kinematics positions are split per
@@ -696,11 +851,18 @@ def crystal_frames_from_path(
     template cell. A model without a lattice keeps the template cell. Each
     frame is verified against the state expectation - atom ids, molecule
     partition, positions, pbc and cell - before it is returned, and records its
-    provenance in ``metadata``.
+    provenance in ``metadata``. Arc sampling records the same chord-contact
+    diagnostics as :func:`path_to_ase_images`, and ``strict=True`` refuses an
+    ``incomplete`` or ``violated`` schedule.
+
+    Export conserved skeleton paths as ASE images so the evolving path can
+    carry a fragment index together with its two declared endpoint graphs.
     """
     from ..structures.crystal import MolecularCrystal
 
     model = _model_of(path)
+    if getattr(model, "reactive_topology", None) is not None:
+        raise KinematicError("conserved skeleton paths require ASE frames from path_to_ase_images")
     if template is None:
         template = model.structure
     if not isinstance(template, MolecularCrystal):
@@ -710,7 +872,11 @@ def crystal_frames_from_path(
         )
     mapping = _molecule_index_map(template, model)
     frames: list[MolecularCrystal] = []
-    for index, state, lam in _export_records(path, nodes, sampling):
+    records, schedule = _export_records(
+        path, nodes, sampling, require_waypoints, strict=strict,
+    )
+    chord_info = _chord_contact_frame_info(schedule) if schedule is not None else None
+    for index, state, lam, sampling_info in records:
         positions = np.asarray(model.forward(state), dtype=float)
         positions_by_molecule = {
             molecule_index: positions[indices]
@@ -730,7 +896,13 @@ def crystal_frames_from_path(
         frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY, None)
         frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY_ORIGIN, None)
         frame.metadata.pop(_FRAME_INFO_CONTACT_POLICY_SCOPE, None)
-        frame.metadata.update(_frame_info(path, index, float(lam)))
+        frame.metadata.pop(_FRAME_INFO_REACTIVE_TOPOLOGY, None)
+        info = _frame_info(path, index, lam, sampling_info)
+        if chord_info is not None:
+            info.update(chord_info)
+        if sampling_info is not None and "kinematic_node_role" not in info:
+            frame.metadata.pop("kinematic_node_role", None)
+        frame.metadata.update(info)
         _verify_crystal_frame(frame, template, model, state, positions, mapping)
         frames.append(frame)
     return frames

@@ -13,6 +13,15 @@ BFDH_GEOMETRY_TOLERANCE = 1e-10
 # Cartesian tolerance passed to periodic neighbor searches, in Angstrom.
 PERIODIC_NEIGHBOR_TOLERANCE_A = 1e-8
 
+# Largest cycle treated as a chemical ring in a periodic component, in atoms.
+# Longer cycles there are pores of the net. Hydrogen completion also follows
+# periodic images far enough to close a ring of this size.
+PERIODIC_COMPONENT_MAX_RING_SIZE = 8
+
+# Cartesian tolerance, in Angstrom, for rigid-molecule cell transforms: bond
+# records versus coordinates, intramolecular vectors, and centre-of-mass drift.
+CELL_TRANSFORM_RIGID_TOLERANCE_A = 1e-8
+
 # Exact minimum-image lattice search (Fincke–Pohst shell enumeration).
 LATTICE_MIC_CELL_DET_EPS = 1e-12
 LATTICE_MIC_ROW_NORM_EPS = 1e-12
@@ -62,6 +71,13 @@ KEY_FRAC_Z = "frac_z"  # CIF fractional z-coordinate
 KEY_IMAGE_SHIFT = "image_shift"  # Integer lattice image, shape (n, 3)
 KEY_UISO = "uiso"  # Isotropic displacement U, Angstrom^2
 KEY_U_CART = "u_cart"  # Cartesian U tensor, flattened shape (n, 9)
+KEY_BOND_RECORDS_INFO = "_molcrys_bond_records"  # ASE info: serialized contacts
+# How far a serialized periodic contact vector may change, in Angstrom, and
+# still be taken for the same contact after its atoms moved.
+RESTORED_CONTACT_MAX_CHANGE_A = 0.5
+# Molecules of two unit-cell replicas occupy one site when their centres are
+# this close, in Angstrom, up to a lattice translation.
+REPLICA_SITE_MATCH_TOLERANCE_A = 2.0
 # Expansion bookkeeping for authoritative CIF bond images. These arrays are
 # derived while reading; they are not crystallographic site labels.
 KEY_SOURCE_ASU_INDEX = "mck_source_asu_index"
@@ -490,6 +506,10 @@ KINEMATICS_POSITION_TOL_A = 1e-8
 KINEMATICS_FIT_POSITION_TOL_A = 1e-6
 # Hard constraint residual classes: positions in Angstrom, angles in radians.
 KINEMATICS_CONSTRAINT_POSITION_TOL_A = 1e-6
+# Padding of the measured endpoint bond-length envelope for a declared skeleton.
+KINEMATICS_CONSERVED_BOND_TOLERANCE_A = 0.05
+# Maximum extra decompositions after a bounded-exact reaction fit is refused.
+KINEMATICS_REACTION_JOINT_RETRIES = 3
 KINEMATICS_CONSTRAINT_ANGLE_TOL_RAD = 1e-6
 KINEMATICS_STEREO_COSINE_TOL = 1e-6
 # Agreement between analytic tangent blocks and central finite differences.
@@ -523,11 +543,20 @@ KINEMATICS_FRAME_CONTACT_POLICY = "kinematic_contact_policy"
 KINEMATICS_FRAME_CONTACT_POLICY_ORIGIN = "kinematic_contact_policy_origin"
 KINEMATICS_FRAME_CONTACT_POLICY_SCOPE = "kinematic_contact_policy_scope"
 
+# Arc-export chord-contact diagnostics shared by ASE and crystal adapters.
+KINEMATICS_FRAME_CHORD_CONTACT_STATUS = "kinematic_chord_contact_status"
+KINEMATICS_FRAME_CHORD_CONTACT_LOSS = "kinematic_chord_contact_loss_A2"
+KINEMATICS_FRAME_CHORD_CONTACT_EVALUATIONS = "kinematic_chord_contact_evaluations"
+KINEMATICS_FRAME_CHORD_CV = "kinematic_chord_cv"
+
 # Trust region and regularization for a linearized interval-restoration step.
 KINEMATICS_RESTORATION_TANGENT_LIMIT = 0.12
 KINEMATICS_RESTORATION_REGULARIZATION = 0.01
 KINEMATICS_RESTORATION_LINEAR_ITERATIONS = 40
 KINEMATICS_RESTORATION_GRADIENT_BATCH = 32
+
+# Trial progress changes for local export chord refinement.
+KINEMATICS_CHORD_PROGRESS_FRACTIONS = (0.05, 0.10, 0.20, 0.30)
 
 # Soft torsion pull toward the reference joint value during contact-regularized
 # IK. It is much smaller than the default ring angle weight of 1 and is not a

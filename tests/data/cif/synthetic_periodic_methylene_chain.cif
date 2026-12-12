@@ -1,0 +1,25 @@
+# Synthetic infinite CH2 chain without hydrogens, running along a; one of its two
+# C-C bonds crosses a cell face. Constructed for regression only; not an
+# experimental structure.
+data_synthetic_periodic_methylene_chain
+_space_group_IT_number 1
+_space_group_name_H-M_alt 'P 1'
+_cell_length_a 2.55
+_cell_length_b 10
+_cell_length_c 10
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+loop_
+_space_group_symop_id
+_space_group_symop_operation_xyz
+1 x,y,z
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+C1 C 0.0000000000 0.5000000000 0.5000000000 1.0
+C2 C 0.5000000000 0.5800000000 0.5000000000 1.0

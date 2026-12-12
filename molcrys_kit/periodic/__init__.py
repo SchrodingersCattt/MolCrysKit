@@ -12,24 +12,6 @@ See ``docs/periodic-graph.md`` for orientation, gauge, basis, and migration
 conventions.
 """
 
-from .adapters import (
-    CallerGraphProvenance,
-    ChemicalGraphProvenance,
-    FragmentEdgeProvenance,
-    FragmentGraphProvenance,
-    GraphAttribute,
-    PeriodicGraphAdaptation,
-    PeriodicGraphProvenance,
-    PolyhedronGraphProvenance,
-    QuotientGraphProvenance,
-    adapt_caller_graph,
-    adapt_chemical_entity,
-    adapt_fragment_graph,
-    adapt_periodic_graph,
-    adapt_polyhedron_network,
-    fragment_graph_from_provenance,
-    to_periodic_quotient_graph,
-)
 from .algorithms import (
     ClosedWalkTranslation,
     CoverComponentFamily,
@@ -64,6 +46,41 @@ from .transforms import (
     replace_lattice,
     shift_embedding_origin,
 )
+
+# Keep adapters lazy: explicit adapter imports should not be necessary for maths.
+_ADAPTER_EXPORTS = {
+    "CallerGraphProvenance",
+    "ChemicalGraphProvenance",
+    "FragmentEdgeProvenance",
+    "FragmentGraphProvenance",
+    "GraphAttribute",
+    "PeriodicGraphAdaptation",
+    "PeriodicGraphProvenance",
+    "PolyhedronGraphProvenance",
+    "QuotientGraphProvenance",
+    "adapt_caller_graph",
+    "adapt_chemical_entity",
+    "adapt_fragment_graph",
+    "adapt_periodic_graph",
+    "adapt_polyhedron_network",
+    "fragment_graph_from_provenance",
+    "to_periodic_quotient_graph",
+}
+
+
+def __getattr__(name):
+    if name in _ADAPTER_EXPORTS:
+        from . import adapters
+
+        value = getattr(adapters, name)
+        globals()[name] = value
+        return value
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__():
+    return sorted(set(globals()) | set(__all__))
+
 
 __all__ = [
     "CallerGraphProvenance",

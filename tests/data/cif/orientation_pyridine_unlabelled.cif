@@ -1,0 +1,40 @@
+# Synthetic fixture. Same geometry and occupancies as
+# orientation_pyridine_labelled.cif with every disorder label removed (all
+# sites in group 0). Not a measured structure.
+data_pyridine_orientation
+_cell_length_a 12.0
+_cell_length_b 12.0
+_cell_length_c 12.0
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_symmetry_space_group_name_H-M 'P -1'
+_chemical_formula_sum 'C5 H5 N'
+_cell_formula_units_Z 2
+loop_
+_symmetry_equiv_pos_as_xyz
+'x, y, z'
+'-x, -y, -z'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+_atom_site_disorder_assembly
+_atom_site_disorder_group
+C2 C 0.35792 0.40031 0.30000 1.00 . .
+H2 H 0.40292 0.47826 0.30000 1.00 . .
+C3 C 0.24208 0.40031 0.30000 1.00 . .
+H3 H 0.19708 0.47826 0.30000 1.00 . .
+C5 C 0.24208 0.19969 0.30000 1.00 . .
+H5 H 0.19708 0.12174 0.30000 1.00 . .
+C6 C 0.35792 0.19969 0.30000 1.00 . .
+H6 H 0.40292 0.12174 0.30000 1.00 . .
+N1A N 0.41583 0.30000 0.30000 0.50 . .
+C4A C 0.18417 0.30000 0.30000 0.50 . .
+H4A H 0.09417 0.30000 0.30000 0.50 . .
+C1B C 0.41583 0.30000 0.30000 0.50 . .
+H1B H 0.50583 0.30000 0.30000 0.50 . .
+N4B N 0.18417 0.30000 0.30000 0.50 . .

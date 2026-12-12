@@ -101,6 +101,22 @@ from .interpolation import (
 
 from .conformational_interpolation import interpolate_molecule_with_internal_dofs
 
+from .coframe import (
+    CoFrameAmbiguousMappingError,
+    CoFrameCellError,
+    CoFrameConnectivityError,
+    CoFrameCorrespondenceError,
+    CoFrameEndpointError,
+    CoFrameError,
+    CoFrameMode,
+    CoFrameResidualContext,
+    CoFrameResidualPolicy,
+    CoFrameResidualPolicyError,
+    CoFrameStereoError,
+    CoFrameStereoPolicy,
+    interpolate_coframe,
+)
+
 from .reorientation import reorient_crystal, ReorientationInfo
 
 from .reactive_path import (
@@ -137,7 +153,21 @@ from .periodic_path import (
     interpolate_periodic_paths,
 )
 from .periodic_chain import build_periodic_chains
+from .packing import (
+    ArticulatedPolicy,
+    EnsemblePolicy,
+    PackingComponent,
+    PackingDomain,
+    PackingOptions,
+    PackingProblem,
+    PackingRegion,
+    PackingResult,
+    PackingStatus,
+    RigidPolicy,
+    pack_molecules,
+)
 from .kinematic_arc import ArcLengthMetric, ArcLengthSampling, ArcLengthSchedule
+from .path_sampling import PathSampling, UniformIndexSampling, UniformProgressSampling, sample_path_frames
 from .kinematic_interval import IntervalContactOptions
 from .kinematic_path import (
     KinematicOptimizationResult,
@@ -214,6 +244,17 @@ from .chemical_edit import (
 )
 
 __all__ = [
+    "ArticulatedPolicy",
+    "EnsemblePolicy",
+    "PackingComponent",
+    "PackingDomain",
+    "PackingOptions",
+    "PackingProblem",
+    "PackingRegion",
+    "PackingResult",
+    "PackingStatus",
+    "RigidPolicy",
+    "pack_molecules",
     "ChemicalAtomMapping",
     "ChemicalEdit",
     "CrystalEditSpec",
@@ -299,6 +340,19 @@ __all__ = [
     "match_molecules",
     "match_molecules_vc",
     "interpolate_molecule_with_internal_dofs",
+    "CoFrameAmbiguousMappingError",
+    "CoFrameCellError",
+    "CoFrameConnectivityError",
+    "CoFrameCorrespondenceError",
+    "CoFrameEndpointError",
+    "CoFrameError",
+    "CoFrameMode",
+    "CoFrameResidualContext",
+    "CoFrameResidualPolicy",
+    "CoFrameResidualPolicyError",
+    "CoFrameStereoError",
+    "CoFrameStereoPolicy",
+    "interpolate_coframe",
     "VCMoleculeMatch",
     "get_surface_basis",
     "reorient_crystal",
@@ -365,6 +419,10 @@ __all__ = [
     "ArcLengthMetric",
     "ArcLengthSampling",
     "ArcLengthSchedule",
+    "PathSampling",
+    "UniformIndexSampling",
+    "UniformProgressSampling",
+    "sample_path_frames",
     "IntervalContactOptions",
     "interpolate_kinematic",
     "optimize_kinematic_path",

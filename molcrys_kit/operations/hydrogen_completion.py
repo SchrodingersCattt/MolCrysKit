@@ -6,12 +6,24 @@ It builds a heuristic per-atom H plan, optionally corrects fragment H counts
 from CIF `_chemical_formula_moiety`, and then places hydrogens geometrically.
 """
 
+import copy
 import numpy as np
+import networkx as nx
 import warnings
 from typing import Dict, List, Optional
 from ase import Atoms
+from ..constants.config import (
+    KEY_IMAGE_SHIFT,
+    PERIODIC_COMPONENT_MAX_RING_SIZE,
+    PERIODIC_NEIGHBOR_TOLERANCE_A,
+)
+from ..structures.connectivity import classify_bond_role
 from ..structures.crystal import MolecularCrystal
-from ..structures.molecule import _strip_stale_frac_arrays
+from ..structures.molecule import (
+    _refresh_contiguous_bond_geometry,
+    _set_positions_carrying_bonds,
+    _strip_stale_frac_arrays,
+)
 from ..analysis.chemical_env import ChemicalEnvironment
 from ..analysis.formula_moiety import match_molecule_to_fragment, parse_moiety_string
 from ..utils.geometry import (
@@ -42,6 +54,13 @@ def add_hydrogens(
     is used as a per-fragment hydrogen-count correction before placement.  If
     the moiety value is absent, unknown (``?``), unparseable, or ambiguous, the
     function falls back to the heuristic result for the affected molecule.
+
+    Each added H is bonded to the atom it was placed on, in the molecule graph
+    and in the bond records. The input's bonds are kept.
+
+    In a periodic component the neighbours that set H counts and directions
+    are the contacts of ``crystal.get_bond_records()``, including those across
+    a cell boundary. ``optimize_torsion`` leaves such components as placed.
 
     Parameters
     ----------
@@ -92,6 +111,87 @@ def add_hydrogens(
     )
 
 
+def _neighbor_views(crystal: MolecularCrystal, unwrapped_molecules):
+    """Return what H planning reads for each molecule, and which are periodic.
+
+    A view is ``(graph, positions)``. For a finite molecule it is the unwrapped
+    copy with its geometry graph. A periodic component has no finite unwrapping:
+    its graph is built from ``crystal.get_bond_records()``, and image atoms for
+    the contacts that leave the copy are appended after its own atoms.
+    """
+    lattice = np.asarray(crystal.lattice, dtype=float)
+    inverse = np.linalg.pinv(lattice)
+    records = [[] for _ in unwrapped_molecules]
+    for record in crystal.get_bond_records():
+        records[record.molecule_index].append(record)
+
+    views = []
+    periodic = set()
+    for index, molecule in enumerate(unwrapped_molecules):
+        positions = molecule.get_positions()
+        contacts = [set() for _ in range(len(molecule))]
+        for record in records[index]:
+            left, right = record.left_local_index, record.right_local_index
+            offset = np.asarray(record.vector_A) - (positions[right] - positions[left])
+            shift = np.rint(offset @ inverse).astype(int)
+            if not np.allclose(
+                shift @ lattice, offset, rtol=0, atol=PERIODIC_NEIGHBOR_TOLERANCE_A
+            ):
+                continue  # the record does not describe these coordinates
+            if shift.any():
+                periodic.add(index)
+            contacts[left].add((right, tuple(shift.tolist())))
+            contacts[right].add((left, tuple((-shift).tolist())))
+        if index in periodic:
+            views.append(
+                _with_image_atoms(
+                    molecule.get_chemical_symbols(), positions, contacts, lattice
+                )
+            )
+        else:
+            views.append((molecule.graph, positions))
+    return views, periodic
+
+
+def _with_image_atoms(symbols, positions, contacts, lattice):
+    """Return a finite ``(graph, positions)`` around a periodic component.
+
+    ``contacts[atom]`` holds ``(neighbour, lattice shift)`` pairs. Atoms keep
+    their indices; images are added until a ring through any of them closes.
+    """
+    keys = [(atom, (0, 0, 0)) for atom in range(len(symbols))]
+    node_of = {key: node for node, key in enumerate(keys)}
+
+    def neighbors(key):
+        atom, shift = key
+        for other, step in sorted(contacts[atom]):
+            yield other, tuple(a + b for a, b in zip(shift, step))
+
+    frontier = list(keys)
+    for _ in range(PERIODIC_COMPONENT_MAX_RING_SIZE // 2):
+        added = []
+        for key in frontier:
+            for other in neighbors(key):
+                if other not in node_of:
+                    node_of[other] = len(keys)
+                    keys.append(other)
+                    added.append(other)
+        frontier = added
+
+    graph = nx.Graph(max_ring_size=PERIODIC_COMPONENT_MAX_RING_SIZE)
+    graph.add_nodes_from(
+        (node, {"symbol": symbols[atom]}) for node, (atom, _) in enumerate(keys)
+    )
+    for node, key in enumerate(keys):
+        graph.add_edges_from(
+            (node, node_of[other]) for other in neighbors(key) if other in node_of
+        )
+    image_positions = np.array(
+        [positions[atom] + np.dot(shift, lattice) for atom, shift in keys]
+    )
+    return graph, image_positions
+
+
 class HydrogenCompleter:
     """
     Class for adding hydrogen atoms to molecular crystals.
@@ -113,6 +213,11 @@ class HydrogenCompleter:
         self.crystal = crystal
         # Use unwrapped molecules to handle periodic boundary conditions properly
         self.unwrapped_molecules = crystal.get_unwrapped_molecules()
+        # Read first: collecting bond records fills missing graphs.
+        self._input_graphs = [molecule._graph for molecule in crystal.molecules]
+        self._views, self._periodic_molecules = _neighbor_views(
+            crystal, self.unwrapped_molecules
+        )
 
         # Import the constants here to avoid circular imports
         from ..constants.config import COORDINATION_RULES, BOND_LENGTHS
@@ -187,7 +292,7 @@ class HydrogenCompleter:
         anion_positions = []
         halides = {"F", "Cl", "Br", "I"}
 
-        for unwrapped_mol in self.unwrapped_molecules:
+        for unwrapped_mol, view in zip(self.unwrapped_molecules, self._views):
             symbols = unwrapped_mol.get_chemical_symbols()
             positions = unwrapped_mol.get_positions()
 
@@ -195,7 +300,7 @@ class HydrogenCompleter:
                 anion_positions.append(positions[0])
                 continue
 
-            chem_env = ChemicalEnvironment(unwrapped_mol)
+            chem_env = ChemicalEnvironment(view)
             for atom_idx, symbol in enumerate(symbols):
                 if symbol != "O":
                     continue
@@ -315,6 +420,7 @@ class HydrogenCompleter:
 
         # Create new molecules with hydrogen atoms added
         new_molecules = []
+        added_parents = []  # per molecule, the parent atom of each new H
         anion_positions = self._collect_anion_positions()
         cation_positions = self._collect_cation_positions()
         moiety_fragments = None
@@ -332,8 +438,9 @@ class HydrogenCompleter:
             new_atoms = unwrapped_mol.copy()
 
             # Create chemical environment analyzer for this molecule
+            graph, view_positions = self._views[mol_idx]
             chem_env = ChemicalEnvironment(
-                unwrapped_mol,
+                (graph, view_positions),
                 anion_positions=anion_positions,
                 cation_positions=cation_positions,
             )
@@ -413,6 +520,7 @@ class HydrogenCompleter:
             # metadata arrays to avoid ASE zero-padding custom arrays (e.g.
             # occupancy) when concatenating Atoms objects that lack them.
             h_positions = []
+            h_parents = []
             if moiety_fragments is not None and matched_fragment is None:
                 # A formula-constrained run must not fall back to heuristics
                 # for unrelated fragments (for example a Cd-thiocyanate
@@ -440,8 +548,8 @@ class HydrogenCompleter:
                 center_pos = positions[atom_idx]
 
                 # Get positions of existing neighbors
-                neighbors = list(unwrapped_mol.graph.neighbors(atom_idx))
-                neighbor_positions = [positions[n] for n in neighbors]
+                neighbors = list(graph.neighbors(atom_idx))
+                neighbor_positions = [view_positions[n] for n in neighbors]
 
                 # Calculate positions for new hydrogen atoms
                 missing_vectors = get_missing_vectors(
@@ -473,6 +581,7 @@ class HydrogenCompleter:
                 for i in range(placement_count):
                     h_pos = center_pos + missing_vectors[i]
                     h_positions.append(h_pos)
+                    h_parents.append(atom_idx)
 
             # Batch-append all new hydrogens with proper custom arrays
             if h_positions:
@@ -488,6 +597,9 @@ class HydrogenCompleter:
                     shape = (n_h, *arr.shape[1:])
                     if key == "occupancy":
                         h_atoms.set_array(key, np.full(shape, 1.0))
+                    elif key == KEY_IMAGE_SHIFT:
+                        # An H lies in the same lattice image as its parent.
+                        h_atoms.set_array(key, np.array(arr[h_parents]))
                     elif key in (KEY_UISO, KEY_U_CART):
                         h_atoms.set_array(key, np.full(shape, np.nan, dtype=float))
                     elif arr.dtype.kind == 'f':  # float arrays
@@ -501,6 +613,7 @@ class HydrogenCompleter:
 
             # Add the modified molecule to the new molecules list
             new_molecules.append(new_atoms)
+            added_parents.append(h_parents)
 
         # Create a new crystal with the modified molecules
         new_crystal = MolecularCrystal(
@@ -524,8 +637,77 @@ class HydrogenCompleter:
             pbc=self.crystal.pbc,
             formula_moiety=getattr(self.crystal, "formula_moiety", None),
         )
+        self._restore_topology(final_crystal, added_parents)
 
         return final_crystal
+
+    def _restore_topology(
+        self, crystal: MolecularCrystal, parents_by_molecule: List[List[int]]
+    ) -> None:
+        """Give the result the input's bonds, plus one bond per new hydrogen.
+
+        Placement works on unwrapped copies whose neighbours are perceived from
+        geometry, which cannot describe a periodic component. The result keeps
+        the input's graph instead. The new hydrogens of a molecule follow its
+        original atoms, in the order of its ``parents``.
+        """
+        for molecule, indices, known, unwrapped, parents in zip(
+            crystal.molecules,
+            crystal._molecule_global_indices(),
+            self._input_graphs,
+            self.unwrapped_molecules,
+            parents_by_molecule,
+        ):
+            molecule.info["atom_indices"] = list(indices)
+            if known is None:
+                if not parents:
+                    continue
+                known = unwrapped.graph
+            graph = molecule._graph = copy.deepcopy(known)
+            symbols = molecule.get_chemical_symbols()
+            positions = molecule.get_positions()
+            for first, second, edge_data in graph.edges(data=True):
+                left, right = sorted((first, second))
+                edge_data["vector"] = positions[right] - positions[left]
+                edge_data["distance"] = float(np.linalg.norm(edge_data["vector"]))
+            if not parents:
+                continue
+
+            h_records = []
+            for hydrogen, parent in enumerate(parents, start=len(unwrapped)):
+                vector = positions[hydrogen] - positions[parent]
+                distance = float(np.linalg.norm(vector))
+                graph.add_node(hydrogen, symbol="H")
+                graph.add_edge(
+                    parent,
+                    hydrogen,
+                    vector=vector,
+                    distance=distance,
+                    image_shift=np.zeros(3, dtype=int),
+                )
+                h_records.append(
+                    {
+                        "left": indices[parent],
+                        "right": indices[hydrogen],
+                        "right_image_shift": [0, 0, 0],
+                        "vector": vector.tolist(),
+                        "role": classify_bond_role(symbols[parent], "H", distance),
+                    }
+                )
+            molecule._topo_signature = None
+            records = list(molecule.info.get("bond_records") or ())
+            if records:
+                molecule.info["bond_records"] = records + h_records
+            else:
+                # No records yet: all of them come from the graph.
+                _refresh_contiguous_bond_geometry(molecule)
+            molecule.info["bond_pairs"] = sorted(
+                {
+                    (record["left"], record["right"])
+                    for record in molecule.info["bond_records"]
+                    if record["left"] != record["right"]
+                }
+            )
 
     @staticmethod
     def _plan_h_count(h_plan: List[Dict]) -> int:
@@ -822,6 +1004,11 @@ class HydrogenCompleter:
 
         for mol_idx, unwrapped_mol in enumerate(unwrapped_mols):
             original_mol = crystal.molecules[mol_idx]
+            if mol_idx in self._periodic_molecules:
+                # Dihedrals read from the unwrapped copy would miss contacts
+                # across the boundary and tilt H away from them.
+                new_molecules.append(original_mol.copy())
+                continue
             symbols = original_mol.get_chemical_symbols()
             positions = original_mol.get_positions()
 
@@ -913,5 +1100,4 @@ class HydrogenCompleter:
             # Update the hydrogen position
             new_positions[h_idx] = positions[atom1_idx] + rotated_h_vector
 
-        mol.set_positions(new_positions)
-        _strip_stale_frac_arrays(mol)
+        _set_positions_carrying_bonds(mol, new_positions)

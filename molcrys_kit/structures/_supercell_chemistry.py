@@ -1,9 +1,9 @@
 """Transfer finite chemical identities into a replicated crystal safely.
 
-Some historical CIF annotations store bond images against the original
-wrapped sites even though their embeddings contain unwrapped positions. Such
-images must be rebased using the recorded atom images *and* the original bond
-vector, not copied blindly into a different lattice.
+Chemical graphs count bond images from their own unwrapped coordinates.
+Graphs saved by earlier releases may count them from the original source
+sites instead. Such images must be rebased using the recorded atom images
+*and* the original bond vector, not copied blindly into a different lattice.
 """
 
 from __future__ import annotations
@@ -110,6 +110,12 @@ def _legacy_edges(crystal: Any, index: int) -> dict[tuple[int, int], list[tuple]
     return edges
 
 
+def _same_vector(left: np.ndarray, right: np.ndarray) -> bool:
+    return bool(
+        np.allclose(left, right, atol=PERIODIC_NEIGHBOR_TOLERANCE_A, rtol=0)
+    )
+
+
 def _embedding_matches(
     entity: FiniteChemicalEntity, molecule: Any, lattice: np.ndarray
 ) -> bool:
@@ -173,28 +179,31 @@ def _effective_bonds(
             ]
         else:
             oriented_records = pair_records
-        matching = [
-            (s, vector) for s, vector in oriented_records if np.array_equal(s, shift)
-        ]
         displacement = molecule.positions[second] - molecule.positions[first]
-        if pair_records:
-            if len(matching) != 1:
-                raise _UnsafeChemistry("bond image is ambiguous in source records")
-            if images is None:
-                if np.any(shift) and not matches_embedding:
-                    raise _UnsafeChemistry("bond image lacks per-atom provenance")
-                effective = shift
-            else:
-                effective = shift - (images[second] - images[first])
-            expected = displacement + effective @ lattice
-            if not np.allclose(
-                expected, matching[0][1], atol=PERIODIC_NEIGHBOR_TOLERANCE_A, rtol=0
-            ):
-                raise _UnsafeChemistry("bond vector and per-atom images disagree")
-        else:
+        effective = shift
+        embedded = displacement + shift @ lattice
+        if not pair_records:
             if np.any(shift) and not matches_embedding:
                 raise _UnsafeChemistry("bond image lacks a matching source embedding")
-            effective = shift
+        elif any(_same_vector(embedded, vector) for _, vector in oriented_records):
+            # The same shift must not also name another contact in the records.
+            if any(
+                np.array_equal(label, shift) and not _same_vector(embedded, vector)
+                for label, vector in oriented_records
+            ):
+                raise _UnsafeChemistry("bond image is ambiguous in source records")
+        else:
+            # Not counted from these coordinates. Graphs saved by earlier
+            # releases repeat the source-site image of their bond record.
+            matching = [
+                vector for s, vector in oriented_records if np.array_equal(s, shift)
+            ]
+            if len(matching) != 1:
+                raise _UnsafeChemistry("bond image is ambiguous in source records")
+            if images is not None:
+                effective = shift - (images[second] - images[first])
+            if not _same_vector(displacement + effective @ lattice, matching[0]):
+                raise _UnsafeChemistry("bond vector and per-atom images disagree")
         if np.any(np.mod(effective, repeats)):
             raise _UnsafeChemistry(
                 "bond image cannot be represented by the replicated cell"
@@ -207,7 +216,7 @@ def _effective_bonds(
 def attach_supercell_chemistry(
     source: Any,
     target: Any,
-    copies: list[tuple[int, np.ndarray]],
+    copies: list[tuple[int, np.ndarray | None]],
     repeats: tuple[int, int, int],
 ) -> None:
     """Rebuild finite graphs for every replica, recording any refused copies."""
@@ -275,6 +284,8 @@ def attach_supercell_chemistry(
     ):
         original = source.molecules[source_index]
         entity, bonds, reason = prepared[source_index]
+        if entity is not None and translation is None:
+            entity, reason = None, "contacts join the replicas of this molecule"
         if entity is not None:
             try:
                 old_ids = tuple(map(str, original.arrays[KEY_ATOM_ID]))

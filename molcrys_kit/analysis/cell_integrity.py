@@ -9,8 +9,16 @@ import numpy as np
 import networkx as nx
 from ase.neighborlist import neighbor_list
 
+from ..structures._rigid_com import finite_embedding
+from ..structures.connectivity import resolve_bond_role
 from ..structures.crystal import _structure_hash
-from ..constants.config import KEY_FRAC_X, KEY_FRAC_Y, KEY_FRAC_Z
+from ..constants.config import (
+    CELL_TRANSFORM_RIGID_TOLERANCE_A,
+    KEY_ATOM_ID,
+    KEY_FRAC_X,
+    KEY_FRAC_Y,
+    KEY_FRAC_Z,
+)
 
 _DERIVED_FRACTIONAL_KEYS = {KEY_FRAC_X, KEY_FRAC_Y, KEY_FRAC_Z}
 
@@ -73,6 +81,43 @@ def _topology_matches(before, after) -> bool:
     return not remaining
 
 
+def _identity_topology(crystal) -> dict:
+    """Return each molecule's bonds and roles, keyed by stable atom identity.
+
+    The bonds come from the same records and graph that the rigid transform
+    walks, not from a graph perceived from the coordinates.
+    """
+    lattice = np.asarray(crystal.lattice, dtype=float)
+    topology = {}
+    for molecule in crystal.molecules:
+        working = molecule.copy()
+        positions, bonds = finite_embedding(working, lattice, crystal.pbc)
+        ids = [str(value) for value in working.arrays[KEY_ATOM_ID]]
+        symbols = working.get_chemical_symbols()
+        topology[frozenset(ids)] = {
+            (
+                frozenset((ids[left], ids[right])),
+                resolve_bond_role(
+                    None if record is None else record.get("role"),
+                    symbols[left],
+                    symbols[right],
+                    float(np.linalg.norm(positions[right] - positions[left])),
+                ),
+            )
+            for left, right, record in bonds
+        }
+    return topology
+
+
+def _identity_topology_matches(before, after) -> bool:
+    if len(before.molecules) != len(after.molecules):
+        return False
+    try:
+        return _identity_topology(before) == _identity_topology(after)
+    except ValueError:
+        return False
+
+
 def _metadata_array_equal(before, after) -> bool:
     """Compare metadata arrays, preserving NaN missing-value semantics.
 
@@ -117,12 +162,92 @@ def _metadata_arrays_match(before, after) -> bool:
     )
 
 
+def _rigid_com_drift(reference, crystal, *, wrapped: bool) -> dict[str, float] | None:
+    """Measure fractional-COM drift and intramolecular change against a source.
+
+    Molecules and atoms are paired by stable atom identity, and the target is
+    read from its coordinates alone.  Returns ``None`` when they cannot be
+    paired.
+    """
+
+    def by_identity(molecule):
+        return {str(value): i for i, value in enumerate(molecule.arrays[KEY_ATOM_ID])}
+
+    targets = {frozenset(by_identity(m)): m for m in crystal.molecules}
+    if len(targets) != len(reference.molecules) or len(crystal.molecules) != len(targets):
+        return None
+
+    source_lattice = np.asarray(reference.lattice, dtype=float)
+    target_lattice = np.asarray(crystal.lattice, dtype=float)
+    periodic = np.asarray(crystal.pbc, dtype=bool)
+    fractional_residual = cartesian_residual = vector_change = 0.0
+    for source in reference.molecules:
+        source_ids = by_identity(source)
+        target = targets.get(frozenset(source_ids))
+        if target is None or len(target) != len(source):
+            return None
+        if not len(source):
+            continue
+        target_ids = by_identity(target)
+        order = [target_ids[atom_id] for atom_id in source_ids]
+        try:
+            before, _ = finite_embedding(source.copy(), source_lattice, reference.pbc)
+        except ValueError:
+            return None
+        after = np.asarray(target.get_positions(), dtype=float)[order]
+        masses = np.asarray(source.get_masses(), dtype=float)
+
+        delta = np.average(after, axis=0, weights=masses) @ np.linalg.inv(
+            target_lattice
+        ) - np.average(before, axis=0, weights=masses) @ np.linalg.inv(source_lattice)
+        if wrapped:
+            delta[periodic] -= np.rint(delta[periodic])
+        fractional_residual = max(fractional_residual, float(np.abs(delta).max()))
+        cartesian_residual = max(
+            cartesian_residual, float(np.linalg.norm(delta @ target_lattice))
+        )
+
+        # Every pairwise vector change is a difference of two displacements.
+        moved = after - before
+        for row in moved:
+            vector_change = max(
+                vector_change, float(np.linalg.norm(moved - row, axis=1).max())
+            )
+    return {
+        "max_fractional_com_residual": fractional_residual,
+        "max_com_residual_A": cartesian_residual,
+        "max_intramolecular_vector_change_A": vector_change,
+    }
+
+
+def _contact_report(crystal) -> dict[str, Any]:
+    """Report periodic contacts inside summed covalent radii, without repair."""
+    from ..operations.chemical_edit import periodic_clash_diagnostics
+
+    try:
+        contacts = periodic_clash_diagnostics(crystal)
+    except ValueError as error:
+        return {"available": False, "reason": str(error)}
+    return {
+        "available": True,
+        "count": len(contacts),
+        "min_distance_A": min((item["distance_A"] for item in contacts), default=None),
+        "pairs": list(contacts),
+    }
+
+
 def check_cell_integrity(crystal, reference=None, *, centroid_tolerance: float = 1e-8) -> CellIntegrityReport:
     """Audit a crystal's lattice, molecular images, topology, and provenance.
 
     If ``reference`` is supplied, inventory, topology, and arbitrary per-atom
     arrays are compared against it.  This is the recommended postcondition
     check for :meth:`MolecularCrystal.transform_cell`.
+
+    For a ``rigid_fractional_com`` transform, ``details["contacts"]`` lists
+    atom pairs closer than their summed covalent radii, including periodic
+    self-images.  They describe packing feasibility and do not fail the audit.
+    With ``reference``, the audit also checks the mass-weighted fractional
+    centres of mass and every intramolecular vector against the source.
     """
     lattice = np.asarray(crystal.lattice, dtype=float)
     shape_ok = bool(lattice.shape == (3, 3) and np.all(np.isfinite(lattice)))
@@ -192,10 +317,31 @@ def check_cell_integrity(crystal, reference=None, *, centroid_tolerance: float =
             checks["input_provenance"] = transform["source_hash"] == _structure_hash(reference)
         details["cell_transform"] = transform
 
+    rigid_com = (
+        isinstance(transform, dict)
+        and transform.get("position_mode") == "rigid_fractional_com"
+        and nonsingular
+    )
     if reference is not None:
         checks["molecular_inventory"] = _inventory(reference) == details["molecule_inventory"]
-        checks["topology"] = _topology_matches(reference, crystal)
+        matches = _identity_topology_matches if rigid_com else _topology_matches
+        checks["topology"] = matches(reference, crystal)
         checks["per_atom_metadata"] = _metadata_arrays_match(reference, crystal)
         details["input_hash"] = _structure_hash(reference)
+
+    if rigid_com:
+        details["contacts"] = _contact_report(crystal)
+        if reference is not None:
+            drift = _rigid_com_drift(
+                reference, crystal, wrapped=transform.get("wrap_mode") != "none"
+            )
+            checks["fractional_com"] = drift is not None and (
+                drift["max_com_residual_A"] <= CELL_TRANSFORM_RIGID_TOLERANCE_A
+            )
+            checks["intramolecular_vectors"] = drift is not None and (
+                drift["max_intramolecular_vector_change_A"]
+                <= CELL_TRANSFORM_RIGID_TOLERANCE_A
+            )
+            details["rigid_fractional_com"] = drift
 
     return CellIntegrityReport(passed=all(checks.values()), checks=checks, details=details)

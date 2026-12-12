@@ -14,6 +14,7 @@ import numpy as np
 from dataclasses import dataclass
 
 from ..structures.crystal import MolecularCrystal
+from ..structures.molecule import _rotate_bond_vectors
 from ..utils.geometry import orient_lattice
 from .surface import get_surface_basis
 
@@ -138,6 +139,7 @@ def reorient_crystal(
     for mol in unwrapped_mols:
         mol_copy = mol.copy()
         mol_copy.positions = mol.get_positions() @ M
+        _rotate_bond_vectors(mol_copy, M)
         rotated_mols.append(mol_copy)
 
     # 6. Wrap molecular centroids into the new unit cell [0, 1)

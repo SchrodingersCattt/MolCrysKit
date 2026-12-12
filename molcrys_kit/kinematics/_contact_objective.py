@@ -8,12 +8,12 @@ from __future__ import annotations
 
 from collections import deque
 from dataclasses import dataclass
-from itertools import product
-from typing import TYPE_CHECKING, Callable, Sequence
+from typing import TYPE_CHECKING, Callable, NamedTuple, Sequence
 
 import numpy as np
 
-from ..constants.config import KINEMATICS_CONTACT_PAIR_BATCH_SIZE, KINEMATICS_POSITION_TOL_A
+from ..constants.config import KINEMATICS_POSITION_TOL_A
+from ..geometry.neighbors import _candidate_batches, iter_neighbor_images
 from ..utils.lattice_mic import translations_within_cartesian
 from .contact_policy import _BoundContactPolicy
 from .forward import _vjp_rows_with_context, tangent_size, tangent_slices, vjp
@@ -145,72 +145,6 @@ def _pair_offsets(
     ]
 
 
-def _pair_index_batches(n_atoms):
-    """Yield bounded-size contiguous chunks of the upper triangle, including self pairs."""
-    rows = np.arange(n_atoms, dtype=np.intp)
-    row_offsets = rows * (2 * n_atoms - rows + 1) // 2
-    total = n_atoms * (n_atoms + 1) // 2
-    for offset in range(0, total, KINEMATICS_CONTACT_PAIR_BATCH_SIZE):
-        flat = np.arange(offset, min(total, offset + KINEMATICS_CONTACT_PAIR_BATCH_SIZE))
-        first = np.searchsorted(row_offsets, flat, side="right") - 1
-        yield first, first + (flat - row_offsets[first])
-
-
-def _batched_periodic_pairs(model, policy, lattice, positions, radius, pbc, cache, check_deadline=None):
-    """Enumerate a reciprocal-axis-bounded image box in position batches."""
-    if np.linalg.cond(lattice) > 1e6:
-        return None
-    inverse = np.linalg.inv(lattice)
-    limits = radius * np.linalg.norm(inverse, axis=0)
-    result = []
-    for first, second in _pair_index_batches(len(positions)):
-        if check_deadline is not None:
-            check_deadline()
-        chunk = _periodic_pair_chunk(model, policy, lattice, positions, radius, pbc, cache,
-                                     inverse, limits, first, second, check_deadline)
-        if chunk is None:
-            return None
-        result.extend(chunk)
-    return tuple(sorted(result, key=lambda pair: pair.key))
-
-
-def _periodic_pair_chunk(model, policy, lattice, positions, radius, pbc, cache, inverse, limits,
-                         first, second, check_deadline):
-    direct = positions[first] - positions[second]
-    fractional = direct @ inverse
-    if np.any(np.abs(fractional) > 2**30):
-        return None
-    roundoff = np.finfo(float).eps * (1 + np.max(np.abs(direct) @ np.abs(inverse), axis=0)) * 16
-    width = np.where(pbc, np.floor(limits + .5 + roundoff), 0).astype(int)
-    if np.prod(2 * width + 1, dtype=float) > 125:
-        return None
-    center = np.zeros_like(fractional, dtype=int)
-    center[:, pbc] = -np.rint(fractional[:, pbc]).astype(int)
-    fractional += center
-    centered = direct + center @ lattice
-    result = []
-    for offset in product(*(range(-w, w+1) for w in width)):
-        if check_deadline is not None:
-            check_deadline()
-        # |f_i| / ||L^{-1}[:, i]|| is a lower bound on the norm of f @ L.
-        possible = np.flatnonzero((np.abs(fractional + offset) <= limits + roundoff).all(axis=1))
-        vectors = centered[possible] + np.asarray(offset) @ lattice
-        near = possible[np.linalg.norm(vectors, axis=1) < radius]
-        for row in near:
-            a, b = int(first[row]), int(second[row])
-            shift = tuple(int(value) for value in center[row] + offset)
-            if a == b and shift <= tuple(-value for value in shift):
-                continue
-            if policy.excludes(a, b, shift):
-                continue
-            if a != b and not any(shift) and _graph_adjacent(
-                model, a, b, policy.policy.graph_distance_exclusion, cache
-            ):
-                continue
-            result.append(_Pair(a, b, shift))
-    return result
-
-
 def _screen_pairs(
     model: "KinematicModel",
     policy: _BoundContactPolicy,
@@ -221,26 +155,42 @@ def _screen_pairs(
     declared: Sequence[tuple[int, int, int]],
     cache: dict[_IndexPair, bool],
     check_deadline: Callable[[], None] | None = None,
+    exclusion_skin_A: float | None = None,
 ) -> tuple[_Pair, ...]:
     """Conservative pair/image superset below ``radius`` at one configuration.
 
     ``lattice`` is the lattice of that configuration, taken from
     :func:`~molcrys_kit.kinematics.forward.current_lattice`, so the enumeration
-    never falls back to the reference lattice of the model.
+    never falls back to the reference lattice of the model. A frozen point
+    screen can limit ordinarily excluded pairs to the severe-overlap floor
+    plus its motion skin. Chord screens use the full swept radius.
     """
     pairs: list[_Pair] = []
     pbc = np.asarray(model.pbc, dtype=bool)
-    if lattice is not None and pbc.any() and not declared and len(positions):
-        batched = _batched_periodic_pairs(model, policy, lattice, positions, radius, pbc, cache, check_deadline)
-        if batched is not None:
-            return batched
+    if not declared and (lattice is not None or not pbc.any()):
+        for first, second, image, distance in iter_neighbor_images(
+            positions, lattice, pbc, radius, check_deadline=check_deadline,
+        ):
+            offset = tuple(-component for component in image)
+            if (
+                exclusion_skin_A is not None and policy.excludes(first, second, offset)
+                and distance >= policy.severe_threshold(first, second) + exclusion_skin_A
+            ):
+                continue
+            if not any(offset) and _graph_adjacent(
+                model, first, second, policy.policy.graph_distance_exclusion, cache
+            ):
+                continue
+            pairs.append(_Pair(first, second, offset))
+        return tuple(sorted(pairs, key=lambda pair: pair.key))
+
     inverse = None
     if lattice is not None and pbc.any():
         try:
             inverse = np.linalg.inv(lattice)
         except np.linalg.LinAlgError:
             pass  # An exact search is still available for this periodic subgroup.
-    for first_rows, second_rows in _pair_index_batches(len(positions)):
+    for first_rows, second_rows in _candidate_batches(positions, lattice, pbc, radius):
         if check_deadline is not None:
             check_deadline()
         deltas = positions[first_rows] - positions[second_rows]
@@ -271,8 +221,6 @@ def _screen_pairs(
                 }
                 pair_iter = sorted(canonical)
             else:
-                if (first, second) in policy.excluded_pairs:
-                    continue
                 bonded = _graph_adjacent(
                     model,
                     first,
@@ -284,8 +232,11 @@ def _screen_pairs(
                 if bonded:
                     pair_iter = [offset for offset in pair_iter if any(offset)]
             for offset in pair_iter:
-                if not policy.excludes(first, second, offset):
-                    pairs.append(_Pair(first, second, offset))
+                if exclusion_skin_A is not None and policy.excludes(first, second, offset):
+                    separation = np.linalg.norm(delta + _lattice_offset(lattice, offset))
+                    if separation >= policy.severe_threshold(first, second) + exclusion_skin_A:
+                        continue
+                pairs.append(_Pair(first, second, offset))
     return tuple(pairs)
 
 
@@ -308,20 +259,85 @@ def _pair_energy(distance: float, threshold: float) -> float:
     return max(0.0, threshold - max(distance, _COINCIDENCE_TOLERANCE_A)) ** 2
 
 
-def _distance_gradient_rows(model, state, context, pairs):
+class _ChordMinimum(NamedTuple):
+    pair: _Pair
+    fraction: float
+    distance: float
+    direction: np.ndarray
+    margin: float
+
+
+def _cartesian_chord_minima(model, policy, first, second, adjacency, *, buffer=0., check_deadline=None):
+    """Enumerate pair/image minima inside the chord's contact shell."""
+    positions0, lattice0 = first
+    positions1, lattice1 = second
+    midpoint = (positions0 + positions1)/2
+    motion = positions1 - positions0
+    cutoff = policy.max_threshold_A + buffer
+    if lattice0 is None:
+        lattice = delta_lattice = None
+        radius = cutoff + np.linalg.norm(np.ptp(motion, axis=0))/2
+    else:
+        lattice = (lattice0 + lattice1)/2
+        delta_lattice = lattice1 - lattice0
+        half_cell_step = np.linalg.norm(delta_lattice, ord=2)/2
+        lower_singular = np.linalg.svd(lattice, compute_uv=False)[-1] - half_cell_step
+        lower_singular -= np.finfo(float).eps * max(1., np.linalg.norm(lattice, ord=2)) * 32
+        if lower_singular <= 0:
+            return None
+        # For q the midpoint fractional displacement including the image,
+        # the vector at u is q @ L(u) plus (u-1/2) times the residual motion.
+        residual = motion - midpoint @ np.linalg.solve(lattice, delta_lattice)
+        half_motion = np.linalg.norm(np.ptp(residual, axis=0))/2
+        radius = (cutoff + half_motion)*(1 + half_cell_step/lower_singular)
+    radius += np.finfo(float).eps * max(1., radius) * 16
+    pairs = _screen_pairs(model, policy, lattice, midpoint, radius=radius, declared=(),
+                          cache=adjacency, check_deadline=check_deadline)
+    if not pairs:
+        return ()
+    i = np.array([pair.first for pair in pairs], dtype=np.intp)
+    j = np.array([pair.second for pair in pairs], dtype=np.intp)
+    start = positions0[i] - positions0[j]
+    change = motion[i] - motion[j]
+    if lattice is not None:
+        images = np.array([pair.offset for pair in pairs], dtype=int)
+        start += images @ lattice0
+        change += images @ delta_lattice
+    norm2 = np.einsum("ij,ij->i", change, change)
+    projection = -np.einsum("ij,ij->i", start, change)
+    location = np.clip(np.divide(projection, norm2, out=np.zeros_like(projection), where=norm2 > 0), 0., 1.)
+    points = start + location[:, None]*change
+    closest = np.linalg.norm(points, axis=1)
+    thresholds = np.asarray([policy.threshold(*pair.key) for pair in pairs])
+    directions = np.divide(points, closest[:, None], out=np.zeros_like(points),
+                           where=closest[:, None] > _COINCIDENCE_TOLERANCE_A)
+    margins = closest - thresholds
+    return tuple(_ChordMinimum(pairs[index], float(location[index]), float(closest[index]),
+                               directions[index], float(margins[index]))
+                 for index in np.flatnonzero(margins < buffer))
+
+
+def _cartesian_chord_contact_loss(model, policy, first, second, adjacency):
+    """Sum contact deficits at the pair/image minima of one exported chord."""
+    minima = _cartesian_chord_minima(model, policy, first, second, adjacency)
+    return None if minima is None else sum(item.margin**2 for item in minima)
+
+
+def _distance_gradient_rows(model, state, context, pairs, directions=None):
     """Adjoints of individual pair/image distances on one evaluated geometry."""
     positions, lattice = context.positions, context.lattice
     first = np.array([pair.first for pair in pairs], dtype=np.intp)
     second = np.array([pair.second for pair in pairs], dtype=np.intp)
     shifts = np.array([pair.offset for pair in pairs], dtype=int)
-    displacements = positions[first] - positions[second]
-    if lattice is not None:
-        displacements += shifts @ lattice
-    lengths = np.linalg.norm(displacements, axis=1)
-    directions = np.divide(
-        displacements, lengths[:, None], out=np.zeros_like(displacements),
-        where=lengths[:, None] > _COINCIDENCE_TOLERANCE_A,
-    )
+    if directions is None:
+        displacements = positions[first] - positions[second]
+        if lattice is not None:
+            displacements += shifts @ lattice
+        lengths = np.linalg.norm(displacements, axis=1)
+        directions = np.divide(
+            displacements, lengths[:, None], out=np.zeros_like(displacements),
+            where=lengths[:, None] > _COINCIDENCE_TOLERANCE_A,
+        )
     gradients = np.zeros((len(pairs), len(positions), 3))
     row = np.arange(len(pairs))
     gradients[row, first] += directions
@@ -335,6 +351,38 @@ def _distance_gradient_rows(model, state, context, pairs):
             image_steps = shifts @ chart.jvp(strain, step)
             tangent[:, cell.start + index] += np.einsum("ij,ij->i", directions, image_steps)
     return tangent
+
+
+def _chord_gauge(positions, lattice, convention):
+    if convention == "model" or lattice is None:
+        return (positions, lattice), np.eye(3)
+    lower = np.linalg.cholesky(lattice @ lattice.T)
+    rotation = np.linalg.solve(lattice, lower)
+    return (positions @ rotation, lower), rotation
+
+
+def _chord_gradient_rows(model, state, context, minima, convention):
+    """Differentiate the witness vectors in the declared output gauge."""
+    (_, lower), rotation = _chord_gauge(context.positions, context.lattice, convention)
+    normals = np.stack([record.direction for record in minima])
+    pairs = [record.pair for record in minima]
+    gradient = _distance_gradient_rows(model, state, context, pairs, normals @ rotation.T)
+    if convention == "model" or model.cell_chart is None:
+        return gradient
+    lattice = context.lattice
+    raw_vectors = np.stack([_pair_displacement(pair, context.positions, lattice) for pair in pairs])
+    inverse_lower = np.linalg.inv(lower)
+    chart = model.cell_chart
+    strain = state.values[model.layout.slice_for("cell")]
+    cell = tangent_slices(model)["cell"]
+    for index, basis in enumerate(np.eye(chart.size)):
+        derivative = chart.jvp(strain, basis)
+        metric = derivative @ lattice.T + lattice @ derivative.T
+        normalized = inverse_lower @ metric @ inverse_lower.T
+        d_lower = lower @ (np.tril(normalized) - .5*np.diag(np.diag(normalized)))
+        d_rotation = np.linalg.solve(lattice, d_lower - derivative @ rotation)
+        gradient[:, cell.start+index] += np.einsum("ij,ij->i", normals, raw_vectors @ d_rotation)
+    return gradient
 
 
 def contact_energy_gradient(

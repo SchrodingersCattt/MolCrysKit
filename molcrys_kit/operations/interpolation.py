@@ -10,13 +10,13 @@ compatibility and comparison.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Iterable, List, Optional, Sequence
+from typing import Callable, Iterable, List, Mapping, Optional, Sequence
 
 import networkx as nx
 import numpy as np
 
 from ..structures.crystal import MolecularCrystal
-from ..structures.molecule import CrystalMolecule
+from ..structures.molecule import CrystalMolecule, _set_positions_carrying_bonds
 from ..utils.geometry import (
     cart_to_frac,
     frac_to_cart,
@@ -37,6 +37,11 @@ from ._path_core import (
     minimum_image_displacement,
     path_lambda_values,
 )
+
+
+# COM-centred molecular coordinates in the replica-A frame as a function of the
+# path parameter. Used by the private frame builders shared with CoFrame.
+InternalShape = Callable[[float], np.ndarray]
 
 
 @dataclass(frozen=True)
@@ -130,17 +135,20 @@ def _unused_molecule_candidates(
     ]
 
 
-def _best_isomorphism_order(
+def _iter_isomorphism_rmsds(
     mol_a: CrystalMolecule,
     mol_b: CrystalMolecule,
     *,
     max_isomorphisms: int,
-) -> np.ndarray:
-    """Pick the element-graph isomorphism with lowest centered Kabsch RMSD."""
+) -> Iterable[tuple[np.ndarray, float]]:
+    """Yield ``(order_b, rmsd)`` for element-aware isomorphisms in search order.
+
+    At most ``max_isomorphisms`` candidates are produced. This is the single
+    enumeration used by :func:`best_atom_mapping`, the molecule matchers, and
+    the CoFrame correspondence checks.
+    """
     graph_a = mol_a.get_graph()
     graph_b = mol_b.get_graph()
-    best_order = None
-    best_rmsd = np.inf
     pos_a = np.asarray(mol_a.get_positions(), dtype=float)
     com_a = np.asarray(mol_a.get_center_of_mass(), dtype=float)
     centered_a = pos_a - com_a
@@ -152,12 +160,27 @@ def _best_isomorphism_order(
         order_b = np.array([mapping[i] for i in range(len(mol_a))], dtype=int)
         centered_b = pos_b_full[order_b] - com_b
         _, rmsd = kabsch_align(centered_a, centered_b)
-        if rmsd < best_rmsd:
-            best_order = order_b
-            best_rmsd = rmsd
+        yield order_b, rmsd
         count += 1
         if count >= max_isomorphisms:
             break
+
+
+def _best_isomorphism_order(
+    mol_a: CrystalMolecule,
+    mol_b: CrystalMolecule,
+    *,
+    max_isomorphisms: int,
+) -> np.ndarray:
+    """Pick the element-graph isomorphism with lowest centered Kabsch RMSD."""
+    best_order = None
+    best_rmsd = np.inf
+    for order_b, rmsd in _iter_isomorphism_rmsds(
+        mol_a, mol_b, max_isomorphisms=max_isomorphisms
+    ):
+        if rmsd < best_rmsd:
+            best_order = order_b
+            best_rmsd = rmsd
 
     if best_order is None:
         symbols_a = mol_a.get_chemical_symbols()
@@ -248,51 +271,80 @@ def match_molecules(
             ),
         )
         used_b.add(best_idx_b)
-        mol_b = crystal_b.molecules[best_idx_b]
-
-        com_b = np.asarray(mol_b.get_center_of_mass(), dtype=float)
-        com_translation, image_shift = _minimum_image_translation(
-            com_a, com_b, lattice_a, crystal_a.pbc
-        )
-        image_shift_cart = frac_to_cart(np.asarray(image_shift), lattice_a)
-        com_b_unwrapped = com_b + image_shift_cart
-
-        order_b = _best_isomorphism_order(mol_a, mol_b, max_isomorphisms=max_isomorphisms)
-        pos_a = np.asarray(mol_a.get_positions(), dtype=float)
-        pos_b = np.asarray(mol_b.get_positions(), dtype=float)[order_b] + image_shift_cart
-        centered_a = pos_a - com_a
-        centered_b = pos_b - com_b_unwrapped
-        rotation, fit_rmsd = kabsch_align(centered_a, centered_b)
-        axis, angle = rotation_to_axis_angle(rotation)
-        pose_rmsd = float(
-            np.sqrt(
-                np.mean(
-                    np.sum(
-                        (centered_a @ rotation.T + com_a + com_translation - pos_b) ** 2,
-                        axis=1,
-                    )
-                )
-            )
-        )
-
         matches.append(
-            MoleculeMatch(
-                idx_a=idx_a,
-                idx_b=best_idx_b,
-                atom_mapping=order_b,
-                com_a=com_a,
-                com_b=com_b,
-                com_b_unwrapped=com_b_unwrapped,
-                com_translation=com_translation,
-                rotation_matrix=rotation,
-                axis=axis,
-                angle_rad=float(angle),
-                fit_rmsd=float(fit_rmsd),
-                pose_rmsd=pose_rmsd,
+            _build_molecule_match(
+                crystal_a,
+                crystal_b,
+                idx_a,
+                best_idx_b,
+                max_isomorphisms=max_isomorphisms,
             )
         )
 
     return matches
+
+
+def _build_molecule_match(
+    crystal_a: MolecularCrystal,
+    crystal_b: MolecularCrystal,
+    idx_a: int,
+    idx_b: int,
+    *,
+    max_isomorphisms: int,
+    atom_mapping: Optional[np.ndarray] = None,
+) -> MoleculeMatch:
+    """Decompose the fixed-cell pose of one molecule pair.
+
+    The minimum-image COM translation fixes the periodic image of replica B.
+    ``atom_mapping`` replaces the graph-isomorphism search with a caller
+    supplied atom order; it is used as given.
+    """
+    lattice_a = np.asarray(crystal_a.lattice, dtype=float)
+    mol_a = crystal_a.molecules[idx_a]
+    mol_b = crystal_b.molecules[idx_b]
+    com_a = np.asarray(mol_a.get_center_of_mass(), dtype=float)
+    com_b = np.asarray(mol_b.get_center_of_mass(), dtype=float)
+    com_translation, image_shift = _minimum_image_translation(
+        com_a, com_b, lattice_a, crystal_a.pbc
+    )
+    image_shift_cart = frac_to_cart(np.asarray(image_shift), lattice_a)
+    com_b_unwrapped = com_b + image_shift_cart
+
+    if atom_mapping is None:
+        order_b = _best_isomorphism_order(mol_a, mol_b, max_isomorphisms=max_isomorphisms)
+    else:
+        order_b = np.asarray(atom_mapping, dtype=int)
+    pos_a = np.asarray(mol_a.get_positions(), dtype=float)
+    pos_b = np.asarray(mol_b.get_positions(), dtype=float)[order_b] + image_shift_cart
+    centered_a = pos_a - com_a
+    centered_b = pos_b - com_b_unwrapped
+    rotation, fit_rmsd = kabsch_align(centered_a, centered_b)
+    axis, angle = rotation_to_axis_angle(rotation)
+    pose_rmsd = float(
+        np.sqrt(
+            np.mean(
+                np.sum(
+                    (centered_a @ rotation.T + com_a + com_translation - pos_b) ** 2,
+                    axis=1,
+                )
+            )
+        )
+    )
+
+    return MoleculeMatch(
+        idx_a=idx_a,
+        idx_b=idx_b,
+        atom_mapping=order_b,
+        com_a=com_a,
+        com_b=com_b,
+        com_b_unwrapped=com_b_unwrapped,
+        com_translation=com_translation,
+        rotation_matrix=rotation,
+        axis=axis,
+        angle_rad=float(angle),
+        fit_rmsd=float(fit_rmsd),
+        pose_rmsd=pose_rmsd,
+    )
 
 
 def interpolate_pose(
@@ -350,6 +402,35 @@ def interpolate_crystal(
     matches : sequence of MoleculeMatch, optional
         Precomputed molecule matches from :func:`match_molecules`.
     """
+    return _interpolate_crystal_frames(
+        crystal_a,
+        crystal_b,
+        method=method,
+        n_images=n_images,
+        include_endpoints=include_endpoints,
+        molecule_indices=molecule_indices,
+        matches=matches,
+    )
+
+
+def _interpolate_crystal_frames(
+    crystal_a: MolecularCrystal,
+    crystal_b: MolecularCrystal,
+    *,
+    method: InterpolationMethod | str,
+    n_images: int,
+    include_endpoints: bool,
+    molecule_indices: Optional[Sequence[int]],
+    matches: Optional[Sequence[MoleculeMatch]],
+    internal_shapes: Optional[Mapping[int, InternalShape]] = None,
+) -> List[MolecularCrystal]:
+    """Assemble fixed-cell frames; the body of :func:`interpolate_crystal`.
+
+    ``internal_shapes`` maps a replica-A molecule index to a function of the
+    path parameter that returns COM-centred coordinates in the replica-A
+    molecular frame. A molecule without an entry carries its replica-A
+    geometry rigidly, which is the public rigid contract.
+    """
     method = coerce_interpolation_method(method)
     if matches is None:
         matches = match_molecules(crystal_a, crystal_b)
@@ -367,12 +448,23 @@ def interpolate_crystal(
         positions = {}
         for idx in selected:
             match = match_by_idx[idx]
-            positions[idx] = interpolate_pose(
-                crystal_a.molecules[idx],
-                match,
-                float(lam),
-                method=method,
-            )
+            shape = None if internal_shapes is None else internal_shapes.get(idx)
+            if shape is None:
+                positions[idx] = interpolate_pose(
+                    crystal_a.molecules[idx],
+                    match,
+                    float(lam),
+                    method=method,
+                )
+            else:
+                positions[idx] = interpolate_rigid_positions(
+                    np.asarray(shape(float(lam)), dtype=float) + match.com_a,
+                    center=match.com_a,
+                    rotation=match.rotation_matrix,
+                    translation=match.com_translation,
+                    lam=float(lam),
+                    method=method,
+                )
         frames.append(copy_crystal_with_molecule_positions(crystal_a, positions))
     return frames
 
@@ -511,35 +603,65 @@ def match_molecules_vc(
 
         best_idx_b = min(candidates, key=_distance)
         used_b.add(best_idx_b)
-        mol_b = crystal_b.molecules[best_idx_b]
-
-        com_b_cart = np.asarray(mol_b.get_center_of_mass(), dtype=float)
-        frac_com_b = cart_to_frac(com_b_cart, lattice_b)
-
-        # Atom mapping and Kabsch on centered coords
-        order_b = _best_isomorphism_order(mol_a, mol_b, max_isomorphisms=max_isomorphisms)
-        pos_a = np.asarray(mol_a.get_positions(), dtype=float)
-        pos_b = np.asarray(mol_b.get_positions(), dtype=float)[order_b]
-        centered_a = pos_a - com_a_cart
-        centered_b = pos_b - com_b_cart
-        rotation, fit_rmsd = kabsch_align(centered_a, centered_b)
-        axis, angle = rotation_to_axis_angle(rotation)
-
         matches.append(
-            VCMoleculeMatch(
-                idx_a=idx_a,
-                idx_b=best_idx_b,
-                atom_mapping=order_b,
-                frac_com_a=frac_com_a,
-                frac_com_b=frac_com_b,
-                rotation_matrix=rotation,
-                axis=axis,
-                angle_rad=float(angle),
-                fit_rmsd=float(fit_rmsd),
+            _build_vc_molecule_match(
+                crystal_a,
+                crystal_b,
+                idx_a,
+                best_idx_b,
+                max_isomorphisms=max_isomorphisms,
             )
         )
 
     return matches
+
+
+def _build_vc_molecule_match(
+    crystal_a: MolecularCrystal,
+    crystal_b: MolecularCrystal,
+    idx_a: int,
+    idx_b: int,
+    *,
+    max_isomorphisms: int,
+    atom_mapping: Optional[np.ndarray] = None,
+) -> VCMoleculeMatch:
+    """Decompose the variable-cell pose of one molecule pair.
+
+    ``atom_mapping`` replaces the graph-isomorphism search with a caller
+    supplied atom order; it is used as given.
+    """
+    lattice_a = np.asarray(crystal_a.lattice, dtype=float)
+    lattice_b = np.asarray(crystal_b.lattice, dtype=float)
+    mol_a = crystal_a.molecules[idx_a]
+    mol_b = crystal_b.molecules[idx_b]
+    com_a_cart = np.asarray(mol_a.get_center_of_mass(), dtype=float)
+    frac_com_a = cart_to_frac(com_a_cart, lattice_a)
+    com_b_cart = np.asarray(mol_b.get_center_of_mass(), dtype=float)
+    frac_com_b = cart_to_frac(com_b_cart, lattice_b)
+
+    # Atom mapping and Kabsch on centered coords
+    if atom_mapping is None:
+        order_b = _best_isomorphism_order(mol_a, mol_b, max_isomorphisms=max_isomorphisms)
+    else:
+        order_b = np.asarray(atom_mapping, dtype=int)
+    pos_a = np.asarray(mol_a.get_positions(), dtype=float)
+    pos_b = np.asarray(mol_b.get_positions(), dtype=float)[order_b]
+    centered_a = pos_a - com_a_cart
+    centered_b = pos_b - com_b_cart
+    rotation, fit_rmsd = kabsch_align(centered_a, centered_b)
+    axis, angle = rotation_to_axis_angle(rotation)
+
+    return VCMoleculeMatch(
+        idx_a=idx_a,
+        idx_b=idx_b,
+        atom_mapping=order_b,
+        frac_com_a=frac_com_a,
+        frac_com_b=frac_com_b,
+        rotation_matrix=rotation,
+        axis=axis,
+        angle_rad=float(angle),
+        fit_rmsd=float(fit_rmsd),
+    )
 
 
 def interpolate_crystal_vc(
@@ -592,6 +714,32 @@ def interpolate_crystal_vc(
     list of MolecularCrystal
         Interpolated crystal images.
     """
+    return _interpolate_crystal_vc_frames(
+        crystal_a,
+        crystal_b,
+        n_images=n_images,
+        include_endpoints=include_endpoints,
+        molecule_indices=molecule_indices,
+        matches=matches,
+    )
+
+
+def _interpolate_crystal_vc_frames(
+    crystal_a: MolecularCrystal,
+    crystal_b: MolecularCrystal,
+    *,
+    n_images: int,
+    include_endpoints: bool,
+    molecule_indices: Optional[Sequence[int]],
+    matches: Optional[Sequence[VCMoleculeMatch]],
+    internal_shapes: Optional[Mapping[int, InternalShape]] = None,
+) -> List[MolecularCrystal]:
+    """Assemble variable-cell frames; the body of :func:`interpolate_crystal_vc`.
+
+    ``internal_shapes`` has the meaning documented on
+    :func:`_interpolate_crystal_frames`. A molecule without an entry carries
+    its replica-A geometry rigidly, which is the public rigid contract.
+    """
     lattice_a = np.asarray(crystal_a.lattice, dtype=float)
     lattice_b = np.asarray(crystal_b.lattice, dtype=float)
     log_F = lattice_deformation_logm(lattice_a, lattice_b)
@@ -640,9 +788,13 @@ def interpolate_crystal_vc(
                 q1 = rotation_matrix_to_quaternion(match.rotation_matrix)
                 R_i = quaternion_to_rotation_matrix(quaternion_slerp(q0, q1, lam))
                 # Assemble positions
-                pos_a = np.asarray(mol.get_positions(), dtype=float)
-                com_a_cart = np.asarray(mol.get_center_of_mass(), dtype=float)
-                centered_a = pos_a - com_a_cart
+                shape = None if internal_shapes is None else internal_shapes.get(idx)
+                if shape is None:
+                    pos_a = np.asarray(mol.get_positions(), dtype=float)
+                    com_a_cart = np.asarray(mol.get_center_of_mass(), dtype=float)
+                    centered_a = pos_a - com_a_cart
+                else:
+                    centered_a = np.asarray(shape(float(lam)), dtype=float)
                 new_pos = centered_a @ R_i.T + cart_com_i
             else:
                 # Static molecule: keep fractional position, map to new lattice
@@ -650,7 +802,7 @@ def interpolate_crystal_vc(
                 cart_com_i = frac_to_cart(frac_com, lat_i)
                 new_pos = static_centered[idx] + cart_com_i
 
-            copied.set_positions(new_pos)
+            _set_positions_carrying_bonds(copied, new_pos, new_cell=lat_i)
             molecules.append(copied)
 
         frames.append(

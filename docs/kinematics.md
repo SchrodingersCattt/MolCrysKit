@@ -12,6 +12,70 @@ Cartesian structure model.
 Related documents: [Architecture](architecture.md), [API index](api.md),
 [Crystal interpolation workflows](tutorials.md).
 
+## Path output sampling
+
+Generate or optimize a path once, then export it at different resolutions.
+
+```python
+from molcrys_kit.operations import (
+    UniformIndexSampling,
+    UniformProgressSampling,
+    interpolate_crystal,
+    interpolate_kinematic,
+    sample_path_frames,
+)
+
+path = interpolate_kinematic(model, start, end, n_images=1000)
+images = path.to_ase_images(sampling=UniformIndexSampling(10))
+progress_images = path.to_ase_images(sampling=UniformProgressSampling(10))
+discrete_frames = interpolate_crystal(start_crystal, end_crystal, n_images=1000)
+selected = sample_path_frames(discrete_frames, sampling=UniformIndexSampling(10))
+```
+
+The same sampling options apply to `to_crystal_frames()`, `path_to_ase_images()`,
+and `crystal_frames_from_path()`. Without a strategy, exports keep their usual
+node selection. `nodes="output"` keeps requested, waypoint, and resampled nodes.
+`nodes="stored"` also includes internal correction nodes.
+
+- `UniformIndexSampling` selects from the eligible list for either node policy.
+  For `N` eligible frames and `M` output frames, it rounds `i*(N-1)/(M-1)`
+  to the nearest index, with ties rounded up. Counts must satisfy `2 <= M <= N`.
+  The indices are unique and ordered and include the first and last eligible
+  frames. A discrete sequence generated with endpoint exclusion keeps that
+  exclusion. `sample_path_frames()` returns the original frame objects in a
+  new list. Pass pairs of frames and per-frame metadata to select both together.
+- `UniformProgressSampling` evaluates evenly spaced values over the native
+  progress interval, including its bounds. `ArcLengthSampling` spaces samples
+  by the chosen geometric metric. Both require a native evaluator and
+  `nodes="output"`. The discrete helper supports index sampling only.
+  Continuation evaluates off-grid samples with its checked IK correction and
+  propagates typed correction failures.
+
+Explicit sampling can omit waypoints. Pass `require_waypoints=True` to a native
+export to reject a schedule that omits any stored waypoint. This check keeps the
+requested count and spacing rule. Default, unsampled exports retain waypoints.
+
+Sampled native frames carry `path_sampling` in ASE `info` or crystal `metadata`.
+It records the strategy, requested generation count, stored and eligible counts,
+export count, zero-based export ordinal (`export_index`), native `progress`, and
+`source_index` when the progress matches a stored node exactly. Off-grid samples
+have `source_index=None`. The role comes from the matched stored node when one
+exists. For compatibility, `kinematic_frame_index` retains its source-index
+meaning for stored exports and its export-ordinal meaning for arc sampling.
+Uniform-progress exports also use the export ordinal in that legacy field.
+Arc configs record metric and refinement settings. A resolved schedule records
+its available integration and chord diagnostics. Existing certificate fields
+refer to the source path.
+
+The generation grid, control or solve nodes, and validation samples serve
+different purposes. For direct interpolation, more stored frames can sample the
+same control curve. Validate the full path with `validate_kinematic_path()`.
+Exporting leaves the control mesh, stored states and full-path diagnostics
+intact. The sparse frames carry no new clearance certificate for the curve or
+for downstream interpolation.
+
+### Arc-length schedules
+
 `path.arc_length_schedule(ArcLengthSampling(n_images=...))` integrates the
 existing continuous curve on a refined mesh containing its control knots.
 The result provides original progress values, estimated length, the change
@@ -28,15 +92,37 @@ two `(positions, lattice)` tuples, where a missing lattice is `None`.
 using the same metric on the actual chords. It preserves the curve, interval
 order and endpoint samples, and reports the achieved CV.
 
+`chord_contact_budget` optionally tests chord contact distances and refines
+the export progress values within the declared `chord_tolerance`. The
+search uses exact pair/image distance minima along each Cartesian segment.
+For a custom export gauge, `chord_geometry` maps each native state geometry
+into that gauge before checking its chords. The callable must preserve atom
+ordering and periodic image identity so the path's image-specific contact
+policy stays valid: a whole-body orthogonal rotation (for example a
+canonical cell orientation) is accepted, while wrapping, atom renumbering
+and unimodular basis changes are rejected. The public API stays compact, but
+internally the sampler distinguishes the native arc-length metric, the export
+chord metric (the same callable measured on export geometry) and the export
+contact geometry. The schedule reports how many chords were checked and their
+residual contact loss when available via `chord_contact_status()` as one of
+`not_checked`, `incomplete`, `violated` or `clear`. Each selected image
+remains a state of the original curve with fixed endpoint samples.
+
 Arc-sampled ASE images store the path's `kinematic_contact_policy` once, on
 the last frame, and mark all frames with
 `kinematic_contact_policy_scope="trajectory"`. ASE reads the last frame by
 default. Stored-node exports keep a policy on each frame by default. Both
 modes accept the explicit `contact_policy_storage="frame"` or
-`contact_policy_storage="trajectory"` argument. The MolCrysKit `write_extxyz`
-batch writer uses the same final-frame storage for ordered frames carrying the
-same declared path policy. It also accepts `contact_policy_storage="frame"`.
-Append and single-frame writes preserve the supplied metadata.
+`contact_policy_storage="trajectory"` argument. Arc sampling also writes
+chord-contact diagnostics on every exported frame
+(`kinematic_chord_contact_status`, evaluations, chord CV and residual loss
+when available). `strict=True` on `to_ase_images` /
+`path_to_ase_images` / `to_crystal_frames` keeps refinement best-effort, then
+refuses an `incomplete` or `violated` schedule at export. The MolCrysKit
+`write_extxyz` batch writer uses the same final-frame storage for ordered
+frames carrying the same declared path policy. It also accepts
+`contact_policy_storage="frame"`. Append and single-frame writes preserve the
+supplied metadata.
 
 `FlexibilityPolicy(mode="bounded_exact")` keeps the same pair-derived local
 frames and rejects any residual beyond `max_local_displacement_A`.
@@ -116,6 +202,35 @@ accepted step models and the reasons trials were rejected. Its objective history
 loss relative to the requested clearance at samples that movable knots can
 affect. Final contact status independently uses the declared physical distance
 thresholds, including at frozen endpoints.
+For feasibility restoration, `volume_ratio_bounds=(lower, upper)` places a
+hard bound on volume relative to the model reference lattice. Fixed knots
+must satisfy the bound. The solver separates the trace and traceless
+components of the log strain, constrains the trace in both linear step
+models, and retracts trials onto the intersection with the strain ball.
+Log volume interpolates linearly on each curve interval, so extrema at knots
+bound the entire kinematic curve. The report gives that curve's volume range.
+Exported Cartesian chord cells also need their own volume check.
+On the volume-constrained route, each previous contact witness is also a
+lower bound on the next trial's full sampled contact loss. Restoration can
+reject a trial through those witnesses before spending another periodic
+shell enumeration. This shortcut applies to the fixed sampling schedule
+without a caller-supplied displacement bound.
+For feasibility restoration, `trial_probe_stride` optionally subsamples the
+caller-specified probes during early corrections. The solver reserves the
+budget for a complete full-probe scan. The final phase uses every declared
+probe and the same distance rules. The two phases share the total evaluation,
+cycle and wall-clock limits and report their losses separately.
+`witness_skin_A` lets the feasibility step anticipate near contacts. Pairs
+within that distance of the desired clearance enter the linear hinge with
+their existing slack. The equality fallback keeps its targets on the
+pairs that still need clearance. This option leaves the acceptance
+thresholds and reported contact loss unchanged.
+For a path whose stored knots will be exported, `chord_gauge="model"` or
+`"canonical_lower"` also restores clearance on the chords between those
+knots. The solver finds pair/image minima in the selected gauge and transfers
+their gradients to the two incident kinematic states. Each fresh chord
+enumeration counts towards the same evaluation budget. Final interval and
+chord checks remain separate in the contact report.
 `probe_progress` adds caller-selected sample points to each affected
 interval and charges new samples to the same evaluation budget. Both intervals
 that meet at a knot can reuse its screened geometry during a scan.
@@ -130,6 +245,93 @@ screened contacts is reported as model inadequacy with a witness because the
 hinge cannot supply a separating direction there.
 
 ---
+
+
+## Compiling a finite molecular template
+
+`molcrys_kit.structures.MolecularTemplate` and `MolecularPose` use the same
+constructors and orientation convention as `molcrys_kit.operations.forward`.
+`TemplateKinematics.compile(template)` snapshots the input and builds a rigid
+model from the declared connected bond graph. Pass a `DecompositionPolicy` or a
+supported `RingPolicy` to compile internal motion. Template bond image offsets
+must be zero and coordinates contiguous. An overlapping initial placement
+never participates in bond perception.
+
+`compiled.state_for_pose(pose, lattice)` maps the template anchor and proper
+rotation to the model's Cartesian root charts. Reuse one compiled template for
+multiple poses. `MolecularInstance` binds an instance ID and a template; its atom
+IDs have the form `<instance_id>:a<local_index>`. A collection of
+`(instance, compiled, state)` rows can be assembled by
+`materialize_molecular_instances`. The lattice and periodic flags belong to the
+assembled structure. Each instance retains its own unwrapped coordinates,
+atom mapping, declared bond graph and chemical metadata.
+
+
+Ordinary exclusions retain the severe-overlap floor during contact
+optimization and chord screening. A buffered frozen list keeps excluded
+pairs as they approach that floor. Final diagnostics report ordinary
+contact violations and independent severe overlaps separately.
+
+
+## Declared topology changes
+
+Use `KinematicModel.from_structure_pair(..., topology_mode="conserved_skeleton")`
+with a complete atom mapping and two declared covalent quotient graphs. A
+`PeriodicGraphAdaptation` from `adapt_caller_graph` can supply bond orders in
+its `edge_attributes`. The graph shift moves the second atom. Optional
+`endpoint_basis_changes` and `endpoint_gauges` apply exact integer transforms
+to the two input representations before comparison. Apply any needed
+supercell replication to the structures and their graphs before calling the
+pair builder.
+
+The intersection of the two edge sets forms the rigid bodies and joints.
+Unattached atoms, including transferable atoms, keep independent roots. Each
+retained edge has a distance constraint at its declared image, including
+edges that span periodic images. The allowed interval is the intersection of
+the two measured lengths padded by `conserved_bond_tolerance_A` with the
+hard `max_bond_length_change_A` window about the initial length. Bounded-exact
+fitting verifies the declared Cartesian branch at both endpoints.
+If the initial bounded-exact partition exceeds its local displacement bound,
+the model can retry on retained nonterminal bridges that change to or from a
+single bond. It tries the complete eligible set first, then smaller prefixes
+ranked by covalent distance to the reaction and mapped endpoint torsion
+change. Explicitly excluded or forbidden joints remain excluded. A custom
+rotatable policy or a declared cap on rotatable bonds keeps the caller's
+partition rules. The model records refused trials and the selected joints.
+`reaction_joint_search_budget=0` selects only the original partition.
+
+`model.reactive_topology` records `E_keep`, `E_break`, `E_form`, `E_order`,
+the original orders and the model's integer image gauge. Explicit aromatic
+labels are canonicalized. A caller can give equivalent resonance edges the
+same `resonance_group` attribute. Unassigned orders are reported separately.
+Only named covalent and reaction images are exempted from ordinary nonbond
+thresholds by the default path contact policy. Use
+`model.reactive_topology.contact_policy(base)` to apply caller thresholds in
+the common input representation. This preserves other images of the same atom
+pair. The hard-clash / severe-overlap floor is never exempted and remains
+active in native interval restoration and exported chord screening as well as
+in the independent validator. Marked stereocenters are the union of both
+mapped endpoints minus `reactive_stereocenters`; a center whose coordination
+neighbors change must be declared reactive. `model.fit` on a conserved
+skeleton accepts only prepared working-frame targets (`StructureView` or an
+explicit `(atom_ids, positions)` pair), not raw original endpoint structures.
+Use `audit_observed_graph` to compare an independently perceived covalent
+graph with the declared edges. It verifies the retained images and flags
+undeclared edges. The caller controls and records the bond perception used
+for that observed graph. Geometry validation also reports sampled distances
+of the changing edges. A caller can add a `DistanceConstraint` with
+`image_shift=model.reactive_topology.model_image(bond)` when a reaction
+edge has a declared distance domain.
+
+ASE trajectory exports carry `kinematic_reaction_topology` with the contact
+policy. In trajectory mode both records reside on the last frame. The
+`kinematic_fragment_index` array labels the model's conserved fragments.
+Endpoint molecule grouping and frame-specific chemistry annotations are
+dropped from the export template. Stable atom IDs remain available, and
+`image_gauge` gives the integers to subtract from the output representatives
+if a consumer needs the original common-cell coordinates.
+Export these paths with `KinematicPath.to_ase_images`. MolecularCrystal frame
+exports use the reference molecule partition and its chemistry.
 
 ## 1. Frame and lattice conventions
 
@@ -679,7 +881,8 @@ all-image atom-pair exclusions and explicit atom/image exclusions. An image
 shift moves the first named atom by `m @ L`; swapping atom order reverses the
 shift, and self-image `m` and `-m` are equivalent. Atom IDs and periodic axes
 are checked against the model. Thresholds may be zero, but no ordinary rule
-suppresses the independent severe-overlap check. Reversed duplicate thresholds
+suppresses the severe-overlap floor: excluded images still use that hard-clash
+limit in screening, and the independent validator remains active. Reversed duplicate thresholds
 must agree. Legacy `TrajectoryObjective` fields and validator `contact_screen`
 mappings retain their defaults; conflicting explicit legacy fields and a policy
 are rejected. A trajectory objective's cutoff must cover every policy threshold.
@@ -826,14 +1029,28 @@ guards these rules.
   with the current frame's coordinates, and reference stereochemistry is not
   presented as a newly verified assignment. Export metadata records the
   certificate and endpoint scope; revalidation requires the model.
-* ASE/ExtXYZ round trips can preserve a complete finite typed chemical graph,
-  including stable atom IDs and declared atom/bond stereochemistry. A typed
-  frame used as a model input is independently decoded and validated, so its
-  declared bonds and stereochemistry govern the new model. The
-  graph-only representation does not retain source evidence, alternatives or
-  embeddings. Partial or non-finite chemistry is explicitly marked as
-  unsupported for graph reconstruction instead of being silently treated as a
-  complete typed graph.
+* ASE/ExtXYZ round trips can preserve complete finite and periodic typed
+  chemical graphs, including stable atom IDs and declared atom/bond
+  stereochemistry. A typed frame used as a model input is independently decoded
+  and validated, so its declared bonds and stereochemistry govern the new model.
+  The graph-only representation does not retain source evidence, alternatives or
+  embeddings. Partial chemistry, and entities without an atom-level graph
+  (polymer or multicomponent descriptors), are explicitly marked as unsupported
+  for graph reconstruction instead of being silently treated as a complete typed
+  graph. Releases that read finite graphs only refuse a payload with a periodic
+  one. The payload stores the contact each bond names, and
+  `MolecularCrystal.from_ase_atoms` counts every image shift again from the
+  atoms being read, which may have been moved by lattice vectors or slightly
+  displaced, or given in another basis of the cell; the translation generators
+  of a periodic graph follow the basis. A typed frame used as a model input
+  keeps its declared shifts, which are checked against its coordinates. A bond
+  that was shorter than half the closest periodic plane spacing keeps the one
+  image that is still that short, if its length changed by less than 0.5 Å or
+  that image is also the one nearest the old contact; any other bond whose
+  contact changed by 0.5 Å or more is refused. A payload without that mark is
+  recounted from the records or from the sites wrapped into the cell, and
+  rejected when the contact it means cannot be told; a long bond is never
+  exchanged for its minimum image.
 * Kinematic edges are parameterisations, not chemical assertions. The chemical
   graph stays authoritative.
 

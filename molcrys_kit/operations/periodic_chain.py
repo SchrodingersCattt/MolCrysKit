@@ -1,12 +1,11 @@
 """Build rigid fragments into independent periodic chains."""
 
 from __future__ import annotations
-from collections import defaultdict
 from dataclasses import replace
-from itertools import product
 from typing import Mapping, Sequence
 import numpy as np
 from ase import Atoms
+from ..geometry.neighbors import NeighborIndex
 from ..structures.periodic_geometry import (
     ChainSpec,
     ConnectionRule,
@@ -27,103 +26,6 @@ def _cell(value):
     ):
         raise ValueError("cell must be a finite, non-singular 3x3 row-vector cell")
     return cell
-
-
-def _image_shifts(cell, pbc, radius):
-    if radius <= 0:
-        return ((0, 0, 0),)
-    n = max(1, int(np.ceil(radius / np.linalg.svd(cell, compute_uv=False)[-1])) + 1)
-    return tuple(
-        tuple(int(x) for x in s)
-        for s in product(
-            *[range(-n, n + 1) if pbc[i] else range(0, 1) for i in range(3)]
-        )
-    )
-
-
-class _PeriodicCellList:
-    def __init__(self, cell, pbc, radius):
-        self.cell, self.inverse, self.pbc, self.radius = (
-            cell,
-            np.linalg.inv(cell),
-            tuple(bool(x) for x in pbc),
-            float(radius),
-        )
-        self.bins = np.maximum(
-            1, np.floor(np.linalg.norm(cell, axis=1) / max(radius, 1e-6)).astype(int)
-        )
-        self.items = defaultdict(list)
-        self.positions = []
-        self.shifts = _image_shifts(cell, self.pbc, self.radius)
-        self.shift_array = np.asarray(self.shifts, dtype=float)
-        self.orthogonal = np.allclose(cell, np.diag(np.diag(cell)), atol=1e-12)
-        # A close pair in a skew cell can be far apart in fractional
-        # coordinates because a combination of lattice vectors nearly
-        # cancels.  Bound each fractional component from the inverse cell,
-        # then search that conservative bin neighbourhood.  The orthogonal
-        # case reduces to the usual radius / box-length bound.
-        fractional_extent = self.radius * np.linalg.norm(self.inverse, axis=0)
-        spans = [
-            max(1, int(np.ceil(fractional_extent[i] * self.bins[i])) + 1)
-            for i in range(3)
-        ]
-        self.offsets = tuple(
-            product(
-                *[
-                    range(-spans[i], spans[i] + 1) if self.pbc[i] else range(0, 1)
-                    for i in range(3)
-                ]
-            )
-        )
-
-    def key(self, frac):
-        value = np.asarray(frac, dtype=float).copy()
-        for i, periodic in enumerate(self.pbc):
-            if periodic:
-                value[i] %= 1.0
-        return tuple(
-            int(np.floor(value[i] * self.bins[i])) % self.bins[i] for i in range(3)
-        )
-
-    def nearby(self, key):
-        for delta in self.offsets:
-            value = [key[i] + delta[i] for i in range(3)]
-            value = [
-                value[i] % self.bins[i] if self.pbc[i] else value[i] for i in range(3)
-            ]
-            if all(0 <= value[i] < self.bins[i] for i in range(3)):
-                yield tuple(value)
-
-    def can_insert(self, position, excluded):
-        for key in self.nearby(self.key(position @ self.inverse)):
-            for index, other in self.items.get(key, ()):
-                if index in excluded:
-                    continue
-                delta = (other - position) @ self.inverse
-                if self.orthogonal:
-                    wrapped = delta.copy()
-                    for axis, periodic in enumerate(self.pbc):
-                        if periodic:
-                            wrapped[axis] -= np.rint(wrapped[axis])
-                    if np.linalg.norm(wrapped @ self.cell) < self.radius:
-                        return False
-                elif (
-                    np.min(
-                        np.linalg.norm(
-                            (delta[None, :] + self.shift_array) @ self.cell, axis=1
-                        )
-                    )
-                    < self.radius
-                ):
-                    return False
-        return True
-
-    def insert(self, position):
-        index = len(self.positions)
-        value = np.asarray(position, dtype=float)
-        self.positions.append(value)
-        self.items[self.key(value @ self.inverse)].append((index, value))
-        return index
 
 
 def _resolve_rule(
@@ -301,7 +203,7 @@ def _build_once(
         )
     else:
         centers = ((0.0, 0.0, 0.0),)
-    index = _PeriodicCellList(cell, pbc, spec.min_distance)
+    index = NeighborIndex(cell, pbc, spec.min_distance)
     positions = []
     symbols = []
     arrays = {"atom_id": [], "chain_id": [], "fragment_id": [], "repeat_id": []}

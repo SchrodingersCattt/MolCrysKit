@@ -21,8 +21,13 @@ molcrys_kit/
   structures/         MolecularCrystal, Molecule, CrystalCluster types
   chemistry/          Chemical identity, typed bonds, perception
   kinematics/         Molecular motion, constraints, FK/JVP/VJP and solvers
+  geometry/           Pair/image search, contact rules, implicit regions (NumPy only)
   periodic/           Domain-neutral periodic quotient multigraph
   nets/               Periodic-net topology, linking, and duality on that graph
+  model_building/     Crystallographic observations and reviewable candidate models
+  refinement/         Optional refinement project adapters
+  utils/              Exact lattice minimum images and small shared helpers
+  compat/             Private fallbacks for the core install (no ASE/pymatgen)
   constants/          Element radii, bond lengths, config thresholds
 examples/             
 scripts/              Best practice; one-off diagnosis scripts
@@ -77,9 +82,11 @@ tests/unit/           Pytest regression suite
   gate. Any temporary parallel production path must have an explicit tracking
   issue, owner, reason and exit criterion. Independent reference verifiers or
   measured optimized backends are allowed under the same semantic contract.
-- **Keep dependencies pointing downward.** Respect the architecture contracts;
-  do not add reverse dependencies or enlarge the existing debt allowlist.
-  Run `pytest tests/unit/contracts/test_architecture_layers.py` for changes to
+- **Keep dependencies pointing downward.** `periodic/` and `geometry/` import
+  no domain package, and `kinematics/` does not import `operations/`. Do not
+  add a reverse dependency or a new exception to the architecture contract;
+  put the domain adapter beside its consumer instead. Run
+  `pytest tests/unit/contracts/test_architecture_layers.py` for changes to
   shared kernels or cross-module imports. See CONTRIBUTING.md for review gates.
 - **Do not hardcode version strings.** Version is derived from git tags
   via `setuptools_scm` → `molcrys_kit/_version.py` (gitignored).

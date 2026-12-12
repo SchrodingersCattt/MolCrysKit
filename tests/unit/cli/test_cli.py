@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from ase import Atoms
-from ase.io import write
+from ase.io import read, write
 from click.testing import CliRunner
 
 from molcrys_kit.cli import main
@@ -1040,6 +1040,75 @@ def test_operate_transform_cell_and_integrity(tmp_path: Path) -> None:
     assert json.loads(audited.output)["frames"][0]["passed"] is True
 
 
+def test_operate_transform_cell_rigid_fractional_com(tmp_path: Path) -> None:
+    import numpy as np
+    from ase import Atoms
+    from ase.io import read
+    from molcrys_kit.io import write_extxyz
+    from molcrys_kit.structures.crystal import MolecularCrystal
+
+    source = tmp_path / "source.extxyz"
+    output = tmp_path / "expanded.extxyz"
+    positions = np.array([[2.0, 3.0, 4.0], [3.2, 3.0, 4.0]])
+    atoms = Atoms("CO", positions=positions, cell=np.diag([8.0, 8.0, 8.0]), pbc=True)
+    atoms.set_array("molecule_index", np.array([0, 0]))
+    write_extxyz(MolecularCrystal.from_ase_atoms(atoms), str(source))
+    arguments = [
+        "operate", "transform-cell", str(source), "-o", str(output),
+        "--matrix", "1.5", "0", "0", "0", "1.5", "0", "0", "0", "1.5",
+        "--position-mode", "rigid_fractional_com",
+    ]
+
+    result = CliRunner().invoke(main, [*arguments, "--wrap-mode", "centroid", "--json"])
+
+    assert result.exit_code == 0, result.output
+    report = json.loads(result.output)
+    assert report["passed"] is True
+    assert report["checks"]["fractional_com"] is True
+    assert report["checks"]["intramolecular_vectors"] is True
+    assert report["details"]["contacts"]["count"] == 0
+    written = read(output)
+    masses = written.get_masses()
+    np.testing.assert_allclose(
+        masses @ written.positions / masses.sum(),
+        1.5 * (masses @ positions) / masses.sum(),
+        atol=1e-6,
+    )
+    np.testing.assert_allclose(
+        written.positions[1] - written.positions[0], positions[1] - positions[0], atol=1e-6
+    )
+
+    refused = CliRunner().invoke(main, [*arguments, "--wrap-mode", "atom"])
+    assert refused.exit_code != 0
+    assert "Error:" in refused.output
+
+
+def test_operate_transform_cell_says_when_contacts_are_unknown(
+    tmp_path: Path, monkeypatch
+) -> None:
+    from ase import Atoms
+    from molcrys_kit.io import write_extxyz
+    from molcrys_kit.operations import chemical_edit
+    from molcrys_kit.structures.crystal import MolecularCrystal
+
+    def unavailable(crystal):
+        raise ValueError("no radius")
+
+    monkeypatch.setattr(chemical_edit, "periodic_clash_diagnostics", unavailable)
+    source = tmp_path / "source.extxyz"
+    atoms = Atoms("CO", positions=[[2, 3, 4], [3.2, 3, 4]], cell=[8, 8, 8], pbc=True)
+    write_extxyz(MolecularCrystal.from_ase(atoms), str(source))
+
+    result = CliRunner().invoke(main, [
+        "operate", "transform-cell", str(source), "-o", str(tmp_path / "out.extxyz"),
+        "--matrix", "1.1", "0", "0", "0", "1.1", "0", "0", "0", "1.1",
+        "--position-mode", "rigid_fractional_com",
+    ])
+
+    assert result.exit_code == 0, result.output
+    assert "short contacts: unknown" in result.output
+
+
 def test_analyze_summary_rejects_non_positive_symprec() -> None:
     result = CliRunner().invoke(
         main, ["analyze", "summary", str(PETN), "--symprec", "0"]
@@ -2015,6 +2084,68 @@ def test_interpolate_rejects_zero_images(tmp_path: Path) -> None:
     assert "--n-images must be >= 1." in result.output
 
 
+@pytest.mark.parametrize(
+    "generation_count, export_count, extra_args, indices",
+    [
+        (1000, 10, [], list(range(0, 1000, 111))),
+        (4, 3, ["--exclude-endpoints"], [0, 2, 3]),
+    ],
+)
+def test_interpolate_samples_original_frames(
+    tmp_path: Path, generation_count, export_count, extra_args, indices,
+) -> None:
+    start, end = tmp_path / "start.cif", tmp_path / "end.cif"
+    atoms = Atoms("CO", positions=[(1, 1, 1), (2.2, 1, 1)], cell=[12, 12, 12], pbc=True)
+    write(start, atoms)
+    atoms.translate([4, 0, 0])
+    write(end, atoms)
+    full, sampled = tmp_path / "full.extxyz", tmp_path / "sampled.extxyz"
+    command = ["operate", "interpolate", str(start), str(end), "--n-images", str(generation_count), *extra_args]
+    runner = CliRunner()
+    unsampled = runner.invoke(main, [*command, "-o", str(full)])
+    assert unsampled.exit_code == 0, unsampled.output
+    sampling_args = ["--sampling", "uniform-index"] if extra_args else []
+    result = runner.invoke(main, [*command, "-o", str(sampled), "--n-output-images", str(export_count), *sampling_args])
+    assert result.exit_code == 0, result.output
+
+    original = read(full, index=":")
+    exports = read(sampled, index=":")
+    assert len(original) == generation_count
+    assert all("path_sampling" not in frame.info for frame in original)
+    assert len(exports) == export_count
+    for ordinal, (index, frame) in enumerate(zip(indices, exports, strict=True)):
+        assert (frame.positions == original[index].positions).all()
+        assert (frame.cell.array == original[index].cell.array).all()
+        provenance = frame.info["path_sampling"]
+        assert provenance["source_index"] == index
+        assert provenance["export_index"] == ordinal
+        assert provenance["requested_frame_count"] == generation_count
+        assert provenance["export_frame_count"] == export_count
+        assert provenance["strategy"] == "uniform-index"
+    bounds = (0.2, 0.8) if extra_args else (0., 1.)
+    assert tuple(exports[i].info["path_sampling"]["progress"] for i in (0, -1)) == pytest.approx(bounds)
+
+
+@pytest.mark.parametrize(
+    "args, message",
+    [
+        (["--sampling", "uniform-index"], "--sampling requires --n-output-images"),
+        (["--n-output-images", "1"], "Invalid value for '--n-output-images'"),
+        (["--n-output-images", "12"], "--n-output-images cannot exceed --n-images"),
+        (["--n-output-images", "3", "--sampling", "uniform-progress"], "uniform-progress"),
+        (["--n-output-images", "3", "--sampling", "arc-length"], "arc-length"),
+    ],
+)
+def test_interpolate_rejects_invalid_sampling(tmp_path: Path, args, message) -> None:
+    output = tmp_path / "sampled.extxyz"
+    result = CliRunner().invoke(
+        main, ["operate", "interpolate", str(DAP4), str(DAP4), "-o", str(output), *args]
+    )
+    assert result.exit_code == 2
+    assert message in result.output
+    assert not output.exists()
+
+
 def test_analyze_bfdh() -> None:
     result = CliRunner().invoke(main, ["analyze", "bfdh", str(DAP4), "--top-n", "1"])
     assert result.exit_code == 0
@@ -2459,3 +2590,31 @@ def test_convert_help_documents_mercury_structure_selection():
     assert result.exit_code == 0
     assert "--structure-index" in result.output
     assert "MRYX" in result.output
+
+
+def test_operate_pack_json_spec_keeps_counts_and_stable_atom_ids(tmp_path: Path) -> None:
+    from ase.io import read
+    from molcrys_kit.constants.config import KEY_ATOM_ID
+
+    spec = REPO_ROOT / "examples" / "packing" / "skew_slab.json"
+    output = tmp_path / "packed.extxyz"
+    result = CliRunner().invoke(main, ["operate", "pack", str(spec), "-o", str(output), "--json"])
+    assert result.exit_code == 0, result.output
+    payload = json.loads(result.stdout)
+    assert payload["status"] == "accepted"
+    atoms = read(output)
+    assert len(atoms) == 20
+    assert tuple(atoms.pbc) == (True, True, False)
+    assert list(atoms.arrays[KEY_ATOM_ID]) == [
+        atom_id for row in payload["instances"] for atom_id in row["atom_ids"]
+    ]
+
+
+def test_operate_pack_refuses_unknown_json_fields_without_writing(tmp_path: Path) -> None:
+    spec = tmp_path / "invalid.json"
+    spec.write_text(json.dumps({"cell": [], "pbc": [], "components": [], "unknown": 1}))
+    output = tmp_path / "packed.extxyz"
+    result = CliRunner().invoke(main, ["operate", "pack", str(spec), "-o", str(output)])
+    assert result.exit_code != 0
+    assert "unexpected fields" in result.output
+    assert not output.exists()

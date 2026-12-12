@@ -1019,15 +1019,54 @@ def desolvate(input: Path, output: Path, targets: tuple[str, ...], allow_unmatch
 @click.option("-o", "--output", required=True, type=click.Path(dir_okay=False, path_type=Path), help="Output file (.extxyz for bundle) or filename stem.")
 @click.option("--method", type=click.Choice(["se3_screw", "com_so3", "slerp"]), default="se3_screw", show_default=True)
 @click.option("--n-images", type=int, default=11, show_default=True)
+@click.option("--n-output-images", type=click.IntRange(min=2), help="Export exactly this many of the generated images.")
+@click.option("--sampling", type=click.Choice(["uniform-index"]), help="Sampling policy with --n-output-images (default: uniform-index).")
 @click.option("--include-endpoints/--exclude-endpoints", default=True, show_default=True)
 @ALLOW_LOSSY_OCCUPANCY
-def interpolate(start: Path, end: Path, output: Path, method: str, n_images: int, include_endpoints: bool, allow_lossy_occupancy: bool) -> None:
-    """Interpolate crystal images between two endpoints."""
-    from molcrys_kit.operations import interpolate_crystal
+def interpolate(
+    start: Path, end: Path, output: Path, method: str, n_images: int,
+    n_output_images: int | None, sampling: str | None, include_endpoints: bool,
+    allow_lossy_occupancy: bool,
+) -> None:
+    """Interpolate crystal images between two endpoints.
+
+    Uses the rigid, fixed-cell CoFrame (co-rotating molecular-frame)
+    interpolator. The frames are an initial guess, not an optimized path.
+    """
+    from molcrys_kit.operations import UniformIndexSampling, interpolate_crystal, sample_path_frames
+    from molcrys_kit.operations._path_core import path_lambda_values
 
     if n_images < 1:
         raise click.UsageError("--n-images must be >= 1.")
-    frames = interpolate_crystal(load_crystal(start), load_crystal(end), method=method, n_images=n_images, include_endpoints=include_endpoints)
+    if sampling is not None and n_output_images is None:
+        raise click.UsageError("--sampling requires --n-output-images.")
+    if n_output_images is not None and n_output_images > n_images:
+        raise click.UsageError("--n-output-images cannot exceed --n-images.")
+    frames = interpolate_crystal(
+        load_crystal(start), load_crystal(end), method=method,
+        n_images=n_images, include_endpoints=include_endpoints,
+    )
+    if n_output_images is not None:
+        progress = path_lambda_values(n_images, include_endpoints)
+        indices = sample_path_frames(
+            range(len(frames)),
+            sampling=UniformIndexSampling(n_output_images),
+        )
+        summary = {
+            "strategy": sampling or "uniform-index",
+            "requested_frame_count": n_images,
+            "stored_frame_count": len(frames),
+            "eligible_frame_count": len(frames),
+            "export_frame_count": len(indices),
+            "method": method,
+            "include_endpoints": include_endpoints,
+        }
+        frames = [frames[index] for index in indices]
+        for ordinal, (index, frame) in enumerate(zip(indices, frames, strict=True)):
+            frame.metadata["path_sampling"] = {
+                **summary, "export_index": ordinal, "source_index": index,
+                "progress": float(progress[index]),
+            }
     echo_paths(write_crystal_sequence(frames, output, allow_lossy_occupancy=allow_lossy_occupancy))
 
 
@@ -1038,9 +1077,14 @@ def interpolate(start: Path, end: Path, output: Path, method: str, n_images: int
 @click.option("--matrix", nargs=9, type=float, default=None, metavar="M11 M12 M13 M21 M22 M23 M31 M32 M33")
 @click.option(
     "--position-mode",
-    type=click.Choice(["rigid_molecule", "affine"]),
+    type=click.Choice(["rigid_molecule", "affine", "rigid_fractional_com"]),
     default="rigid_molecule",
     show_default=True,
+    help=(
+        "rigid_molecule keeps Cartesian positions; affine strains every atom; "
+        "rigid_fractional_com keeps each molecule rigid and moves its center of "
+        "mass with the lattice."
+    ),
 )
 @click.option(
     "--wrap-mode",
@@ -1070,12 +1114,15 @@ def transform_cell(
     basis_matrix = None if matrix is None else tuple(matrix)
     import numpy as np
 
-    target = source.transform_cell(
-        new_lattice=None if lattice_matrix is None else np.asarray(lattice_matrix).reshape(3, 3),
-        matrix=None if basis_matrix is None else np.asarray(basis_matrix).reshape(3, 3),
-        position_mode=position_mode,
-        wrap_mode=wrap_mode,
-    )
+    try:
+        target = source.transform_cell(
+            new_lattice=None if lattice_matrix is None else np.asarray(lattice_matrix).reshape(3, 3),
+            matrix=None if basis_matrix is None else np.asarray(basis_matrix).reshape(3, 3),
+            position_mode=position_mode,
+            wrap_mode=wrap_mode,
+        )
+    except ValueError as error:
+        raise click.ClickException(str(error)) from error
     from molcrys_kit.analysis import check_cell_integrity
 
     report = check_cell_integrity(target, reference=source)
@@ -1086,7 +1133,13 @@ def transform_cell(
     if as_json:
         click.echo(json_mod.dumps(report.to_dict(), indent=2, default=str))
     else:
-        click.echo(f"Wrote {output}  |  cell integrity: PASS")
+        contacts = report.details.get("contacts", {})
+        overlap = (
+            f"  |  short contacts: {contacts['count']}" if contacts.get("count") else ""
+        )
+        if contacts.get("available") is False:
+            overlap = "  |  short contacts: unknown"
+        click.echo(f"Wrote {output}  |  cell integrity: PASS{overlap}")
 
 
 @click.command()
@@ -1117,6 +1170,9 @@ def reorient(input: Path, output: Path, direction: tuple[int, int, int], target_
 
 
 def register_operate_commands(group: click.Group) -> None:
+    from .packing_cmd import pack
+
+    group.add_command(pack)
     group.add_command(disorder)
     group.add_command(add_h)
     group.add_command(slab)

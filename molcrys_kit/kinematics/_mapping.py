@@ -78,7 +78,8 @@ def validate_endpoint_mapping(
         validate_declared_target(model, target_view, mapping)
         return
     validate_target_graph(model, target_view, mapping, target_view.lattice, target_pbc)
-    if any(target_pbc):
+    if any(target_pbc) and not (getattr(source_view, "preserve_image_branches", False)
+                                and getattr(target_view, "preserve_image_branches", False)):
         lookup = target_view.index_of
         mapped = np.asarray(
             [

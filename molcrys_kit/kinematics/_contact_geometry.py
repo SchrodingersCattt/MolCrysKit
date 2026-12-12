@@ -2,66 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Sequence
-
 import numpy as np
 
-from ..constants.config import LATTICE_MIC_SHELL_PADDING_A
-from ..utils.lattice_mic import minimum_image_cartesian, translations_within_cartesian
-
-
-def nearest_allowed_image(
-    delta: np.ndarray,
-    lattice: np.ndarray | None,
-    pbc: Sequence[bool],
-    *,
-    exclude_zero: bool,
-    excluded_offsets: Sequence[tuple[int, int, int]] = (),
-) -> tuple[float, tuple[int, int, int]] | None:
-    """Find the exact nearest image after excluding a finite set of offsets."""
-    delta = np.asarray(delta, dtype=float)
-    mask = np.asarray(pbc, dtype=bool)
-    forbidden = {tuple(int(x) for x in offset) for offset in excluded_offsets}
-    if exclude_zero:
-        forbidden.add((0, 0, 0))
-    if lattice is None or not mask.any():
-        return (
-            None
-            if (0, 0, 0) in forbidden
-            else (float(np.linalg.norm(delta)), (0, 0, 0))
-        )
-    cell = np.asarray(lattice, dtype=float)
-    nearest = minimum_image_cartesian(delta, cell, mask)
-    base = np.rint((nearest - delta) @ np.linalg.inv(cell)).astype(int)
-    if not forbidden:
-        return float(np.linalg.norm(nearest)), tuple(int(x) for x in base)
-    candidates = [base]
-    # A finite forbidden set cannot cover this many distinct shifts on a periodic axis.
-    for axis in np.flatnonzero(mask):
-        for step in range(1, len(forbidden) + 2):
-            for sign in (-1, 1):
-                candidate = base.copy()
-                candidate[axis] += sign * step
-                candidates.append(candidate)
-    allowed_candidates = [
-        item for item in candidates if tuple(int(x) for x in item) not in forbidden
-    ]
-    radius = min(
-        float(np.linalg.norm(delta + shift @ cell)) for shift in allowed_candidates
-    )
-    shifts = translations_within_cartesian(
-        delta, cell, mask, radius + LATTICE_MIC_SHELL_PADDING_A
-    )
-    allowed = [
-        shift for shift in shifts if tuple(int(x) for x in shift) not in forbidden
-    ]
-    if not allowed:  # Numerical fallback to a known allowed candidate.
-        allowed = allowed_candidates
-    shift = min(
-        allowed,
-        key=lambda value: (float(np.linalg.norm(delta + value @ cell)), tuple(value)),
-    )
-    return float(np.linalg.norm(delta + shift @ cell)), tuple(int(x) for x in shift)
+from ..geometry.contacts import nearest_allowed_image as nearest_allowed_image
 
 
 def severe_overlap_report(model, state, positions):

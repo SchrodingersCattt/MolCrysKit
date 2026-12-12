@@ -10,7 +10,6 @@ crystal is never mutated.
 """
 
 import copy
-import warnings
 from typing import List, Optional, Tuple, Union
 
 import numpy as np
@@ -19,11 +18,11 @@ from ..structures.crystal import MolecularCrystal
 from ..constants.config import KEY_FRAC_X, KEY_FRAC_Y, KEY_FRAC_Z
 from ..structures.molecule import (
     CrystalMolecule,
-    _embedded_image_shifts,
-    _refresh_contiguous_bond_geometry,
-    _strip_stale_frac_arrays,
+    _move_contiguous_atoms,
+    _set_positions_carrying_bonds,
 )
-from ..utils.geometry import get_rotation_matrix, min_distance_between_atom_sets
+from ..geometry.neighbors import minimum_cross_distance
+from ..utils.geometry import get_rotation_matrix
 
 
 # ---------------------------------------------------------------------------
@@ -220,12 +219,9 @@ class MoleculeManipulator:
             displacement = self.crystal.fractional_to_cartesian(displacement)
         edited = molecule.copy()
         edited.get_graph()  # Keep the input topology, rather than re-perceiving it.
-        image_shifts = _embedded_image_shifts(edited)
         positions = edited.get_positions()
         positions[atom_index] += displacement
-        edited.set_positions(positions)
-        _strip_stale_frac_arrays(edited)
-        _refresh_contiguous_bond_geometry(edited, image_shifts=image_shifts)
+        _move_contiguous_atoms(edited, positions)
         return _build_crystal_with_replaced_molecule(
             self.crystal, molecule_index, edited, preserve_composition=True
         )
@@ -266,14 +262,10 @@ class MoleculeManipulator:
         if fractional:
             vector = self.crystal.fractional_to_cartesian(vector)
 
-        # Copy the target molecule and shift its positions. Freeze the
-        # pre-edit lattice images so a translation across a cell face does
-        # not rebase explicit periodic contacts.
+        # Copy the target molecule and shift its positions. Each contact keeps
+        # its lattice translation, wherever the molecule moves to.
         mol_copy = self.crystal.molecules[molecule_index].copy()
-        image_shifts = _embedded_image_shifts(mol_copy)
-        mol_copy.set_positions(mol_copy.get_positions() + vector)
-        _strip_stale_frac_arrays(mol_copy)
-        _refresh_contiguous_bond_geometry(mol_copy, image_shifts=image_shifts)
+        _move_contiguous_atoms(mol_copy, mol_copy.get_positions() + vector)
 
         return _build_crystal_with_replaced_molecule(
             self.crystal, molecule_index, mol_copy, preserve_composition=True
@@ -321,9 +313,6 @@ class MoleculeManipulator:
             raise ValueError("Rotation axis must be a non-zero vector.")
 
         mol_copy = self.crystal.molecules[molecule_index].copy()
-        # Capture images before rotating. A rigid rotation can cross a cell
-        # face without changing which lattice image each contact refers to.
-        image_shifts = _embedded_image_shifts(mol_copy)
 
         if center == "com":
             pivot = mol_copy.get_center_of_mass()
@@ -338,9 +327,7 @@ class MoleculeManipulator:
         positions = mol_copy.get_positions()
         translated = positions - pivot
         rotated = translated @ rot_mat.T
-        mol_copy.set_positions(rotated + pivot)
-        _strip_stale_frac_arrays(mol_copy)
-        _refresh_contiguous_bond_geometry(mol_copy, image_shifts=image_shifts)
+        _move_contiguous_atoms(mol_copy, rotated + pivot)
 
         return _build_crystal_with_replaced_molecule(
             self.crystal, molecule_index, mol_copy, preserve_composition=True
@@ -430,7 +417,7 @@ class MoleculeManipulator:
                 max_rotation_attempts,
             )
             if not resolved:
-                current_min = min_distance_between_atom_sets(
+                current_min = minimum_cross_distance(
                     replacement.get_positions(), host_positions
                 )
                 raise MoleculeClashError(
@@ -484,7 +471,7 @@ class MoleculeManipulator:
         """
         if guest_positions.shape[0] == 0 or host_positions.shape[0] == 0:
             return False
-        min_dist = min_distance_between_atom_sets(guest_positions, host_positions)
+        min_dist = minimum_cross_distance(guest_positions, host_positions)
         return min_dist < threshold
 
     @staticmethod
@@ -525,7 +512,7 @@ class MoleculeManipulator:
         com = molecule.get_center_of_mass()
 
         best_molecule = molecule
-        best_min_dist = min_distance_between_atom_sets(guest_positions, host_positions)
+        best_min_dist = minimum_cross_distance(guest_positions, host_positions)
 
         for _ in range(max_attempts):
             # Random rotation axis (uniform on sphere)
@@ -544,19 +531,19 @@ class MoleculeManipulator:
             rotated = translated @ rot_mat.T
             new_positions = rotated + com
 
-            current_min = min_distance_between_atom_sets(new_positions, host_positions)
+            current_min = minimum_cross_distance(new_positions, host_positions)
 
             if current_min >= threshold:
                 # Clash resolved — update molecule and return
                 result = molecule.copy()
-                result.set_positions(new_positions)
+                _set_positions_carrying_bonds(result, new_positions)
                 return result, True
 
             # Track best attempt
             if current_min > best_min_dist:
                 best_min_dist = current_min
                 best_molecule = molecule.copy()
-                best_molecule.set_positions(new_positions)
+                _set_positions_carrying_bonds(best_molecule, new_positions)
 
         # All attempts failed; return the best orientation found
         return best_molecule, False

@@ -3,7 +3,7 @@
 Image shifts are row vectors. A shift ``s`` displaces a point by ``s @ L``
 when the lattice rows are the cell vectors. These helpers never reduce a
 generator such as ``(2, 0, 0)`` to a primitive vector; Hermite reduction of a
-whole generating set lives in :func:`molcrys_kit.chemistry.topology.integer_translation_basis`.
+whole generating set lives in :func:`molcrys_kit.periodic._translation.integer_translation_basis`.
 """
 
 from __future__ import annotations

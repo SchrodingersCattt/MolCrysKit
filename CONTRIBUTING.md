@@ -34,10 +34,11 @@ Review bar:
 
 The static architecture contract test
 (`tests/unit/contracts/test_architecture_layers.py`) ratchets selected
-internal import boundaries. Existing debt exceptions are narrow and tracked;
-do not enlarge them to land new code. Such a test cannot establish semantic
-nonduplication: code review and cross-backend behavioral tests remain
-necessary.
+internal import boundaries of the shared kernels. The few exact exceptions are
+consumer-side adapters with a stated reason in the test and in
+`docs/architecture.md`; do not add one to land new code. Such a test cannot
+establish semantic nonduplication: code review and cross-backend behavioral
+tests remain necessary.
 
 
 ## Documentation ships with the change

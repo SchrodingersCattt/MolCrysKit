@@ -68,6 +68,7 @@ def test_periodic_threshold_applies_to_a_non_nearest_image_independently():
 
 @pytest.mark.parametrize("pbc", [(True, True, True), (True, False, True)])
 def test_batched_periodic_pairs_match_per_pair_shell_on_skew_cell(monkeypatch, pbc):
+    import molcrys_kit.geometry.neighbors as neighbors
     import molcrys_kit.kinematics._contact_objective as contacts
 
     lattice = [[4.2, 0, 0], [1.4, 3.2, 0], [.9, -.5, 3.6]]
@@ -76,10 +77,10 @@ def test_batched_periodic_pairs_match_per_pair_shell_on_skew_cell(monkeypatch, p
     xyz = model.forward(model.reference_state())
     kwargs = dict(radius=4.1, declared=())
     batched = contacts._screen_pairs(model, rules, np.asarray(lattice), xyz, cache={}, **kwargs)
-    monkeypatch.setattr(contacts, "KINEMATICS_CONTACT_PAIR_BATCH_SIZE", 2)
+    monkeypatch.setattr(neighbors, "KINEMATICS_CONTACT_PAIR_BATCH_SIZE", 2)
     chunked = contacts._screen_pairs(model, rules, np.asarray(lattice), xyz, cache={}, **kwargs)
     assert chunked == batched
-    monkeypatch.setattr(contacts, "_batched_periodic_pairs", lambda *args: None)
+    monkeypatch.setattr(neighbors, "_batch_images", lambda *args: None)
     reference = contacts._screen_pairs(model, rules, np.asarray(lattice), xyz, cache={}, **kwargs)
     assert batched and batched == reference
 
@@ -294,7 +295,14 @@ def test_ordinary_exemptions_never_hide_a_severe_overlap(mode):
         "threshold": {"pair_thresholds": {(first, second): 0.0}},
     }
     energy, independent, report = evaluations(model, ContactPolicy(**options[mode]))
-    assert energy == 0 and independent["violation_count"] == 0
+    # Ordinary periodic_contact can still pass under an exemption or zero
+    # threshold, but the hard-clash floor remains active for solver screening
+    # whenever an image is ordinarily exempted, and the independent severe
+    # check still rejects the frame.
+    if mode == "threshold":
+        assert energy == 0 and independent["violation_count"] == 0
+    else:
+        assert energy > 0 and independent["violation_count"] > 0
     assert report.check("periodic_contact").passed
     assert not report.check("severe_overlap").passed and not report.accepted
 

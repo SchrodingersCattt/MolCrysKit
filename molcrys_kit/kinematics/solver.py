@@ -228,7 +228,7 @@ class _Regularizers:
     @property
     def enabled(self) -> bool:
         return bool(self.coordinates) or (
-            self.contact is not None and self.contact.policy.max_threshold_A > 0
+            self.contact is not None and self.contact.max_threshold_A > 0
         )
 
     def evaluate(self, state: KinematicState, snapshot: GeometrySnapshot):
@@ -241,7 +241,7 @@ class _Regularizers:
                 self.contact,
                 snapshot.lattice,
                 snapshot.positions,
-                radius=self.contact.policy.max_threshold_A,
+                radius=self.contact.max_threshold_A,
                 declared=(),
                 cache=self.graph_distances,
             )

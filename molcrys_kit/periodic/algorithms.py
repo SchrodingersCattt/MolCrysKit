@@ -8,13 +8,10 @@ together. Periodic rank is the dimension of that translation subgroup and is
 an integer from 0 to 3. A face-crossing tree and a zero-shift self-image edge
 raise the cycle rank without raising the periodic rank.
 
-The independent generators are exactly those selected by
-:func:`molcrys_kit.chemistry.topology.analyze_periodic_topology`. The integer
-basis is :func:`molcrys_kit.chemistry.topology.integer_translation_basis`
-applied to every closed-walk translation, including combinations such as
-``(2, 0, 0)`` and ``(3, 0, 0)`` that reduce to ``(1, 0, 0)``. A lone
-``(2, 0, 0)`` stays ``(2, 0, 0)``. Fragment-chain ``winding_cycles`` is a
-separate optimized path and is not called from here.
+The independent generators are a subset of the fundamental cycle
+translations. The integer basis uses every closed-walk translation. Combined
+generators such as ``(2, 0, 0)`` and ``(3, 0, 0)`` reduce to ``(1, 0, 0)``.
+A lone ``(2, 0, 0)`` stays ``(2, 0, 0)``.
 
 ``periodic_rank`` is the maximum rank among quotient components. It is not the
 rank of the sum of their subgroups: a chain along ``a`` and a separate chain
@@ -23,16 +20,11 @@ along ``b`` have periodic rank 1, not 2.
 
 from __future__ import annotations
 
-from collections import defaultdict
 from dataclasses import dataclass
 
-from molcrys_kit.chemistry.models import ChemicalBond
-from molcrys_kit.chemistry.topology import (
-    analyze_periodic_topology,
-    integer_translation_basis,
-)
-
-from ._lattice import ImageShift, add, det_square, sub
+from ._connectivity import component_rows, cycle_translations
+from ._lattice import ImageShift, det_square
+from ._translation import independent_translations, integer_translation_basis
 from .graph import PeriodicQuotientEdge, PeriodicQuotientGraph, PeriodicQuotientView
 
 
@@ -79,8 +71,8 @@ class TranslationSubgroup:
 
     ``basis`` is the column-style Hermite basis of every closed-walk
     translation. ``independent_generators`` is the subset selected by
-    :func:`~molcrys_kit.chemistry.topology.analyze_periodic_topology`; those
-    vectors span the same real dimension and are not a Hermite basis.
+    the exact cycle-rank algorithm. Those vectors span the same real dimension
+    and are not a Hermite basis.
     ``multiplicity`` is the number of infinite-cover components of this
     quotient component. It is ``None`` when that number is infinite, which
     happens whenever the periodic rank is lower than the number of periodic
@@ -174,35 +166,13 @@ def _as_graph(graph: PeriodicQuotientView) -> PeriodicQuotientGraph:
 def _component_records(
     graph: PeriodicQuotientGraph,
 ) -> tuple[tuple[tuple[str, ...], tuple[PeriodicQuotientEdge, ...]], ...]:
-    parent = {node_id: node_id for node_id in graph.node_ids}
-
-    def find(node_id: str) -> str:
-        while parent[node_id] != node_id:
-            parent[node_id] = parent[parent[node_id]]
-            node_id = parent[node_id]
-        return node_id
-
-    def union(left: str, right: str) -> None:
-        left_root = find(left)
-        right_root = find(right)
-        if left_root != right_root:
-            parent[right_root] = left_root
-
-    for edge in graph.edges:
-        if edge.source != edge.target:
-            union(edge.source, edge.target)
-    members: dict[str, list[str]] = defaultdict(list)
-    for node_id in graph.node_ids:
-        members[find(node_id)].append(node_id)
-    incident: dict[str, list[PeriodicQuotientEdge]] = defaultdict(list)
-    for edge in graph.edges:
-        incident[find(edge.source)].append(edge)
-    records = []
-    for root, node_ids in members.items():
-        ordered = tuple(sorted(node_ids))
-        records.append((ordered, tuple(incident[root])))
-    records.sort(key=lambda record: record[0])
-    return tuple(records)
+    records = component_rows(
+        graph.node_ids, ((edge.source, edge.target) for edge in graph.edges)
+    )
+    return tuple(
+        (node_ids, tuple(graph.edges[index] for index in indices))
+        for node_ids, indices in records
+    )
 
 
 def quotient_components(graph: PeriodicQuotientView) -> tuple[QuotientComponent, ...]:
@@ -233,46 +203,14 @@ def quotient_cycle_rank(graph: PeriodicQuotientView) -> int:
 def _closed_walks(
     node_ids: tuple[str, ...], edges: tuple[PeriodicQuotientEdge, ...]
 ) -> tuple[ClosedWalkTranslation, ...]:
-    adjacency: dict[str, list[tuple[str, ImageShift, str]]] = {
-        node_id: [] for node_id in node_ids
-    }
-    for edge in edges:
-        adjacency[edge.source].append((edge.target, edge.image_shift, edge.edge_id))
-        if edge.source != edge.target:
-            adjacency[edge.target].append(
-                (
-                    edge.source,
-                    (-edge.image_shift[0], -edge.image_shift[1], -edge.image_shift[2]),
-                    edge.edge_id,
-                )
-            )
-    for node_id in adjacency:
-        adjacency[node_id].sort(key=lambda item: (item[0], item[2], item[1]))
-    potentials: dict[str, ImageShift] = {}
-    tree: set[str] = set()
-    for root in node_ids:
-        if root in potentials:
-            continue
-        potentials[root] = (0, 0, 0)
-        stack = [root]
-        while stack:
-            node_id = stack.pop()
-            for neighbor, shift, edge_id in adjacency[node_id]:
-                if edge_id in tree or neighbor == node_id:
-                    continue
-                if neighbor not in potentials:
-                    potentials[neighbor] = add(potentials[node_id], shift)
-                    tree.add(edge_id)
-                    stack.append(neighbor)
-    walks: list[ClosedWalkTranslation] = []
-    for edge in edges:
-        if edge.edge_id in tree:
-            continue
-        residual = sub(
-            add(potentials[edge.source], edge.image_shift), potentials[edge.target]
-        )
-        walks.append(ClosedWalkTranslation(edge.edge_id, residual))
-    return tuple(walks)
+    rows = [(edge.source, edge.target, edge.image_shift) for edge in edges]
+    cycles = cycle_translations(
+        node_ids, rows, neighbor_key=lambda item: (item[0], edges[item[2]].edge_id, item[1])
+    )
+    return tuple(
+        ClosedWalkTranslation(edges[index].edge_id, translation)
+        for index, translation in cycles
+    )
 
 
 def _multiplicity(
@@ -300,19 +238,10 @@ def _family(
 ) -> CoverComponentFamily:
     walks = _closed_walks(node_ids, edges)
     basis = integer_translation_basis(walk.translation for walk in walks)
-    bonds = tuple(
-        ChemicalBond(edge.source, edge.target, atom2_image_shift=edge.image_shift)
-        for edge in edges
-    )
-    topology = analyze_periodic_topology(node_ids, bonds, periodic_axes=pbc)
-    if topology.rank != len(basis):
-        raise ValueError(
-            "periodic rank from cycle generators does not match the Hermite basis"
-        )
     subgroup = TranslationSubgroup(
         rank=len(basis),
         basis=basis,
-        independent_generators=topology.translation_generators,
+        independent_generators=independent_translations(walk.translation for walk in walks),
         multiplicity=_multiplicity(basis, pbc),
     )
     return CoverComponentFamily(
@@ -339,10 +268,11 @@ def closed_walk_translations(
     graph: PeriodicQuotientView,
 ) -> tuple[ClosedWalkTranslation, ...]:
     """Return one image translation per cotree edge, including zeros."""
+    concrete = _as_graph(graph)
     return tuple(
         walk
-        for family in cover_component_families(graph)
-        for walk in family.closed_walks
+        for node_ids, edges in _component_records(concrete)
+        for walk in _closed_walks(node_ids, edges)
     )
 
 

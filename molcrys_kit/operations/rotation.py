@@ -5,7 +5,7 @@ This module provides functions for rotating molecules and crystals.
 """
 
 import numpy as np
-from ..structures.molecule import CrystalMolecule, _strip_stale_frac_arrays
+from ..structures.molecule import CrystalMolecule, _set_positions_carrying_bonds
 from ..utils.geometry import get_rotation_matrix
 
 
@@ -45,8 +45,7 @@ def _rotate_molecule_around_point(
     new_positions = rotated_positions + point
 
     # Update molecule positions
-    molecule.set_positions(new_positions)
-    _strip_stale_frac_arrays(molecule)
+    _set_positions_carrying_bonds(molecule, new_positions)
 
 
 def rotate_molecule_at_center(
