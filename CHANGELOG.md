@@ -126,6 +126,19 @@
 
 ### Added
 
+- First-class sanity checks `check_intramolecular_overlap` and
+  `check_covalent_degree`, with discoverable exports
+  `CovalentDegreePolicy`, `DEFAULT_COVALENT_DEGREE_POLICY`, and
+  `expected_covalent_degree_bounds`. The default degree policy keeps the
+  strict hydrogen exact-degree rule, allows oxonium and other common
+  hypervalent/main-group maxima, and skips metals. Both checks count contacts,
+  each an atom pair with the lattice offset of its image, taken from the bond
+  records. Parallel contacts to one atom count separately, a bond to an atom's
+  own image counts toward both images, and coordination contacts are not
+  covalent. A recorded bond exempts only its own contact from the overlap check;
+  an overlap entry reports the offset as `image_shift`. The degree of an atom is
+  the same in the repeat unit and in a supercell.
+
 - `MolecularCrystal.transform_cell` and `mck operate transform-cell` accept
   `position_mode="rigid_fractional_com"`: each finite molecule or ion keeps its
   intramolecular Cartesian vectors and its mass-weighted fractional centre of
@@ -153,6 +166,13 @@
   parent molecule list (a realization does not invent a new molecule index).
 
 ### Changed
+
+- Intramolecular nonbonded-overlap and covalent-degree diagnostics are no
+  longer side effects buried in `check_bond_distances`; that check reports
+  bonded distance ranges only. Use the new first-class checks instead.
+- Default covalent-degree maxima for phosphorus and arsenic are 6, and
+  antimony is listed at 6, so octahedral hexafluoride anions of the
+  pnictogens are admitted the same way as sulfur hexafluoride.
 
 - `find_polyhedra` defaults to `major` for the central site. Alternative
   orientations are not fused into the moiety or the centre, so a disordered

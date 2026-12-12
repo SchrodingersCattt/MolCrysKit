@@ -12,7 +12,11 @@ import pytest
 from ase import Atoms
 
 from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
-from molcrys_kit.analysis.sanity_check import check_topology_preservation, sanity_check
+from molcrys_kit.analysis.sanity_check import (
+    _SINGLE_CRYSTAL_CHECKS,
+    check_topology_preservation,
+    sanity_check,
+)
 from molcrys_kit.chemistry.models import (
     BondKind,
     ChemicalAtom,
@@ -279,7 +283,10 @@ def test_analytic_reference_runs_full_sanity_suite_with_explicit_hydrogens(label
     report = sanity_check(
         molecule, profile="complete-crystal", reference_formula=reference
     )
-    assert len(report.results) == 6
+    names = [item.name for item in report.results]
+    assert names == list(_SINGLE_CRYSTAL_CHECKS)
+    assert "intramolecular_overlap" in names
+    assert "covalent_degree" in names
     assert report.passed, report.summary()
     ring = build_ring_model(
         molecule, RingPolicy(range(6), unsaturated_torsion_policy="free")
@@ -290,6 +297,9 @@ def test_analytic_reference_runs_full_sanity_suite_with_explicit_hydrogens(label
     chair_report = sanity_check(
         chair, profile="complete-crystal", reference_formula=reference
     )
-    assert len(chair_report.results) == 6
+    chair_names = [item.name for item in chair_report.results]
+    assert chair_names == list(_SINGLE_CRYSTAL_CHECKS)
+    assert "intramolecular_overlap" in chair_names
+    assert "covalent_degree" in chair_names
     assert chair_report.passed, chair_report.summary()
     assert check_topology_preservation(molecule, chair).passed
