@@ -36,9 +36,9 @@
 - `from_ase_atoms` keeps the bonds of molecules wrapped into the cell, for
   example by `atoms.wrap()`, when they have no stored bond records or their
   atoms have left them. A bond across a cell face was lost without a warning.
-  It is now kept as a molecule graph edge with a lattice image shift; the
-  coordinates are not changed. A contact that closes a period of a chain or
-  layer is still given up.
+  The molecule graph now stores the lattice image shift and leaves coordinates
+  unchanged. Distance inference applies `bond_scale` both inside and across
+  the cell and warns when it omits contacts that would close a period.
 - `write_cif` names the bonded periodic image in the `_geom_bond` rows of
   periodic components. It used to point at the image nearest in the stored
   molecule, so reading the file back added bonds many angstroms long.

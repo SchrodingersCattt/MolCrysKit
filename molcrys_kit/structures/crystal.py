@@ -1892,6 +1892,8 @@ class MolecularCrystal:
         is bonded by distance. If a cell face splits it, as after
         ``atoms.wrap()``, the bonds across the face are kept as molecule graph
         edges with a lattice image shift. The coordinates are not changed.
+        A contact that would close a period is omitted with a UserWarning.
+        Keep the bond records from :meth:`to_ase` to preserve such contacts.
 
         Versioned finite-graph metadata from :meth:`to_ase` is validated
         against stable IDs, elements and the molecule partition before it is
@@ -1902,6 +1904,9 @@ class MolecularCrystal:
         ----------
         atoms : Atoms
             ASE Atoms object, typically from :meth:`to_ase` or an extxyz frame.
+        bond_scale : float, optional
+            Multiplier for the element-pair distance thresholds of both direct
+            and cross-boundary bonds. Stored contacts take precedence.
 
         Returns
         -------
@@ -2027,7 +2032,7 @@ class MolecularCrystal:
             )
             if outcomes[-1] == "geometry":
                 perceived.append(index)
-        link_split_molecules(atoms, mol_idx, molecules, perceived)
+        link_split_molecules(atoms, mol_idx, molecules, perceived, bond_scale)
         for outcome, consequence in (
             ("followed", "their periodic contacts moved with the atoms"),
             ("geometry", "their bonds are perceived from geometry"),

@@ -635,68 +635,51 @@ def _follow_atoms(positions, pairs, records, lattice, inverse, pbc, short_bonds)
     return moved, offsets
 
 
-def link_split_molecules(
-    atoms: Any, molecule_index: np.ndarray, molecules: list, perceived: list
-) -> None:
-    """Keep the bonds that cross a cell face in molecules bonded by distance.
-
-    A molecule's geometric graph looks only at its stored coordinates, so a face
-    that splits it, as ``atoms.wrap()`` does, cuts the bonds across it. Those
-    bonds are added to the graph of each ``perceived`` molecule as edges with the
-    lattice image shift of their contact. Coordinates are not changed.
-
-    Only a bond that would be direct once the pieces of the molecule are moved
-    together is added. A contact that winds around a period (the one that closes
-    a chain) is not: it is given up, as when the stored records are deleted.
-    """
-    pbc = np.asarray(atoms.pbc, dtype=bool)
-    lattice = np.asarray(atoms.cell, dtype=float)
-    inverse = np.linalg.pinv(lattice)
-    positions = atoms.get_positions()
+def _atoms_requiring_bond_search(atoms, molecule_index, perceived, bond_scale):
+    """Leave ordinary, contiguous molecules on their lazy geometric graph."""
     selected = np.flatnonzero(np.isin(molecule_index, perceived))
-    if not selected.size or not pbc.any():
-        return
+    if not selected.size or bond_scale != 1.0:
+        # The lazy graph always uses the default scale, even for direct bonds.
+        return selected
 
-    # No bond of a molecule crosses a face when it is narrower than the spacing
-    # of the lattice planes less a bond length; those need no neighbor search.
+    from .bond import _maximum_threshold
+
+    cutoff = _maximum_threshold(atoms.arrays["numbers"][selected])
+    if cutoff > DEFAULT_NEIGHBOR_CUTOFF:
+        # The lazy graph's search radius can miss even direct contacts here.
+        return selected
+
+    # A crossing bond requires a fractional extent of at least one lattice
+    # plane spacing less the longest bond allowed for these elements.
+    pbc = np.asarray(atoms.pbc, dtype=bool)
+    inverse = np.linalg.pinv(np.asarray(atoms.cell, dtype=float))
     _, group = np.unique(molecule_index[selected], return_inverse=True)
-    fractional = positions[selected] @ inverse
+    fractional = atoms.positions[selected] @ inverse
     lower = np.full((group.max() + 1, 3), np.inf)
     upper = -lower
     np.minimum.at(lower, group, fractional)
     np.maximum.at(upper, group, fractional)
-    reach = DEFAULT_NEIGHBOR_CUTOFF * np.linalg.norm(inverse, axis=0)
-    wide = np.any((upper - lower + reach >= 1.0)[:, pbc], axis=1)
-    selected = selected[wide[group]]
-    if not selected.size:
-        return
+    reach = (cutoff + PERIODIC_NEIGHBOR_TOLERANCE_A) * np.linalg.norm(inverse, axis=0)
+    search = np.any((upper - lower + reach >= 1.0)[:, pbc], axis=1)
+    disorder = atoms.arrays.get(KEY_DISORDER_GROUP)
+    if disorder is not None:
+        # Only the full search excludes mutually exclusive alternatives.
+        np.logical_or.at(search, group, disorder[selected] != 0)
+    return selected[search[group]]
 
-    from ..io.cif import _build_molecule_graph  # io imports this package
 
-    joined = nx.Graph()
-    joined.add_nodes_from(range(selected.size))
-    crossing = []
-    for contact in _build_molecule_graph(atoms[selected]).graph["bond_records"]:
-        left, right = contact["left"], contact["right"]
-        if molecule_index[selected[left]] != molecule_index[selected[right]]:
-            continue
-        if any(contact["right_image_shift"]):
-            crossing.append((left, right, np.array(contact["right_image_shift"])))
-        else:
-            joined.add_edge(left, right)
-    if not crossing:
-        return
-
+def _piece_images(joined, crossing):
+    """Assign one lattice image per directly bonded piece of a molecule."""
     # Atoms bonded to each other directly form a piece. Placing the pieces next
     # to each other along the contacts gives each a lattice image; a contact
     # that agrees with those images is a bond of the whole molecule.
     pieces = sorted(sorted(piece) for piece in nx.connected_components(joined))
-    piece_of = np.empty(selected.size, dtype=int)
+    piece_of = np.empty(len(joined), dtype=int)
     for number, piece in enumerate(pieces):
         piece_of[piece] = number
     links = nx.Graph()
     links.add_nodes_from(range(len(pieces)))
-    for left, right, shift in crossing:
+    for left, right, shift, _ in crossing:
         first, second = int(piece_of[left]), int(piece_of[right])
         if first != second:
             links.add_edge(first, second, image={second: shift, first: -shift})
@@ -705,28 +688,80 @@ def link_split_molecules(
         for source, target in nx.bfs_edges(links, min(component)):
             images[target] = images[source] + links[source][target]["image"][target]
 
-    local = {}
-    for left, right, shift in crossing:
-        if not np.array_equal(images[piece_of[right]] - images[piece_of[left]], shift):
-            continue
-        first, second = int(selected[left]), int(selected[right])
-        molecule = molecules[int(molecule_index[first])]
-        if id(molecule) not in local:
-            local[id(molecule)] = {
-                int(value): index
-                for index, value in enumerate(molecule.info["atom_indices"])
-            }
-        graph = molecule.graph
-        a, b = local[id(molecule)][first], local[id(molecule)][second]
-        if graph.has_edge(a, b):
-            continue
-        vector = positions[second] + shift @ lattice - positions[first]
-        graph.add_edge(
-            a,
-            b,
+    return images[piece_of]
+
+
+def link_split_molecules(
+    atoms: Any,
+    molecule_index: np.ndarray,
+    molecules: list,
+    perceived: list,
+    bond_scale: float,
+) -> None:
+    """Keep bonds across a cell face in molecules bonded by distance.
+
+    Use one neighbour search for direct and crossing contacts. A crossing
+    contact that joins the pieces into a finite molecule becomes a graph edge
+    with an image shift, leaving the given coordinates alone. Warn when a
+    contact would close a period and cannot be kept this way.
+    """
+    selected = _atoms_requiring_bond_search(
+        atoms, molecule_index, perceived, bond_scale
+    )
+    if not selected.size:
+        return
+
+    from ..io.cif import _build_molecule_graph  # io imports this package
+
+    graph = _build_molecule_graph(atoms[selected], bond_scale=bond_scale)
+    joined = nx.Graph(_molcrys_geometry_inferred=True)
+    joined.add_nodes_from(graph.nodes(data=True))
+
+    def add_contact(left, right, shift, vector):
+        joined.add_edge(
+            left,
+            right,
             vector=vector,
             distance=float(np.linalg.norm(vector)),
             image_shift=shift,
+        )
+
+    crossing = []
+    for contact in graph.graph["bond_records"]:
+        left, right = contact["left"], contact["right"]
+        if molecule_index[selected[left]] != molecule_index[selected[right]]:
+            continue
+        shift = np.asarray(contact["right_image_shift"], dtype=int)
+        vector = np.asarray(contact["vector"], dtype=float)
+        if shift.any():
+            crossing.append((left, right, shift, vector))
+        else:
+            add_contact(left, right, shift, vector)
+
+    if crossing:
+        images = _piece_images(joined, crossing)
+        omitted = 0
+        for left, right, shift, vector in crossing:
+            if not np.array_equal(images[right] - images[left], shift):
+                omitted += 1
+                continue
+            add_contact(left, right, shift, vector)
+        if omitted:
+            noun = "contact" if omitted == 1 else "contacts"
+            warnings.warn(
+                f"Omitted {omitted} periodic {noun} that would close a period "
+                "in a molecule inferred from distances. Keep the bond records "
+                "from to_ase() to preserve periodic topology.",
+                UserWarning,
+                stacklevel=3,
+            )
+
+    # Both the selected atoms and each molecule's local atoms follow ASE order.
+    for index in np.unique(molecule_index[selected]):
+        molecule = molecules[int(index)]
+        members = np.searchsorted(selected, molecule.info["atom_indices"])
+        molecule._graph = nx.convert_node_labels_to_integers(
+            joined.subgraph(members), ordering="sorted"
         )
 
 

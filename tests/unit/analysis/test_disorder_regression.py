@@ -926,7 +926,9 @@ def test_synthetic_face_crossing_methanol_topology(cif_data_dir: str):
 
 def test_synthetic_periodic_methylene_chain_topology(cif_data_dir: str):
     """A bond across a cell face counts towards both carbons' coordination."""
+    from molcrys_kit.constants.config import KEY_BOND_RECORDS_INFO
     from molcrys_kit.operations import add_hydrogens
+    from molcrys_kit.structures import MolecularCrystal
 
     path = os.path.join(cif_data_dir, "synthetic_periodic_methylene_chain.cif")
     crystal, n_atoms, _, formulas = _resolve(path)
@@ -946,6 +948,17 @@ def test_synthetic_periodic_methylene_chain_topology(cif_data_dir: str):
     assert Counter(molecule.get_chemical_symbols()) == Counter({"C": 2, "H": 4})
     # Two C-C contacts (one in the cell, one across it) and four C-H.
     assert len(completed.get_bond_records()) == 6
+
+    # Both contacts now leave the stored positions. Only one can be kept
+    # without the records, even though both join separate pieces.
+    atoms = crystal.to_ase()
+    atoms.positions[1] += 2 * atoms.cell[0]
+    del atoms.info[KEY_BOND_RECORDS_INFO]
+    with pytest.warns(UserWarning, match="1 periodic contact"):
+        finite = MolecularCrystal.from_ase_atoms(atoms)
+    (bond,) = finite.get_bond_records()
+    assert bond.distance_A == pytest.approx(crystal.get_bond_records()[0].distance_A)
+    assert any(finite.molecules[0].graph.edges[0, 1]["image_shift"])
 
 
 def test_synthetic_periodic_carbon_layer_topology(cif_data_dir: str):
@@ -1067,6 +1080,10 @@ def test_synthetic_face_split_water_topology(cif_data_dir: str):
     )
     lengths = sorted(round(r.distance_A, 3) for r in restored.get_bond_records())
     assert lengths == [0.854, 0.943]
+
+    # Only the shorter, direct O-H is below the reduced distance threshold.
+    reduced = MolecularCrystal.from_ase_atoms(atoms, bond_scale=0.7)
+    assert [round(r.distance_A, 3) for r in reduced.get_bond_records()] == [0.854]
 
 
 def test_synthetic_self_image_ladder_topology(cif_data_dir: str):

@@ -47,6 +47,7 @@ def _wrapped(crystal, shift=(0.0, 0.0, 0.0)):
     return atoms
 
 
+@pytest.mark.filterwarnings("error::UserWarning")
 def test_water_wrapped_across_a_face_keeps_both_bonds():
     crystal = MolecularCrystal.from_ase(
         Atoms(
@@ -90,6 +91,7 @@ def test_water_wrapped_across_any_face_keeps_both_bonds(cell, corner):
     assert _vectors(restored) == _vectors(MolecularCrystal.from_ase(atoms))
 
 
+@pytest.mark.filterwarnings("error::UserWarning")
 def test_every_bond_across_a_face_is_kept_in_a_ring():
     ring = [[9.5, 5.0, 5.0], [11.0, 5.0, 5.0], [11.0, 6.5, 5.0], [9.5, 6.5, 5.0]]
     crystal = MolecularCrystal.from_ase(
@@ -124,22 +126,69 @@ def test_molecule_stored_outside_the_cell_needs_no_crossing_bond():
     assert KEY_BOND_RECORDS_INFO not in restored.to_ase().info
 
 
-def test_contact_that_closes_a_period_is_not_added_without_records():
-    """Deleting the records still gives up the contacts that wind round a period."""
-    atoms = MolecularCrystal.from_ase(
+@pytest.mark.parametrize("size", [1, 2, 3], ids=["self", "parallel", "cycle"])
+@pytest.mark.filterwarnings("error::UserWarning")
+def test_periodic_closure_requires_records_and_warns_when_lost(size):
+    """A chain has one more contact than its finite representation."""
+    chain = MolecularCrystal.from_ase(
         Atoms(
-            "CCC",
-            positions=[[0.0, 5.0, 5.0], [1.3, 5.8, 5.0], [2.6, 5.0, 5.0]],
-            cell=np.diag([3.9, 10, 10]),
+            "C" * size,
+            positions=[[1.3 * i, 5.0 + 0.8 * (i % 2), 5.0] for i in range(size)],
+            cell=np.diag([1.3 * size, 10, 10]),
             pbc=True,
         )
-    ).to_ase()
+    )
+    atoms = chain.to_ase()
+    assert len(chain.get_bond_records()) == size
+    # Even disabling distance perception must leave the records authoritative.
+    restored = MolecularCrystal.from_ase_atoms(atoms, bond_scale=0)
+    assert _bonds(restored) == _bonds(chain)
+
     del atoms.info[KEY_BOND_RECORDS_INFO]
+    with pytest.warns(UserWarning, match="1 periodic contact.*bond records"):
+        finite = MolecularCrystal.from_ase_atoms(atoms)
 
-    restored = MolecularCrystal.from_ase_atoms(atoms)
+    assert len(finite.get_bond_records()) == size - 1
+    assert KEY_BOND_RECORDS_INFO not in finite.to_ase().info
+    np.testing.assert_array_equal(finite.molecules[0].positions, atoms.positions)
 
-    assert len(restored.get_bond_records()) == 2
-    assert KEY_BOND_RECORDS_INFO not in restored.to_ase().info
+
+@pytest.mark.parametrize(
+    "symbols,distance,scale,accepted",
+    [
+        ("CC", 1.5, 0.0, False),
+        ("CC", 1.5, 0.75, False),
+        ("CC", 2.1, 1.2, True),
+        ("CC", 3.7, 2.0, True),
+        ("CsI", 4.0, 1.0, True),
+    ],
+)
+@pytest.mark.filterwarnings("error::UserWarning")
+def test_same_bond_threshold_inside_and_across_the_cell(
+    symbols, distance, scale, accepted
+):
+    # Interleave atoms of two identical pairs. The second crosses the x face.
+    # The last examples need a search beyond DEFAULT_NEIGHBOR_CUTOFF.
+    atoms = Atoms(
+        symbols * 2,
+        positions=[
+            [1, 5, 2],
+            [1 + distance, 5, 2],
+            [11.8, 5, 8],
+            [distance - 0.2, 5, 8],
+        ],
+        cell=np.diag([12.0] * 3),
+        pbc=True,
+    )
+    atoms.set_array("molecule_index", np.array([0, 0, 1, 1]))
+    atoms = atoms[[0, 2, 1, 3]]
+    restored = MolecularCrystal.from_ase_atoms(atoms, bond_scale=scale)
+
+    expected = [
+        (0, 2, (0, 0, 0), (distance, 0, 0)),
+        (1, 3, (1, 0, 0), (distance, 0, 0)),
+    ]
+    assert _bonds(restored) == (expected if accepted else [])
 
 
 def test_wrapped_atoms_that_left_their_records_keep_their_bonds():
