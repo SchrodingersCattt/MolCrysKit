@@ -4,8 +4,17 @@ Unit tests for molcrys_kit.utils.geometry.
 
 import numpy as np
 import pytest
+from scipy.linalg import expm
 
+from molcrys_kit.constants.config import (
+    ROTATION_AXIS_SENSE_NOISE_FLOOR,
+    ROTATION_ZERO_ANGLE_TOLERANCE_RAD,
+    SO3_JACOBIAN_SERIES_MAX_ANGLE_RAD,
+)
+from molcrys_kit.utils import geometry
 from molcrys_kit.utils.geometry import (
+    _left_jacobian_so3,
+    _left_jacobian_so3_inverse,
     frac_to_cart,
     cart_to_frac,
     normalize_vector,
@@ -25,6 +34,7 @@ from molcrys_kit.utils.geometry import (
     quaternion_slerp,
     quaternion_to_rotation_matrix,
     rotation_matrix_to_quaternion,
+    rotation_log_vector,
     rotation_to_axis_angle,
     se3_exp,
     se3_log,
@@ -435,3 +445,370 @@ class TestDihedralAndAdjustment:
             [np.array([1.5, 1, 0])],
         )
         assert np.isfinite(result)
+
+
+class TestRotationToAxisAngleResolution:
+    """The angle of a rotation near 0 and near pi is resolved to round-off.
+
+    ``arccos((trace - 1) / 2)`` cannot resolve an angle below sqrt(eps) = 1.5e-8
+    rad, because cos(theta) differs from 1 by theta**2 / 2. ``atan2`` of the
+    antisymmetric part does. Tolerances are in radians and follow from the
+    round-off of the matrix entries: an entry carries an absolute error of a few
+    ulp of 1, so the sine part of a rotation by theta is known to a few eps, not
+    to a relative few eps.
+    """
+
+    EPS = float(np.finfo(float).eps)
+    #: rad. A few ulp of 1: the absolute error of the antisymmetric part.
+    ANGLE_ATOL = 8.0 * EPS
+    AXIS = np.array([1.0, 2.0, 3.0]) / np.sqrt(14.0)
+
+    @pytest.mark.parametrize("theta", [1e-9, 1e-8, 3e-8, 1e-7, 1e-6, 1e-3])
+    def test_small_angles_are_recovered_not_snapped_or_quantised(self, theta):
+        rotation = get_rotation_matrix(self.AXIS, theta)
+        axis, angle = rotation_to_axis_angle(rotation)
+        assert angle == pytest.approx(theta, abs=self.ANGLE_ATOL)
+        # The axis is known to the same absolute error divided by the angle.
+        assert np.linalg.norm(axis - self.AXIS) <= 16.0 * self.EPS / theta
+        reconstructed = get_rotation_matrix(axis, angle)
+        np.testing.assert_allclose(reconstructed, rotation, rtol=0, atol=self.ANGLE_ATOL)
+
+    def test_identity_round_off_is_the_identity(self):
+        rng = np.random.default_rng(20260101)
+        for _ in range(200):
+            noise = rng.normal(size=(3, 3)) * self.EPS
+            axis, angle = rotation_to_axis_angle(np.eye(3) + noise)
+            assert angle == 0.0
+            np.testing.assert_array_equal(axis, [1.0, 0.0, 0.0])
+
+    def test_a_rotation_times_its_inverse_is_the_identity(self):
+        for theta in (0.3, 1.1, 2.9):
+            rotation = get_rotation_matrix(self.AXIS, theta)
+            identity = rotation @ get_rotation_matrix(self.AXIS, -theta)
+            _, angle = rotation_to_axis_angle(identity)
+            assert angle == 0.0
+
+    @pytest.mark.parametrize("theta", [0.7, 2.0])
+    def test_a_1e13_perturbation_moves_the_angle_by_about_as_much(self, theta):
+        rotation = get_rotation_matrix(self.AXIS, theta)
+        _, reference = rotation_to_axis_angle(rotation)
+        rng = np.random.default_rng(7)
+        for _ in range(20):
+            noise = rng.normal(size=(3, 3)) * 1e-13
+            _, angle = rotation_to_axis_angle(rotation + noise)
+            assert abs(angle - reference) <= 1e-12
+
+    @pytest.mark.parametrize("gap", [1e-3, 1e-5, 1e-7, 1e-8, 1e-9])
+    def test_angles_close_to_pi_keep_their_angle_axis_and_sense(self, gap):
+        theta = np.pi - gap
+        rotation = get_rotation_matrix(self.AXIS, theta)
+        axis, angle = rotation_to_axis_angle(rotation)
+        assert angle == pytest.approx(theta, abs=self.ANGLE_ATOL)
+        # Short of pi the sense of the turn is resolved: the axis is the one the
+        # matrix was built from, not its negative (a turn the other way round).
+        np.testing.assert_allclose(axis, self.AXIS, rtol=0, atol=1e-9)
+        np.testing.assert_allclose(
+            get_rotation_matrix(axis, angle), rotation, rtol=0, atol=1e-9
+        )
+
+    @pytest.mark.parametrize("gap", [1e-10, 1e-11, 1e-12, 1e-13])
+    @pytest.mark.parametrize("sense", [1.0, -1.0])
+    @pytest.mark.parametrize(
+        "direction",
+        [(1.0, 2.0, 3.0), (1.0, -1.0, 0.5), (0.0, 0.0, 1.0), (-0.3, 0.1, -0.9)],
+    )
+    def test_the_sense_survives_down_to_the_round_off_floor(self, gap, sense, direction):
+        """The sense of a near half turn is read from signal, not from a tolerance.
+
+        The matrices of the two senses differ by about 2 * gap, so a wrong sense
+        is invisible to ``get_rotation_matrix(axis, angle)``; it shows in the
+        rotation vector, which differs by 2 pi. The antisymmetric part holds
+        sin(gap) against round-off of a few eps, so it decides the sense until
+        gap is a few times 1e-15, far below ``ROTATION_ZERO_ANGLE_TOLERANCE_RAD``.
+        """
+        true_axis = sense * np.asarray(direction) / np.linalg.norm(direction)
+        theta = np.pi - gap
+        rotation = get_rotation_matrix(true_axis, theta)
+        axis, angle = rotation_to_axis_angle(rotation)
+        assert angle == pytest.approx(theta, abs=self.ANGLE_ATOL)
+        np.testing.assert_allclose(axis, true_axis, rtol=0, atol=1e-9)
+        np.testing.assert_allclose(
+            rotation_log_vector(rotation), true_axis * theta, rtol=0, atol=1e-9
+        )
+
+    @pytest.mark.parametrize("seed", range(20))
+    def test_the_sense_of_a_fitted_near_half_turn_is_resolved(self, seed):
+        """The same holds for a rotation that comes out of an SVD (Kabsch).
+
+        Its antisymmetric part carries up to about 25 eps of round-off, an order
+        of magnitude below the 1e-12 rad gap used here.
+        """
+        rng = np.random.default_rng(seed)
+        direction = rng.normal(size=3)
+        true_axis = direction / np.linalg.norm(direction)
+        theta = np.pi - 1e-12
+        points = rng.normal(size=(12, 3))
+        points -= points.mean(axis=0)
+        target = points @ get_rotation_matrix(true_axis, theta).T
+        rotation, _ = kabsch_align(points, target)
+        axis, angle = rotation_to_axis_angle(rotation)
+        assert angle == pytest.approx(theta, abs=1e-12)
+        assert float(axis @ true_axis) == pytest.approx(1.0, abs=1e-9)
+
+    def test_the_sense_floor_is_not_the_zero_angle_tolerance(self):
+        """The two thresholds answer different questions and differ by orders.
+
+        Reading the sense with the zero-angle tolerance (1e-10) gave the wrong
+        sense for every rotation that falls between the floor and 1e-10 short
+        of a half turn.
+        """
+        assert ROTATION_AXIS_SENSE_NOISE_FLOOR <= 1e-3 * ROTATION_ZERO_ANGLE_TOLERANCE_RAD
+        theta = np.pi - 5e-11
+        rotation = get_rotation_matrix(self.AXIS, theta)
+        axis, _ = rotation_to_axis_angle(rotation)
+        assert float(axis @ self.AXIS) == pytest.approx(1.0, abs=1e-9)
+
+    def test_below_the_floor_the_result_is_a_valid_half_turn_of_either_sense(self):
+        theta = np.pi - 1e-15
+        rotation = get_rotation_matrix(self.AXIS, theta)
+        axis, angle = rotation_to_axis_angle(rotation)
+        assert np.all(np.isfinite(axis))
+        assert np.linalg.norm(axis) == pytest.approx(1.0, abs=1e-12)
+        assert abs(float(axis @ self.AXIS)) == pytest.approx(1.0, abs=1e-9)
+        assert angle == pytest.approx(np.pi, abs=1e-12)
+        np.testing.assert_allclose(
+            get_rotation_matrix(axis, angle), rotation, rtol=0, atol=1e-12
+        )
+    def test_at_pi_the_axis_is_a_direction_whatever_its_sign(self):
+        rotation = get_rotation_matrix(self.AXIS, np.pi)
+        axis, angle = rotation_to_axis_angle(rotation)
+        assert angle == pytest.approx(np.pi, abs=self.ANGLE_ATOL)
+        assert abs(float(axis @ self.AXIS)) == pytest.approx(1.0, abs=1e-12)
+        np.testing.assert_allclose(
+            get_rotation_matrix(axis, angle), rotation, rtol=0, atol=1e-12
+        )
+
+    @pytest.mark.parametrize(
+        "rotation",
+        [np.diag([1.0, -1.0, -1.0]), np.diag([-1.0, 1.0, -1.0]), np.diag([-1.0, -1.0, 1.0])],
+    )
+    def test_exact_half_turns(self, rotation):
+        axis, angle = rotation_to_axis_angle(rotation)
+        assert angle == pytest.approx(np.pi, abs=self.ANGLE_ATOL)
+        np.testing.assert_allclose(rotation @ axis, axis, atol=self.ANGLE_ATOL)
+        assert np.linalg.norm(axis) == pytest.approx(1.0, abs=self.ANGLE_ATOL)
+
+    def test_the_log_vector_is_continuous_through_the_old_resolution_floor(self):
+        """omega = axis * angle varies smoothly across 1.5e-8 rad.
+
+        With arccos the log vector jumped from 0 to 1.5e-8 and back as theta
+        crossed the quantisation steps; here it equals theta * axis throughout.
+        """
+        for theta in np.geomspace(1e-9, 1e-6, 25):
+            rotation = get_rotation_matrix(self.AXIS, theta)
+            omega = rotation_log_vector(rotation)
+            np.testing.assert_allclose(
+                omega, theta * self.AXIS, rtol=0, atol=self.ANGLE_ATOL
+            )
+
+
+def _skew(vector):
+    x, y, z = vector
+    return np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+
+
+def _left_jacobian_by_quadrature(omega):
+    """``J(w) = integral_0^1 exp(s [w]x) ds`` by Gauss-Legendre quadrature.
+
+    An independent definition of the SO(3) left Jacobian: no (1 - cos t) / t**2,
+    no (t - sin t) / t**3, no series. ``exp(s [w]x)`` is entire with
+    ``|s w| <= pi``, so 24 nodes (exact to degree 47) integrate it to round-off.
+    """
+    nodes, weights = np.polynomial.legendre.leggauss(24)
+    omega_hat = _skew(omega)
+    total = np.zeros((3, 3))
+    for node, weight in zip(nodes, weights):
+        total += 0.5 * weight * expm(0.5 * (node + 1.0) * omega_hat)
+    return total
+
+
+def _naive_left_jacobian(omega):
+    """The closed form this module used before: cancels below about 1e-4 rad."""
+    theta = float(np.linalg.norm(omega))
+    omega_hat = _skew(omega)
+    return (
+        np.eye(3)
+        + ((1.0 - np.cos(theta)) / theta**2) * omega_hat
+        + ((theta - np.sin(theta)) / theta**3) * (omega_hat @ omega_hat)
+    )
+
+
+_JACOBIAN_ANGLES = [
+    1e-12, 1e-10, 1e-9, 5e-9, 9.9e-9, 1e-8, 1.05e-8, 1.1e-8, 3e-8, 1e-7, 1e-6, 1e-5,
+    1e-4, 1e-3, 1e-2, 0.1, 0.3,
+    SO3_JACOBIAN_SERIES_MAX_ANGLE_RAD - 1e-9,
+    SO3_JACOBIAN_SERIES_MAX_ANGLE_RAD,
+    SO3_JACOBIAN_SERIES_MAX_ANGLE_RAD + 1e-9,
+    0.7, 1.0, 2.0, 3.0, np.pi - 1e-3, np.pi - 1e-6, np.pi - 1e-9, np.pi - 1e-12,
+]
+_JACOBIAN_DIRECTIONS = [(1.0, 2.0, 3.0), (0.0, 0.0, 1.0), (-0.6, 0.0, 0.8)]
+
+
+class TestSo3LeftJacobian:
+    """The SE(3) translation matrices are accurate to round-off at every angle.
+
+    ``(1 - cos t) / t**2`` is exactly zero for ``t < 1.5e-8``, so the closed form
+    dropped the whole ``[w]x`` term of ``J`` there and the Taylor branch that
+    guarded it stopped at 1e-8: a rotation of 1e-8 rad moved a 10 A translation
+    by 4e-8 A, four times the CoFrame endpoint tolerance. The oracle is the
+    integral definition of ``J``, evaluated without any of those quotients.
+    """
+
+    EPS = float(np.finfo(float).eps)
+
+    @staticmethod
+    def _omega(theta, direction):
+        return theta * np.asarray(direction) / np.linalg.norm(direction)
+
+    @pytest.mark.parametrize("direction", _JACOBIAN_DIRECTIONS)
+    @pytest.mark.parametrize("theta", _JACOBIAN_ANGLES)
+    def test_the_left_jacobian_matches_its_integral_definition(self, theta, direction):
+        omega = self._omega(theta, direction)
+        found = _left_jacobian_so3(omega)
+        expected = _left_jacobian_by_quadrature(omega)
+        assert np.max(np.abs(found - expected)) <= 16.0 * self.EPS
+
+    @pytest.mark.parametrize("direction", _JACOBIAN_DIRECTIONS)
+    @pytest.mark.parametrize("theta", _JACOBIAN_ANGLES)
+    def test_the_inverse_left_jacobian_matches_the_inverse_of_the_integral(
+        self, theta, direction
+    ):
+        omega = self._omega(theta, direction)
+        found = _left_jacobian_so3_inverse(omega)
+        expected = np.linalg.inv(_left_jacobian_by_quadrature(omega))
+        assert np.max(np.abs(found - expected)) <= 32.0 * self.EPS
+
+    @pytest.mark.parametrize("theta", _JACOBIAN_ANGLES)
+    def test_the_two_jacobians_are_inverse_to_each_other(self, theta):
+        omega = self._omega(theta, (1.0, 2.0, 3.0))
+        product = _left_jacobian_so3(omega) @ _left_jacobian_so3_inverse(omega)
+        assert np.max(np.abs(product - np.eye(3))) <= 16.0 * self.EPS
+
+    def test_the_jacobian_of_the_zero_vector_is_the_identity(self):
+        np.testing.assert_array_equal(_left_jacobian_so3(np.zeros(3)), np.eye(3))
+        np.testing.assert_array_equal(_left_jacobian_so3_inverse(np.zeros(3)), np.eye(3))
+
+    def test_the_oracle_sees_the_defect_of_the_closed_form(self):
+        """A check that cannot fail is not a check: the old formula must fail it."""
+        omega = self._omega(1e-8, (1.0, 2.0, 3.0))
+        error = np.max(np.abs(_naive_left_jacobian(omega) - _left_jacobian_by_quadrature(omega)))
+        assert error > 1e-9
+        assert np.max(np.abs(_left_jacobian_so3(omega) - _left_jacobian_by_quadrature(omega))) < 1e-15
+
+    def test_the_series_and_the_closed_form_join_without_a_step(self):
+        """Either side of the switch the Jacobian differs by the angle step only."""
+        direction = (1.0, 2.0, 3.0)
+        step = 1e-9
+        below = _left_jacobian_so3(self._omega(SO3_JACOBIAN_SERIES_MAX_ANGLE_RAD - step, direction))
+        above = _left_jacobian_so3(self._omega(SO3_JACOBIAN_SERIES_MAX_ANGLE_RAD + step, direction))
+        assert np.max(np.abs(above - below)) <= 4.0 * step + 16.0 * self.EPS
+        below = _left_jacobian_so3_inverse(self._omega(SO3_JACOBIAN_SERIES_MAX_ANGLE_RAD - step, direction))
+        above = _left_jacobian_so3_inverse(self._omega(SO3_JACOBIAN_SERIES_MAX_ANGLE_RAD + step, direction))
+        assert np.max(np.abs(above - below)) <= 4.0 * step + 32.0 * self.EPS
+
+
+class TestSe3SmallAngleAccuracy:
+    """``se3_exp`` and ``se3_log`` keep a translation exact at every angle."""
+
+    EPS = float(np.finfo(float).eps)
+    _ANGLES = [
+        1e-12, 1e-11, 1e-10, 1e-9, 5e-9, 9.9e-9, 1e-8, 1.05e-8, 1.1e-8, 2e-8, 1e-7,
+        1e-6, 1e-5, 1e-4, 1e-3, 1e-2, 0.1, 0.5, 1.0, 3.0, np.pi - 1e-6,
+    ]
+    _TRANSLATIONS = [(0.6, 0.8, 0.0), (1.0, -2.0, 2.0)]
+
+    @staticmethod
+    def _axis_conditioning(theta):
+        """Amplification of round-off in the axis read from a rotation matrix.
+
+        The axis comes from the antisymmetric part, which shrinks like
+        ``sin(theta)`` toward a half turn, so it is known to ``eps / sin(theta)``.
+        """
+        return 1.0 / min(1.0, np.sin(theta)) if theta > 0.5 * np.pi else 1.0
+
+    @pytest.mark.parametrize("scale", [1e-3, 1.0, 10.0, 1e3])
+    @pytest.mark.parametrize("translation", _TRANSLATIONS)
+    @pytest.mark.parametrize("direction", [(1.0, 2.0, 3.0), (0.0, 0.0, 1.0)])
+    @pytest.mark.parametrize("theta", _ANGLES)
+    def test_exp_of_log_returns_the_transform(self, theta, direction, translation, scale):
+        axis = np.asarray(direction) / np.linalg.norm(direction)
+        rotation = get_rotation_matrix(axis, theta)
+        vector = scale * np.asarray(translation) / np.linalg.norm(translation)
+
+        out_rotation, out_translation = se3_exp(se3_log(rotation, vector))
+
+        # Below ROTATION_ZERO_ANGLE_TOLERANCE_RAD the logarithm is the identity,
+        # by design, and the rotation comes back short by the angle itself.
+        # Near pi the axis is known to eps / sin(theta), so the rotation read
+        # back from it is as well; the translation is not affected, because
+        # the same logarithm feeds both Jacobians.
+        rotation_atol = 8.0 * self.EPS * self._axis_conditioning(theta) + (
+            theta if theta < ROTATION_ZERO_ANGLE_TOLERANCE_RAD else 0.0
+        )
+        assert np.max(np.abs(out_rotation - rotation)) <= rotation_atol
+        assert np.linalg.norm(out_translation - vector) <= 64.0 * self.EPS * scale
+
+    @pytest.mark.parametrize("theta", [t for t in _ANGLES if t >= 1e-9])
+    @pytest.mark.parametrize("translation", _TRANSLATIONS)
+    def test_log_of_exp_returns_the_twist(self, theta, translation):
+        omega = theta * np.array([1.0, 2.0, 3.0]) / np.sqrt(14.0)
+        twist = np.concatenate([omega, 10.0 * np.asarray(translation) / np.linalg.norm(translation)])
+
+        rotation, vector = se3_exp(twist)
+        found = se3_log(rotation, vector)
+
+        assert np.max(np.abs(found[:3] - omega)) <= 16.0 * self.EPS * self._axis_conditioning(theta)
+        assert np.linalg.norm(found[3:] - twist[3:]) <= (
+            64.0 * self.EPS * 10.0 * self._axis_conditioning(theta)
+        )
+
+    @pytest.mark.parametrize("theta", _ANGLES)
+    def test_the_screw_translation_matches_the_closed_form_of_a_screw(self, theta):
+        """Along the axis a screw advances by v, across it the pitch circle bends it.
+
+        ``J v = (v . a) a + sinc(t) v_perp + ((1 - cos t) / t) (a x v_perp)`` with
+        ``sinc`` and ``1 - cos t = 2 sin^2(t / 2)`` evaluated without cancellation.
+        """
+        axis = np.array([1.0, 2.0, 3.0]) / np.sqrt(14.0)
+        v = np.array([3.0, -4.0, 12.0])
+        along = float(v @ axis) * axis
+        across = v - along
+        expected = (
+            along
+            + np.sinc(theta / np.pi) * across
+            + (2.0 * np.sin(0.5 * theta) ** 2 / theta) * np.cross(axis, across)
+        )
+        _, found = se3_exp(np.concatenate([theta * axis, v]))
+        assert np.linalg.norm(found - expected) <= 16.0 * self.EPS * np.linalg.norm(v)
+
+    def test_a_translation_along_the_axis_is_unchanged_at_any_angle(self):
+        axis = np.array([0.0, 0.6, 0.8])
+        for theta in (1e-9, 1e-8, 1e-3, 1.0, 3.0):
+            _, found = se3_exp(np.concatenate([theta * axis, 7.5 * axis]))
+            np.testing.assert_allclose(found, 7.5 * axis, rtol=0, atol=8.0 * self.EPS * 7.5)
+
+    def test_the_old_jacobian_would_fail_the_round_trip(self, monkeypatch):
+        """Mutation check, kept as a test: with the closed form the round trip fails."""
+
+        def naive(omega):
+            omega = np.asarray(omega, dtype=float)
+            if np.linalg.norm(omega) < 1e-8:
+                return np.eye(3) + 0.5 * _skew(omega)
+            return _naive_left_jacobian(omega)
+
+        monkeypatch.setattr(geometry, "_left_jacobian_so3", naive)
+        axis = np.array([1.0, 2.0, 3.0]) / np.sqrt(14.0)
+        rotation = get_rotation_matrix(axis, 1.0e-8)
+        vector = np.array([6.0, 8.0, 0.0])
+        _, translation = geometry.se3_exp(geometry.se3_log(rotation, vector))
+        assert np.linalg.norm(translation - vector) > 1e-8

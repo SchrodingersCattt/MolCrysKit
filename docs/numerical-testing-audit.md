@@ -28,18 +28,20 @@ from it are in [numerical-testing.md](numerical-testing.md).
    and mutations listed below, and verified each suspected production defect
    with its own probe before reporting it.
 
-Nothing in this audit changes a production algorithm. Where the cause is a
-defect in the code under test, the test is left as it is and the defect is
-listed in the next section.
+This change does not alter a production algorithm. Where the cause was a
+defect in the code under test, the test was left as it was and the defect is
+listed in the defects section. D1 to D3 have since been fixed in their own pull
+requests (307, 308 and 309); the rows they blocked are updated, and the
+workaround this change had added for D3 is removed.
 
 ## Status vocabulary
 
 | Status | Meaning |
 |---|---|
 | fixed here | the criterion was replaced in this change; passes on unmodified production code, with a negative control |
-| fixed in PR | fixed on the branch of an open pull request that adds the test (303, 304 or 305) |
+| fixed in PR | fixed in a pull request: on the branch of an open one that adds the test (303, 304, 305), or by a merged production fix (307, 308, 309) |
 | split here | the elapsed-time limit moved into a `performance`-marked test; the correctness test no longer reads the clock |
-| blocked by defect | the right criterion needs a production fix first (see defects) |
+| blocked by defect | the right criterion needs a production fix first (see defects); none is left, D1 to D3 are fixed |
 | backlog | worth doing, not done here; no known failure |
 | policy | covered by a rule in numerical-testing.md; new tests follow it, existing ones are listed |
 | leave | reviewed and robust |
@@ -78,15 +80,16 @@ listed in the next section.
 
 | Status | Items |
 |---|---:|
-| fixed here | 34 |
+| fixed here | 33 |
 | backlog | 30 |
 | leave | 26 |
 | policy | 12 |
 | split here | 9 |
 | fixed in PR 304 | 3 |
-| blocked by defect D1 | 2 |
 | fixed in PR 303 | 2 |
 | fixed in PR 305 | 2 |
+| fixed in PR 307 | 2 |
+| fixed in PR 309 | 1 |
 
 ## Items
 
@@ -139,8 +142,8 @@ Risk is the auditor's estimate of how likely the test is to fail without a scien
 
 | Test | Criterion now | Nature, category, risk | Recommended oracle | Why | Status |
 |---|---|---|---|---|---|
-| `operations/test_coframe.py` — test_half_turn_is_flagged_and_zero_turn_is_not | interpolate_coframe(start, start, conformational) succeeds; rotation_angle_deg == approx(0, abs=1e-6 deg); max step <= COFRAME_ENDPOINT_TOLERANCE_A (1e-8 A) | unique numerical solution, C8, high | Fix the production angle extraction first: angle = atan2(\|\|vee(R - R^T)\|\|/2, (tr R - 1)/2), or snap to identity below ~1e-7 rad, so that a near-identity R gives angle O(eps) with a consistent axis. Then keep the 1e-8 A endpoint and step checks, and add a regression test over several origins or with relative 1e-13 coordinate perturbations for start == … | The zero-turn angle comes from arccos((tr R - 1)/2), whose resolution near 0 is sqrt(eps) ~1.5e-8 rad = 8.5e-7 deg, and rotation_to_axis_angle only snaps to 0 below 1e-10 rad. A one-ulp change in the Kabsch SVD trace gives an angle of about 2.1e-8 rad (1.21e-6 deg, over the 1e-6 test bound) with … | blocked by defect D1 |
-| `operations/test_bond_data_invariants.py` — test_bond_data_follows[interpolate_coframe conformational-*] (OPERATIONS entry) | conformational CoFrame for a pure translation, forced to method='slerp'; bond data invariants must hold | unique numerical solution, C8, medium | After the angle extraction is fixed, run this case with the default method (or parametrize over all three methods) and keep the bond-data invariants. Add a fixture with an exactly translated molecule plus 1e-13 perturbations. | Per the code comment, the matrix uses SLERP because the default se3_screw path fails its endpoint check for a near-identity fitted rotation (trace-to-angle cancellation). That workaround hides the production bug in rotation_to_axis_angle (see the test_coframe row) instead of covering it. With the … | blocked by defect D1 |
+| `operations/test_coframe.py` — test_half_turn_is_flagged_and_zero_turn_is_not | interpolate_coframe(start, start, conformational) succeeds; rotation_angle_deg == approx(0, abs=1e-6 deg); max step <= COFRAME_ENDPOINT_TOLERANCE_A (1e-8 A) | unique numerical solution, C8, high | Fix the production angle extraction first: angle = atan2(\|\|vee(R - R^T)\|\|/2, (tr R - 1)/2), or snap to identity below ~1e-7 rad, so that a near-identity R gives angle O(eps) with a consistent axis. Then keep the 1e-8 A endpoint and step checks, and add a regression test over several origins or with relative 1e-13 coordinate perturbations for start == … | The zero-turn angle comes from arccos((tr R - 1)/2), whose resolution near 0 is sqrt(eps) ~1.5e-8 rad = 8.5e-7 deg, and rotation_to_axis_angle only snaps to 0 below 1e-10 rad. A one-ulp change in the Kabsch SVD trace gives an angle of about 2.1e-8 rad (1.21e-6 deg, over the 1e-6 test bound) with … Fixed in 307: the angle comes from atan2, and the zero-turn assertion now uses the angle that is reported as zero. | fixed in PR 307 |
+| `operations/test_bond_data_invariants.py` — test_bond_data_follows[interpolate_coframe conformational-*] (OPERATIONS entry) | conformational CoFrame for a pure translation, forced to method='slerp'; bond data invariants must hold | unique numerical solution, C8, medium | After the angle extraction is fixed, run this case with the default method (or parametrize over all three methods) and keep the bond-data invariants. Add a fixture with an exactly translated molecule plus 1e-13 perturbations. | Per the code comment, the matrix uses SLERP because the default se3_screw path fails its endpoint check for a near-identity fitted rotation (trace-to-angle cancellation). That workaround hides the production bug in rotation_to_axis_angle (see the test_coframe row) instead of covering it. With the … Fixed in 307: the slerp workaround is gone and the matrix runs the default method. | fixed in PR 307 |
 | `operations/test_chemical_edit.py` — test_orientation_sampling_resolves_a_clash_without_internal_distortion | seed=4: samples=1 -> CLASH; samples=4 -> CONSTRUCTED with provenance attempts == 2; rigid distances atol 1e-14; R^T R = I atol 1e-14; det == approx(1) | random sampling, C6, medium | Make the orientation sequence deterministic for the test: monkeypatch the sampler, or inject a rotation source that returns a known clashing rotation and then a known clear one. Otherwise assert only invariants that hold for every stream: status CONSTRUCTED implies periodic_clash_diagnostics is empty; CLASH implies attempts == samples; 1 <= attempts <= … | The CLASH-then-success-on-draw-2 outcome is a property of one random stream: np.random.default_rng(4) fed to scipy Rotation.random. NumPy does not freeze Generator streams across versions, and SciPy can change Rotation.random's sampling. Any change of stream makes the exact outcome and attempt … | fixed here |
 | `operations/test_contacts_across_features.py` — test_attached_chemistry_follows_transform_cell[parallel-matrix2-rigid_molecule] (helpers _vectors/_stored_chemical_vectors used across th… | Counter of contact vectors rounded with np.round(v, 3) from bond records == Counter from the attached chemistry embedding (computed differently) | analytic, C8, medium | Match contacts by identity (left/right atom ids, image shift, role), not by rounded coordinates. Compare the matched vectors with an absolute tolerance in A (e.g. 1e-8 A, well below any bond-length difference that matters). If an orientation-free multiset is needed, sort canonical vectors and use np.allclose(atol=1e-8) pairwise instead of rounding. | Rounding to a 1e-3 A grid and comparing exactly is fragile when a component sits on a rounding tie. Here the strained contact is 2.55*1.05 - 1.3 = 1.3775 A, an exact decimal tie. Both code paths currently produce the double 1.3775, which rounds to 1.378, but an equally valid operation order (a - … | fixed here |
 | `operations/test_bond_data_invariants.py` — test_assembling_copies_of_one_crystal_equals_get_supercell | dict with lattice rounded to 6 decimals and sorted (round(distance_A, 3), role) is exactly equal between assemble_replica_supercell and get_supercell | analytic, C8, low | Compare lattices with np.allclose(atol=1e-10 A) and match contacts by (role, sorted distance) with an absolute tolerance of 1e-8 A instead of rounding; keep exact equality for formulas, pbc, entity counts and contact counts. | Same rounding-tie hazard as the contacts test: two different constructions are compared after decimal rounding, so a distance that falls on a 0.0005 A tie can round differently on the two paths for one ulp of difference. | backlog |
@@ -255,24 +258,26 @@ Risk is the auditor's estimate of how likely the test is to fail without a scien
 
 | Test | Criterion now | Nature, category, risk | Recommended oracle | Why | Status |
 |---|---|---|---|---|---|
-| `kinematics/test_optimize.py` — test_optimizer_reports_budget_exhausted_for_an_exhausted_wall_clock | SolverBudget(max_wall_seconds=0.0) must give status BUDGET_EXHAUSTED with "max_wall_seconds" in the message | discrete / combinatorial, C7, medium | Patch time.monotonic with a strictly increasing clock (fixture strictly_increasing_monotonic) so a zero budget is exhausted at the first checkpoint on every platform; keep the status and message assertions. | optimize.py checks the deadline with a strict "time.monotonic() > deadline" (lines 2097, 2294) while solver.py and kinematic_interval.py use ">=". On Windows with Python <= 3.12 time.monotonic has a 15.6 ms tick (GetTickCount64), so a zero budget is not yet exhausted at the first checkpoints and … | fixed here |
+| `kinematics/test_optimize.py` — test_optimizer_reports_budget_exhausted_for_an_exhausted_wall_clock | SolverBudget(max_wall_seconds=0.0) must give status BUDGET_EXHAUSTED with "max_wall_seconds" in the message | discrete / combinatorial, C7, medium | No clock patch: fix the deadline comparison (pull request 309) so a zero budget is exhausted at the first checkpoint on a clock of any resolution; keep the status and message assertions. Pull request 309 adds frozen-clock tests (a zero budget on a clock that never ticks, and a positive budget that the clock reaches exactly). | optimize.py checks the deadline with a strict "time.monotonic() > deadline" (lines 2097, 2294) while solver.py and kinematic_interval.py use ">=". On Windows with Python <= 3.12 time.monotonic has a 15.6 ms tick (GetTickCount64), so a zero budget is not yet exhausted at the first checkpoints and … | fixed in PR 309 |
 
 ## Production defects and fragilities found by the audit
 
 Found while probing tests, verified by a separate probe by the maintainer's
-session, and left unchanged: this change does not touch production algorithms
-(see the acceptance rule in the pull request). Each should get its own issue or
-pull request with a regression test that fails today.
+session, and left unchanged by this change, which does not touch production
+algorithms (see the acceptance rule in the pull request). Each gets its own
+issue or pull request with a regression test that fails today. D1 to D3 have
+been fixed that way (307, 308, 309); D8 was found in review of the D1 fix.
 
-| # | Where | What | How it was verified |
-|---|---|---|---|
-| D1 | `molcrys_kit/utils/geometry.py`, `rotation_to_axis_angle` | The angle is `arccos((trace - 1) / 2)`, which cannot resolve an angle below about `sqrt(eps)` = 1.5e-8 rad, and angles below 1e-10 rad snap to zero. A rotation of 1e-8 rad is returned as 0 (relative error 1), 1e-7 rad with 1% error, and the identity up to round-off (`Q @ Q.T`) returns a non-zero angle up to 4.7e-8 rad around an arbitrary axis in 66 of 200 random cases. `interpolate_coframe` of a molecule onto itself then raises `CoFrameEndpointError` when the geometry is perturbed by a relative 1e-13. Fix: `atan2(norm of the skew part, trace - 1)`. | probe over 8 angles and 200 random rotations |
-| D2 | `molcrys_kit/operations/surface.py`, `get_surface_basis` | For planes with a negative `l` and `h` or `k` of magnitude 3 or more, `_extended_gcd` returns a negative gcd, `range(max(abs(l), g_hk) + 1)` is too short and the call raises "Could not find a suitable stacking vector". 8 of the 728 planes with indices in [-4, 4] fail, for example (-3, 0, -1), (-3, -3, -1), (0, -4, -1). No test covers a negative plane. | scan of all 728 planes |
-| D3 | `molcrys_kit/kinematics/optimize.py`, lines 2097 and 2294 | The deadline test is `time.monotonic() > deadline`; `solver.py` and `kinematic_interval.py` use `>=`. A zero wall-clock budget is therefore not exhausted at the first checkpoint on a clock with a coarse tick (Windows, Python up to 3.12: 15.6 ms), and the budget message names a later stage. | 300 identical calls: 155 documented message, 145 other; status always correct |
-| D4 | `molcrys_kit/operations/_periodic_path_geometry.py`, `canonical_periodic_basis` | Ties between equally short lattice vectors are broken by their Cartesian components (documented), so the basis is not covariant with a rotation of one endpoint: under 4 of 11 global rotations the aligned basis differs from the true one by diag(1, -1, -1) and is not a strain-free candidate. | reviewer probe in the test fixture frames; the pull request that adds the test (305) was asked to state the frame requirement and to test the enumerator under several rotations |
-| D5 | pull request 303, `search_path_detours` against `lift_path` | Candidates are sorted by raw float cost, then image; `lift_path` takes the lexicographically first image inside `tie_tolerance`. On a half-cell tie the two can disagree by one ulp of the end position. | reviewer probe; pull request 303 was asked to order tied candidates by image and to test with 1e-13 perturbations |
-| D6 | `molcrys_kit/analysis/disorder/graph.py`, line 1470 | A group with more than the enumeration limit of combinations is sampled with the unseeded global `random.randint`, so the result for very large disorder groups cannot be reproduced. No test reaches the path. | read |
-| D7 | `molcrys_kit/model_building/hypotheses.py`, line 481 | A configuration is kept when `interval[1] > 0.0` for an LP optimum. A solver that returns 1e-13 for an excluded configuration would add a key. A threshold at the feasibility tolerance would avoid it. | read; reviewer analysis |
+| # | Where | What | How it was verified | Status |
+|---|---|---|---|---|
+| D1 | `molcrys_kit/utils/geometry.py`, `rotation_to_axis_angle` | The angle is `arccos((trace - 1) / 2)`, which cannot resolve an angle below about `sqrt(eps)` = 1.5e-8 rad, and angles below 1e-10 rad snap to zero. A rotation of 1e-8 rad is returned as 0 (relative error 1), 1e-7 rad with 1% error, and the identity up to round-off (`Q @ Q.T`) returns a non-zero angle up to 4.7e-8 rad around an arbitrary axis in 66 of 200 random cases. `interpolate_coframe` of a molecule onto itself then raises `CoFrameEndpointError` when the geometry is perturbed by a relative 1e-13. Fix: `atan2(norm of the skew part, trace - 1)`. | probe over 8 angles and 200 random rotations | fixed in PR 307 (merged). Review of that pull request found two further defects of the same kind: the sense of a near half turn was read with the zero-angle tolerance (1e-10) instead of a round-off floor (1e-14), and D8. |
+| D2 | `molcrys_kit/operations/surface.py`, `get_surface_basis` | For planes with a negative `l` and `h` or `k` of magnitude 3 or more, `_extended_gcd` returns a negative gcd, `range(max(abs(l), g_hk) + 1)` is too short and the call raises "Could not find a suitable stacking vector". 8 of the 728 planes with indices in [-4, 4] fail, for example (-3, 0, -1), (-3, -3, -1), (0, -4, -1). No test covers a negative plane. | scan of all 728 planes | fixed in PR 308 (merged) |
+| D3 | `molcrys_kit/kinematics/optimize.py`, lines 2097 and 2294 | The deadline test is `time.monotonic() > deadline`; `solver.py` and `kinematic_interval.py` use `>=`. A zero wall-clock budget is therefore not exhausted at the first checkpoint on a clock with a coarse tick (Windows, Python up to 3.12: 15.6 ms), and the budget message names a later stage. | 300 identical calls: 155 documented message, 145 other; status always correct | fixed in PR 309 (merged); the fixture that worked around it in this change is removed |
+| D4 | `molcrys_kit/operations/_periodic_path_geometry.py`, `canonical_periodic_basis` | Ties between equally short lattice vectors are broken by their Cartesian components (documented), so the basis is not covariant with a rotation of one endpoint: under 4 of 11 global rotations the aligned basis differs from the true one by diag(1, -1, -1) and is not a strain-free candidate. | reviewer probe in the test fixture frames; the pull request that adds the test (305) was asked to state the frame requirement and to test the enumerator under several rotations | open; raised on pull request 305 |
+| D5 | pull request 303, `search_path_detours` against `lift_path` | Candidates are sorted by raw float cost, then image; `lift_path` takes the lexicographically first image inside `tie_tolerance`. On a half-cell tie the two can disagree by one ulp of the end position. | reviewer probe; pull request 303 was asked to order tied candidates by image and to test with 1e-13 perturbations | open; raised on pull request 303 |
+| D6 | `molcrys_kit/analysis/disorder/graph.py`, line 1470 | A group with more than the enumeration limit of combinations is sampled with the unseeded global `random.randint`, so the result for very large disorder groups cannot be reproduced. No test reaches the path. | read | open |
+| D7 | `molcrys_kit/model_building/hypotheses.py`, line 481 | A configuration is kept when `interval[1] > 0.0` for an LP optimum. A solver that returns 1e-13 for an excluded configuration would add a key. A threshold at the feasibility tolerance would avoid it. | read; reviewer analysis | open |
+| D8 | `molcrys_kit/utils/geometry.py`, `_left_jacobian_so3`, `_left_jacobian_so3_inverse` | The left Jacobian evaluated `(1 - cos t) / t**2`, which is exactly 0 for `t < 1.5e-8`, and its Taylor guard stopped at 1e-8. A rotation of 1e-8 rad moved a 10 A translation by up to 4e-8 A in `se3_exp(se3_log(R, t))`, and `interpolate_coframe(mode="rigid")` with the default `se3_screw` missed its end structure by 2.2e-8 A against the endpoint tolerance of 1e-8 A. The inverse wrote `cot(t / 2)` as `(1 + cos t) / sin t`, which is 0 / 0 at pi, and lost digits just short of it (7e-9 at 1e-8 rad from a half turn). | found in review of pull request 307 and reproduced by an independent probe; the fix is checked against the integral definition of the Jacobian by quadrature | fixed in PR 307 (merged) |
 
 ## Coverage of the audit, and its limits
 
@@ -304,6 +309,14 @@ audit missed:
   architecture contracts, `test_csd_exporter`, `test_single_parser` and
   `test_io_export_table` were skimmed.
 
+The audit also missed two defects that review of the D1 fix found in the same
+file: the sense of a near half turn was read with the wrong
+threshold, and the SO(3) Jacobian behind `se3_screw` lost its digits at small
+angles (D8). Both sit next to the defect the audit did find, in code it had
+probed only through the tests of its callers. A defect found in one numerical
+primitive is a reason to probe its neighbours against an independent oracle (here
+the integral definition of the Jacobian), not only the reported case.
+
 Two tests that the reviewers found vacuous rather than fragile
 (`test_no_duplicate_instances` in `io/test_asu_first_molecule_identification.py`,
 whose list length always equals the atom count, and
@@ -330,7 +343,7 @@ the second what was broken, the third what happened.
 | `kinematics/test_interval_budget.py` coarse probe | restoration step disabled; seed path returned with the solver report kept; a knot moved 0.05 A | fail on status; fail on the dense distance scan; fail on the dense distance scan |
 | `kinematics/test_adaptive_continuation.py` (5) | corrector gate removed; subdivision budget 0; internal nodes relabelled as output | all 5 fail; 4 fail; 4 fail. The five pass for budgets 2, 3, 4, 5, 6 and 200 (they used to pass only at 2) |
 | `kinematics/test_generic_ik.py` (2) | energy times 1 + 1e-3; soft residual + 1e-12 A; CONVERGED claimed for a 1e-3 A overlap | each fails; scaling the coordinates by 1 +- 1e-13 failed the old energy check (relative error 4e-3) and passes the new one |
-| `kinematics/test_optimize.py` coincidence, wall clock | translation missing coincidence by 1e-6 A; optimiser tolerance patched to 1e-4; zero budget with the real 15.6 ms clock (155 of 300 gave the documented message) | fail; fail; 300 of 300 with the strictly increasing clock |
+| `kinematics/test_optimize.py` coincidence, wall clock | translation missing coincidence by 1e-6 A; optimiser tolerance patched to 1e-4; zero budget with the real 15.6 ms clock (155 of 300 gave the documented message) | fail; fail; 300 of 300 with the strictly increasing clock. That fixture is gone: after pull request 309 the real clock gives 200 of 200 |
 | `kinematics/test_ring_unsaturation.py` branch cut | torsion biased by 3e-11 rad; bound enforced at 1.02e-9 rad | fail; acceptance flags fail |
 | `analysis/test_sp_clustering_without_scipy.py` ties | n - k merges applied ignoring ties at the cut; single linkage; all points in one cluster | fail at k = 3, 4, 6; fail at k = 2, 3, 4, 6; fail at k = 2, 3, 4, 6. The old exact-partition check failed 56 of 400 relabelled or 1e-13-jittered runs, the new check 0 |
 | `analysis/test_shape.py` EAP-4 | identity-only starts; a label that ignores the gap; 4 starts under a shifted random stream | each fails; random streams k = 0 to 11 all pass with 48 starts (k = 3, 4, 6, 9 gave "irregular" with 4) |

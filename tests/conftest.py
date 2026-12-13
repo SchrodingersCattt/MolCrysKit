@@ -162,34 +162,6 @@ def numerical_environment_record():
     return numerical_environment()
 
 
-#: Seconds added by each call of the fake clock below: far above float resolution
-#: of ``time.monotonic()`` at any realistic uptime, far below any budget in a test.
-FAKE_CLOCK_TICK_SECONDS = 1e-6
-
-
-@pytest.fixture
-def strictly_increasing_monotonic(monkeypatch):
-    """Make ``time.monotonic`` advance on every call, on every platform.
-
-    ``time.monotonic`` has a resolution of 15.6 ms on Windows up to Python 3.12
-    (``GetTickCount64``). A deadline of ``start + 0`` is then not yet passed
-    when it is checked with ``now > deadline`` a few microseconds later, so a
-    test of a zero wall-clock budget sees the budget exhausted at one place or
-    at another depending on where the clock tick falls. With this fixture each
-    call returns a later time than the previous one, so a zero budget is
-    exhausted at the first check, deterministically. The fake clock still
-    follows real time, so durations stay meaningful.
-    """
-    import itertools
-    import time
-
-    real = time.monotonic
-    ticks = itertools.count(1)
-    monkeypatch.setattr(
-        time, "monotonic", lambda: real() + next(ticks) * FAKE_CLOCK_TICK_SECONDS
-    )
-
-
 # ----- Paths -----
 @pytest.fixture(scope="session")
 def tests_dir():

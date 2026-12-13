@@ -11,6 +11,8 @@ exercised with a small protocol-faithful dummy constraint declared here.
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import pytest
 from ase import Atoms
@@ -925,12 +927,7 @@ def test_optimizer_refuses_a_declared_offset_set_that_misses_the_screen():
     assert accepted.status is not SolverStatus.UNSUPPORTED
 
 
-def test_optimizer_reports_budget_exhausted_for_an_exhausted_wall_clock(
-    strictly_increasing_monotonic,
-):
-    # A zero budget must be seen as exhausted at the first checkpoint. On a clock
-    # with a 15.6 ms tick (Windows, Python <= 3.12) "now > deadline" is false for
-    # the first few microseconds, so the fixture makes the clock strictly increase.
+def test_optimizer_reports_budget_exhausted_for_an_exhausted_wall_clock():
     model, states = jagged_chain_path()
     result = optimize_kinematic_states(
         model, states, budget=SolverBudget(max_wall_seconds=0.0)
@@ -939,6 +936,68 @@ def test_optimizer_reports_budget_exhausted_for_an_exhausted_wall_clock(
     assert "max_wall_seconds" in result.message
     assert np.array_equal(result.states[0].values, states[0].values)
     assert np.array_equal(result.states[-1].values, states[-1].values)
+
+
+def test_a_zero_wall_budget_is_exhausted_when_the_clock_has_not_ticked(monkeypatch):
+    """A clock reading equal to the deadline is a missed deadline.
+
+    ``time.monotonic`` advances in 15.6 ms steps on Windows, so the first check
+    after a zero budget often reads the very value that set the deadline. The
+    solver and the interval scanner already use ``>=``; the optimiser used
+    ``>`` and, on such a clock, ran on (145 of 300 zero-budget calls did, on
+    Windows Python 3.11). A clock that never advances makes that outcome
+    deterministic.
+    """
+    monkeypatch.setattr(time, "monotonic", lambda: 1000.0)
+    model, states = jagged_chain_path()
+    result = optimize_kinematic_states(
+        model, states, budget=SolverBudget(max_wall_seconds=0.0)
+    )
+    assert result.status is SolverStatus.BUDGET_EXHAUSTED
+    assert "max_wall_seconds" in result.message
+    assert np.array_equal(result.states[0].values, states[0].values)
+    assert np.array_equal(result.states[-1].values, states[-1].values)
+
+
+def test_a_positive_wall_budget_is_exhausted_when_the_clock_reaches_the_deadline_exactly(
+    monkeypatch,
+):
+    """The boundary case with a budget in hand: reading == deadline is exhausted.
+
+    The clock advances by half a second per reading and then stops at the
+    deadline, never passing it. With ``>`` the optimiser would wait for a
+    reading beyond the deadline that never comes and run to convergence; with
+    ``>=`` it reports the budget as spent at the reading that equals it.
+    """
+    start, budget, step = 1000.0, 2.0, 0.5
+    readings = []
+
+    def clock():
+        value = min(start + step * len(readings), start + budget)
+        readings.append(value)
+        return value
+
+    monkeypatch.setattr(time, "monotonic", clock)
+    model, states = jagged_chain_path()
+    result = optimize_kinematic_states(
+        model, states, budget=SolverBudget(max_wall_seconds=budget)
+    )
+    assert result.status is SolverStatus.BUDGET_EXHAUSTED
+    assert "max_wall_seconds" in result.message
+    assert max(readings) == start + budget
+    assert len(readings) > budget / step
+
+def test_a_positive_wall_budget_is_not_exhausted_by_a_clock_that_has_not_ticked(
+    monkeypatch,
+):
+    """Only equality with the deadline counts: a budget in hand is not spent."""
+    monkeypatch.setattr(time, "monotonic", lambda: 1000.0)
+    model, states = jagged_chain_path()
+    result = optimize_kinematic_states(
+        model, states, budget=SolverBudget(max_wall_seconds=60.0)
+    )
+    assert result.status is SolverStatus.CONVERGED
+    assert "max_wall_seconds" not in result.message
 
 
 def test_optimizer_result_reports_the_metric_scale_and_sampled_clearance():
