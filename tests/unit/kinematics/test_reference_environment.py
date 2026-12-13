@@ -109,12 +109,25 @@ def _all_cases():
 
 
 def _differences(actual, expected):
-    """What differs between two recorded cases, in words; empty when they agree."""
+    """What differs between two recorded cases, in words; empty when they agree.
+
+    Shape and finiteness are checked before the numeric tolerance. A NaN or
+    Inf difference compares false under ``>``, so skipping that check would
+    accept a broken reference.
+    """
     found = []
     if actual["status"] != expected["status"]:
         found.append(f"status {actual['status']} != {expected['status']}")
     for key in ("residual_max_A", "positions_A"):
-        change = np.max(np.abs(np.asarray(actual[key]) - np.asarray(expected[key])))
+        left = np.asarray(actual[key], dtype=float)
+        right = np.asarray(expected[key], dtype=float)
+        if left.shape != right.shape:
+            found.append(f"{key} shape {left.shape} != {right.shape}")
+            continue
+        if not (np.isfinite(left).all() and np.isfinite(right).all()):
+            found.append(f"{key} is not finite")
+            continue
+        change = 0.0 if left.size == 0 else float(np.max(np.abs(left - right)))
         if change > REFERENCE_TOLERANCE_A:
             found.append(f"{key} moved by {change:.3e} A")
     return found
@@ -129,6 +142,35 @@ def test_the_comparison_notices_a_moved_value():
     assert _differences(moved, recorded) == ["positions_A moved by 1.000e-06 A"]
     changed = {**recorded, "status": "representable"}
     assert _differences(changed, recorded)
+
+
+def test_the_comparison_rejects_nonfinite_values_and_shape_mismatch():
+    """NaN, Inf and a shape mismatch are differences, not silent agreements."""
+    recorded = {
+        "status": "ok",
+        "residual_max_A": 1.0e-12,
+        "positions_A": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+    }
+    assert _differences(recorded, recorded) == []
+
+    nan_positions = {
+        **recorded,
+        "positions_A": [[float("nan"), 0.0, 0.0], [1.0, 0.0, 0.0]],
+    }
+    assert _differences(nan_positions, recorded) == ["positions_A is not finite"]
+    assert _differences(recorded, nan_positions) == ["positions_A is not finite"]
+    assert _differences(nan_positions, nan_positions) == ["positions_A is not finite"]
+
+    infinite = {**recorded, "residual_max_A": float("inf")}
+    assert _differences(infinite, recorded) == ["residual_max_A is not finite"]
+    assert _differences(
+        {**recorded, "residual_max_A": float("-inf")}, recorded
+    ) == ["residual_max_A is not finite"]
+
+    short = {**recorded, "positions_A": [[0.0, 0.0, 0.0]]}
+    assert _differences(short, recorded) == ["positions_A shape (1, 3) != (2, 3)"]
+    wide = {**recorded, "residual_max_A": [1.0e-12, 0.0]}
+    assert _differences(wide, recorded) == ["residual_max_A shape (2,) != ()"]
 
 
 @pytest.mark.skipif(
