@@ -2,6 +2,7 @@
 Unit tests for orient_lattice (geometry) and reorient_crystal (operations).
 """
 
+import itertools
 import os
 import numpy as np
 import pytest
@@ -218,6 +219,35 @@ class TestOrientLattice:
         np.testing.assert_allclose(M @ M.T, np.eye(3), atol=1e-10)
 
 
+def _surface_basis_problems(basis, hkl, lattice):
+    """What is wrong with ``basis`` as a primitive surface basis of plane ``hkl``.
+
+    Integer identities for the coprime Miller vector ``m``: both in-plane
+    columns are orthogonal to it, the stacking column has ``m . w == 1`` (it
+    rises by exactly one interplanar spacing), and the matrix is unimodular, so
+    the new cell is the same lattice. The in-plane cell area is checked against
+    ``|det L| / d_hkl`` as an independent geometric statement.
+    """
+    divisor = np.gcd.reduce(np.abs(hkl))
+    miller = np.asarray(hkl, dtype=int) // divisor
+    problems = []
+    if not np.issubdtype(basis.dtype, np.integer) or basis.shape != (3, 3):
+        return [f"not a 3x3 integer matrix: {basis.dtype} {basis.shape}"]
+    v1, v2, rise = basis[:, 0], basis[:, 1], basis[:, 2]
+    if int(miller @ v1) != 0 or int(miller @ v2) != 0:
+        problems.append(f"in-plane columns not orthogonal to {tuple(miller)}")
+    if int(miller @ rise) != 1:
+        problems.append(f"stacking column rises by {int(miller @ rise)}, not 1")
+    determinant = int(v1 @ np.cross(v2, rise))
+    if abs(determinant) != 1:
+        problems.append(f"determinant {determinant}")
+    cart1, cart2 = v1 @ lattice, v2 @ lattice
+    d_hkl = 1.0 / np.linalg.norm(np.linalg.inv(lattice) @ miller)
+    expected_area = abs(np.linalg.det(lattice)) / d_hkl
+    if abs(np.linalg.norm(np.cross(cart1, cart2)) - expected_area) > 1e-9 * expected_area:
+        problems.append("in-plane cell area is not |det L| / d_hkl")
+    return problems
+
 # ---------------------------------------------------------------------------
 # get_surface_basis tests
 # ---------------------------------------------------------------------------
@@ -264,6 +294,51 @@ class TestGetSurfaceBasis:
         d_hkl = 1.0 / np.linalg.norm(np.linalg.inv(lattice) @ miller)
         A_hkl = abs(np.linalg.det(lattice)) / d_hkl
         assert np.linalg.norm(np.cross(*vectors)) == pytest.approx(A_hkl)
+
+    @pytest.mark.parametrize("reduce_2d", [False, True])
+    @pytest.mark.parametrize(
+        "lattice",
+        [np.eye(3) * 5.0, np.array([[7.0, 0, 0], [1.2, 8.0, 0], [0.7, -1.1, 9.0]])],
+        ids=["cubic", "triclinic"],
+    )
+    def test_every_plane_up_to_index_4_has_a_primitive_basis(self, lattice, reduce_2d):
+        """All 728 planes with indices in [-4, 4] give a valid surface basis.
+
+        Eight planes with a negative ``l`` and ``h`` or ``k`` of magnitude 3 or
+        4, such as (-3, 0, -1), used to raise ``ValueError`` because the search
+        for the stacking vector stopped at a negative gcd. The checks are
+        integer identities, independent of how the basis was constructed.
+        """
+        bad = {}
+        for hkl in itertools.product(range(-4, 5), repeat=3):
+            if hkl == (0, 0, 0):
+                continue
+            try:
+                basis = get_surface_basis(*hkl, lattice, reduce_2d=reduce_2d)
+            except ValueError as error:
+                bad[hkl] = [f"raised {error}"]
+                continue
+            problems = _surface_basis_problems(basis, hkl, lattice)
+            if problems:
+                bad[hkl] = problems
+        assert not bad, f"{len(bad)} planes without a valid basis: {dict(list(bad.items())[:8])}"
+
+    def test_the_basis_check_rejects_what_is_not_a_primitive_basis(self):
+        lattice = np.array([[7.0, 0, 0], [1.2, 8.0, 0], [0.7, -1.1, 9.0]])
+        good = get_surface_basis(1, 1, 1, lattice, reduce_2d=False)
+        assert _surface_basis_problems(good, (1, 1, 1), lattice) == []
+
+        doubled = good.copy()
+        doubled[:, 1] *= 2  # a supercell of the plane: determinant 2
+        assert _surface_basis_problems(doubled, (1, 1, 1), lattice)
+
+        tilted = good.copy()
+        tilted[:, 0] = tilted[:, 0] + tilted[:, 2]  # no longer in the plane
+        assert _surface_basis_problems(tilted, (1, 1, 1), lattice)
+
+        wrong_rise = good.copy()
+        wrong_rise[:, 2] = -wrong_rise[:, 2]  # stacking against the normal
+        assert _surface_basis_problems(wrong_rise, (1, 1, 1), lattice)
 
 
 # ---------------------------------------------------------------------------

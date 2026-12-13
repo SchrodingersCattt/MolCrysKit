@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- `get_surface_basis` finds a basis for every plane. Planes with a negative `l`
+  and an `h` or `k` of magnitude 3 or more, such as (-3, 0, -1) or (0, -4, -1),
+  raised `ValueError` ("Could not find a suitable stacking vector"); eight of
+  the 728 planes with indices from -4 to 4. Results for the other planes are
+  unchanged.
 - Molecule and atom edits keep the graph offsets of bonds recovered
   after ASE wrapping. Rotations use the intact finite molecule's centroid
   or centre of mass. Bond roles survive coordinate changes and replication.
