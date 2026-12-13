@@ -4,6 +4,16 @@
 
 ### Fixed
 
+- `get_surface_basis` finds a basis for every plane. Planes with a negative `l`
+  and an `h` or `k` of magnitude 3 or more, such as (-3, 0, -1) or (0, -4, -1),
+  raised `ValueError` ("Could not find a suitable stacking vector"); eight of
+  the 728 planes with indices from -4 to 4. Results for the other planes are
+  unchanged.
+- `optimize_kinematic_states` and `optimize_kinematic_path` report an exhausted
+  `max_wall_seconds` when the clock reading equals the deadline, as the solver
+  and the interval scanner already did. A zero budget used to run on when the
+  clock had not ticked since the call started (Windows `time.monotonic`
+  advances in 15.6 ms steps; 145 of 300 zero-budget calls ran on).
 - `rotation_to_axis_angle` resolves small angles. A rotation of 1e-8 rad used
   to read as zero, and the round-off of an identity matrix as an angle of up to
   5e-8 rad about an arbitrary axis, which made `interpolate_coframe` of a
