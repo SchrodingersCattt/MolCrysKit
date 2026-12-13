@@ -559,9 +559,9 @@ OPERATIONS = {
             c,
             ops.translate_molecule(c, 0, np.array([0.2, 0.0, 0.0])),
             mode="conformational",
-            # A pure translation has a near-identity fitted rotation. SLERP
-            # avoids trace-to-angle cancellation in the endpoint check.
-            method="slerp",
+            # A pure translation has a near-identity fitted rotation; the
+            # default method must handle it (rotation_to_axis_angle resolves
+            # an angle of round-off size as zero).
             n_images=3,
         )[1],
         rigid=False,
