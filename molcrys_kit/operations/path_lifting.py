@@ -86,7 +86,11 @@ from ..periodic import PeriodicQuotientGraph, analyze_periodic_graph
 from ..periodic._connectivity import spanning_potentials
 from ..periodic._lattice import exact_shift
 from ..structures.crystal import MolecularCrystal
-from ..utils.lattice_mic import minimum_image_cartesian, translations_within_cartesian
+from ..utils.lattice_mic import (
+    LatticeEnumerationLimit,
+    minimum_image_cartesian,
+    translations_within_cartesian,
+)
 from ._path_core import materialize_atoms_frame
 from ._periodic_path_geometry import complete_periodic_cell, records_to_edges
 from .kinematic_arc import ArcLengthMetric
@@ -655,18 +659,35 @@ def _shortest_periodic_vector(cell: np.ndarray, mask: np.ndarray) -> float:
 
 
 def _unit_candidates(
-    delta: np.ndarray, mean_cell: np.ndarray, mask: np.ndarray, extra_A: float
+    delta: np.ndarray,
+    mean_cell: np.ndarray,
+    mask: np.ndarray,
+    extra_A: float,
+    *,
+    max_shell_evaluations: int | None = None,
 ) -> list[np.ndarray]:
     """Every image shift ``s`` with ``|delta + s @ cell| <= best + extra``.
 
     ``best`` is the exact minimum-image length. The ball carries the periodic
     neighbour tolerance as slack, so an image exactly on its boundary is kept
     whatever the rounding. The result is sorted lexicographically and always
-    contains the minimum image.
+    contains the minimum image. ``max_shell_evaluations`` bounds the shell
+    walk itself; exceeding it raises :class:`PathLiftingError`.
     """
-    best = minimum_image_cartesian(delta, mean_cell, mask)
-    radius = float(np.linalg.norm(best)) + extra_A + LATTICE_MIC_SHELL_PADDING_A
-    found = translations_within_cartesian(delta, mean_cell, mask, radius)
+    try:
+        best = minimum_image_cartesian(
+            delta, mean_cell, mask, max_evaluations=max_shell_evaluations
+        )
+        radius = float(np.linalg.norm(best)) + extra_A + LATTICE_MIC_SHELL_PADDING_A
+        found = translations_within_cartesian(
+            delta,
+            mean_cell,
+            mask,
+            radius,
+            max_evaluations=max_shell_evaluations,
+        )
+    except LatticeEnumerationLimit as error:
+        raise PathLiftingError(str(error)) from None
     return found if found else [np.zeros(3, dtype=int)]
 
 
@@ -700,12 +721,16 @@ def _choose_image(
     second_cell: np.ndarray,
     mask: np.ndarray,
     config: LiftingConfig,
+    *,
+    max_shell_evaluations: int | None = None,
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     """Image of one unit that continues ``previous`` under the metric."""
     mean = 0.5 * (first_cell + second_cell)
     delta = (fresh.mean(axis=0) - previous.mean(axis=0)) @ mean
     extra = config.step_margin_cell_fraction * _shortest_periodic_vector(mean, mask)
-    candidates = _unit_candidates(delta, mean, mask, extra)
+    candidates = _unit_candidates(
+        delta, mean, mask, extra, max_shell_evaluations=max_shell_evaluations
+    )
     metric = config.resolved_metric
     scores = [
         _score(

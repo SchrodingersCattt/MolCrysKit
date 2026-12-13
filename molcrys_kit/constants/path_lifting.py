@@ -32,3 +32,7 @@ PATH_DETOUR_MAX_CHANGED_UNITS_LIMIT = 3
 PATH_DETOUR_EXTRA_LENGTH_CELL_FRACTION = 1.0
 # Upper bound on the number of whole-structure metric evaluations.
 PATH_DETOUR_MAX_EVALUATIONS = 20000
+# Upper bound on coefficients tried while listing the lattice shell of one
+# unit. Independent of PATH_DETOUR_MAX_EVALUATIONS, which counts only the
+# scores of whole assignments.
+PATH_DETOUR_MAX_SHELL_EVALUATIONS = 20000

@@ -206,27 +206,33 @@ step and changes no existing result.
 
 ### Bounded detour search
 
-`search_path_detours(start, end, plan)` lists end images other than the nearest
-one for each unit. It is independent of `interpolate_periodic_paths`: no path is
+`search_path_detours(start, end, plan)` lists end images other than the one
+`lift_path` chooses for each unit. For the default metric that image is the
+nearest. The search is independent of `interpolate_periodic_paths`: no path is
 built, and the single-component winding family of that function is not used.
 
-- **Family.** Every unit has its own images within the shortest image plus
-  `extra_length_cell_fraction` shortest cell vectors (or `max_extra_length_A`),
-  ranked by the metric and cut to `max_images_per_unit`. The searched family is
-  every assignment with at most `max_changed_units` (at most 3) units off their
-  best image. Its exact size is reported as `family_unique_count`.
+- **Family.** The base image of each unit is the image `lift_path` chooses
+  (`_choose_image` under `LiftingConfig`, including `step_margin_cell_fraction`).
+  Other images lie within the shortest image plus `extra_length_cell_fraction`
+  shortest cell vectors (or `max_extra_length_A`). They are alternatives only:
+  a cheaper image outside the lifting margin does not replace the base. The
+  list is cut to `max_images_per_unit` and always keeps the base. The searched
+  family is every assignment with at most `max_changed_units` (at most 3) units
+  off that base image. Its exact size is reported as `family_unique_count`.
 - **Bounds.** At most `max_candidates` assignments are returned and at most
-  `max_evaluations` are scored. `truncated` says the family is larger than the
-  returned list; `evaluation_truncated` says scoring stopped early;
+  `max_evaluations` are scored. `max_shell_evaluations` separately bounds the
+  lattice-shell walk that lists images; the scoring budget does not cover that
+  walk. `truncated` says the family is larger than the returned list;
+  `evaluation_truncated` says scoring stopped early;
   `search_complete_within_family` is true only when every member was scored.
   Nothing outside the family is searched.
 - **No choice is made.** Candidates are sorted by whole-structure metric cost
   and carry a rank that is a list position, not a recommendation. Costs within
   `tie_tolerance` of the lowest remaining cost are tied and are listed in image
   order, not in round-off order, so a perturbation of the inputs far below the
-  tolerance does not reorder them. The same rule picks each unit's first image,
-  so the base candidate is the image `lift_path` chooses by default for that
-  segment. `tied_with_best` and `ambiguous_units` flag ties.
+  tolerance does not reorder them. The base candidate is the lifting image, not
+  the first row of the extended shell. `ambiguous_units` flags units whose
+  lifting choice is tied, the same ties `lift_path` reports.
   `DetourCandidate.pinned_images()` produces the `pinned` mapping that
   `lift_path` takes, so a chosen candidate becomes an explicit branch.
 

@@ -402,6 +402,8 @@ def test_a_variable_cell_pair_reports_the_convention_it_used():
         ({"max_changed_units": -1}, "max_changed_units"),
         ({"max_changed_units": 4}, "may not exceed"),
         ({"max_evaluations": 0}, "max_evaluations"),
+        ({"max_shell_evaluations": 0}, "max_shell_evaluations"),
+        ({"max_shell_evaluations": True}, "max_shell_evaluations"),
         ({"max_extra_length_A": -1.0}, "max_extra_length_A"),
         ({"max_extra_length_A": float("nan")}, "max_extra_length_A"),
         ({"extra_length_cell_fraction": -0.1}, "extra_length_cell_fraction"),
@@ -410,6 +412,76 @@ def test_a_variable_cell_pair_reports_the_convention_it_used():
 def test_detour_bounds_are_validated(kwargs, message):
     with pytest.raises(PathLiftingError, match=message):
         DetourConfig(**kwargs)
+
+
+def _prefer_long(first, second):
+    """Lower cost for a longer atom step, still finite and non-negative."""
+    step = float(np.max(np.linalg.norm(np.asarray(second[0]) - np.asarray(first[0]), axis=1)))
+    return 40.0 - step
+
+
+def test_the_base_image_is_the_lifting_choice_under_a_custom_metric():
+    """A wider detour shell must not replace the image lift_path chooses."""
+    start, end = _pair([5.0, 5.0, 5.0], [6.0, 5.0, 5.0])
+    plan = _plan(1)
+    # Default lifting margin is 5 A. The next image is 8 A past the shortest,
+    # so lift_path stays on (0, 0, 0) even though the metric prefers a long step.
+    narrow_lift = LiftingConfig(metric=_prefer_long)
+    wide_shell = DetourConfig(
+        max_extra_length_A=12.0, max_candidates=30, max_images_per_unit=30
+    )
+    listed = search_path_detours(start, end, plan, detour=wide_shell, lifting=narrow_lift)
+    lifted = lift_path([start, end], plan, config=narrow_lift)
+    base = next(candidate for candidate in listed.candidates if candidate.is_base)
+    assert base.unit_images == _tuples(lifted.unit_images[1]) == ((0, 0, 0),)
+    assert any(
+        not candidate.is_base and candidate.cost < base.cost - 1.0
+        for candidate in listed.candidates
+    )
+    assert listed.units[0]["best_image"] == [0, 0, 0]
+
+    # A lifting margin that reaches the long image, and a detour shell that does
+    # not: the base is still that lifting image, and the short image is only an alternative.
+    wide_lift = LiftingConfig(metric=_prefer_long, step_margin_cell_fraction=1.2)
+    narrow_shell = DetourConfig(
+        max_extra_length_A=0.5, max_candidates=10, max_images_per_unit=10
+    )
+    listed = search_path_detours(start, end, plan, detour=narrow_shell, lifting=wide_lift)
+    lifted = lift_path([start, end], plan, config=wide_lift)
+    base = next(candidate for candidate in listed.candidates if candidate.is_base)
+    assert base.unit_images == _tuples(lifted.unit_images[1])
+    assert base.unit_images != ((0, 0, 0),)
+    assert any(
+        candidate.unit_images == ((0, 0, 0),) and not candidate.is_base
+        for candidate in listed.candidates
+    )
+
+
+def test_lattice_shell_enumeration_has_its_own_budget():
+    start, end = _pair([1.0, 5.0, 5.0], [4.0, 5.0, 5.0])
+    plan = _plan(1)
+    with pytest.raises(PathLiftingError, match="shell"):
+        search_path_detours(
+            start,
+            end,
+            plan,
+            detour=DetourConfig(max_extra_length_A=9.5, max_shell_evaluations=1),
+        )
+    # The scoring budget can end the family walk without touching the shell budget.
+    scored = search_path_detours(
+        start,
+        end,
+        plan,
+        detour=DetourConfig(
+            max_extra_length_A=9.5,
+            max_shell_evaluations=10_000,
+            max_evaluations=1,
+            max_images_per_unit=12,
+            max_candidates=12,
+        ),
+    )
+    assert scored.evaluation_truncated
+    assert scored.family_unique_count > scored.evaluated_count
 
 
 def test_inputs_are_validated():

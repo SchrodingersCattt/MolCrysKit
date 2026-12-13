@@ -1,37 +1,39 @@
 """Bounded, auditable search for molecular detour images between two frames.
 
 A *detour* is a lattice image of a molecule at the end frame other than the
-one nearest to its start. The nearest image is the straight route inside the
-periodic cell; every other image sends the molecule around another way. The
-search is independent of :func:`~molcrys_kit.operations.interpolate_periodic_paths`
-and of the lifting step of :func:`~molcrys_kit.operations.lift_path`. It builds
-no path, runs no optimizer and uses no energy. It only lists integer image
+image :func:`~molcrys_kit.operations.lift_path` chooses for that segment. For
+the default metric that image is the nearest one. The search is independent
+of :func:`~molcrys_kit.operations.interpolate_periodic_paths`. It builds no
+path, runs no optimizer and uses no energy. It only lists integer image
 choices for the end frame, ranked by a replaceable metric, with a record of
 what was and was not searched.
 
 Family
 ------
-Each unit ``u`` has its own image list: every lattice shift whose centroid
-displacement is no longer than the shortest image plus a configured extra
-length (a fraction of the shortest periodic cell vector of the mean cell),
-with the periodic neighbour tolerance as slack on the boundary.
-The list is ranked by the metric on the unit's atoms and cut to
-``max_images_per_unit``. Images whose cost is within the tie tolerance of the
-lowest remaining cost are tied and listed by lexicographic shift, the rule
-that :func:`~molcrys_kit.operations.lift_path` uses to choose among them, so
-round-off cannot reorder a tie. The *base* assignment puts every unit on its
-first image, which is therefore the default choice of ``lift_path`` for that
-segment. The searched family is every assignment in
-which at most ``max_changed_units`` units leave their best image for another
-listed image. Its exact size is reported; members are visited in a fixed
+The *base* image of each unit is the image
+:func:`~molcrys_kit.operations.lift_path` chooses for that segment
+(``_choose_image`` under the lifting config, including its own search
+margin). The extended shell lists every other lattice shift whose centroid
+displacement is no longer than the shortest image plus the detour extra
+length, with the periodic neighbour tolerance as slack on the boundary.
+Those shifts are alternatives only: a cheaper image outside the lifting
+margin does not replace the base. The base is always kept, and the
+alternatives are ranked by the metric and cut so the unit list holds at
+most ``max_images_per_unit`` images. Images whose cost is within the tie
+tolerance of the lowest remaining cost are tied and listed by lexicographic
+shift; that ordering is not what selects the base. The searched family is
+every assignment in which at most ``max_changed_units`` units leave the
+base image. Its exact size is reported; members are visited in a fixed
 order, which is the number of changed units, then the unit indices, then the
 image ranks.
 
 Whole assignments are scored by the metric on the entire structure, so a
 non-additive metric ranks them correctly; assignments tied within the same
 tolerance are listed by image order. At most ``max_evaluations`` members
-are scored; if the family is larger the report says so. At most
-``max_candidates`` best members are returned.
+are scored; if the family is larger the report says so. That budget does
+not cover the lattice-shell walk, which has its own
+``max_shell_evaluations`` limit. At most ``max_candidates`` best members
+are returned.
 
 No candidate is selected. The result is a ranked list; ranks are not a
 recommendation. Ties, units whose best images are tied, and the extent of
@@ -54,11 +56,13 @@ from ..constants.path_lifting import (
     PATH_DETOUR_MAX_CHANGED_UNITS_LIMIT,
     PATH_DETOUR_MAX_EVALUATIONS,
     PATH_DETOUR_MAX_IMAGES_PER_UNIT,
+    PATH_DETOUR_MAX_SHELL_EVALUATIONS,
 )
 from .path_lifting import (
     LiftingConfig,
     LiftingPlan,
     PathLiftingError,
+    _choose_image,
     _prepare_frames,
     _score,
     _segment_points,
@@ -75,9 +79,12 @@ class DetourConfig:
     """Bounds of the detour search.
 
     ``max_extra_length_A`` is the extra length, beyond the shortest image of a
-    unit, out to which images are listed. ``None`` uses
+    unit, out to which alternative images are listed. ``None`` uses
     ``extra_length_cell_fraction`` times the shortest periodic cell vector of
-    the mean cell, which reaches the neighbouring images of any unit.
+    the mean cell, which reaches the neighbouring images of any unit. The
+    base image is not taken from that shell: it is the image ``lift_path``
+    chooses. ``max_shell_evaluations`` bounds the lattice-shell walk.
+    ``max_evaluations`` bounds whole-structure scores only.
     """
 
     max_candidates: int = PATH_DETOUR_CANDIDATES
@@ -86,6 +93,7 @@ class DetourConfig:
     max_extra_length_A: float | None = None
     extra_length_cell_fraction: float = PATH_DETOUR_EXTRA_LENGTH_CELL_FRACTION
     max_evaluations: int = PATH_DETOUR_MAX_EVALUATIONS
+    max_shell_evaluations: int = PATH_DETOUR_MAX_SHELL_EVALUATIONS
 
     def __post_init__(self) -> None:
         for name, minimum in (
@@ -93,6 +101,7 @@ class DetourConfig:
             ("max_images_per_unit", 1),
             ("max_changed_units", 0),
             ("max_evaluations", 1),
+            ("max_shell_evaluations", 1),
         ):
             value = getattr(self, name)
             if (
@@ -164,10 +173,9 @@ class DetourSearchResult:
     ``max_candidates``. ``evaluation_truncated`` is true when the scoring
     budget ended the walk through the family early.
     ``search_complete_within_family`` is true only when every member was
-    scored. ``ambiguous_units`` lists the units with more than one image tied,
-    within the tie tolerance, with their lowest cost, counted over every image
-    considered, before the per-unit cap. Nothing outside the family was
-    searched.
+    scored. ``ambiguous_units`` lists the units whose lifting choice is tied,
+    the same ties :func:`~molcrys_kit.operations.lift_path` reports. Nothing
+    outside the family was searched.
     """
 
     candidates: tuple[DetourCandidate, ...]
@@ -260,38 +268,66 @@ def search_path_detours(
     ranked: list[list[tuple[float, np.ndarray]]] = []
     unit_reports: list[dict[str, Any]] = []
     ambiguous: list[int] = []
+    shell_budget = detour.max_shell_evaluations
     for index, atoms in enumerate(unit_atoms):
-        delta = (end_fractional[atoms].mean(axis=0) - start_fractional[atoms].mean(axis=0)) @ mean
-        shifts = _unit_candidates(delta, mean, mask, extra)
-        scored = []
+        previous = start_fractional[atoms]
+        fresh = end_fractional[atoms]
+        chosen, ties = _choose_image(
+            previous,
+            fresh,
+            first_cell,
+            second_cell,
+            mask,
+            lifting,
+            max_shell_evaluations=shell_budget,
+        )
+        delta = (fresh.mean(axis=0) - previous.mean(axis=0)) @ mean
+        shifts = _unit_candidates(
+            delta, mean, mask, extra, max_shell_evaluations=shell_budget
+        )
+        scored: dict[tuple[int, int, int], tuple[float, np.ndarray]] = {}
+        shell_keys: list[tuple[int, int, int]] = []
+
+        def remember(shift: np.ndarray) -> tuple[int, int, int]:
+            stored = np.asarray(shift, dtype=int).reshape(3)
+            key = (int(stored[0]), int(stored[1]), int(stored[2]))
+            if key not in scored:
+                first, second = _segment_points(
+                    previous,
+                    fresh + stored,
+                    first_cell,
+                    second_cell,
+                    convention,
+                )
+                scored[key] = (_score(metric, first, second), stored)
+            return key
+
         for shift in shifts:
-            first, second = _segment_points(
-                start_fractional[atoms],
-                end_fractional[atoms] + shift,
-                first_cell,
-                second_cell,
-                convention,
-            )
-            scored.append((_score(metric, first, second), np.asarray(shift, dtype=int)))
-        ordered = _tie_ordered(
-            [(cost, tuple(int(v) for v in shift), shift) for cost, shift in scored],
+            key = remember(shift)
+            if key not in shell_keys:
+                shell_keys.append(key)
+        base_key = remember(chosen)
+        alternatives = _tie_ordered(
+            [
+                (scored[key][0], key, scored[key][1])
+                for key in shell_keys
+                if key != base_key
+            ],
             lifting.tie_tolerance,
         )
-        scored = [(cost, shift) for cost, _key, shift in ordered]
-        considered = len(scored)
-        kept = scored[: detour.max_images_per_unit]
-        lowest = min(cost for cost, _shift in scored)
-        if sum(cost <= lowest + lifting.tie_tolerance for cost, _shift in scored) > 1:
+        ordered_keys = [base_key, *(key for _cost, key, _shift in alternatives)]
+        kept_keys = ordered_keys[: detour.max_images_per_unit]
+        if ties:
             ambiguous.append(index)
-        ranked.append(kept)
+        ranked.append([(scored[key][0], scored[key][1]) for key in kept_keys])
         unit_reports.append(
             {
                 "unit": index,
-                "images_considered": considered,
-                "images_kept": len(kept),
-                "truncated": considered > len(kept),
-                "best_image": [int(v) for v in kept[0][1]],
-                "best_cost": float(kept[0][0]),
+                "images_considered": len(ordered_keys),
+                "images_kept": len(kept_keys),
+                "truncated": len(ordered_keys) > len(kept_keys),
+                "best_image": [int(v) for v in base_key],
+                "best_cost": float(scored[base_key][0]),
             }
         )
 
@@ -361,7 +397,7 @@ def search_path_detours(
     scope = (
         "per-unit lattice images within the shortest image plus "
         f"{extra:.6g} A, at most {detour.max_images_per_unit} images per unit, "
-        f"with at most {limit} unit(s) off their best image"
+        f"with at most {limit} unit(s) off the lifting image"
     )
     return DetourSearchResult(
         candidates=tuple(candidates),
