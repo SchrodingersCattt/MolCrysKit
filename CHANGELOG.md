@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- `check_intramolecular_overlap` builds its neighbour list with the caller's
+  `vdw_scale`, so a scale above the default can see contacts the default
+  cutoff used to drop. A one-atom periodic repeat is checked for a covalent
+  contact with its own image. An isolated atom whose degree is zero is still
+  not an exact-degree failure.
 - Molecule and atom edits keep the graph offsets of bonds recovered
   after ASE wrapping. Rotations use the intact finite molecule's centroid
   or centre of mass. Bond roles survive coordinate changes and replication.
@@ -167,9 +172,12 @@
 
 ### Changed
 
-- Intramolecular nonbonded-overlap and covalent-degree diagnostics are no
-  longer side effects buried in `check_bond_distances`; that check reports
-  bonded distance ranges only. Use the new first-class checks instead.
+- **Compatibility.** `check_bond_distances` no longer fails because of an
+  intramolecular overlap or a covalent-degree violation, and it no longer
+  returns `intramolecular_nonbonded_contacts` or `hydrogen_degree_violations`.
+  `passed` is true when every perceived bond length lies inside
+  `[min_factor, max_factor]` times the sum of covalent radii. Those two
+  diagnostics are now `check_intramolecular_overlap` and `check_covalent_degree`.
 - Default covalent-degree maxima for phosphorus and arsenic are 6, and
   antimony is listed at 6, so octahedral hexafluoride anions of the
   pnictogens are admitted the same way as sulfur hexafluoride.

@@ -499,6 +499,50 @@ class TestPeriodicContactCounting:
         assert [(c["pair"], c["image_shift"]) for c in contacts] == [((0, 1), (-1, 0, 0))]
         assert contacts[0]["distance_A"] == pytest.approx(0.51)
 
+    def test_one_atom_repeat_counts_a_bond_to_its_own_image(self):
+        """A single atom in the cell can still have a periodic covalent degree."""
+        carbon = _chain("C", [[0.0, 0.5, 0.5]], a=1.54)
+        assert _degrees(carbon, "C") == [2]
+        assert check_covalent_degree(carbon).passed
+
+        isolated = _chain("H", [[0.0, 0.5, 0.5]], a=10.0)
+        assert check_covalent_degree(isolated).passed
+        assert check_covalent_degree(isolated).details["violations"] == []
+
+        polymer = _chain("H", [[0.0, 0.5, 0.5]], a=0.74)
+        hydrogen = check_covalent_degree(polymer)
+        assert not hydrogen.passed
+        assert hydrogen.details["violations"][0]["degree"] == 2
+        assert hydrogen.details["violations"][0]["expected"] == {"mode": "exact", "value": 1}
+
+    def test_a_larger_vdw_scale_searches_beyond_the_default_cutoff(self):
+        """Pairs inside the requested window must enter the neighbour list."""
+        # C–C at 1.25 Å is bonded; the 2.50 Å contact is not. It sits outside
+        # the default overlap cutoff and the default neighbour radius, and
+        # inside a scale of 1.
+        atoms = Atoms(
+            "CCC",
+            positions=[[8.0, 10.0, 10.0], [9.25, 10.0, 10.0], [10.50, 10.0, 10.0]],
+            cell=[20.0, 20.0, 20.0],
+            pbc=True,
+        )
+        crystal = MolecularCrystal.from_ase(atoms)
+        assert check_intramolecular_overlap(crystal).passed
+        widened = check_intramolecular_overlap(crystal, vdw_scale=1.0)
+        assert not widened.passed
+        assert widened.details["vdw_scale_used"] == 1.0
+        assert any(
+            set(contact["pair"]) == {0, 2} and contact["distance_A"] == pytest.approx(2.5)
+            for contact in widened.details["contacts"]
+        )
+
+        alone = _chain("C", [[0.0, 0.5, 0.5]], a=2.50)
+        assert check_intramolecular_overlap(alone).passed
+        self_image = check_intramolecular_overlap(alone, vdw_scale=1.0)
+        assert not self_image.passed
+        assert self_image.details["contacts"][0]["pair"] == (0, 0)
+        assert self_image.details["contacts"][0]["distance_A"] == pytest.approx(2.5)
+
     @pytest.mark.parametrize("repeats", [1, 2, 3])
     def test_bonded_chain_has_no_overlap_in_any_cell(self, repeats):
         chain = _chain("CC", [[0.0, 0.5, 0.5], [0.5, 0.58, 0.5]], a=2.55, repeats=repeats)

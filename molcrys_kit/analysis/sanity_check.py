@@ -1063,9 +1063,12 @@ def _covalent_degree_violations(
     molecule_sizes = Counter(molecules)
     violations: list[dict] = []
     for index, symbol in enumerate(symbols):
-        if molecule_sizes[molecules[index]] <= 1:
-            continue
         degree = len(neighbors[index])
+        # An isolated atom has no partner in the cell. The exact-degree rule
+        # applies inside a multi-atom molecule, and to a one-atom repeat only
+        # when a periodic image gives that atom a nonzero degree.
+        if molecule_sizes[molecules[index]] <= 1 and degree == 0:
+            continue
         # Isolated diatomic terminals satisfy the exact-degree spirit (degree 1).
         mode, minimum, maximum = expected_covalent_degree_bounds(symbol, policy=policy)
         if mode == "skip":
@@ -1100,16 +1103,20 @@ def _covalent_degree_violations(
     return violations
 
 
-def _neighbor_list_for_sanity(atoms):
-    """ASE neighbour list covering covalent and intramolecular-overlap cutoffs."""
+def _neighbor_list_for_sanity(atoms, *, vdw_scale: float | None = None):
+    """ASE neighbour list covering covalent and intramolecular-overlap cutoffs.
+
+    The overlap term uses ``vdw_scale`` when the caller passed one. A scale
+    above the config default has to widen this search, or pairs inside the
+    requested window never reach the check.
+    """
+    scale = float(_get_config("intramolecular_nonbonded_vdw_scale", vdw_scale))
     symbols = atoms.get_chemical_symbols()
     radii = np.array([ATOMIC_RADII.get(sym, 0.7) for sym in symbols], dtype=float)
     bond_scale = BONDING_CONFIG["NON_METAL_THRESHOLD_FACTOR"]
-    max_cutoff = max(
-        2 * radii.max() * bond_scale + 0.1,
-        2 * max((VDW_RADII.get(s, 0.0) for s in symbols), default=0.0)
-        * SANITY_CHECK_CONFIG["intramolecular_nonbonded_vdw_scale"],
-    )
+    vdw_max = max((VDW_RADII.get(s, 0.0) for s in symbols), default=0.0)
+    bond_cutoff = 2 * float(radii.max()) * bond_scale + 0.1 if radii.size else 0.0
+    max_cutoff = max(bond_cutoff, 2 * vdw_max * scale)
     return neighbor_list("ijdS", atoms, cutoff=max_cutoff)
 
 
@@ -1122,9 +1129,11 @@ def check_intramolecular_overlap(
     """Flag severe intramolecular nonbonded overlaps (element-general).
 
     A pair in the same molecule fails when the closest periodic image is closer
-    than ``vdw_scale`` times the sum of van der Waals radii. Ordinary covalent
-    bonds are exempt. A perceived bond between two terminal elements remains an
-    overlap when it is not an isolated diatomic (shared-contact exception).
+    than ``vdw_scale`` times the sum of van der Waals radii. The neighbour
+    search uses that same scale. Ordinary covalent bonds are exempt. A
+    perceived bond between two terminal elements remains an overlap when it is
+    not an isolated diatomic (shared-contact exception). A one-atom repeat is
+    checked against its own periodic image.
 
     Parameters
     ----------
@@ -1145,14 +1154,16 @@ def check_intramolecular_overlap(
     vdw_scale = _get_config("intramolecular_nonbonded_vdw_scale", vdw_scale)
     mc = _ensure_molecular_crystal(crystal)
     atoms = mc.to_ase()
-    if "molecule_index" not in atoms.arrays or len(atoms) < 2:
+    if "molecule_index" not in atoms.arrays or len(atoms) == 0:
         return CheckResult(
             name="intramolecular_overlap",
             passed=True,
-            message="Fewer than 2 atoms or no molecule index; nothing to check.",
+            message="No atoms or no molecule index; nothing to check.",
             details={"contacts": [], "vdw_scale_used": vdw_scale},
         )
-    i_idx, j_idx, dists, shifts = _neighbor_list_for_sanity(atoms)
+    i_idx, j_idx, dists, shifts = _neighbor_list_for_sanity(
+        atoms, vdw_scale=float(vdw_scale)
+    )
     contacts = _intramolecular_overlap_records(
         mc,
         atoms,
@@ -1185,8 +1196,11 @@ def check_covalent_degree(
     """Flag atoms whose covalent degree violates the element policy.
 
     See :class:`CovalentDegreePolicy` for the chemically defensible defaults:
-    hydrogen isotopes must have degree one (isolated H2 exempt); other
-    main-group elements fail only above a generous maximum; metals are skipped.
+    hydrogen isotopes in a multi-atom molecule must have degree one (isolated
+    H2 exempt); other main-group elements fail only above a generous maximum;
+    metals are skipped. A one-atom periodic repeat is checked when an image of
+    that atom is a covalent neighbour. An isolated atom of degree zero is not
+    an exact-degree failure.
 
     Parameters
     ----------
@@ -1203,11 +1217,11 @@ def check_covalent_degree(
     policy = policy or DEFAULT_COVALENT_DEGREE_POLICY
     mc = _ensure_molecular_crystal(crystal)
     atoms = mc.to_ase()
-    if "molecule_index" not in atoms.arrays or len(atoms) < 2:
+    if "molecule_index" not in atoms.arrays or len(atoms) == 0:
         return CheckResult(
             name="covalent_degree",
             passed=True,
-            message="Fewer than 2 atoms or no molecule index; nothing to check.",
+            message="No atoms or no molecule index; nothing to check.",
             details={
                 "violations": [],
                 "policy": {
