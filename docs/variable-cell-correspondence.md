@@ -62,8 +62,15 @@ The example assumes `source` and `target` already exist.
   matched pair: the atom mappings whose centred RMSD is within
   `mapping_degeneracy_rmsd_angstrom` of the chosen one (the chosen one first),
   their number, and the lattice translations whose displacement exceeds the
-  shortest by at most `image_window_angstrom`. `ambiguous_molecules` lists the
-  source molecules for which either list has more than one entry.
+  shortest by at most `image_window_angstrom`. `atom_mapping_count` is the
+  number discovered; it is the total only when `atom_mapping_count_complete`
+  is true. `atom_mappings_truncated` is true when the returned mappings are
+  not that discovered set, including a cut at `max_atom_mappings`.
+  `uniqueness` is `unique` only after a finished search with one mapping and
+  one image, `ambiguous` when more than one was found, and `unknown` when the
+  search did not finish. `is_unique` is true only for `unique`.
+  `ambiguous_molecules` lists the ambiguous pairs;
+  `unresolved_molecules` lists the unknown ones.
 - **Rigid reachability.** The planner raises `RigidReachabilityError` for a pair
   that needs non-rigid deformation. The enumeration reports instead:
   `rigid_reachable` and the largest RMSD and bond error say whether every pair
@@ -82,10 +89,10 @@ so in `CorrespondenceSearchReport` instead of dropping candidates silently:
 
 | Bound | Reported by |
 |---|---|
-| `max_cell_candidates` (cells kept after the strain filter) | `cells_truncated`, `cells_within_strain_tolerance` |
+| `max_cell_candidates` (cells kept after the strain filter) | `cells_truncated`, `cells_within_strain_tolerance` (an explicit basis outside the strain bound is evaluated and not counted) |
 | `max_assignments_per_cell` | `assignments_truncated_cells` (the cell ranks) |
 | `max_candidates` | `candidates_truncated`, `candidates_found` |
-| `max_atom_mappings`, `max_isomorphisms` | `MoleculeAlternatives.atom_mapping_count`, `atom_mappings_truncated` |
+| `max_atom_mappings`, `max_isomorphisms` | `MoleculeAlternatives.atom_mapping_count` (a total only when `atom_mapping_count_complete`), `atom_mappings_truncated`, `atom_mapping_search_truncated`, `uniqueness` |
 | `max_image_alternatives` | `MoleculeAlternatives.image_count`, `images_truncated` |
 
 `report.truncated` is true when the cell, assignment or candidate bound ended
@@ -125,6 +132,9 @@ candidate cells whenever it lies within the strain bound; a test pins this.
   because its contacts fix the period. Other cells are listed in
   `cell_rejections`.
 - Molecules are compared by element and bond graph. Stereochemistry is not
-  checked beyond the proper-rotation fit.
+  checked beyond the proper-rotation fit. A search that did not finish does
+  not establish that a correspondence is unique. Origin-shift search, strict
+  stereochemical matching, and a kinematic-path adapter are outside this
+  module.
 - The module does not build a flat atom index map between the endpoints; an
   atom mapping is reported per molecule pair.

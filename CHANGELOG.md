@@ -25,6 +25,15 @@
 
 ### Fixed
 
+- `MoleculeAlternatives.is_unique` is true only when `uniqueness` is
+  `unique`: the atom-mapping search finished and one mapping and one image
+  were found. Several discovered solutions are `ambiguous`. An unfinished
+  search, including a molecule fitted only through periodic contacts, is
+  `unknown`. `atom_mappings_truncated` is set when `max_atom_mappings` omits
+  discovered mappings. `atom_mapping_count` is the number discovered, and is
+  the total only when `atom_mapping_count_complete` is true. An explicit
+  basis outside the strain bound is not included in
+  `cells_within_strain_tolerance`.
 - Molecule and atom edits keep the graph offsets of bonds recovered
   after ASE wrapping. Rotations use the intact finite molecule's centroid
   or centre of mass. Bond roles survive coordinate changes and replication.

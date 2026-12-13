@@ -418,11 +418,17 @@ def test_symmetric_atoms_report_every_equally_good_mapping():
     rmsd = [item.proper_fit_rmsd_angstrom for item in atoms.atom_mappings]
     assert max(rmsd) - min(rmsd) <= config.mapping_degeneracy_rmsd_angstrom
     assert len({tuple(item.source_to_target) for item in atoms.atom_mappings}) == 4
-    assert atoms.atom_mappings_enumerated and not atoms.atom_mappings_truncated
-    # A search that stops at a smaller bound says so.
+    assert atoms.atom_mappings_enumerated and atoms.atom_mapping_count_complete
+    assert atoms.atom_mappings_truncated and not atoms.atom_mapping_search_truncated
+    assert atoms.uniqueness == "ambiguous" and not atoms.is_unique
+    # A search that stops at a smaller bound says so, and its count is not the total.
     capped = CellCorrespondenceConfig(basis_matrices=[IDENTITY], max_isomorphisms=5)
     shortened = enumerate_crystal_correspondences(source, target, config=capped)
-    assert shortened.candidates[0].alternatives[0].atom_mappings_truncated
+    capped_atoms = shortened.candidates[0].alternatives[0]
+    assert capped_atoms.atom_mappings_truncated and capped_atoms.atom_mapping_search_truncated
+    assert not capped_atoms.atom_mapping_count_complete
+    assert 1 < capped_atoms.atom_mapping_count < 12
+    assert capped_atoms.uniqueness == "ambiguous"
 
 
 def test_equally_near_images_are_reported_and_bounded():
@@ -453,6 +459,7 @@ def test_equally_near_images_are_reported_and_bounded():
     assert unique.alternatives[0].image_count == 1
     assert unique.alternatives[0].image_shifts == ((0, 0, 0),)
     assert unique.alternatives[0].is_unique
+    assert unique.alternatives[0].uniqueness == "unique"
 
 
 def test_every_bound_reports_truncation_instead_of_dropping_silently():
@@ -566,6 +573,24 @@ def test_non_rigid_target_is_reported_where_the_fixed_cell_planner_refuses():
     )
 
 
+def test_explicit_bases_outside_the_strain_bound_are_not_counted_inside_it():
+    source = MolecularCrystal(CUBIC, [molecule("He", [[1.0, 1.0, 1.0]])])
+    target = MolecularCrystal(CUBIC, [molecule("He", [[1.2, 1.0, 1.0]])])
+    shear = ((1, 5, 0), (0, 1, 0), (0, 0, 1))
+    result = enumerate_crystal_correspondences(
+        source,
+        target,
+        config=CellCorrespondenceConfig(basis_matrices=[IDENTITY, shear]),
+    )
+    assert result.report.cells_evaluated == 2
+    assert result.report.basis_combinations_examined == 2
+    assert [item.cell.within_strain_tolerance for item in result.candidates] == [
+        True,
+        False,
+    ]
+    assert result.report.cells_within_strain_tolerance == 1
+
+
 def test_no_cell_within_the_strain_bound_gives_an_empty_audited_set():
     source = MolecularCrystal(CUBIC, [molecule("He", [[1.0, 1.0, 1.0]])])
     target = MolecularCrystal(2.5 * CUBIC, [molecule("He", [[1.0, 1.0, 1.0]])])
@@ -619,6 +644,11 @@ def test_periodic_contacts_equal_cell_control_matches_the_fixed_cell_planner():
         ours.target_image_shift_fractional, theirs.target_image_shift_fractional
     )
     assert not first.alternatives[0].atom_mappings_enumerated
+    assert first.alternatives[0].image_count == 1
+    assert first.alternatives[0].uniqueness == "unknown"
+    assert not first.alternatives[0].is_unique
+    assert first.unresolved_molecules == (0,)
+    assert first.ambiguous_molecules == ()
     # The other strain-free settings of this cell turn the period away from x.
     assert result.report.cell_rejections
     assert all(

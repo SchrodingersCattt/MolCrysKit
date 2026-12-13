@@ -35,7 +35,10 @@ number of molecules (supercell relations are not searched). A molecule joined to
 its own images by periodic contacts (a chain, layer or framework) is fitted only
 in a cell that equals the source cell, because its contacts fix the period.
 Molecules are compared by element and bond graph; stereochemistry is not
-checked beyond the proper-rotation fit.
+checked beyond the proper-rotation fit. ``MoleculeAlternatives.uniqueness``
+is ``unknown`` when the atom-mapping search did not finish: a single
+discovered solution is not a proof that it is the only one. This module is
+not a complete crystal-correspondence solver.
 """
 
 from __future__ import annotations
@@ -265,14 +268,25 @@ class MoleculeAlternatives:
 
     ``atom_mappings`` lists the element-graph isomorphisms whose centred RMSD is
     within the degeneracy bound of the best one, the mapping chosen in the
-    match first, at most ``max_atom_mappings`` of them; ``atom_mapping_count``
-    counts all of them. ``atom_mappings_truncated`` is true when the isomorphism
-    search stopped at ``max_isomorphisms``. A molecule joined by periodic
-    contacts is fitted under those contacts, which leave one mapping
+    match first, at most ``max_atom_mappings`` of them. ``atom_mapping_count``
+    is how many such mappings were discovered. It is the total only when
+    ``atom_mapping_count_complete`` is true; a search that stopped at
+    ``max_isomorphisms`` leaves a prefix, not a total.
+    ``atom_mappings_truncated`` is true when ``atom_mappings`` is not that
+    discovered set: the isomorphism search stopped at ``max_isomorphisms``,
+    or ``max_atom_mappings`` omitted mappings that were found.
+    ``atom_mapping_search_truncated`` is only the first of those.
+    A molecule joined by periodic contacts is fitted under those contacts and
+    its other graph isomorphisms are not listed
     (``atom_mappings_enumerated`` is false). ``image_shifts`` are the integer
     translations of the target molecule, in the candidate basis, whose
     centre-of-mass displacement from the source exceeds the shortest by at most
     the window, the shortest first, with their displacement lengths.
+
+    ``uniqueness`` is ``unique`` only when that mapping search finished and
+    exactly one legal mapping and one image were found, ``ambiguous`` when
+    more than one was found, and ``unknown`` when the search did not finish.
+    ``is_unique`` is true only for ``unique``.
     """
 
     source_molecule_index: int
@@ -281,19 +295,36 @@ class MoleculeAlternatives:
     atom_mapping_count: int
     atom_mappings_truncated: bool
     atom_mappings_enumerated: bool
+    atom_mapping_search_truncated: bool
     image_shifts: tuple[tuple[int, int, int], ...]
     image_displacements_angstrom: tuple[float, ...]
     image_count: int
     images_truncated: bool
 
     @property
+    def atom_mapping_count_complete(self) -> bool:
+        """True when ``atom_mapping_count`` is the total, not a discovered prefix."""
+        return self.atom_mappings_enumerated and not self.atom_mapping_search_truncated
+
+    @property
+    def uniqueness(self) -> str:
+        """``unique``, ``ambiguous``, or ``unknown``.
+
+        Finding more than one legal mapping or image is enough to call the
+        pair ambiguous. A single discovered solution is unique only when the
+        atom-mapping search finished. An unfinished search is unknown: not
+        having listed another solution is not a proof that none exists.
+        """
+        if self.atom_mapping_count > 1 or self.image_count > 1:
+            return "ambiguous"
+        if self.atom_mapping_count_complete and self.image_count == 1:
+            return "unique"
+        return "unknown"
+
+    @property
     def is_unique(self) -> bool:
-        """No equally good atom mapping and no other image within the window."""
-        return (
-            self.atom_mapping_count == 1
-            and not self.atom_mappings_truncated
-            and self.image_count == 1
-        )
+        """True only after a finished search with one legal mapping and one image."""
+        return self.uniqueness == "unique"
 
     def to_dict(self) -> dict:
         return {
@@ -310,6 +341,10 @@ class MoleculeAlternatives:
             "atom_mapping_count": self.atom_mapping_count,
             "atom_mappings_truncated": self.atom_mappings_truncated,
             "atom_mappings_enumerated": self.atom_mappings_enumerated,
+            "atom_mapping_search_truncated": self.atom_mapping_search_truncated,
+            "atom_mapping_count_complete": self.atom_mapping_count_complete,
+            "uniqueness": self.uniqueness,
+            "is_unique": self.is_unique,
             "image_shifts": [list(shift) for shift in self.image_shifts],
             "image_displacements_angstrom": list(self.image_displacements_angstrom),
             "image_count": self.image_count,
@@ -345,11 +380,20 @@ class CrystalCorrespondenceCandidate:
 
     @property
     def ambiguous_molecules(self) -> tuple[int, ...]:
-        """Source molecules with an equally good atom mapping or another image."""
+        """Source molecules with more than one legal mapping or image."""
         return tuple(
             item.source_molecule_index
             for item in self.alternatives
-            if not item.is_unique
+            if item.uniqueness == "ambiguous"
+        )
+
+    @property
+    def unresolved_molecules(self) -> tuple[int, ...]:
+        """Source molecules whose search did not establish uniqueness."""
+        return tuple(
+            item.source_molecule_index
+            for item in self.alternatives
+            if item.uniqueness == "unknown"
         )
 
     def to_dict(self) -> dict:
@@ -396,6 +440,9 @@ class CellRejection:
 class CorrespondenceSearchReport:
     """What the search examined, and where a bound ended it.
 
+    ``cells_within_strain_tolerance`` counts cells whose Hencky strain is
+    within ``max_cell_strain``. An explicit basis that exceeds the bound is
+    still evaluated, and is not included in this count.
     ``cells_truncated`` is true when more cells met the strain bound than
     ``max_cell_candidates`` allowed; ``assignments_truncated_cells`` lists the
     cell ranks that had more feasible assignments than
@@ -591,7 +638,8 @@ def _candidate_cells(source_lattice, target_lattice, config):
                     within_strain_tolerance=norm <= config.max_cell_strain,
                 )
             )
-        return cells, len(cells), len(cells)
+        within = sum(bool(cell.within_strain_tolerance) for cell in cells)
+        return cells, within, len(cells)
     found, examined = _enumerate_bases(source_lattice, target_lattice, config)
     found.sort(
         key=lambda item: (
@@ -658,7 +706,8 @@ def _atom_alternatives(source, target, fit: PairFit, has_contacts, config):
             probe += 1
             if probe > cap:
                 break
-        return (primary,), 1, probe > cap, False
+        search_truncated = probe > cap
+        return (primary,), 1, search_truncated, False, search_truncated
     ranked = list(_iter_isomorphism_rmsds(source, target, max_isomorphisms=cap + 1))
     truncated = len(ranked) > cap
     ranked = ranked[:cap]
@@ -666,7 +715,7 @@ def _atom_alternatives(source, target, fit: PairFit, has_contacts, config):
         identity = AtomCorrespondence(
             fit.mapping, _ELEMENT_ORDER_IDENTITY, fit.unweighted_rmsd
         )
-        return (identity,), 1, False, True
+        return (identity,), 1, False, True, False
     best = min(rmsd for _, rmsd in ranked)
     close = [
         (order, rmsd)
@@ -680,7 +729,11 @@ def _atom_alternatives(source, target, fit: PairFit, has_contacts, config):
         for order, rmsd in close
     ]
     count = 1 + len(others)
-    return (primary, *others[: config.max_atom_mappings - 1]), count, truncated, True
+    returned = (primary, *others[: config.max_atom_mappings - 1])
+    # ``truncated`` here is the isomorphism-search cap. A shorter returned
+    # tuple is a separate cut: the count can still be the total.
+    list_truncated = truncated or len(returned) < count
+    return returned, count, list_truncated, True, truncated
 
 
 def _image_alternatives(delta, mean_lattice, vector, shift, config):
@@ -875,6 +928,7 @@ def _assemble(
                 atom_mapping_count=atoms[1],
                 atom_mappings_truncated=atoms[2],
                 atom_mappings_enumerated=atoms[3],
+                atom_mapping_search_truncated=atoms[4],
                 image_shifts=images[0],
                 image_displacements_angstrom=images[1],
                 image_count=images[2],
