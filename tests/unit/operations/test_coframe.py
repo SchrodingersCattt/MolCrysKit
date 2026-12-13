@@ -334,6 +334,57 @@ def test_near_degenerate_rotations_stay_endpoint_exact_and_finite(angle, variabl
     assert record["endpoint_max_error_A"] <= COFRAME_ENDPOINT_TOLERANCE_A
 
 
+@pytest.mark.parametrize("method", ["se3_screw", "com_so3", "slerp"])
+@pytest.mark.parametrize("shift", [(6.0, 8.0, 0.0), (10.0, 0.0, 0.0), (0.5, -0.4, 0.2)])
+@pytest.mark.parametrize(
+    "angle",
+    [1.0e-12, 1.0e-10, 1.0e-9, 5.0e-9, 9.9e-9, 1.0e-8, 1.1e-8, 2.0e-8, 1.0e-7, 1.0e-5, 1.0e-3],
+)
+def test_a_small_rotation_with_a_large_shift_reaches_the_end_structure_in_rigid_mode(
+    angle, shift, method
+):
+    """Rotation of 1e-8 rad and a 10 A shift: the screw motion must end on the target.
+
+    ``se3_screw`` maps the pose through the SE(3) logarithm and back. The
+    translational part of that map multiplied the shift by a matrix whose
+    ``[w]x`` term, ``(1 - cos t) / t**2``, is exactly zero for ``t < 1.5e-8``,
+    so the end frame missed the end structure by up to 2e-8 A, twice
+    ``COFRAME_ENDPOINT_TOLERANCE_A``, for a rotation as small as 1e-8 rad.
+    """
+    positions = ASYMMETRIC + ORIGIN
+    start = _crystal(SKEW, _molecule(positions))
+    end = _crystal(SKEW, _molecule(_posed(positions, [1.0, 2.0, 3.0], angle, shift)))
+    frames = interpolate_coframe(start, end, mode="rigid", method=method, n_images=5)
+    error = _error_modulo_lattice(
+        frames[-1].molecules[0].get_positions(), end.molecules[0].get_positions(), SKEW
+    )
+    assert error <= COFRAME_ENDPOINT_TOLERANCE_A
+
+
+@pytest.mark.parametrize(
+    "variable_cell, method",
+    # A variable cell interpolates orientations by quaternion SLERP only.
+    [(False, "se3_screw"), (False, "com_so3"), (False, "slerp"), (True, "slerp")],
+)
+@pytest.mark.parametrize("angle", [1.0e-9, 1.0e-8, 2.0e-8, 1.0e-6])
+def test_a_small_rotation_with_a_large_shift_reaches_the_end_structure_when_deformed(
+    angle, variable_cell, method
+):
+    lattice_end = SKEW_END if variable_cell else SKEW
+    start, end = _flexible_pair(angle=angle, lattice_end=lattice_end, shift=(6.0, 8.0, 0.0))
+    frames = interpolate_coframe(
+        start, end, mode="conformational", method=method,
+        variable_cell=variable_cell, n_images=5,
+    )
+    error = _error_modulo_lattice(
+        frames[-1].molecules[0].get_positions(), end.molecules[0].get_positions(), lattice_end
+    )
+    assert error <= COFRAME_ENDPOINT_TOLERANCE_A
+    assert (
+        frames[-1].metadata[COFRAME_METADATA_KEY]["endpoint_max_error_A"]
+        <= COFRAME_ENDPOINT_TOLERANCE_A
+    )
+
 def test_half_turn_is_flagged_and_zero_turn_is_not():
     start = _crystal(SKEW, _molecule(ASYMMETRIC + ORIGIN))
     half_turn = _crystal(

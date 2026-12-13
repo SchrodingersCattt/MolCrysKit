@@ -18,6 +18,23 @@ ROTATION_ZERO_ANGLE_TOLERANCE_RAD = 1e-10
 # like sin(angle) there.
 ROTATION_NEAR_PI_AXIS_TOLERANCE_RAD = 1e-7
 
+# Smallest sine of the angle between a rotation and a half turn for which
+# ``rotation_to_axis_angle`` still reads the sense of the axis from the
+# antisymmetric part of the matrix. It is a floor on round-off, not a physical
+# tolerance, and independent of ``ROTATION_ZERO_ANGLE_TOLERANCE_RAD``: a
+# half turn built from a few matrix products or an SVD carries an antisymmetric
+# part of at most about 5e-15 (25 eps, measured on Kabsch fits), so above this
+# floor the sign is read from signal and below it the sense is arbitrary.
+ROTATION_AXIS_SENSE_NOISE_FLOOR = 1e-14
+
+# Angle in radians below which the SO(3) left Jacobian and its inverse are
+# evaluated from their Taylor series, which has no cancellation, instead of the
+# closed form, whose (1 - cos t) / t^2 and (t - sin t) / t^3 lose all digits as
+# t -> 0. The series below carry ``SO3_JACOBIAN_SERIES_TERMS`` terms, enough to
+# reach double precision at this angle.
+SO3_JACOBIAN_SERIES_MAX_ANGLE_RAD = 0.5
+SO3_JACOBIAN_SERIES_TERMS = 10
+
 # Cartesian/half-space tolerance for BFDH plane and vertex deduplication.
 BFDH_GEOMETRY_TOLERANCE = 1e-10
 
