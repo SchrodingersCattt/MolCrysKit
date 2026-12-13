@@ -27,6 +27,7 @@ from .provenance import DisorderProvenance
 from .symmetry_audit import audit_parent_symmetry
 from ...io.cif import identify_molecules
 from ...constants import get_atomic_radius, has_atomic_radius, is_metal_element
+from ...utils.lattice_mic import fractional_minimum_image
 from ...constants.config import (
     DISORDER_CONFIG,
     KEY_ASSEMBLY,
@@ -121,6 +122,19 @@ class DisorderSolver:
         self.lattice = lattice
         self._coupled = coupled
         self.atom_groups = []  # Will store groups of atoms by (disorder_group, assembly)
+
+    def _periodic_axes(self) -> np.ndarray:
+        raw = getattr(self.info, "pbc", None)
+        if raw is None:
+            return np.ones(3, dtype=bool)
+        values = np.asarray(raw, dtype=bool).reshape(-1)
+        if values.size != 3:
+            return np.ones(3, dtype=bool)
+        return values
+
+    def _mic_fractional(self, delta: np.ndarray) -> np.ndarray:
+        """Shortest fractional image on the solver lattice."""
+        return fractional_minimum_image(delta, self.lattice, self._periodic_axes())
 
     def _identify_atom_groups(self):
         """
@@ -466,7 +480,7 @@ class DisorderSolver:
         c_frac = self.info.frac_coords[centers]
         h_frac = self.info.frac_coords[h_singletons]
         diff = c_frac[:, None, :] - h_frac[None, :, :]
-        diff = diff - np.round(diff)
+        diff = self._mic_fractional(diff)
         cart_vecs = np.einsum("nij,jk->nik", diff, self.lattice)  # (n_c, n_h, 3)
         dists_c_h = np.linalg.norm(cart_vecs, axis=2)  # (n_c, n_h)
 
@@ -569,7 +583,7 @@ class DisorderSolver:
         c_frac = self.info.frac_coords[centers]
         h_frac = self.info.frac_coords[h_singletons]
         diff = c_frac[:, None, :] - h_frac[None, :, :]
-        diff = diff - np.round(diff)
+        diff = self._mic_fractional(diff)
         cart_vecs = np.einsum("nij,jk->nik", diff, self.lattice)
         dists_c_h = np.linalg.norm(cart_vecs, axis=2)
 
@@ -666,7 +680,7 @@ class DisorderSolver:
             c_frac = self.info.frac_coords[cands]
             d_frac = self.info.frac_coords[disq_indices]
             diff = c_frac[:, None, :] - d_frac[None, :, :]
-            diff = diff - np.round(diff)
+            diff = self._mic_fractional(diff)
             cart = np.einsum("nij,jk->nik", diff, self.lattice)
             dists = np.linalg.norm(cart, axis=2)
             is_isolated = ~np.any(dists < self._MOTIF_HEAVY_CUTOFF, axis=1)
@@ -1428,7 +1442,7 @@ class DisorderSolver:
 
     def _minimum_image_distance(self, atom_a: int, atom_b: int) -> float:
         diff = self.info.frac_coords[atom_a] - self.info.frac_coords[atom_b]
-        diff = diff - np.round(diff)
+        diff = self._mic_fractional(diff)
         return float(np.linalg.norm(np.dot(diff, self.lattice)))
 
     def _bond_threshold(self, atom_a: int, atom_b: int) -> float:
@@ -1458,7 +1472,7 @@ class DisorderSolver:
         kept = self.info.frac_coords[kept_atom]
         partner = self.info.frac_coords[partner_atom]
         diff = partner - kept
-        diff = diff - np.round(diff)
+        diff = self._mic_fractional(diff)
         self.info.frac_coords[kept_atom] = (kept + 0.5 * diff) % 1.0
 
     def _place_h_away_from_anchor_neighbors(
@@ -1473,7 +1487,7 @@ class DisorderSolver:
                 continue
             neigh_frac = self.info.frac_coords[neighbor]
             diff = neigh_frac - anchor_frac
-            diff = diff - np.round(diff)
+            diff = self._mic_fractional(diff)
             vec = np.dot(diff, self.lattice)
             norm = np.linalg.norm(vec)
             if norm > 0:
@@ -1821,7 +1835,7 @@ class DisorderSolver:
 
         frac = self.info.frac_coords[atoms]
         diff = frac[:, None, :] - frac[None, :, :]
-        diff = diff - np.round(diff)
+        diff = self._mic_fractional(diff)
         cart = np.einsum("ijk,kl->ijl", diff, self.lattice)
         distances = np.linalg.norm(cart, axis=2)
         pair_mask = np.triu(np.ones(distances.shape, dtype=bool), k=1)
@@ -2324,14 +2338,7 @@ class DisorderSolver:
             o_frac = self.info.frac_coords[partial_O_indices]  # (n_o, 3)
             d_frac = self.info.frac_coords[disq_indices]  # (n_d, 3)
             diff = o_frac[:, None, :] - d_frac[None, :, :]  # (n_o, n_d, 3)
-            _info_pbc = getattr(self.info, "pbc", None)
-            _pbc = np.array(
-                _info_pbc if _info_pbc is not None else (True, True, True), dtype=bool
-            )
-            if _pbc.all():
-                diff = diff - np.round(diff)
-            else:
-                diff[..., _pbc] -= np.round(diff[..., _pbc])
+            diff = self._mic_fractional(diff)
             cart = np.einsum("nij,jk->nik", diff, self.lattice)  # (n_o, n_d, 3)
             dists_o_d = np.linalg.norm(cart, axis=2)  # (n_o, n_d)
 
@@ -2358,7 +2365,7 @@ class DisorderSolver:
                 h_frac = self.info.frac_coords[h_atoms]
                 hvy_frac = self.info.frac_coords[hvy_atoms]
                 diff = h_frac[:, None, :] - hvy_frac[None, :, :]
-                diff = diff - np.round(diff)
+                diff = self._mic_fractional(diff)
                 cart_diff = np.einsum("nij,jk->nik", diff, self.lattice)
                 dists_h_hvy = np.linalg.norm(cart_diff, axis=2)
 
@@ -2393,7 +2400,7 @@ class DisorderSolver:
                 o_frac = self.info.frac_coords[o_atoms]
                 h_frac2 = self.info.frac_coords[h_atoms2]
                 diff2 = o_frac[:, None, :] - h_frac2[None, :, :]
-                diff2 = diff2 - np.round(diff2)
+                diff2 = self._mic_fractional(diff2)
                 cart_diff2 = np.einsum("nij,jk->nik", diff2, self.lattice)
                 dists_o_h = np.linalg.norm(cart_diff2, axis=2)  # (n_o, n_h)
 
@@ -2406,7 +2413,7 @@ class DisorderSolver:
                     h_frac3 = self.info.frac_coords[h_atoms2]
                     hvy_frac3 = self.info.frac_coords[hvy_in_surv]
                     diff3 = h_frac3[:, None, :] - hvy_frac3[None, :, :]
-                    diff3 = diff3 - np.round(diff3)
+                    diff3 = self._mic_fractional(diff3)
                     cart_diff3 = np.einsum("nij,jk->nik", diff3, self.lattice)
                     dists_h_hvy3 = np.linalg.norm(cart_diff3, axis=2)  # (n_h, n_hvy)
                 else:

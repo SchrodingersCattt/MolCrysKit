@@ -148,11 +148,11 @@ def check_valence_completeness(
     def _mic_dist_matrix(pos_a: np.ndarray, pos_b: np.ndarray) -> np.ndarray:
         """Return (n_a, n_b) pairwise distance matrix under MIC."""
         diff = pos_a[:, None, :] - pos_b[None, :, :]  # (n_a, n_b, 3)
-        if pbc.any() and cell is not None and np.linalg.det(cell) > 0:
-            inv_cell = np.linalg.inv(cell)
-            frac_diff = diff @ inv_cell
-            frac_diff -= np.round(frac_diff)
-            diff = frac_diff @ cell
+        if pbc.any() and cell is not None and abs(float(np.linalg.det(cell))) > 0:
+            from ...utils.lattice_mic import minimum_image_cartesian_many
+
+            flat = minimum_image_cartesian_many(diff.reshape(-1, 3), cell, pbc)
+            diff = flat.reshape(diff.shape)
         return np.linalg.norm(diff, axis=2)
 
     heavy_mask = ~np.isin(symbols, ["H", "D"])

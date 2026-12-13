@@ -22,15 +22,14 @@ from ..constants.config import (
 )
 from ..structures.crystal import MolecularCrystal
 from ..structures.molecule import _strip_stale_frac_arrays
+from ..utils.lattice_mic import fractional_minimum_image
 from .disorder_input import warn_if_unresolved_disorder
 
 
 def _warn_if_unresolved_disorder(
     crystal: MolecularCrystal,
 ) -> dict[str, bool | int]:
-    return warn_if_unresolved_disorder(
-        crystal, operation="create_supercell"
-    )
+    return warn_if_unresolved_disorder(crystal, operation="create_supercell")
 
 
 def create_supercell(
@@ -134,8 +133,11 @@ def _site_images(replica, reference, lattice: np.ndarray) -> list:
         for other, site in sites:
             if other != composition:
                 continue
-            shift = np.where(periodic, np.rint(centre - site), 0).astype(int)
-            distance = float(np.linalg.norm((centre - site - shift) @ lattice))
+            fractional = centre - site
+            image = fractional_minimum_image(fractional, lattice, periodic)
+            distance = float(np.linalg.norm(image @ lattice))
+            # ``image = fractional + S``; stored offsets use the old sign, ``-S``.
+            shift = np.where(periodic, np.rint(fractional - image), 0).astype(int)
             if distance < best:
                 best, image = distance, shift
         images.append(image)
@@ -393,6 +395,7 @@ def assemble_replica_supercell(
             new_lattice,
             reference_pbc,
         )
+
         # A contact may cross an axis that was not replicated. Only a
         # genuinely reassembled molecule loses its one-to-one source.
         def origin(molecule):

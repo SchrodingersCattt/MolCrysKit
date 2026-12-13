@@ -5,8 +5,16 @@ contracts:
 
 * :func:`minimum_image_cartesian` returns one shortest lattice image of a
   Cartesian displacement (ties break on lexicographically smallest shift).
+* :func:`minimum_image_shifts` and :func:`fractional_minimum_image` apply that
+  same shift, in batches and with partial periodicity. ``pbc is None`` means
+  every axis is periodic.
 * :func:`translations_within_cartesian` lists every integer cell shift whose
   image lies strictly inside an open Euclidean cutoff ball.
+
+Fractional rounding folds a displacement into the coordinate cube. That cube
+is not the Wigner–Seitz cell of a general lattice, so these functions never
+treat ``np.rint`` as a minimum image. A fixed 27-image stencil is not a
+substitute: a non-reduced basis can put the nearest image outside it.
 
 The Fincke–Pohst walk operates on the Gram–Schmidt form of the active lattice
 rows. Non-periodic axes and zero-length rows are skipped. When the 3×3 cell
@@ -175,3 +183,182 @@ def minimum_image_cartesian(delta, cell, pbc=None) -> np.ndarray:
             best_vector = vector
             best_length = length
     return best_vector
+
+
+_CATALOG_SHIFT_LIMIT = 2048
+
+
+def _active_mask(pbc) -> np.ndarray:
+    """Periodic axes for the batch API. ``None`` means fully periodic."""
+    if pbc is None:
+        return np.ones(3, dtype=bool)
+    return periodic_mask(pbc)
+
+
+def _lexicographic_less(left: np.ndarray, right: np.ndarray) -> np.ndarray:
+    """Row-wise ``tuple(left) < tuple(right)`` for integer ``(N, 3)`` arrays."""
+    less = np.zeros(left.shape[0], dtype=bool)
+    pending = np.ones(left.shape[0], dtype=bool)
+    for axis in range(3):
+        smaller = pending & (left[:, axis] < right[:, axis])
+        greater = pending & (left[:, axis] > right[:, axis])
+        less |= smaller
+        pending &= ~(smaller | greater)
+    return less
+
+
+def _shifts_via_scalar(deltas, cell, mask) -> np.ndarray:
+    """Integer shifts whose images match :func:`minimum_image_cartesian`."""
+    deltas = np.asarray(deltas, dtype=float).reshape(-1, 3)
+    shifts = np.zeros((len(deltas), 3), dtype=int)
+    active = np.flatnonzero(mask)
+    if not active.size:
+        return shifts
+    rows = cell[active]
+    for index, delta in enumerate(deltas):
+        vector = minimum_image_cartesian(delta, cell, mask)
+        residual = vector - delta
+        coeff, *_ = np.linalg.lstsq(rows.T, residual, rcond=None)
+        shifts[index, active] = np.rint(coeff).astype(int)
+    return shifts
+
+
+def _unimodular_reduction(cell: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Integer ``U`` with ``U @ cell`` a shorter basis of the same lattice.
+
+    Only periodic rows are combined. The result is unimodular, or the
+    identity when that cannot be certified. Reduction only shrinks the later
+    shell; the radius bound, not this basis, is what makes the search complete.
+    """
+    active = [
+        axis
+        for axis in range(3)
+        if mask[axis] and float(np.linalg.norm(cell[axis])) > LATTICE_MIC_ROW_NORM_EPS
+    ]
+    if len(active) < 2:
+        return np.eye(3, dtype=int)
+    basis = np.array(cell, dtype=float, copy=True)
+    transform = np.eye(3, dtype=int)
+    for _ in range(16):
+        changed = False
+        for i in active:
+            for j in active:
+                if i == j:
+                    continue
+                denom = float(np.dot(basis[j], basis[j]))
+                if denom <= LATTICE_MIC_GRAM_SCHMIDT_EPS:
+                    continue
+                shift = int(np.rint(float(np.dot(basis[i], basis[j]) / denom)))
+                if shift == 0:
+                    continue
+                basis[i] = basis[i] - shift * basis[j]
+                transform[i] = transform[i] - shift * transform[j]
+                changed = True
+        if not changed:
+            break
+    if abs(int(round(float(np.linalg.det(transform))))) != 1:
+        return np.eye(3, dtype=int)
+    return transform
+
+
+def _fractional_shifts(frac, cell, mask) -> np.ndarray:
+    """Additive integer shifts for fractional displacements of shape ``(N, 3)``."""
+    frac = np.asarray(frac, dtype=float).reshape(-1, 3)
+    count = len(frac)
+    if count == 0 or not np.any(mask):
+        return np.zeros((count, 3), dtype=int)
+    if abs(float(np.linalg.det(cell))) <= LATTICE_MIC_CELL_DET_EPS:
+        return _shifts_via_scalar(frac @ cell, cell, mask)
+    transform = _unimodular_reduction(cell, mask)
+    try:
+        inverse = np.rint(np.linalg.inv(transform)).astype(int)
+    except np.linalg.LinAlgError:
+        transform = np.eye(3, dtype=int)
+        inverse = transform.copy()
+    if not np.array_equal(inverse @ transform, np.eye(3, dtype=int)):
+        transform = np.eye(3, dtype=int)
+        inverse = transform.copy()
+    reduced = transform @ cell
+    reduced_frac = frac @ inverse
+    fold_index = np.zeros(reduced_frac.shape, dtype=int)
+    fold_index[:, mask] = np.rint(reduced_frac[:, mask]).astype(int)
+    folded = reduced_frac - fold_index
+    folded_norm = np.linalg.norm(folded @ reduced, axis=1)
+    max_norm = float(np.max(folded_norm))
+    radius = 2.0 * max_norm + 1.0e-4
+    volume = abs(float(np.linalg.det(reduced)))
+    ball = (4.0 / 3.0) * np.pi * radius**3
+    if volume <= LATTICE_MIC_CELL_DET_EPS or ball / volume > _CATALOG_SHIFT_LIMIT:
+        return _shifts_via_scalar(frac @ cell, cell, mask)
+    catalog = translations_within_cartesian(np.zeros(3), reduced, mask, radius)
+    if not catalog:
+        return np.zeros((count, 3), dtype=int)
+    best_length = np.full(count, np.inf)
+    best_shift = np.zeros((count, 3), dtype=int)
+    for raw in catalog:
+        image = folded + raw
+        length = np.linalg.norm(image @ reduced, axis=1)
+        origin = (raw.reshape(1, 3) - fold_index) @ transform
+        origin = np.asarray(origin, dtype=int)
+        origin[:, ~mask] = 0
+        shorter = length < best_length - LATTICE_MIC_LENGTH_EPS
+        tied = np.abs(length - best_length) <= LATTICE_MIC_LENGTH_EPS
+        take = shorter | (tied & _lexicographic_less(origin, best_shift))
+        best_length[take] = length[take]
+        best_shift[take] = origin[take]
+    return best_shift
+
+
+def _prepare_displacements(deltas, cell, pbc):
+    values = np.asarray(deltas, dtype=float)
+    if values.shape[-1] != 3:
+        raise ValueError("displacements must have shape (..., 3)")
+    matrix = np.asarray(cell, dtype=float).reshape(3, 3)
+    single = values.ndim == 1
+    flat = values.reshape(-1, 3)
+    return flat, matrix, _active_mask(pbc), single, values.shape
+
+
+def minimum_image_shifts(deltas, cell, pbc=None) -> np.ndarray:
+    """Integer ``S`` with ``deltas + S @ cell`` a shortest periodic image.
+
+    ``deltas`` is a Cartesian displacement, shape ``(3,)`` or ``(..., 3)``.
+    Ties use the lexicographically smallest ``S``, the same rule as
+    :func:`minimum_image_cartesian`. Non-periodic components of ``S`` are zero.
+    """
+    flat, matrix, mask, single, shape = _prepare_displacements(deltas, cell, pbc)
+    if flat.shape[0] == 0 or not np.any(mask):
+        shifts = np.zeros(flat.shape, dtype=int)
+    elif abs(float(np.linalg.det(matrix))) <= LATTICE_MIC_CELL_DET_EPS:
+        shifts = _shifts_via_scalar(flat, matrix, mask)
+    else:
+        fractional = flat @ np.linalg.inv(matrix)
+        shifts = _fractional_shifts(fractional, matrix, mask)
+    if single:
+        return shifts[0]
+    return shifts.reshape(shape[:-1] + (3,))
+
+
+def minimum_image_cartesian_many(deltas, cell, pbc=None) -> np.ndarray:
+    """Batch form of :func:`minimum_image_cartesian`."""
+    flat, matrix, mask, single, shape = _prepare_displacements(deltas, cell, pbc)
+    shifts = minimum_image_shifts(flat, matrix, mask)
+    images = flat + shifts @ matrix
+    if single:
+        return images[0]
+    return images.reshape(shape)
+
+
+def fractional_minimum_image(frac_delta, cell, pbc=None) -> np.ndarray:
+    """Fractional displacements moved onto one shortest Cartesian image.
+
+    The returned array is ``frac_delta + S`` with the same ``S`` as
+    :func:`minimum_image_shifts`. Axes marked non-periodic are unchanged.
+    Shape matches ``frac_delta``, which is ``(3,)`` or ``(..., 3)``.
+    """
+    flat, matrix, mask, single, shape = _prepare_displacements(frac_delta, cell, pbc)
+    shifts = _fractional_shifts(flat, matrix, mask)
+    images = flat + shifts
+    if single:
+        return images[0]
+    return images.reshape(shape)

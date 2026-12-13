@@ -23,6 +23,7 @@ from ..utils.geometry import (
     kabsch_align,
     lattice_at_lambda,
     lattice_deformation_logm,
+    minimum_image_fractional,
     minimum_image_vector,
     quaternion_slerp,
     quaternion_to_rotation_matrix,
@@ -742,6 +743,8 @@ def _interpolate_crystal_vc_frames(
     """
     lattice_a = np.asarray(crystal_a.lattice, dtype=float)
     lattice_b = np.asarray(crystal_b.lattice, dtype=float)
+    # Same metric the molecule match uses, so the path unwraps that image.
+    lattice_mean = 0.5 * (lattice_a + lattice_b)
     log_F = lattice_deformation_logm(lattice_a, lattice_b)
 
     if matches is None:
@@ -777,9 +780,10 @@ def _interpolate_crystal_vc_frames(
 
             if idx in selected:
                 match = match_by_idx[idx]
-                # Fractional COM interpolation with MIC unwrapping
-                frac_com_b_unwrapped = match.frac_com_b - np.round(
-                    match.frac_com_b - match.frac_com_a
+                # Fractional COM interpolation on the mean-lattice minimum image.
+                frac_delta = match.frac_com_b - match.frac_com_a
+                frac_com_b_unwrapped = match.frac_com_a + minimum_image_fractional(
+                    frac_delta, lattice_mean, crystal_a.pbc
                 )
                 frac_com_i = (1.0 - lam) * match.frac_com_a + lam * frac_com_b_unwrapped
                 cart_com_i = frac_to_cart(frac_com_i, lat_i)
