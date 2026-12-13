@@ -2094,9 +2094,13 @@ def optimize_kinematic_states(
     )
 
     def check_deadline():
-        # ``>=`` like solver.py and operations/kinematic_interval.py: a budget
-        # of zero, or a clock that has not ticked since the call started
-        # (Windows ``time.monotonic`` advances in 15.6 ms steps), is exhausted.
+        # The budget is spent when the reading reaches the deadline (``>=``, as
+        # in solver.py and operations/kinematic_interval.py). A clock that has
+        # not advanced spends nothing by itself: with a positive budget its
+        # reading is still short of the deadline. It does spend a zero budget,
+        # whose deadline is the reading taken at the start of the call, and
+        # Windows ``time.monotonic`` advances in 15.6 ms steps, so that is the
+        # reading the first check often sees.
         if deadline is not None and time.monotonic() >= deadline:
             raise _BudgetExhausted("max_wall_seconds exceeded")
     history: list[float] = []
