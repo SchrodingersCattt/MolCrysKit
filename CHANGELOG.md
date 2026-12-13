@@ -4,6 +4,14 @@
 
 ### Fixed
 
+- `CellConstraintSet.check`, `project`, `check_path` and
+  `VolumeRatioBound.accepts_trace` reject a tolerance that is not finite and
+  non-negative, including when `check_path` is given a valid `SamplingSpec`.
+  A NaN tolerance used to compare false and report a violated state as
+  unchanged or satisfied. `project(max_iterations=...)` requires a positive
+  integer. A converged Dykstra projection is feasible within the tolerance;
+  the last sweep's movement is not a bound on the distance to a nearest
+  feasible point.
 - Molecule and atom edits keep the graph offsets of bonds recovered
   after ASE wrapping. Rotations use the intact finite molecule's centroid
   or centre of mass. Bond roles survive coordinate changes and replication.

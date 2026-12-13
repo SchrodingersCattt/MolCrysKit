@@ -1057,6 +1057,35 @@ def test_volume_stretch_axes_are_an_orthonormal_basis_led_by_the_isotropic_direc
     np.testing.assert_allclose(axes[:, 1:].sum(axis=0), [0.0, 0.0], atol=tolerance)
 
 
+def test_acceptance_rejects_a_non_finite_tolerance(chart):
+    """NaN must not compare false and report a violated state as acceptable."""
+    members = CellConstraintSet(
+        chart, [VolumeRatioBound(0.5, 0.9)], include_chart_bound=False
+    )
+    violated = np.zeros(6)
+    for bad in (float("nan"), float("inf"), float("-inf"), -1e-8):
+        with pytest.raises(ConstraintError, match="tolerance"):
+            members.project(violated, tolerance=bad)
+        with pytest.raises(ConstraintError, match="tolerance"):
+            members.check(violated, tolerance=bad)
+        with pytest.raises(ConstraintError, match="tolerance"):
+            members.check_path(
+                _swap_curve(chart), sampling=SamplingSpec(), tolerance=bad
+            )
+    with pytest.raises(ConstraintError, match="tolerance"):
+        VolumeRatioBound(0.5, 0.9).accepts_trace(0.0, tolerance=float("nan"))
+    for bad in (0, -1, True, 1.5):
+        with pytest.raises(ConstraintError, match="max_iterations"):
+            members.project(violated, max_iterations=bad)
+
+    projected = members.project(violated, tolerance=1e-9)
+    assert projected.status is not ProjectionStatus.UNCHANGED
+    nodes = members.check_path(
+        _swap_curve(chart), sampling=SamplingSpec(), tolerance=1e-9
+    ).verdict("volume_ratio", AcceptanceScope.CONTROL_NODES)
+    assert nodes.status is VerdictStatus.VIOLATED
+
+
 def test_current_lattice_of_a_projected_state_satisfies_the_volume_bound(model):
     members = CellConstraintSet.from_model(model, [VolumeRatioBound(0.98, 1.02)])
     result = members.project(_state(model, [0.06, 0.02, 0.01, 0.02, 0.0, 0.0]))

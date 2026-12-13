@@ -602,6 +602,7 @@ class VolumeRatioBound(CellDeformationConstraint):
         return float(np.sum(np.asarray(strain, dtype=float)[:3]))
 
     def accepts_trace(self, trace: float, tolerance: float = BOUND_TOLERANCE) -> bool:
+        tolerance = _acceptance_tolerance(tolerance)
         low, high = self.log_bounds
         return bool(low - tolerance <= trace <= high + tolerance)
 
@@ -1246,6 +1247,30 @@ class CellKinematicConstraint:
 # ---------------------------------------------------------------------------
 
 
+def _acceptance_tolerance(tolerance: float) -> float:
+    """Finite, non-negative tolerance. NaN must not make a comparison pass."""
+    try:
+        value = float(tolerance)
+    except (TypeError, ValueError):
+        raise ConstraintError("tolerance must be finite and non-negative") from None
+    if not np.isfinite(value) or value < 0.0:
+        raise ConstraintError("tolerance must be finite and non-negative")
+    return value
+
+
+def _iteration_budget(max_iterations: int) -> int:
+    """Positive integer iteration budget. Booleans and truncating casts are refused."""
+    if isinstance(max_iterations, bool):
+        raise ConstraintError("max_iterations must be a positive integer")
+    try:
+        value = int(max_iterations)
+    except (TypeError, ValueError):
+        raise ConstraintError("max_iterations must be a positive integer") from None
+    if value < 1 or value != max_iterations:
+        raise ConstraintError("max_iterations must be a positive integer")
+    return value
+
+
 def _max_violation(
     chart: CellChart,
     constraints: Sequence[CellDeformationConstraint],
@@ -1354,8 +1379,10 @@ class CellConstraintSet:
         """Value, bounds, margin and violation of every component at one state.
 
         ``state`` is a :class:`KinematicState` (model-bound set), a strain vector
-        ``(6,)`` or a lattice ``(3, 3)``.
+        ``(6,)`` or a lattice ``(3, 3)``. ``tolerance`` must be finite and
+        non-negative.
         """
+        tolerance = _acceptance_tolerance(tolerance)
         strain, _ = self._strain(state)
         rows = []
         for constraint in self.constraints:
@@ -1393,16 +1420,24 @@ class CellConstraintSet:
         (``UNCHANGED``). When projecting onto one violated constraint's own set
         already lands in every other set the result is the Frobenius-nearest
         feasible point (``EXACT``). Otherwise Dykstra's alternating projection
-        runs inside the iteration budget: ``CONVERGED`` is feasible within
-        ``tolerance`` and nearest up to it, ``UNREACHED`` is a best effort that
-        still violates and says nothing about whether the feasible set is empty.
-        Only the cell block of a :class:`KinematicState` is replaced.
+        runs inside the iteration budget. ``CONVERGED`` means the result is
+        feasible within ``tolerance`` and the last sweep changed the strain by
+        at most ``tolerance``. That change is an iteration difference, not a
+        bound on the distance to a nearest feasible point. ``UNREACHED`` still
+        violates and says nothing about whether the feasible set is empty.
+        ``tolerance``, when given, must be finite and non-negative: a NaN
+        comparison does not count as satisfaction. Only the cell block of a
+        :class:`KinematicState` is replaced.
         """
-        tol = KINEMATICS_CELL_PROJECTION_TOL if tolerance is None else float(tolerance)
+        tol = (
+            KINEMATICS_CELL_PROJECTION_TOL
+            if tolerance is None
+            else _acceptance_tolerance(tolerance)
+        )
         budget = (
             KINEMATICS_CELL_PROJECTION_MAX_ITERATIONS
             if max_iterations is None
-            else int(max_iterations)
+            else _iteration_budget(max_iterations)
         )
         strain, source = self._strain(state)
         start = np.array(strain, dtype=float, copy=True)
@@ -1491,8 +1526,11 @@ class CellConstraintSet:
         ``path`` is a :class:`CellCurve` or a path with a variable cell. Each
         verdict names its scope, its evidence and what it does not imply; see the
         module documentation. ``sampling`` is used only where no analytic bound
-        exists, and the verdict records what was actually sampled.
+        exists, and the verdict records what was actually sampled. ``tolerance``
+        is validated even when ``sampling`` already carries its own tolerance:
+        analytic verdicts use this argument, and a NaN must not hide a violation.
         """
+        tolerance = _acceptance_tolerance(tolerance)
         curve = path if isinstance(path, CellCurve) else CellCurve.from_path(path)
         if curve.chart.max_strain != self.chart.max_strain or not np.array_equal(
             curve.chart.reference_lattice, self.chart.reference_lattice

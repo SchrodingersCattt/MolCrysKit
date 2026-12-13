@@ -800,7 +800,10 @@ four views of the same definitions:
   reached. `unchanged`: nothing was violated. `exact`: projecting onto one
   violated member already satisfies all of them, so the result is the
   Frobenius-nearest feasible strain. `converged`: Dykstra alternating
-  projection reached feasibility, nearest up to its tolerance. `unreached`: no
+  projection reached feasibility, and the last sweep moved the strain by at
+  most the tolerance. That movement is an iteration difference, not a proof
+  that the result is within the tolerance of a nearest feasible point.
+  `unreached`: no
   feasible point inside the iteration budget; this is not a proof that the
   intersection is empty. Only the cell block of a `KinematicState` changes.
   `VolumeRatioBound.retract` keeps the restoration's single-pass retraction,
