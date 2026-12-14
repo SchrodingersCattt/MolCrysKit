@@ -139,6 +139,11 @@ class LiftingConfig:
     ``max_edge_length_change_A`` is a guard against a unit that was split by
     wrapping atoms one by one. ``None`` only reports the largest change of
     an intramolecular bond length from frame 0.
+
+    ``step_margin_cell_fraction`` is a fraction of the shortest supplied
+    periodic basis row, not of the shortest nonzero lattice vector. The
+    default margin is therefore basis-dependent: a unimodular change of the
+    same physical cell can change it.
     """
 
     metric: Metric | None = None
@@ -654,6 +659,12 @@ def _prepare_frames(
 
 
 def _shortest_periodic_vector(cell: np.ndarray, mask: np.ndarray) -> float:
+    """Length of the shortest supplied periodic basis row.
+
+    This is not the shortest nonzero lattice vector. A unimodular
+    reparameterization of the same cell can change the value, so a default
+    lifting margin built from it is basis-dependent.
+    """
     rows = np.linalg.norm(cell[mask], axis=1) if mask.any() else np.zeros(0)
     return float(rows.min()) if rows.size else 0.0
 

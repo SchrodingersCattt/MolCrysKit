@@ -162,7 +162,10 @@ lifting chooses:
 - **Unpinned units continue the previous frame.** Frame 0 is the anchor (all
   images zero unless pinned). For each later frame the unit takes the integer
   image that minimizes the metric of the segment from the previous lifted frame,
-  among the images within half a shortest cell vector of the nearest one. With
+  among the images within half a shortest supplied periodic basis row of the
+  nearest one. That length is the shortest row of the cell that was passed in,
+  not the shortest nonzero vector of the lattice, so the default margin changes
+  when the same cell is written on a different basis. With
   the default metric this is the minimum-image step in any cell, skewed ones
   included. A tie within `tie_tolerance` resolves to the lexicographically
   smallest shift and is listed in `LiftedPath.ambiguous_steps`; it is never
@@ -214,15 +217,17 @@ built, and the single-component winding family of that function is not used.
 - **Family.** The base image of each unit is the image `lift_path` chooses
   (`_choose_image` under `LiftingConfig`, including `step_margin_cell_fraction`).
   Other images lie within the shortest image plus `extra_length_cell_fraction`
-  shortest cell vectors (or `max_extra_length_A`). They are alternatives only:
+  times the shortest supplied periodic basis row (or `max_extra_length_A`). They are alternatives only:
   a cheaper image outside the lifting margin does not replace the base. The
   list is cut to `max_images_per_unit` and always keeps the base. The searched
   family is every assignment with at most `max_changed_units` (at most 3) units
   off that base image. Its exact size is reported as `family_unique_count`.
 - **Bounds.** At most `max_candidates` assignments are returned and at most
-  `max_evaluations` are scored. `max_shell_evaluations` separately bounds the
-  lattice-shell walk that lists images; the scoring budget does not cover that
-  walk. `truncated` says the family is larger than the returned list;
+  `max_evaluations` are scored. `max_shell_evaluations` is the budget of each
+  lattice-shell walk, not a sum over the search; the scoring budget does not
+  cover those walks. In a unit report, `best_image` and `best_cost` are the
+  lifting base, which need not minimize the cost of the wider shell.
+  `truncated` says the family is larger than the returned list;
   `evaluation_truncated` says scoring stopped early;
   `search_complete_within_family` is true only when every member was scored.
   Nothing outside the family is searched.

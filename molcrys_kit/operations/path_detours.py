@@ -83,8 +83,11 @@ class DetourConfig:
     ``extra_length_cell_fraction`` times the shortest periodic cell vector of
     the mean cell, which reaches the neighbouring images of any unit. The
     base image is not taken from that shell: it is the image ``lift_path``
-    chooses. ``max_shell_evaluations`` bounds the lattice-shell walk.
-    ``max_evaluations`` bounds whole-structure scores only.
+    chooses. ``max_shell_evaluations`` is the budget of one lattice-shell
+    walk, not a cumulative budget for the whole search. ``max_evaluations``
+    bounds whole-structure scores only. A unit report's ``best_image`` and
+    ``best_cost`` are that lifting base. They need not be the cheapest image
+    in the wider shell.
     """
 
     max_candidates: int = PATH_DETOUR_CANDIDATES

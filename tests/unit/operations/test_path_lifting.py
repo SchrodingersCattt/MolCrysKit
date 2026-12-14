@@ -538,3 +538,19 @@ def test_configuration_is_validated():
         LiftingConfig(max_edge_length_change_A=-1.0)
     with pytest.raises(PathLiftingError, match="periodic_components"):
         LiftingPlan.from_edges(1, [], periodic_components="freeze")
+
+
+def test_default_margin_follows_the_supplied_basis_not_the_lattice():
+    """The same lattice on another basis has a different default margin."""
+    from molcrys_kit.operations.path_lifting import _shortest_periodic_vector
+
+    cell = np.array([[10.0, 0.0, 0.0], [6.0, 8.0, 0.0], [0.0, 0.0, 10.0]])
+    mask = np.ones(3, dtype=bool)
+    original = _shortest_periodic_vector(cell, mask)
+    assert original == pytest.approx(10.0)
+    # (1, -1, 0) is a shorter lattice vector than any supplied row.
+    shorter = np.linalg.norm(cell[0] - cell[1])
+    assert shorter < original
+    rebased = np.array([[1, -1, 0], [0, 1, 0], [0, 0, 1]], dtype=float) @ cell
+    assert _shortest_periodic_vector(rebased, mask) == pytest.approx(shorter)
+    assert abs(np.linalg.det(rebased)) == pytest.approx(abs(np.linalg.det(cell)))
