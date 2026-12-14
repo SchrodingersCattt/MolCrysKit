@@ -558,23 +558,43 @@ def test_export_refuses_reusing_an_output_directory(tmp_path):
     assert before == paths["cif"].read_bytes()
 
 
-def test_orientation_sampling_resolves_a_clash_without_internal_distortion():
+def _ag_next_to_f():
+    """Ag at the origin of a site with F 1.7 A away along +x."""
     parent = MolecularCrystal(np.eye(3) * 15, [ion("Ag"), ion("F")])
     parent.molecules[0].positions[:] = [5, 5, 5]
     parent.molecules[1].positions[:] = [6.7, 5, 5]
-    inventory = CrystalInventory(("B", "X"), (1, -1))
-    target = ammonium()
-    edit = ChemicalEdit(target, "Ag", 1, 1, PlacementPolicy(0, 0, samples=1))
-    first = apply_chemical_edit(
-        parent, inventory, CrystalEditSpec(edit, role="B"), seed=4
-    )
-    assert first.status == CounterfactualStatus.CLASH
-    sampled = replace(edit, placement=PlacementPolicy(0, 0, samples=4))
-    result = apply_chemical_edit(
-        parent, inventory, CrystalEditSpec(sampled, role="B"), seed=4
-    )
-    assert result.status == CounterfactualStatus.CONSTRUCTED
-    assert result.provenance["attempts"] == 2
+    return parent, CrystalInventory(("B", "X"), (1, -1))
+
+
+def _half_turn(start, end):
+    """The 180 degree rotation taking direction ``start`` to ``end``.
+
+    It is symmetric, so it is the same matrix in row and column convention.
+    """
+    axis = np.asarray(start, float) / np.linalg.norm(start)
+    axis = axis + np.asarray(end, float) / np.linalg.norm(end)
+    axis /= np.linalg.norm(axis)
+    return 2 * np.outer(axis, axis) - np.eye(3)
+
+
+class _ScriptedRotations:
+    """Stands in for ``scipy.spatial.transform.Rotation`` in the edit module.
+
+    ``random`` returns the scripted matrices in order, so the test fixes the
+    orientation sequence instead of depending on one NumPy/SciPy random stream.
+    """
+
+    def __init__(self, *matrices):
+        self.matrices = list(matrices)
+        self.draws = 0
+
+    def random(self, random_state=None):
+        matrix = self.matrices[self.draws]
+        self.draws += 1
+        return type("_Drawn", (), {"as_matrix": lambda self: matrix.copy()})()
+
+
+def _assert_rigid_placement(result, target):
     assert not periodic_clash_diagnostics(result.crystal)
     np.testing.assert_allclose(
         result.crystal.molecules[0].get_all_distances(),
@@ -584,6 +604,64 @@ def test_orientation_sampling_resolves_a_clash_without_internal_distortion():
     rotation = np.array(result.provenance["atom_changes"][0]["rotation_row_matrix"])
     np.testing.assert_allclose(rotation.T @ rotation, np.eye(3), atol=1e-14)
     assert np.linalg.det(rotation) == pytest.approx(1)
+    return rotation
+
+
+def test_orientation_sampling_resolves_a_clash_without_internal_distortion(
+    monkeypatch,
+):
+    from molcrys_kit.operations import chemical_edit as chemical_edit_module
+
+    parent, inventory = _ag_next_to_f()
+    target = ammonium()
+    # An N-H bond pointing at F puts H 0.68 A from it (limit 0.94 A); pointing
+    # away, the nearest H-F distance is 1.67 A.  Both are far from the limit.
+    clashing = _half_turn([1, 1, 1], [1, 0, 0])
+    clear = _half_turn([1, 1, 1], [-1, 0, 0])
+
+    rotations = _ScriptedRotations(clashing)
+    monkeypatch.setattr(chemical_edit_module, "Rotation", rotations)
+    edit = ChemicalEdit(target, "Ag", 1, 1, PlacementPolicy(0, 0, samples=1))
+    first = apply_chemical_edit(
+        parent, inventory, CrystalEditSpec(edit, role="B"), seed=4
+    )
+    assert first.status == CounterfactualStatus.CLASH
+    assert rotations.draws == 1
+
+    rotations = _ScriptedRotations(clashing, clear, clashing, clashing)
+    monkeypatch.setattr(chemical_edit_module, "Rotation", rotations)
+    sampled = replace(edit, placement=PlacementPolicy(0, 0, samples=4))
+    result = apply_chemical_edit(
+        parent, inventory, CrystalEditSpec(sampled, role="B"), seed=4
+    )
+    assert result.status == CounterfactualStatus.CONSTRUCTED
+    assert result.provenance["attempts"] == 2
+    assert rotations.draws == 2
+    rotation = _assert_rigid_placement(result, target)
+    # The accepted orientation is the second draw, passed through unchanged.
+    np.testing.assert_array_equal(rotation, clear)
+
+
+def test_seeded_orientation_sampling_returns_a_rigid_clash_free_placement():
+    parent, inventory = _ag_next_to_f()
+    target = ammonium()
+    # About 2/3 of random orientations are clear here, so 16 draws leave a
+    # chance of order 1e-8 that a stream finds none; which draw succeeds
+    # depends on the NumPy/SciPy stream and is not asserted.
+    samples = 16
+    spec = CrystalEditSpec(
+        ChemicalEdit(target, "Ag", 1, 1, PlacementPolicy(0, 0, samples=samples)),
+        role="B",
+    )
+    result = apply_chemical_edit(parent, inventory, spec, seed=4)
+    assert result.status == CounterfactualStatus.CONSTRUCTED
+    assert 1 <= result.provenance["attempts"] <= samples
+    rotation = _assert_rigid_placement(result, target)
+    again = apply_chemical_edit(parent, inventory, spec, seed=4)
+    assert again.provenance["attempts"] == result.provenance["attempts"]
+    np.testing.assert_array_equal(
+        again.provenance["atom_changes"][0]["rotation_row_matrix"], rotation
+    )
 
 
 def test_single_site_scope_is_explicit_local_defect_and_charge_change_is_opt_in():

@@ -6,6 +6,16 @@
 
 <!-- Commands, tests, or manual checks a reviewer can run. -->
 
+## Architecture Impact
+
+<!-- For algorithm/shared-model/cross-package changes; otherwise Architecture: N/A — reason. -->
+- Canonical capability owner (see docs/architecture.md):
+- Existing implementations/callers inspected:
+- Implementation reused or extended:
+- Legacy paths migrated/removed (or tracked owner + exit gate):
+- Justification and parity tests for any parallel backend:
+- Architecture/behavior contracts tested:
+
 ## Documentation
 
 In-scope changes (public API, CLI, CIF/I-O contracts, crystallographic

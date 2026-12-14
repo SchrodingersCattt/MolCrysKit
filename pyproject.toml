@@ -87,6 +87,11 @@ fallback_version = "0.0.0+unknown"
 # No default coverage/xdist: keep local runs fast.
 # CI workflows pass --cov and -n auto explicitly.
 timeout = 180
+markers = [
+    "numerical_stability: lightweight tests of scientific validity under deterministic round-off perturbation; also run on every operating system by the numerical-stability CI job (docs/numerical-testing.md)",
+    "performance: tests that assert elapsed time or throughput; never decide scientific correctness and are run apart from the correctness suite (docs/numerical-testing.md)",
+    "reference_environment: change detectors against values recorded in the pinned CI environment; they run only when MCK_REFERENCE_ENVIRONMENT=1 (docs/numerical-testing.md)",
+]
 
 [tool.coverage.run]
 omit = [

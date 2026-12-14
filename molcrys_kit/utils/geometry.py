@@ -4,12 +4,51 @@ Geometry utilities for molecular crystals.
 This module provides coordinate transformations and geometric calculations.
 """
 
+import math
+from fractions import Fraction
+
 import numpy as np
 from typing import List, Optional, Tuple
 from ..constants import get_atomic_mass, has_atomic_mass
+from ..constants.config import (
+    ROTATION_AXIS_SENSE_NOISE_FLOOR,
+    ROTATION_NEAR_PI_AXIS_TOLERANCE_RAD,
+    ROTATION_ZERO_ANGLE_TOLERANCE_RAD,
+    SO3_JACOBIAN_SERIES_MAX_ANGLE_RAD,
+    SO3_JACOBIAN_SERIES_TERMS,
+)
 
 
 _GEOM_EPS = 1e-12
+
+
+def _bernoulli_numbers(count: int) -> List[Fraction]:
+    """Exact Bernoulli numbers ``B_0 .. B_count`` (with ``B_1 = -1/2``)."""
+    numbers = [Fraction(1)]
+    for m in range(1, count + 1):
+        numbers.append(
+            -sum(math.comb(m + 1, k) * numbers[k] for k in range(m)) / (m + 1)
+        )
+    return numbers
+
+
+# Coefficients of the series in t^2 behind the SO(3) left Jacobian
+# ``J = I + a [w]x + b [w]x^2`` and its inverse ``J^-1 = I - [w]x / 2 + c [w]x^2``
+# (t = |w|):
+#   a = sum (-1)^k t^2k / (2k + 2)!       = (1 - cos t) / t^2
+#   b = sum (-1)^k t^2k / (2k + 3)!       = (t - sin t) / t^3
+#   c = sum (-1)^k B_(2k+2) t^2k / (2k+2)! = 1 / t^2 - cot(t / 2) / (2 t)
+_BERNOULLI = _bernoulli_numbers(2 * SO3_JACOBIAN_SERIES_TERMS + 2)
+_JACOBIAN_A_SERIES = tuple(
+    (-1) ** k / math.factorial(2 * k + 2) for k in range(SO3_JACOBIAN_SERIES_TERMS)
+)
+_JACOBIAN_B_SERIES = tuple(
+    (-1) ** k / math.factorial(2 * k + 3) for k in range(SO3_JACOBIAN_SERIES_TERMS)
+)
+_JACOBIAN_C_SERIES = tuple(
+    float((-1) ** k * _BERNOULLI[2 * k + 2] / math.factorial(2 * k + 2))
+    for k in range(SO3_JACOBIAN_SERIES_TERMS)
+)
 
 
 def frac_to_cart(frac: np.ndarray, lattice: np.ndarray) -> np.ndarray:
@@ -164,17 +203,41 @@ def rotation_to_axis_angle(rotation: np.ndarray) -> Tuple[np.ndarray, float]:
 
     The returned angle is in ``[0, π]``. For the identity rotation, the axis is
     the conventional ``[1, 0, 0]`` and the angle is zero.
+
+    The angle is ``atan2(sin θ, cos θ)`` with ``sin θ`` taken from the
+    antisymmetric part of the matrix, not ``arccos(cos θ)``: the cosine of a
+    small angle differs from 1 by θ²/2, so ``arccos`` cannot resolve an angle
+    below about ``sqrt(eps)`` (1.5e-8 rad). A rotation of 1e-8 rad read as
+    zero, and the round-off of an identity matrix read as an angle of up to
+    5e-8 rad. ``atan2`` resolves both: the former keeps its angle and the
+    latter falls below ``ROTATION_ZERO_ANGLE_TOLERANCE_RAD`` and is the
+    identity. Angles within ``ROTATION_NEAR_PI_AXIS_TOLERANCE_RAD`` of π take
+    the axis from the ``+1`` eigenvector, which has no sign of its own. The
+    sense is read from the antisymmetric part for as long as that exceeds the
+    round-off floor ``ROTATION_AXIS_SENSE_NOISE_FLOOR`` (about 1e-14, so a
+    rotation that falls 1e-13 rad short of a half turn still turns the right
+    way). Closer to π than that the matrix cannot tell the two senses apart
+    and the sign is arbitrary, as it is at exactly π.
     """
     rotation = np.asarray(rotation, dtype=float)
     if rotation.shape != (3, 3):
         raise ValueError(f"rotation must have shape (3, 3), got {rotation.shape}")
 
-    cos_theta = np.clip((np.trace(rotation) - 1.0) / 2.0, -1.0, 1.0)
-    angle = float(np.arccos(cos_theta))
-    if angle < 1e-10:
+    sine_axis = 0.5 * np.array(
+        [
+            rotation[2, 1] - rotation[1, 2],
+            rotation[0, 2] - rotation[2, 0],
+            rotation[1, 0] - rotation[0, 1],
+        ],
+        dtype=float,
+    )
+    sine = float(np.linalg.norm(sine_axis))
+    cosine = float(np.clip((np.trace(rotation) - 1.0) / 2.0, -1.0, 1.0))
+    angle = float(np.arctan2(sine, cosine))
+    if angle < ROTATION_ZERO_ANGLE_TOLERANCE_RAD:
         return np.array([1.0, 0.0, 0.0]), 0.0
 
-    if np.pi - angle < 1e-7:
+    if np.pi - angle < ROTATION_NEAR_PI_AXIS_TOLERANCE_RAD:
         # Near 180 degrees the usual skew formula is ill-conditioned.  The
         # rotation axis is the eigenvector with eigenvalue +1.
         eigvals, eigvecs = np.linalg.eig(rotation)
@@ -183,17 +246,15 @@ def rotation_to_axis_angle(rotation: np.ndarray) -> Tuple[np.ndarray, float]:
         axis = normalize_vector(axis)
         if np.linalg.norm(axis) < _GEOM_EPS:
             axis = np.array([1.0, 0.0, 0.0])
+        elif sine > ROTATION_AXIS_SENSE_NOISE_FLOOR and float(sine_axis @ axis) < 0.0:
+            # An eigenvector has no sign. Short of π the antisymmetric part
+            # still tells which way the rotation turns, down to the point where
+            # it is no larger than the round-off of the matrix itself; closer
+            # to π it carries only noise and the sign stays arbitrary.
+            axis = -axis
         return axis, angle
 
-    axis = np.array(
-        [
-            rotation[2, 1] - rotation[1, 2],
-            rotation[0, 2] - rotation[2, 0],
-            rotation[1, 0] - rotation[0, 1],
-        ],
-        dtype=float,
-    ) / (2.0 * np.sin(angle))
-    return normalize_vector(axis), angle
+    return normalize_vector(sine_axis), angle
 
 
 def rotation_log_vector(rotation: np.ndarray) -> np.ndarray:
@@ -211,19 +272,59 @@ def rotation_exp_vector(omega: np.ndarray) -> np.ndarray:
     return get_rotation_matrix(omega / theta, theta)
 
 
+def _even_series(coefficients: Tuple[float, ...], theta_squared: float) -> float:
+    """Evaluate ``sum c_k t^(2k)`` by Horner's rule in ``t^2``."""
+    total = 0.0
+    for coefficient in reversed(coefficients):
+        total = total * theta_squared + coefficient
+    return total
+
+
+def _left_jacobian_so3_coefficients(theta: float) -> Tuple[float, float]:
+    """Return ``(a, b)`` with ``J = I + a [w]x + b [w]x^2`` for ``|w| = theta``.
+
+    ``a = (1 - cos t) / t^2`` and ``b = (t - sin t) / t^3`` both lose every
+    digit as ``t -> 0`` (``1 - cos t`` is exactly zero for ``t < 1.5e-8``), so
+    below ``SO3_JACOBIAN_SERIES_MAX_ANGLE_RAD`` they come from their Taylor
+    series. Above it ``a`` is evaluated as ``2 sin^2(t / 2) / t^2``, which has
+    no cancellation at any angle, and ``b`` from the closed form, whose error
+    in ``J`` stays at the level of machine epsilon.
+    """
+    if theta < SO3_JACOBIAN_SERIES_MAX_ANGLE_RAD:
+        theta_squared = theta * theta
+        return (
+            _even_series(_JACOBIAN_A_SERIES, theta_squared),
+            _even_series(_JACOBIAN_B_SERIES, theta_squared),
+        )
+    half_sine = math.sin(0.5 * theta)
+    return (
+        2.0 * half_sine * half_sine / (theta * theta),
+        (theta - math.sin(theta)) / (theta * theta * theta),
+    )
+
+
+def _left_jacobian_so3_inverse_coefficient(theta: float) -> float:
+    """Return ``c`` with ``J^-1 = I - [w]x / 2 + c [w]x^2`` for ``|w| = theta``.
+
+    ``c = 1 / t^2 - cot(t / 2) / (2 t)``. The two terms cancel to ``1 / 12`` as
+    ``t -> 0``, so small angles use the series. The cotangent is taken at the
+    half angle, ``cos(t / 2) / sin(t / 2)``, rather than as ``(1 + cos t) /
+    sin t``: that quotient is 0 / 0 at ``t = pi`` and loses its digits within
+    1e-8 of it, whereas the half-angle form is exact there.
+    """
+    if theta < SO3_JACOBIAN_SERIES_MAX_ANGLE_RAD:
+        return _even_series(_JACOBIAN_C_SERIES, theta * theta)
+    half = 0.5 * theta
+    return 1.0 / (theta * theta) - math.cos(half) / (math.sin(half) * 2.0 * theta)
+
+
 def _left_jacobian_so3(omega: np.ndarray) -> np.ndarray:
     """Left Jacobian of SO(3), used as the SE(3) translational V matrix."""
     omega = np.asarray(omega, dtype=float)
     theta = float(np.linalg.norm(omega))
     omega_hat = skew_matrix(omega)
-    if theta < 1e-8:
-        return np.eye(3) + 0.5 * omega_hat + (1.0 / 6.0) * (omega_hat @ omega_hat)
-    theta2 = theta * theta
-    return (
-        np.eye(3)
-        + ((1.0 - np.cos(theta)) / theta2) * omega_hat
-        + ((theta - np.sin(theta)) / (theta2 * theta)) * (omega_hat @ omega_hat)
-    )
+    a, b = _left_jacobian_so3_coefficients(theta)
+    return np.eye(3) + a * omega_hat + b * (omega_hat @ omega_hat)
 
 
 def _left_jacobian_so3_inverse(omega: np.ndarray) -> np.ndarray:
@@ -231,12 +332,8 @@ def _left_jacobian_so3_inverse(omega: np.ndarray) -> np.ndarray:
     omega = np.asarray(omega, dtype=float)
     theta = float(np.linalg.norm(omega))
     omega_hat = skew_matrix(omega)
-    if theta < 1e-8:
-        return np.eye(3) - 0.5 * omega_hat + (1.0 / 12.0) * (omega_hat @ omega_hat)
-    theta2 = theta * theta
-    coefficient = (1.0 / theta2) - ((1.0 + np.cos(theta)) / (2.0 * theta * np.sin(theta)))
-    return np.eye(3) - 0.5 * omega_hat + coefficient * (omega_hat @ omega_hat)
-
+    c = _left_jacobian_so3_inverse_coefficient(theta)
+    return np.eye(3) - 0.5 * omega_hat + c * (omega_hat @ omega_hat)
 
 def se3_log(rotation: np.ndarray, translation: np.ndarray) -> np.ndarray:
     """Map an SE(3) transform to its Lie-algebra twist vector.

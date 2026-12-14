@@ -279,26 +279,99 @@ def test_get_distances_matches_exhaustive_search_on_skew_cells():
     points = np.array(
         [[0.0, 0.0, 0.0], [0.5, 0.1, 0.0], [2.2, -0.4, 0.7], [20.5, 1.0, -3.0]]
     )
-    for cell in cells:
-        for mask in masks:
-            vectors, distances = get_distances(
-                points[:2], points[2:], cell=cell, pbc=mask
+    # Several pairs sit exactly on a tie (a vector and its negative are both
+    # shortest images, e.g. +-(0.1, 0.2, 0)), so the *vector* is not unique even
+    # though its length is. A relative 1e-13 nudge of the points flips which of
+    # the two the carrier returns; the contract holds at every nudge.
+    # The exhaustive search is slow, and the shortest length moves by about 1e-12 A
+    # under the nudge, far below the comparison bound: search once, check each nudge.
+    shortest = {
+        (index, jndex, row, column): float(
+            np.linalg.norm(
+                _exhaustive_minimum(points[2 + column] - points[row], cell, mask)
             )
-            for row, origin in enumerate(points[:2]):
-                for column, target in enumerate(points[2:]):
-                    expected = _exhaustive_minimum(target - origin, cell, mask)
-                    np.testing.assert_allclose(
-                        vectors[row, column], expected, atol=1e-8
-                    )
-                    assert distances[row, column] == pytest.approx(
-                        float(np.linalg.norm(expected))
-                    )
+        )
+        for index, cell in enumerate(cells)
+        for jndex, mask in enumerate(masks)
+        for row in range(2)
+        for column in range(2)
+    }
+    for nudge in (0.0, 1e-13, -1e-13):
+        moved = points * (1.0 + nudge)
+        for index, cell in enumerate(cells):
+            for jndex, mask in enumerate(masks):
+                vectors, distances = get_distances(
+                    moved[:2], moved[2:], cell=cell, pbc=mask
+                )
+                for row, origin in enumerate(moved[:2]):
+                    for column, target in enumerate(moved[2:]):
+                        _assert_is_a_minimum_image(
+                            vectors[row, column],
+                            distances[row, column],
+                            target - origin,
+                            cell,
+                            mask,
+                            shortest[(index, jndex, row, column)],
+                        )
 
 
-def test_neighbor_list_skew_cell_stays_within_regression_wall_time():
-    """Witness MIC translation enumeration cost on a representative skew cell."""
-    import time
+#: A, the length of a minimum image is unique and agrees with the exhaustive search
+#: to this bound; far above the round-off of a few lattice translations (1e-14 A).
+MINIMUM_IMAGE_LENGTH_ATOL_A = 1e-8
+#: Dimensionless. The returned vector differs from the raw one by an integer lattice
+#: translation, computed exactly in integers by the carrier.
+LATTICE_TRANSLATION_ATOL = 1e-9
 
+
+def _assert_is_a_minimum_image(vector, distance, delta, cell, mask, expected_length=None):
+    """The vector is *a* shortest image of ``delta``; its length is *the* shortest."""
+    if expected_length is None:
+        expected_length = float(np.linalg.norm(_exhaustive_minimum(delta, cell, mask)))
+    assert distance == pytest.approx(
+        expected_length, rel=0, abs=MINIMUM_IMAGE_LENGTH_ATOL_A
+    )
+    assert float(np.linalg.norm(vector)) == pytest.approx(
+        expected_length, rel=0, abs=MINIMUM_IMAGE_LENGTH_ATOL_A
+    )
+    # It is the raw vector plus an integer translation on periodic axes only.
+    fractional = np.linalg.solve(np.asarray(cell, dtype=float).T, vector - delta)
+    periodic = np.asarray(mask, dtype=bool)
+    np.testing.assert_allclose(
+        fractional[periodic],
+        np.rint(fractional[periodic]),
+        rtol=0,
+        atol=LATTICE_TRANSLATION_ATOL,
+    )
+    np.testing.assert_allclose(
+        fractional[~periodic], 0.0, rtol=0, atol=LATTICE_TRANSLATION_ATOL
+    )
+
+
+def test_the_minimum_image_check_rejects_a_wrong_vector():
+    cell = np.diag([10.0, 11.0, 12.0])
+    mask = np.array([True, True, True])
+    delta = np.array([9.0, 0.0, 0.0])  # the shortest image is (-1, 0, 0)
+    _assert_is_a_minimum_image(np.array([-1.0, 0.0, 0.0]), 1.0, delta, cell, mask)
+    # an image that is a lattice translate but not the shortest
+    with pytest.raises(AssertionError):
+        _assert_is_a_minimum_image(delta, 9.0, delta, cell, mask)
+    # the right length reached by a vector that is not a lattice translate
+    with pytest.raises(AssertionError):
+        _assert_is_a_minimum_image(
+            np.array([0.0, 1.0, 0.0]), 1.0, delta, cell, mask
+        )
+    # the periodic shift applied on an axis that is not periodic
+    with pytest.raises(AssertionError):
+        _assert_is_a_minimum_image(
+            np.array([-1.0, 0.0, 0.0]),
+            1.0,
+            delta,
+            cell,
+            np.array([False, True, True]),
+        )
+
+
+def _skew_neighbor_case():
     cell = np.array(
         [[13.2, 0.1, 0.2], [1.9, 13.1, 0.3], [0.1, -0.4, 13.8]],
         dtype=float,
@@ -307,6 +380,105 @@ def test_neighbor_list_skew_cell_stays_within_regression_wall_time():
     count = 48
     positions = generator.random((count, 3)) @ cell
     atoms = Atoms(symbols=["C"] * count, positions=positions, cell=cell, pbc=True)
+    return atoms, positions, cell
+
+
+def _assert_neighbor_list_matches_ase(atoms, positions, cell, indices_i, indices_j, distances):
+    assert indices_i.size > 0
+    reference = AseAtoms(symbols=atoms.get_chemical_symbols(), positions=positions, cell=cell, pbc=True)
+    ref_i, ref_j, ref_d, _ref_s = ase_neighbor_list("ijdS", reference, 3.5)
+    assert sorted(zip(ref_i.tolist(), ref_j.tolist())) == sorted(
+        zip(indices_i.tolist(), indices_j.tolist())
+    )
+    np.testing.assert_allclose(sorted(distances), sorted(ref_d), rtol=0, atol=1e-8)
+
+
+class _CountingNumpy:
+    """Stand-in for ``lattice_mic.np`` that counts squared-length evaluations.
+
+    Every Gram-Schmidt row, enumerated candidate image and kept image in
+    :mod:`molcrys_kit.utils.lattice_mic` costs one ``np.dot`` call.
+    """
+
+    def __init__(self):
+        self.dot_calls = 0
+
+    def dot(self, *args, **kwargs):
+        self.dot_calls += 1
+        return np.dot(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(np, name)
+
+
+class _CountingRange:
+    """Module-level ``range`` for ``lattice_mic``: counts every loop iteration.
+
+    This includes each integer coefficient the lattice walk tries at each
+    level, so it measures the enumeration itself, pruned candidates included.
+    """
+
+    def __init__(self):
+        self.iterations = 0
+
+    def __call__(self, *args):
+        values = range(*args)
+        self.iterations += len(values)
+        return values
+
+
+def test_neighbor_list_skew_cell_stays_within_translation_budget(monkeypatch):
+    """Deterministic MIC translation enumeration budget on a representative skew cell.
+
+    One bounded enumeration per ordered pair (48 * 48 = 2304). Today they
+    cost about 2.3e4 squared-length evaluations (about 10.1 per pair: 10
+    fixed setup evaluations plus about 0.1 candidate images) and 2.5e4 loop
+    iterations (about 10.8 per pair), and return 226 in-cutoff translations,
+    48 of them the zero self shift. A fixed 27-image stencil, or a search
+    ball that grows past the cutoff, adds many candidates per pair.
+    """
+    from molcrys_kit.compat import atoms as carrier
+    from molcrys_kit.utils import lattice_mic
+
+    atoms, positions, cell = _skew_neighbor_case()
+    count = len(atoms)
+    counter = _CountingNumpy()
+    loops = _CountingRange()
+    enumerations = {"calls": 0, "shifts": 0}
+    original = carrier._translations_within
+
+    def counted(*args, **kwargs):
+        shifts = original(*args, **kwargs)
+        enumerations["calls"] += 1
+        enumerations["shifts"] += len(shifts)
+        return shifts
+
+    monkeypatch.setattr(lattice_mic, "np", counter)
+    monkeypatch.setattr(lattice_mic, "range", loops, raising=False)
+    monkeypatch.setattr(carrier, "_translations_within", counted)
+    indices_i, indices_j, distances, _shifts = neighbor_list("ijdS", atoms, 3.5)
+    monkeypatch.undo()
+
+    _assert_neighbor_list_matches_ase(atoms, positions, cell, indices_i, indices_j, distances)
+    assert enumerations["calls"] == count * count
+    assert enumerations["shifts"] <= 4 * indices_i.size, enumerations
+    assert counter.dot_calls <= 16 * count * count, (
+        f"{counter.dot_calls} squared-length evaluations for {count * count} pairs; "
+        "review _translations_within bounding"
+    )
+    assert loops.iterations <= 16 * count * count, (
+        f"{loops.iterations} enumeration loop iterations for {count * count} pairs; "
+        "review _translations_within bounding"
+    )
+
+
+@pytest.mark.performance
+def test_neighbor_list_skew_cell_stays_within_regression_wall_time():
+    """Witness MIC translation enumeration cost on a representative skew cell."""
+    import time
+
+    atoms, positions, cell = _skew_neighbor_case()
+    count = len(atoms)
     started = time.perf_counter()
     indices_i, indices_j, distances, _shifts = neighbor_list("ijdS", atoms, 3.5)
     elapsed = time.perf_counter() - started
@@ -315,12 +487,7 @@ def test_neighbor_list_skew_cell_stays_within_regression_wall_time():
         f"carrier neighbor_list took {elapsed:.2f}s on n={count} skew cell; "
         "review _translations_within bounding"
     )
-    reference = AseAtoms(symbols=atoms.get_chemical_symbols(), positions=positions, cell=cell, pbc=True)
-    ref_i, ref_j, ref_d, _ref_s = ase_neighbor_list("ijdS", reference, 3.5)
-    assert sorted(zip(ref_i.tolist(), ref_j.tolist())) == sorted(
-        zip(indices_i.tolist(), indices_j.tolist())
-    )
-    np.testing.assert_allclose(sorted(distances), sorted(ref_d), rtol=0, atol=1e-8)
+    _assert_neighbor_list_matches_ase(atoms, positions, cell, indices_i, indices_j, distances)
 
 
 def test_get_distances_matches_ase_for_full_periodicity_and_is_not_longer():

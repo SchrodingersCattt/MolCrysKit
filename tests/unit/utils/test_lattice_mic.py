@@ -141,12 +141,99 @@ def test_enumeration_lists_only_strict_ball_members():
         assert length < radius
 
 
-def test_minimum_image_batch_performance_smoke():
-    """Smoke wall-time guard only; not a regression benchmark."""
+class _CountingNumpy:
+    """Stand-in for a module's ``np`` that counts ``np.dot`` calls.
+
+    In :mod:`molcrys_kit.utils.lattice_mic` every squared length (Gram-Schmidt
+    rows, enumerated candidate images, kept images) is one ``np.dot`` call, so
+    the count is a deterministic measure of the enumeration work.
+    """
+
+    def __init__(self):
+        self.dot_calls = 0
+
+    def dot(self, *args, **kwargs):
+        self.dot_calls += 1
+        return np.dot(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(np, name)
+
+
+class _CountingRange:
+    """Module-level ``range`` for ``lattice_mic``: counts every loop iteration.
+
+    This includes each integer coefficient the lattice walk tries at each
+    level, so it measures the enumeration itself, pruned candidates included.
+    """
+
+    def __init__(self):
+        self.iterations = 0
+
+    def __call__(self, *args):
+        values = range(*args)
+        self.iterations += len(values)
+        return values
+
+
+def _skew_batch():
     lattice = cellpar_to_cell([13.2, 13.1, 13.8, 80.0, 75.0, 62.0])
     rng = np.random.default_rng(237)
-    deltas = rng.normal(size=(256, 3))
+    return lattice, rng.normal(size=(256, 3))
+
+
+def _assert_batch_is_exact_minimum(vectors, deltas, lattice):
+    assert vectors.shape == deltas.shape
+    for vector, delta in zip(vectors, deltas):
+        cartesian = frac_to_cart(delta, lattice)
+        _expected, expected_length = _oracle_from_fractional(delta, lattice)
+        assert float(np.linalg.norm(vector)) == pytest.approx(expected_length, abs=1e-9)
+        shift = np.linalg.solve(lattice.T, vector - cartesian)
+        np.testing.assert_allclose(shift, np.rint(shift), atol=1e-8)
+
+
+def test_minimum_image_batch_stays_within_enumeration_budget(monkeypatch):
+    """Deterministic work budget for 256 skew-cell queries (no wall clock).
+
+    Today the batch costs 256 enumerations, about 3.75e3 squared-length
+    evaluations (about 15 per query, 12 of them fixed setup), 4.2e3 loop
+    iterations (about 16.5 per query) and 340 shell images. A fixed
+    ``{-1, 0, 1}^3`` stencil alone costs 27 per query; a loosened search
+    shell multiplies the candidate count.
+    """
+    from molcrys_kit.utils import lattice_mic
+
+    lattice, deltas = _skew_batch()
+    counter = _CountingNumpy()
+    loops = _CountingRange()
+    enumerations = {"calls": 0, "shifts": 0}
+    original = lattice_mic.translations_within_cartesian
+
+    def counted(*args, **kwargs):
+        shifts = original(*args, **kwargs)
+        enumerations["calls"] += 1
+        enumerations["shifts"] += len(shifts)
+        return shifts
+
+    monkeypatch.setattr(lattice_mic, "np", counter)
+    monkeypatch.setattr(lattice_mic, "range", loops, raising=False)
+    monkeypatch.setattr(lattice_mic, "translations_within_cartesian", counted)
+    vectors = minimum_image_vector(deltas, lattice)
+    monkeypatch.undo()
+
+    _assert_batch_is_exact_minimum(vectors, deltas, lattice)
+    assert enumerations["calls"] == len(deltas)
+    assert enumerations["shifts"] <= 4 * len(deltas), enumerations
+    assert counter.dot_calls <= 32 * len(deltas), counter.dot_calls
+    assert loops.iterations <= 40 * len(deltas), loops.iterations
+
+
+@pytest.mark.performance
+def test_minimum_image_batch_performance_smoke():
+    """Smoke wall-time guard only; not a regression benchmark."""
+    lattice, deltas = _skew_batch()
     started = time.perf_counter()
-    minimum_image_vector(deltas, lattice)
+    vectors = minimum_image_vector(deltas, lattice)
     elapsed = time.perf_counter() - started
     assert elapsed < 2.0, f"256 skew-cell MIC queries took {elapsed:.2f}s"
+    _assert_batch_is_exact_minimum(vectors, deltas, lattice)

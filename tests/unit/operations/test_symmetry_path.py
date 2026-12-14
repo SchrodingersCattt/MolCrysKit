@@ -230,9 +230,14 @@ def test_fractional_mirror_keeps_absolute_positions_on_an_open_axis():
     frames = generate_collective_symmetry_path(
         start, mirror, config=SymmetryPathConfig(n_images=3)
     )
+    # The midpoint z is exactly 0 A, where a relative tolerance is empty; the
+    # absolute 1e-10 A floor admits round-off of the interpolation (~1e-15 A
+    # for 8 A coordinates) while a wrap through the open axis (10 A) or any
+    # real displacement still fails.
     np.testing.assert_allclose(
         [frame.molecules[0].positions[0] for frame in frames],
         [[1, 2, 8], [1, 2, 0], [1, 2, -8]],
+        atol=1e-10,
     )
 
 

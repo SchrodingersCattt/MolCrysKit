@@ -7,6 +7,7 @@ from dataclasses import asdict
 import numpy as np
 import pytest
 
+from molcrys_kit.constants.occupancy_fit import OCCUPANCY_FIT_FEASIBILITY_TOLERANCE
 from molcrys_kit.model_building.hypotheses import (
     SiteAlternatives,
     infer_site_hypotheses,
@@ -56,6 +57,63 @@ def _weights(report):
         item.configuration.site_ids: item.attainable_range
         for item in report.configurations
     }
+
+
+# Attainable ranges, witnesses and compositions are LP optima from HiGHS, which
+# meets constraints only to the solver feasibility tolerance and does not snap
+# vertices. Compare them in occupancy units to that same tolerance; statuses,
+# keys, assignments and multiplicities stay exact.
+_TOL = OCCUPANCY_FIT_FEASIBILITY_TOLERANCE
+
+
+def _lp(value):
+    return pytest.approx(value, abs=_TOL, rel=0.0)
+
+
+def _assert_same_lp_values(actual, expected):
+    assert set(actual) == set(expected)
+    for key, value in expected.items():
+        assert actual[key] == _lp(value), key
+
+
+def _assert_optional_lp(actual, expected):
+    assert (actual is None) == (expected is None)
+    if expected is not None:
+        assert actual == _lp(expected)
+
+
+def _assert_reports_match(report, other):
+    """Structural equality; LP-derived floats agree to the solver tolerance."""
+    assert report.feasibility_tolerance == other.feasibility_tolerance == _TOL
+    for name in (
+        "status",
+        "uncertainty_scale",
+        "max_configurations",
+        "search_size",
+        "source",
+        "families",
+        "forbidden",
+        "expected_composition",
+        "diagnostics",
+    ):
+        assert getattr(report, name) == getattr(other, name), name
+    assert [
+        (m.site_id, m.observed, m.multiplicity) for m in report.marginals
+    ] == [(m.site_id, m.observed, m.multiplicity) for m in other.marginals]
+    for left, right in zip(report.marginals, other.marginals):
+        for name in ("predicted", "attainable_range", "residual"):
+            _assert_optional_lp(getattr(left, name), getattr(right, name))
+    assert [item.configuration for item in report.configurations] == [
+        item.configuration for item in other.configurations
+    ]
+    for left, right in zip(report.configurations, other.configurations):
+        assert left.witness_weight == _lp(right.witness_weight)
+        assert left.attainable_range == _lp(right.attainable_range)
+    assert (report.cell_composition is None) == (other.cell_composition is None)
+    if report.cell_composition is not None:
+        _assert_same_lp_values(
+            dict(report.cell_composition), dict(other.cell_composition)
+        )
 
 
 def test_ordered_control_stays_unchanged_and_does_not_need_scipy(monkeypatch):
@@ -119,15 +177,20 @@ def test_same_marginals_admit_different_joint_distributions():
     second = _site("b", 0.5, position=(0.13, 0.41, 0.24))
     report = infer_site_hypotheses(_asu(first, second), ("a", "b"))
     permuted = infer_site_hypotheses(_asu(second, first), ("b", "a"))
-    assert report == permuted
+    _assert_reports_match(report, permuted)
     assert report.status == "ambiguous"
-    assert _weights(report) == {
-        (): (0.0, 0.5),
-        ("a",): (0.0, 0.5),
-        ("b",): (0.0, 0.5),
-        ("a", "b"): (0.0, 0.5),
-    }
-    assert [item.attainable_range for item in report.marginals] == [(0.5, 0.5)] * 2
+    _assert_same_lp_values(
+        _weights(report),
+        {
+            (): (0.0, 0.5),
+            ("a",): (0.0, 0.5),
+            ("b",): (0.0, 0.5),
+            ("a", "b"): (0.0, 0.5),
+        },
+    )
+    assert [item.site_id for item in report.marginals] == ["a", "b"]
+    for item in report.marginals:
+        assert item.attainable_range == _lp((0.5, 0.5))
 
     exclusive = infer_site_hypotheses(
         _asu(first, second),
@@ -135,7 +198,9 @@ def test_same_marginals_admit_different_joint_distributions():
         forbidden=(("b", "a"),),
     )
     assert exclusive.status == "unique"
-    assert _weights(exclusive) == {("a",): (0.5, 0.5), ("b",): (0.5, 0.5)}
+    _assert_same_lp_values(
+        _weights(exclusive), {("a",): (0.5, 0.5), ("b",): (0.5, 0.5)}
+    )
 
 
 def test_occupancy_only_data_cannot_choose_between_candidate_elements():
@@ -143,14 +208,23 @@ def test_occupancy_only_data_cannot_choose_between_candidate_elements():
     asu = _asu(_site("x", 1.0, elements=("N", "C")), inversion=True)
     report = infer_site_hypotheses(asu, ("x",))
     assert report.status == "ambiguous"
-    assert {
-        item.configuration.assignments: item.attainable_range
-        for item in report.configurations
-    } == {(("x", "C"),): (0.0, 1.0), (("x", "N"),): (0.0, 1.0)}
+    _assert_same_lp_values(
+        {
+            item.configuration.assignments: item.attainable_range
+            for item in report.configurations
+        },
+        {(("x", "C"),): (0.0, 1.0), (("x", "N"),): (0.0, 1.0)},
+    )
     constrained = infer_site_hypotheses(asu, ("x",), expected_composition={"N": 2.0})
     assert constrained.status == "unique"
     assert constrained.configurations[0].configuration.assignments == (("x", "N"),)
-    assert dict(constrained.cell_composition) == {"C": 0.0, "N": 2.0}
+    # Cell counts are orbit multiplicity times weights fitted to the tolerance.
+    multiplicity = constrained.marginals[0].multiplicity
+    assert multiplicity == 2
+    composition = dict(constrained.cell_composition)
+    assert set(composition) == {"C", "N"}
+    assert composition["C"] == pytest.approx(0.0, abs=multiplicity * _TOL, rel=0.0)
+    assert composition["N"] == pytest.approx(2.0, abs=multiplicity * _TOL, rel=0.0)
 
 
 def test_unknown_identity_and_missing_occupancy_remain_unknown():
@@ -159,7 +233,7 @@ def test_unknown_identity_and_missing_occupancy_remain_unknown():
     report = infer_site_hypotheses(asu, ("x",))
     assert report.status == "ambiguous"
     assert report.marginals[0].observed == ObservedScalar(raw="?")
-    assert report.marginals[0].attainable_range == (0.0, 1.0)
+    assert report.marginals[0].attainable_range == _lp((0.0, 1.0))
     assert report.marginals[0].residual is None
     assert report.marginals[0].multiplicity is None
     assert report.cell_composition is None

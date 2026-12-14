@@ -1,0 +1,17 @@
+# Pins for the fixed-environment reference job (docs/numerical-testing.md, section 6).
+#
+# Used only as a pip constraints file by the `reference-environment` job in
+# .github/workflows/unit-tests.yml:
+#
+#     pip install -c .github/reference-environment.txt -e ".[test,desktop]"
+#
+# These are the libraries whose arithmetic decides the recorded end states in
+# tests/data/numerical_reference/. Changing a pin changes those values: after
+# editing this file, regenerate the reference from the job's uploaded artifact
+# and commit it in the same pull request. The reference tests compare the
+# recorded environment with the running one and fail on a mismatch.
+numpy==2.2.6
+scipy==1.15.3
+ase==3.26.0
+networkx==3.4.2
+spglib==2.5.0
