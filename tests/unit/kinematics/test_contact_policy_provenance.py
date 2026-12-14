@@ -121,11 +121,16 @@ def test_arc_sampled_extxyz_stores_one_policy_and_keeps_geometry():
     assert restored[-1].info[key] == template.info[key] == policy.to_dict()
     stream.seek(0)
     assert read(stream, format="extxyz").info[key] == policy.to_dict()
+    # ASE's extxyz writer prints positions with "%16.8f" (1e-8 A quantum); the
+    # text round trip may move a coordinate by half that quantum plus binary
+    # round-off of the magnitude. The same bound covers the Lattice header.
     for actual, reference in zip(restored, standalone, strict=True):
         assert reference.info[key] == policy.to_dict()
         assert np.array_equal(actual.arrays["mck_atom_id"], reference.arrays["mck_atom_id"])
-        np.testing.assert_allclose(actual.positions, reference.positions)
-        np.testing.assert_allclose(actual.cell, reference.cell)
+        scale = max(1.0, float(np.abs(reference.positions).max()), float(np.abs(reference.cell).max()))
+        text_atol = 0.5e-8 + 4 * np.finfo(float).eps * scale
+        np.testing.assert_allclose(actual.positions, reference.positions, rtol=0.0, atol=text_atol)
+        np.testing.assert_allclose(actual.cell, reference.cell, rtol=0.0, atol=text_atol)
         assert np.array_equal(actual.pbc, reference.pbc)
 
 

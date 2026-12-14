@@ -199,18 +199,79 @@ def test_default_metadata_passthrough_when_no_atom_indices(crystal_single_water)
     assert "Direct" in poscar.splitlines()
 
 
+# write_poscar(wrap=True) calls ase.Atoms.wrap(), i.e. ase.geometry.wrap_positions
+# with its default eps = 1e-7: fractional coordinates are shifted by +eps,
+# reduced mod 1 and shifted back, so wrapped values lie in [-eps, 1 - eps]
+# (the upper end is reached only when a value a hair below 0 rounds to 1.0
+# under the float modulo).  ASE then writes Direct coordinates with
+# "%19.16f"; the Cartesian <-> fractional conversions and that printing add
+# a few ulp of order-1 numbers, budgeted by WRAP_ROUNDOFF.
+ASE_WRAP_EPS = 1e-7
+WRAP_ROUNDOFF = 1e-15
+# Wrapping may change a coordinate only by an integer number of cell lengths.
+LATTICE_TRANSLATION_ATOL = 1e-12
+
+
+def _direct_coordinates(poscar):
+    return np.array(
+        [[float(value) for value in row.split()[:3]] for row in _coordinate_rows(poscar)]
+    )
+
+
+def _assert_wrapped_by_lattice_translation(crystal, poscar):
+    lattice = np.asarray(crystal.lattice, dtype=float)
+    atoms = crystal.to_ase()
+    coords = _direct_coordinates(poscar)
+    assert coords.shape == (len(atoms), 3)
+    lines = poscar.splitlines()
+    written_symbols = [
+        symbol
+        for symbol, count in zip(lines[5].split(), lines[6].split())
+        for _ in range(int(count))
+    ]
+    assert written_symbols == atoms.get_chemical_symbols()
+
+    input_frac = atoms.get_positions() @ np.linalg.inv(lattice)
+    shift = coords - input_frac
+    assert np.max(np.abs(shift - np.round(shift))) <= LATTICE_TRANSLATION_ATOL
+
+    assert np.all(coords >= -ASE_WRAP_EPS - WRAP_ROUNDOFF), coords
+    assert np.all(coords <= 1.0 - ASE_WRAP_EPS + WRAP_ROUNDOFF), coords
+    return coords
+
+
 def test_wrap_keeps_inside_cell(cubic_lattice_10, water_atoms):
     shifted = water_atoms.copy()
     shifted.positions += np.array([12.0, -3.0, 10.0])
     crystal = MolecularCrystal(cubic_lattice_10, [CrystalMolecule(shifted)])
 
     poscar = write_poscar(crystal, direct=True, wrap=True, sort=False)
-    coords = np.array(
-        [[float(value) for value in row.split()[:3]] for row in _coordinate_rows(poscar)]
-    )
+    coords = _assert_wrapped_by_lattice_translation(crystal, poscar)
+    # Off-face coordinates are wrapped into the open interior.
+    np.testing.assert_allclose(coords[:, 0], [0.2, 0.2757, 0.1243], rtol=0, atol=1e-12)
+    np.testing.assert_allclose(coords[:, 1], [0.7, 0.7586, 0.7586], rtol=0, atol=1e-12)
 
-    assert np.all(coords >= 0.0)
-    assert np.all(coords < 1.0)
+
+@pytest.mark.parametrize("face_A", [0.0, 10.0], ids=["lower_face", "upper_face"])
+@pytest.mark.parametrize("offset_frac", [-1e-15, 0.0, 1e-15], ids=["below", "on", "above"])
+def test_wrap_on_cell_face_follows_ase_convention(
+    cubic_lattice_10, water_atoms, face_A, offset_frac
+):
+    """Atoms within 1e-15 (fractional) of a cell face stay lattice-equivalent.
+
+    Depending on the side of the face they are printed just below 0 or just
+    above 0, never outside [-eps, 1 - eps].
+    """
+    shifted = water_atoms.copy()
+    shifted.positions += np.array([2.0, 3.0, 0.0])
+    shifted.positions[:, 2] = face_A + offset_frac * 10.0
+    crystal = MolecularCrystal(cubic_lattice_10, [CrystalMolecule(shifted)])
+
+    poscar = write_poscar(crystal, direct=True, wrap=True, sort=False)
+    coords = _assert_wrapped_by_lattice_translation(crystal, poscar)
+    # Both faces are the same lattice plane: every z ends next to 0, on the
+    # side given by the offset (the wrap convention never moves it to ~1).
+    assert np.all(np.abs(coords[:, 2]) <= abs(offset_frac) + WRAP_ROUNDOFF), coords[:, 2]
 
 
 def test_read_poscar_defaults_metadata(tmp_path):

@@ -59,6 +59,34 @@ tests/unit/           Pytest regression suite
 - The corresponding CIF must be copied to `tests/data/cif/`.
 - `xfail_reason` is allowed for known-broken cases but must be removed
   once fixed.
+- **Numerical tests state their oracle.** Pick it by the nature of the result
+  (analytic, unique numerical solution, equivalence class, feasibility search,
+  non-convex optimisation, random sampling, pure refactor) as laid out in
+  [docs/numerical-testing.md](docs/numerical-testing.md). The rules that most
+  often decide a review:
+  - Every tolerance has a unit and a reason; never loosen one, add `xfail` or
+    delete a case to make a numerical test pass. Topology, atom identity,
+    periodic images, composition and declared constraints stay exact.
+  - A quantity that is zero in exact arithmetic gets an absolute tolerance;
+    exact `==` is for copies, integers and sort keys, not for solver, linear
+    algebra or LP results.
+  - A result that is not unique (a feasibility search, a tie, a degenerate
+    eigenspace, a multi-start optimisation) is tested with an independent
+    validator on the returned object, deterministic 1e-13 perturbations of the
+    input and a negative control, not by pinning one end state, an iteration
+    count or the first of several equivalent answers.
+  - Draw random numbers from `np.random.default_rng(seed)`; assert elapsed time
+    only in a test marked `performance`; correctness tests use deterministic
+    work budgets or a patched clock.
+  - A recorded value from one machine is a change detector for the pinned
+    `reference-environment` CI job (`reference_environment` marker), never an
+    acceptance criterion elsewhere, and only for a unique result: pinned
+    libraries do not pin a non-unique one, because runner CPUs differ. A
+    same-environment old-versus-new comparison is the oracle for a pure
+    refactor and never replaces a test of the scientific property.
+  - Show that a new criterion fails when the algorithm is wrong
+    (`scripts/mutation_probe.py` or a negative control in the test) and say in
+    the pull request how.
 
 ---
 

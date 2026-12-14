@@ -41,6 +41,38 @@ establish semantic nonduplication: code review and cross-backend behavioral
 tests remain necessary.
 
 
+## Numerical tests
+
+A numerical test must fail for a scientific reason or not at all. The rules
+are in [docs/numerical-testing.md](docs/numerical-testing.md); the audit of the
+existing suite, with the status of each item, is in
+[docs/numerical-testing-audit.md](docs/numerical-testing-audit.md). In short:
+
+- choose the acceptance criterion by the mathematical nature of the result
+  (analytic, unique solution, equivalence class, feasibility search,
+  non-convex optimisation, random sampling, pure refactor), not by what the
+  code printed on your machine;
+- state every tolerance in a physical unit with a reason, use an absolute
+  tolerance for quantities that are zero in exact arithmetic, and never loosen
+  a tolerance, mark `xfail` or delete a case to turn CI green;
+- keep topology, atom identity, periodic images, composition and declared
+  constraints exact;
+- test results that are not unique (feasibility searches, ties, multi-start
+  optimisation) with an independent validator, deterministic 1e-13
+  perturbations and a negative control, and show with a mutation that the
+  criterion can fail (`scripts/mutation_probe.py`);
+- keep wall-clock limits out of correctness tests (`@pytest.mark.performance`
+  for the limit, a deterministic work budget for the correctness twin), seed
+  every random draw, and treat recorded values as change detectors for the
+  pinned `reference-environment` job only.
+
+Review bar: a numerical test that depends on round-off, enumeration order,
+library version or platform for its outcome is **P1**. CI has three
+numerical layers on top of the full suite: `numerical-stability` (every
+operating system), `reference-environment` (pinned libraries) and
+`performance` (report only); each pytest run prints the numerical environment
+in its header.
+
 ## Documentation ships with the change
 
 A pull request that changes user-facing behavior, the public API, the CLI,
