@@ -332,36 +332,126 @@ def test_orthogonal_batch_stays_on_the_fast_path():
     assert elapsed < 0.2, f"orthogonal 160^2 MIC took {elapsed:.3f}s"
 
 
-def test_near_orthogonal_half_cell_matches_the_scalar_image():
-    """A 5e-12 skew must not keep the longer component-wise image.
+def _integer_shift(fractional, image):
+    return np.rint(np.asarray(image, dtype=float) - np.asarray(fractional, dtype=float)).astype(int)
 
-    ``L = [[10, 0, 0], [5e-12, 10, 0], [0, 0, 10]]`` and ``f = (0.5, -0.25, 0)``
-    make the Gram off-diagonal small enough for the orthogonal gate, while the
-    two half-cell images differ by about 2.5e-11 Å², outside the tie window.
+
+def test_anisotropic_near_orthogonal_cell_keeps_the_shorter_image():
+    """A long unused axis must not certify a short-axis tie.
+
+    ``L = [[10, 0, 0], [5e-12, 10, 0], [0, 0, 1000]]`` and ``f = (0.5, -0.25, 0)``
+    have Gram off-diagonal 5e-11. The component-wise shift ``(-1, 0, 0)`` has
+    squared length 31.2500000000125; shift ``(0, 0, 0)`` has 31.249999999987505.
     """
+    cell = np.array([[10.0, 0.0, 0.0], [5.0e-12, 10.0, 0.0], [0.0, 0.0, 1000.0]])
+    fractional = np.array([0.5, -0.25, 0.0])
+    folded = (fractional + np.array([-1.0, 0.0, 0.0])) @ cell
+    direct = fractional @ cell
+    assert float(folded @ folded) == pytest.approx(31.2500000000125, abs=1e-12)
+    assert float(direct @ direct) == pytest.approx(31.249999999987505, abs=1e-12)
+
+    image = fractional_minimum_image(fractional, cell)
+    np.testing.assert_array_equal(_integer_shift(fractional, image), [0, 0, 0])
+    reference = minimum_image_cartesian(direct, cell)
+    np.testing.assert_allclose(image @ cell, reference, atol=1e-9)
+    np.testing.assert_allclose(image @ cell, direct, atol=1e-9)
+
+
+def test_open_axis_component_is_not_assumed_inside_half_a_cell():
+    """An unfolder open coordinate can reverse a half-cell image.
+
+    ``L = [[10, 0, 0], [5e-12, 10, 0], [0, 0, 10]]``, ``f = (0.5 - 4e-13, 2, 0)``,
+    and ``pbc = (True, False, False)``. The component-wise image is shift
+    ``(0, 0, 0)`` at squared length 425.00000000006. The shorter image is
+    ``(-1, 0, 0)`` at 424.99999999994003, and the open coordinate stays 2.
+    """
+    cell = np.array([[10.0, 0.0, 0.0], [5.0e-12, 10.0, 0.0], [0.0, 0.0, 10.0]])
+    fractional = np.array([0.5 - 4.0e-13, 2.0, 0.0])
+    pbc = (True, False, False)
+    direct = fractional @ cell
+    shorter = (fractional + np.array([-1.0, 0.0, 0.0])) @ cell
+    assert float(direct @ direct) == pytest.approx(425.00000000006, abs=1e-9)
+    assert float(shorter @ shorter) == pytest.approx(424.99999999994003, abs=1e-9)
+
+    image = fractional_minimum_image(fractional, cell, pbc)
+    np.testing.assert_array_equal(_integer_shift(fractional, image), [-1, 0, 0])
+    assert image[1] == pytest.approx(2.0)
+    reference = minimum_image_cartesian(direct, cell, pbc)
+    np.testing.assert_allclose(image @ cell, reference, atol=1e-9)
+    np.testing.assert_allclose(image @ cell, shorter, atol=1e-9)
+
+
+def test_exact_orthogonal_tie_and_near_orthogonal_split_agree():
+    """An exact half-cell stays a lexicographic tie; a skewed one does not."""
+    from molcrys_kit.utils.lattice_mic import _shifts_via_scalar, minimum_image_shifts
+
+    cubic = np.diag([10.0, 12.0, 8.0])
+    half = np.array([0.5, 0.2, -0.3])
+    exact = fractional_minimum_image(half, cubic)
+    np.testing.assert_array_equal(_integer_shift(half, exact), [-1, 0, 0])
+    scalar = minimum_image_cartesian(half @ cubic, cubic)
+    np.testing.assert_allclose(exact @ cubic, scalar, atol=1e-12)
+    fallback = _shifts_via_scalar(half.reshape(1, 3) @ cubic, cubic, np.ones(3, dtype=bool))
+    np.testing.assert_array_equal(fallback[0], [-1, 0, 0])
+    batch = minimum_image_shifts(np.vstack([half @ cubic, half @ cubic]), cubic)
+    np.testing.assert_array_equal(batch, [[-1, 0, 0], [-1, 0, 0]])
+
+    skewed = np.array([[10.0, 0.0, 0.0], [5.0e-12, 10.0, 0.0], [0.0, 0.0, 1000.0]])
+    fractional = np.array([0.5, -0.25, 0.0])
+    image = fractional_minimum_image(fractional, skewed)
+    np.testing.assert_array_equal(_integer_shift(fractional, image), [0, 0, 0])
+
+
+def test_scalar_batch_and_fallback_share_the_shortest_image():
+    from molcrys_kit.utils.lattice_mic import _active_mask, _shifts_via_scalar
+
+    cells = (
+        np.array([[10.0, 0.0, 0.0], [5.0e-12, 10.0, 0.0], [0.0, 0.0, 1000.0]]),
+        np.array([[10.0, 0.0, 0.0], [5.0e-12, 10.0, 0.0], [0.0, 0.0, 10.0]]),
+        np.diag([10.0, 12.0, 8.0]),
+    )
+    rows = np.array([
+        [0.5, -0.25, 0.0],
+        [0.5 - 4.0e-13, 2.0, 0.0],
+        [0.5, 0.5, 0.5],
+        [1.5, -2.5, 0.1],
+        [0.2, -0.3, 4.0],
+    ])
+    masks = (
+        None,
+        (True, True, True),
+        (True, True, False),
+        (True, False, True),
+        (False, True, True),
+        (True, False, False),
+        (False, False, True),
+    )
+    for lattice in cells:
+        for pbc in masks:
+            batch = fractional_minimum_image(rows, lattice, pbc)
+            mask = _active_mask(True if pbc is None else pbc)
+            fallback = _shifts_via_scalar(rows @ lattice, lattice, mask)
+            for row, sample in enumerate(rows):
+                scalar = minimum_image_cartesian(sample @ lattice, lattice, pbc)
+                np.testing.assert_array_equal(
+                    _integer_shift(sample, batch[row]),
+                    fallback[row],
+                )
+                np.testing.assert_allclose(batch[row] @ lattice, scalar, atol=1e-9)
+                via_fallback = sample @ lattice + fallback[row] @ lattice
+                np.testing.assert_allclose(via_fallback, scalar, atol=1e-9)
+                if pbc is not None:
+                    open_axes = np.flatnonzero(~np.asarray(pbc, dtype=bool))
+                    np.testing.assert_allclose(batch[row, open_axes], sample[open_axes])
+
+
+def test_near_orthogonal_shell_uses_the_exact_walk():
     from molcrys_kit.utils.lattice_mic import (
         cartesian_offsets_within,
         translations_within_cartesian,
     )
 
     cell = np.array([[10.0, 0.0, 0.0], [5.0e-12, 10.0, 0.0], [0.0, 0.0, 10.0]])
-    fractional = np.array([0.5, -0.25, 0.0])
-    direct = fractional @ cell
-    folded = (fractional + np.array([-1.0, 0.0, 0.0])) @ cell
-    assert float(direct @ direct) < float(folded @ folded)
-    got = fractional_minimum_image(fractional, cell)
-    reference = minimum_image_cartesian(direct, cell)
-    np.testing.assert_allclose(got @ cell, reference, atol=1e-8)
-    np.testing.assert_allclose(got @ cell, direct, atol=1e-8)
-
-    rng = np.random.default_rng(5)
-    samples = np.vstack([fractional, rng.normal(size=(24, 3))])
-    for pbc in (None, (True, True, False), (True, False, True), (False, True, True)):
-        images = fractional_minimum_image(samples, cell, pbc)
-        for row, sample in enumerate(samples):
-            scalar = minimum_image_cartesian(sample @ cell, cell, pbc)
-            np.testing.assert_allclose(images[row] @ cell, scalar, atol=1e-8)
-
     radius = 15.0
     mask = np.ones(3, dtype=bool)
     shell = cartesian_offsets_within(cell, mask, radius)
@@ -372,6 +462,12 @@ def test_near_orthogonal_half_cell_matches_the_scalar_image():
     ]
     assert len(shell) == len(walked)
 
+    def _rounded(item):
+        return tuple(np.round(item, 8))
+
+    for left, right in zip(sorted(shell, key=_rounded), sorted(walked, key=_rounded)):
+        np.testing.assert_allclose(left, right, atol=1e-8)
+
 
 def test_exact_orthogonal_batch_skips_the_general_walk(monkeypatch):
     from molcrys_kit.utils import lattice_mic
@@ -381,10 +477,11 @@ def test_exact_orthogonal_batch_skips_the_general_walk(monkeypatch):
 
     monkeypatch.setattr(lattice_mic, "translations_within_cartesian", refuse)
     images = fractional_minimum_image(
-        np.array([[0.5, 0.2, -0.3], [1.2, -0.4, 0.1]]),
+        np.array([[0.2, -0.3, 0.1], [1.2, -0.4, 0.1]]),
         np.diag([10.0, 12.0, 8.0]),
     )
-    np.testing.assert_allclose(images[0], [-0.5, 0.2, -0.3])
+    np.testing.assert_allclose(images[0], [0.2, -0.3, 0.1])
+    np.testing.assert_allclose(images[1], [0.2, -0.4, 0.1])
 
 
 def test_replica_site_image_survives_a_later_miss():

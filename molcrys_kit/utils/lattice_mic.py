@@ -21,6 +21,13 @@ rows. Non-periodic axes and zero-length rows are skipped. When the 3×3 cell
 determinant is below :data:`~molcrys_kit.constants.config.LATTICE_MIC_CELL_DET_EPS`,
 fractional rounding is not used as a search bound, but enumeration on usable
 rows still runs when periodic axes remain.
+
+A component-wise fold is kept only when the Gram bound in
+:func:`_fast_fold_is_certified` proves that image is the unique shortest one.
+The bound uses the actual displacement, including components on open axes.
+Anything near a tie, or any cell that is not strictly diagonal, goes to the
+general catalog. The per-axis shell is used only when the Gram off-diagonal
+is a numerical zero.
 """
 
 from __future__ import annotations
@@ -300,11 +307,10 @@ def _unimodular_reduction(cell: np.ndarray, mask: np.ndarray) -> np.ndarray:
 
 
 def _metric_is_orthogonal(cell: np.ndarray) -> bool:
-    """True when distinct cell rows are orthogonal down to CIF-scale noise.
+    """True when distinct cell rows are close enough to try a folded candidate.
 
-    This only admits the component-wise fast path. A residual cross term can
-    still reverse two images that sit on a half-cell boundary, so that path
-    rechecks those rows unless :func:`_orthogonal_fold_is_exact` holds.
+    Passing this test does not accept the candidate. :func:`_fast_fold_is_certified`
+    checks each displacement. A real interaxial angle still skips the candidate.
     """
     metric = cell @ cell.T
     off = np.array(metric, copy=True)
@@ -313,35 +319,56 @@ def _metric_is_orthogonal(cell: np.ndarray) -> bool:
     return bool(np.max(np.abs(off)) <= 1e-12 * max(scale, 1.0))
 
 
-def _metric_cross_bias(cell: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Per-axis cross-term bound and the diagonal of ``cell @ cell.T``.
-
-    Moving one fractional coordinate by 1 changes the squared length by the
-    corresponding row of the metric. The off-diagonal part of that row, with
-    every other coordinate at most 1/2, is at most half the returned bias.
-    """
+def _gram_off_diagonal_is_numerical_zero(cell: np.ndarray) -> bool:
+    """True when ``cell @ cell.T`` is diagonal down to a few ulps."""
     metric = np.asarray(cell, dtype=float) @ np.asarray(cell, dtype=float).T
     off = np.abs(metric)
     np.fill_diagonal(off, 0.0)
-    return off.sum(axis=1), np.diag(metric)
+    scale = max(float(np.max(np.abs(np.diag(metric)))), 1.0)
+    return bool(np.max(off) <= 8.0 * np.finfo(float).eps * scale)
 
 
-def _orthogonal_fold_is_exact(diag: np.ndarray, bias: np.ndarray) -> bool:
-    """True when cross terms cannot beat :func:`_tie_window` at a half-cell."""
-    length2 = 0.25 * float(np.max(np.maximum(diag, 1.0)))
-    return float(np.max(bias)) <= _tie_window(length2, length2)
+def _fast_fold_is_certified(cell: np.ndarray, mask: np.ndarray, folded: np.ndarray) -> np.ndarray:
+    """Whether each folded row is the unique shortest image.
 
+    ``G = L L.T`` and ``q = G r`` for the folded fractional row ``r``. On the
+    periodic axes,
 
-def _half_cell_margins(diag: np.ndarray, bias: np.ndarray) -> np.ndarray:
-    """Fractional distance from ±1/2 inside which the cross term can win."""
-    return 0.5 * bias / np.maximum(diag, 1.0)
+    ``d_i = G_ii - sum_{j in P, j != i} |G_ij|``.
+
+    For every nonzero periodic integer translation ``t``,
+
+    ``(r+t)^T G (r+t) - r^T G r >= sum_i (d_i - 2|q_i|) |t_i|``.
+
+    A strictly positive right-hand side, above the roundoff of those terms,
+    proves the fold is the only shortest image. Open-axis components of ``r``
+    stay in ``q`` and are not assumed to lie in ``[-1/2, 1/2]``.
+    """
+    gram = np.asarray(cell, dtype=float) @ np.asarray(cell, dtype=float).T
+    periodic = np.asarray(mask, dtype=bool) & (
+        np.linalg.norm(cell, axis=1) > LATTICE_MIC_ROW_NORM_EPS
+    )
+    query = folded @ gram
+    diagonal = np.diag(gram)
+    off = np.abs(gram)
+    np.fill_diagonal(off, 0.0)
+    bias = off @ periodic.astype(float)
+    dominance = diagonal - bias
+    slack = dominance - 2.0 * np.abs(query)
+    guard = 32.0 * np.finfo(float).eps * (
+        np.abs(diagonal) + bias + 2.0 * np.abs(query) + 1.0
+    )
+    safe = slack > guard
+    required = np.broadcast_to(periodic, safe.shape)
+    return np.all(safe | ~required, axis=1)
 
 
 def cartesian_offsets_within(cell, pbc, radius: float) -> list[np.ndarray]:
     """Nonzero ``S @ cell`` with ``||S @ cell|| < radius``.
 
-    An orthogonal metric uses the per-axis bound ``|n_i| < radius / ||row_i||``.
-    A wider or skewed cell keeps the general lattice walk.
+    A numerically diagonal Gram matrix uses the per-axis bound
+    ``|n_i| < radius / ||row_i||``. Any larger cross term keeps the general
+    lattice walk.
     """
     matrix = np.asarray(cell, dtype=float).reshape(3, 3)
     mask = _active_mask(pbc)
@@ -358,10 +385,11 @@ def cartesian_offsets_within(cell, pbc, radius: float) -> list[np.ndarray]:
 
 
 def _orthogonal_offset_box(cell, mask, radius):
-    if not _metric_is_orthogonal(cell):
-        return None
-    diag_bias = _metric_cross_bias(cell)
-    if not _orthogonal_fold_is_exact(*diag_bias):
+    """Per-axis shell. Only a numerically diagonal metric may use it.
+
+    Any larger cross term goes back to :func:`translations_within_cartesian`.
+    """
+    if not _gram_off_diagonal_is_numerical_zero(cell):
         return None
     ranges = []
     for axis in range(3):
@@ -515,21 +543,12 @@ def _fractional_shifts(frac, cell, mask) -> np.ndarray:
         return _shifts_via_scalar(frac @ cell, cell, mask)
     if _metric_is_orthogonal(cell):
         shifts = _orthogonal_shifts(frac, cell, mask)
-        bias, diag = _metric_cross_bias(cell)
-        if _orthogonal_fold_is_exact(diag, bias):
-            return shifts
-        margins = _half_cell_margins(diag, bias)
-        folded = frac + shifts
-        lengths = np.linalg.norm(cell, axis=1)
-        active = np.flatnonzero(mask & (lengths > LATTICE_MIC_ROW_NORM_EPS))
-        near = np.zeros(count, dtype=bool)
-        for axis in active:
-            near |= (0.5 - np.abs(folded[:, axis])) <= margins[axis]
-        if not np.any(near):
+        certified = _fast_fold_is_certified(cell, mask, frac + shifts)
+        if np.all(certified):
             return shifts
         shifts = np.array(shifts, copy=True)
-        shifts[near] = _apply_catalog(
-            frac[near], cell, mask, _general_catalog(cell, mask)
+        shifts[~certified] = _apply_catalog(
+            frac[~certified], cell, mask, _general_catalog(cell, mask)
         )
         return shifts
     return _apply_catalog(frac, cell, mask, _general_catalog(cell, mask))
