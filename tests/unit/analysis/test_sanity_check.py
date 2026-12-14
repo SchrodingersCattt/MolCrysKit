@@ -549,6 +549,28 @@ class TestPeriodicContactCounting:
         assert check_intramolecular_overlap(chain).passed
         assert check_covalent_degree(chain).passed
 
+    def test_vdw_scale_must_be_finite_and_nonnegative(self):
+        crystal = _chain("C", [[0.0, 0.5, 0.5]], a=2.50)
+        for bad in (float("nan"), float("inf"), float("-inf"), -0.1, True):
+            with pytest.raises(ValueError, match="vdw_scale"):
+                check_intramolecular_overlap(crystal, vdw_scale=bad)
+        assert check_intramolecular_overlap(crystal, vdw_scale=0.0).passed
+        widened = check_intramolecular_overlap(crystal, vdw_scale=1.0)
+        assert not widened.passed
+
+    def test_skew_cell_and_open_axis_keep_the_image_resolved_degree(self):
+        """A short image counts on a skew cell, and an open axis does not."""
+        skew = np.array([[1.54, 0.2, 0.1], [0.3, 10.0, 0.0], [0.1, 0.4, 12.0]])
+        atoms = Atoms("C", positions=[[0.0, 5.0, 6.0]], cell=skew, pbc=True)
+        assert _degrees(MolecularCrystal.from_ase(atoms), "C") == [2]
+
+        open_along_the_bond = Atoms(
+            "C", positions=[[0.0, 5.0, 6.0]], cell=skew, pbc=(False, True, True)
+        )
+        isolated = check_covalent_degree(MolecularCrystal.from_ase(open_along_the_bond))
+        assert isolated.passed
+        assert isolated.details["violations"] == []
+
 
 class TestCheckTopologyPreservation:
     def test_same_structure(self, simple_crystal):

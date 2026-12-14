@@ -27,8 +27,8 @@ from __future__ import annotations
 from collections import Counter
 from dataclasses import dataclass, field
 from functools import reduce
-from math import gcd
-from typing import Any, Sequence
+from math import gcd, isfinite
+from typing import Any, Collection, Sequence
 
 import numpy as np
 from ase.neighborlist import neighbor_list
@@ -968,6 +968,30 @@ def _covalent_neighborhood(crystal, atoms, i_idx, j_idx, distances, shifts):
     return contacts, neighbors
 
 
+def _is_isolated_terminal_contact(
+    left: int,
+    right: int,
+    offset: Offset,
+    neighbors: Sequence[set],
+    symbols: Sequence[str],
+    terminal_elements: Collection[str],
+) -> bool:
+    """True when two distinct terminals are each other's only covalent neighbour.
+
+    ``neighbors[atom]`` holds ``(neighbour, offset from atom)`` for each covalent
+    contact. A contact of an atom with its own image is not this diatomic.
+    The nonbonded-contact check uses the same test, with its own terminal set.
+    """
+    if left == right:
+        return False
+    if symbols[left] not in terminal_elements or symbols[right] not in terminal_elements:
+        return False
+    return (
+        neighbors[left] == {(right, offset)}
+        and neighbors[right] == {(left, _negated(offset))}
+    )
+
+
 def _is_isolated_diatomic_contact(
     key: Contact,
     neighbors: Sequence[set],
@@ -975,14 +999,24 @@ def _is_isolated_diatomic_contact(
     policy: CovalentDegreePolicy,
 ) -> bool:
     """True when the contact is a lone terminal–terminal diatomic (e.g. isolated H2)."""
-    i, j, offset = key
-    if i == j:
-        return False
-    if symbols[i] not in policy.terminal_elements:
-        return False
-    if symbols[j] not in policy.terminal_elements:
-        return False
-    return neighbors[i] == {(j, offset)} and neighbors[j] == {(i, _negated(offset))}
+    left, right, offset = key
+    return _is_isolated_terminal_contact(
+        left, right, offset, neighbors, symbols, policy.terminal_elements
+    )
+
+
+def _nonnegative_vdw_scale(value) -> float:
+    """Finite overlap scale of at least zero.
+
+    Zero is accepted and turns the floor off: no distance is strictly below
+    zero. NaN, infinities, booleans, and negative scales raise ``ValueError``.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.floating, np.integer)):
+        raise ValueError("vdw_scale must be a finite number >= 0")
+    number = float(value)
+    if not isfinite(number) or number < 0.0:
+        raise ValueError("vdw_scale must be a finite number >= 0")
+    return number
 
 
 def _intramolecular_overlap_records(
@@ -1110,7 +1144,9 @@ def _neighbor_list_for_sanity(atoms, *, vdw_scale: float | None = None):
     above the config default has to widen this search, or pairs inside the
     requested window never reach the check.
     """
-    scale = float(_get_config("intramolecular_nonbonded_vdw_scale", vdw_scale))
+    scale = _nonnegative_vdw_scale(
+        _get_config("intramolecular_nonbonded_vdw_scale", vdw_scale)
+    )
     symbols = atoms.get_chemical_symbols()
     radii = np.array([ATOMIC_RADII.get(sym, 0.7) for sym in symbols], dtype=float)
     bond_scale = BONDING_CONFIG["NON_METAL_THRESHOLD_FACTOR"]
@@ -1133,7 +1169,9 @@ def check_intramolecular_overlap(
     search uses that same scale. Ordinary covalent bonds are exempt. A
     perceived bond between two terminal elements remains an overlap when it is
     not an isolated diatomic (shared-contact exception). A one-atom repeat is
-    checked against its own periodic image.
+    checked against its own periodic image. A scale of zero turns the floor
+    off. A scale that is not a finite number of at least zero raises
+    ``ValueError``.
 
     Parameters
     ----------
@@ -1141,7 +1179,7 @@ def check_intramolecular_overlap(
         Structure to validate.
     vdw_scale : float, optional
         Scale applied to the sum of van der Waals radii. Default from config
-        (0.5).
+        (0.5). Must be finite and at least zero. Zero disables the floor.
     policy : CovalentDegreePolicy, optional
         Supplies the terminal-element set used for the shared-contact exception.
 
@@ -1151,7 +1189,9 @@ def check_intramolecular_overlap(
         ``details`` contains ``contacts``, ``vdw_scale_used``.
     """
     policy = policy or DEFAULT_COVALENT_DEGREE_POLICY
-    vdw_scale = _get_config("intramolecular_nonbonded_vdw_scale", vdw_scale)
+    vdw_scale = _nonnegative_vdw_scale(
+        _get_config("intramolecular_nonbonded_vdw_scale", vdw_scale)
+    )
     mc = _ensure_molecular_crystal(crystal)
     atoms = mc.to_ase()
     if "molecule_index" not in atoms.arrays or len(atoms) == 0:

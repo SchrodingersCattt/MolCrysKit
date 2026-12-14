@@ -8,7 +8,8 @@
   `vdw_scale`, so a scale above the default can see contacts the default
   cutoff used to drop. A one-atom periodic repeat is checked for a covalent
   contact with its own image. An isolated atom whose degree is zero is still
-  not an exact-degree failure.
+  not an exact-degree failure. The scale must be finite and at least zero;
+  zero turns the overlap floor off.
 - `get_surface_basis` finds a basis for every plane. Planes with a negative `l`
   and an `h` or `k` of magnitude 3 or more, such as (-3, 0, -1) or (0, -4, -1),
   raised `ValueError` ("Could not find a suitable stacking vector"); eight of
