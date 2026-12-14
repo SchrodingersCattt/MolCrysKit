@@ -1074,9 +1074,19 @@ def test_acceptance_rejects_a_non_finite_tolerance(chart):
             )
     with pytest.raises(ConstraintError, match="tolerance"):
         VolumeRatioBound(0.5, 0.9).accepts_trace(0.0, tolerance=float("nan"))
-    for bad in (0, -1, True, 1.5):
+    for bad in (
+        0,
+        -1,
+        True,
+        np.bool_(True),
+        1.5,
+        float("inf"),
+        float("-inf"),
+        np.float64(2.0),
+    ):
         with pytest.raises(ConstraintError, match="max_iterations"):
             members.project(violated, max_iterations=bad)
+    assert members.project(violated, max_iterations=np.int64(8)).status is not None
 
     projected = members.project(violated, tolerance=1e-9)
     assert projected.status is not ProjectionStatus.UNCHANGED

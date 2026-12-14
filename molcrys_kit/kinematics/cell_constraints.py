@@ -1259,16 +1259,21 @@ def _acceptance_tolerance(tolerance: float) -> float:
 
 
 def _iteration_budget(max_iterations: int) -> int:
-    """Positive integer iteration budget. Booleans and truncating casts are refused."""
-    if isinstance(max_iterations, bool):
+    """Positive integer iteration budget.
+
+    Only a Python ``int`` or a NumPy integer is accepted. Booleans, NumPy
+    booleans, floats (including values that happen to be integral), and
+    infinities are refused. ``int(float('inf'))`` raises ``OverflowError``,
+    so the type is checked before any cast.
+    """
+    if isinstance(max_iterations, (bool, np.bool_)):
         raise ConstraintError("max_iterations must be a positive integer")
-    try:
+    if isinstance(max_iterations, (int, np.integer)):
         value = int(max_iterations)
-    except (TypeError, ValueError):
-        raise ConstraintError("max_iterations must be a positive integer") from None
-    if value < 1 or value != max_iterations:
-        raise ConstraintError("max_iterations must be a positive integer")
-    return value
+        if value < 1:
+            raise ConstraintError("max_iterations must be a positive integer")
+        return value
+    raise ConstraintError("max_iterations must be a positive integer")
 
 
 def _max_violation(
