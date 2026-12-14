@@ -34,6 +34,28 @@
   the total only when `atom_mapping_count_complete` is true. An explicit
   basis outside the strain bound is not included in
   `cells_within_strain_tolerance`.
+- `get_surface_basis` finds a basis for every plane. Planes with a negative `l`
+  and an `h` or `k` of magnitude 3 or more, such as (-3, 0, -1) or (0, -4, -1),
+  raised `ValueError` ("Could not find a suitable stacking vector"); eight of
+  the 728 planes with indices from -4 to 4. Results for the other planes are
+  unchanged.
+- `optimize_kinematic_states` and `optimize_kinematic_path` report an exhausted
+  `max_wall_seconds` when the clock reading equals the deadline, as the solver
+  and the interval scanner already did. A zero budget used to run on when the
+  clock had not ticked since the call started (Windows `time.monotonic`
+  advances in 15.6 ms steps; 145 of 300 zero-budget calls ran on).
+- `rotation_to_axis_angle` resolves small angles. A rotation of 1e-8 rad used
+  to read as zero, and the round-off of an identity matrix as an angle of up to
+  5e-8 rad about an arbitrary axis, which made `interpolate_coframe` of a
+  molecule onto itself fail its endpoint check for some positions in the cell.
+  Angles just short of π keep the sense of the turn, down to about 1e-14 rad
+  from a half turn.
+- `se3_exp`, `se3_log` and the SO(3) Jacobians behind the `se3_screw` path keep
+  a translation exact for small rotations. `(1 - cos t) / t²` is zero for
+  `t < 1.5e-8`, so a rotation of 1e-8 rad moved a 10 Å translation by up to
+  4e-8 Å, and `interpolate_coframe(mode="rigid")` missed its end structure by
+  twice `COFRAME_ENDPOINT_TOLERANCE_A`. The inverse Jacobian also lost digits
+  just short of a half turn (an error of 7e-9 at 1e-8 rad from it).
 - Molecule and atom edits keep the graph offsets of bonds recovered
   after ASE wrapping. Rotations use the intact finite molecule's centroid
   or centre of mass. Bond roles survive coordinate changes and replication.

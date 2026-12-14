@@ -2094,7 +2094,14 @@ def optimize_kinematic_states(
     )
 
     def check_deadline():
-        if deadline is not None and time.monotonic() > deadline:
+        # The budget is spent when the reading reaches the deadline (``>=``, as
+        # in solver.py and operations/kinematic_interval.py). A clock that has
+        # not advanced spends nothing by itself: with a positive budget its
+        # reading is still short of the deadline. It does spend a zero budget,
+        # whose deadline is the reading taken at the start of the call, and
+        # Windows ``time.monotonic`` advances in 15.6 ms steps, so that is the
+        # reading the first check often sees.
+        if deadline is not None and time.monotonic() >= deadline:
             raise _BudgetExhausted("max_wall_seconds exceeded")
     history: list[float] = []
     screen: _ContactScreen | None = None
@@ -2291,8 +2298,7 @@ def optimize_kinematic_states(
         back through the rotation retraction and then multiplied by
         ``search_scale``.
         """
-        if deadline is not None and time.monotonic() > deadline:
-            raise _BudgetExhausted("max_wall_seconds exceeded")
+        check_deadline()
         physical = physical_offsets(search_offsets)
         states_now = states_from(physical)
         if screen is not None:

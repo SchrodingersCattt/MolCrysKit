@@ -36,6 +36,9 @@ _EXPORTS = {
     "write_periodic_bundle": (".periodic_bundle", "write_periodic_bundle"),
     "from_pymatgen_structure": (".pymatgen_io", "from_pymatgen_structure"),
     "to_pymatgen_structure": (".pymatgen_io", "to_pymatgen_structure"),
+    "available_neb_input_writers": (".neb_input", "available_neb_input_writers"),
+    "register_neb_input_writer": (".neb_input", "register_neb_input_writer"),
+    "write_neb_input": (".neb_input", "write_neb_input"),
 }
 
 __all__ = list(_EXPORTS)

@@ -159,13 +159,19 @@ def test_custom_arrays_round_trip(simple_crystal, tmp_xyz):
 
 
 def test_forces_round_trip(simple_crystal, tmp_xyz):
-    forces = np.random.randn(simple_crystal.get_total_nodes(), 3)
+    rng = np.random.default_rng(20261212)
+    forces = rng.standard_normal((simple_crystal.get_total_nodes(), 3))
     with CrystalTrajectory(tmp_xyz, "w") as traj:
         traj.write(simple_crystal, forces=forces)
 
     reader = CrystalTrajectory(tmp_xyz, "r")
     f_read = reader[0].to_ase().calc.results["forces"]
-    assert np.allclose(f_read, forces)
+    assert f_read.shape == forces.shape
+    # ASE's extxyz writer prints float per-atom arrays with "%16.8f", so each
+    # component is rounded to the nearest 1e-8 eV/A: allow half that quantum
+    # plus decimal-to-binary round-off of the magnitude involved.
+    atol = 0.5e-8 + 4 * np.finfo(float).eps * max(1.0, float(np.abs(forces).max()))
+    np.testing.assert_allclose(f_read, forces, rtol=0.0, atol=atol)
 
 
 # ---------------------------------------------------------------------------

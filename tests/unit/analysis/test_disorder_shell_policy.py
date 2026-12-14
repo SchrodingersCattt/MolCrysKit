@@ -1295,9 +1295,42 @@ def test_split_apical_ligands_keep_one_per_side():
     assert kept.count("N") == 4
 
 
-def test_major_policy_stays_fast_on_a_long_partial_chain():
-    """Twenty occupancy classes along a chain must not scale like atom pairs."""
-    carbons = 2000
+class _PolicyWork:
+    """Deterministic work counters for :func:`disorder_realizations`.
+
+    ``pair_rows`` counts displacement rows passed through ``_Metric.vectors``
+    (every bond and clash distance, batched or single); ``pair_distance``
+    counts scalar ``_pair_distance`` calls; ``class_pairs`` counts
+    ``_classes_compete`` calls (occupancy-class comparisons).
+    """
+
+    def __init__(self, monkeypatch):
+        from molcrys_kit.analysis.disorder import policy
+
+        self.counts = {"pair_rows": 0, "pair_distance": 0, "class_pairs": 0}
+        vectors = policy._Metric.vectors
+        pair_distance = policy._pair_distance
+        classes_compete = policy._classes_compete
+        counts = self.counts
+
+        def counted_vectors(metric, deltas):
+            counts["pair_rows"] += int(np.asarray(deltas).size // 3)
+            return vectors(metric, deltas)
+
+        def counted_pair_distance(*args, **kwargs):
+            counts["pair_distance"] += 1
+            return pair_distance(*args, **kwargs)
+
+        def counted_classes_compete(*args, **kwargs):
+            counts["class_pairs"] += 1
+            return classes_compete(*args, **kwargs)
+
+        monkeypatch.setattr(policy._Metric, "vectors", counted_vectors)
+        monkeypatch.setattr(policy, "_pair_distance", counted_pair_distance)
+        monkeypatch.setattr(policy, "_classes_compete", counted_classes_compete)
+
+
+def _long_partial_chain(carbons: int) -> Atoms:
     occupancy_values = np.linspace(0.30, 0.49, 20)
     symbols = []
     positions = []
@@ -1316,10 +1349,45 @@ def test_major_policy_stays_fast_on_a_long_partial_chain():
         pbc=False,
     )
     _tag(atoms, occupancies)
-    started = time.perf_counter()
+    return atoms
+
+
+def _major_quietly(atoms: Atoms, **kwargs):
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", UnresolvedDisorderWarning)
-        major = disorder_realizations(atoms, "major")[0]
+        return disorder_realizations(atoms, "major", **kwargs)[0]
+
+
+def test_major_policy_does_linear_work_on_a_long_partial_chain(monkeypatch):
+    """Twenty occupancy classes along a chain must not scale like atom pairs.
+
+    Deterministic work count instead of wall clock. Today 2000 carbons (4000
+    atoms) cost 9996 bond-candidate rows, no scalar pair distances, and
+    C(20, 2) = 190 class comparisons, independent of chain length; 1000
+    carbons cost 4996 rows. All-pairs work would be about 8e6 rows.
+    """
+    work = {}
+    for carbons in (1000, 2000):
+        atoms = _long_partial_chain(carbons)
+        counter = _PolicyWork(monkeypatch)
+        major = _major_quietly(atoms)
+        monkeypatch.undo()
+        assert major.drops_atoms is False
+        work[carbons] = dict(counter.counts)
+        n_atoms = len(atoms)
+        assert counter.counts["pair_rows"] <= 5 * n_atoms, work
+        assert counter.counts["pair_distance"] <= n_atoms, work
+        assert counter.counts["class_pairs"] <= 190, work
+    for key in ("pair_rows", "pair_distance"):
+        assert work[2000][key] <= 2.5 * max(work[1000][key], 1), work
+
+
+@pytest.mark.performance
+def test_major_policy_stays_fast_on_a_long_partial_chain():
+    """Twenty occupancy classes along a chain must not scale like atom pairs."""
+    atoms = _long_partial_chain(2000)
+    started = time.perf_counter()
+    major = _major_quietly(atoms)
     elapsed = time.perf_counter() - started
 
     assert major.drops_atoms is False
@@ -1549,20 +1617,44 @@ def _orientation_grid(n_sites: int) -> Atoms:
     return _tag(atoms, occupancies)
 
 
+def _assert_one_orientation_per_centre(atoms: Atoms, major, n_sites: int) -> None:
+    hydrogens = sum(
+        symbol == "H" and bool(keep)
+        for symbol, keep in zip(atoms.get_chemical_symbols(), major.mask)
+    )
+    assert hydrogens == n_sites * 4
+
+
+def test_atom_level_orientation_search_work_grows_linearly(monkeypatch):
+    """Four times as many centres stays far below a quadratic cost.
+
+    Deterministic work count instead of wall clock. Today 40 and 160 centres
+    cost 15680 and 62720 minimum-image rows and 320 and 1280 scalar pair
+    distances: exactly 4x for 4x the centres. Quadratic work would be 16x.
+    """
+    work = {}
+    for n_sites in (40, 160):
+        atoms = _orientation_grid(n_sites)
+        counter = _PolicyWork(monkeypatch)
+        major = _major_quietly(atoms, minimum_image=True)
+        monkeypatch.undo()
+        _assert_one_orientation_per_centre(atoms, major, n_sites)
+        work[n_sites] = dict(counter.counts)
+        assert counter.counts["pair_rows"] <= 1000 * n_sites, work
+        assert counter.counts["pair_distance"] <= 20 * n_sites, work
+    for key in ("pair_rows", "pair_distance"):
+        assert work[160][key] <= 6 * max(work[40][key], 1), work
+
+
+@pytest.mark.performance
 def test_atom_level_orientation_search_scales_gently():
     """Four times as many centres stays far below a quadratic cost."""
 
     def _elapsed(n_sites: int) -> float:
         atoms = _orientation_grid(n_sites)
         started = time.perf_counter()
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UnresolvedDisorderWarning)
-            major = disorder_realizations(atoms, "major", minimum_image=True)[0]
-        hydrogens = sum(
-            symbol == "H" and bool(keep)
-            for symbol, keep in zip(atoms.get_chemical_symbols(), major.mask)
-        )
-        assert hydrogens == n_sites * 4
+        major = _major_quietly(atoms, minimum_image=True)
+        _assert_one_orientation_per_centre(atoms, major, n_sites)
         return time.perf_counter() - started
 
     small = _elapsed(40)

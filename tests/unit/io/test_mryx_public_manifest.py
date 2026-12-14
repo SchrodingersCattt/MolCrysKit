@@ -106,42 +106,93 @@ def test_stable_gzip_derivation_is_independent_of_wall_clock(monkeypatch):
     assert first == second
 
 
-def test_bundled_fixture_matches_deterministic_gzip_payload():
+# Deflate streams are not unique: zlib, zlib-ng and other builds may emit
+# different (equally valid) level-9 bytes for the same payload.  Across
+# builds the contract is therefore the gzip header fields, the trailer
+# (CRC-32 and size of the payload, both build independent), the decompressed
+# payload and what the reader makes of it.  Byte identity of the deflate
+# body is asserted only within one process, where the zlib build is fixed.
+# The manifest pins the committed file through derived_sha256 (checked by
+# resolve_bundled_fixture); it records no separate payload digest.
+_GZIP_HEADER_LEN = 10
+_GZIP_TRAILER_LEN = 8
+
+
+def _read_mryx(path):
+    import warnings
+
+    from molcrys_kit.io import read_mryx_atoms
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", UserWarning)
+        return read_mryx_atoms(path)
+
+
+def test_bundled_fixture_matches_deterministic_gzip_payload(tmp_path):
     import gzip
+
+    import numpy as np
 
     derive = _derive_module()
     entry = json.loads(MANIFEST.read_text(encoding="utf-8"))["fixtures"][0]
-    bundled = _fixture_paths().resolve_bundled_fixture(entry)
-    payload = gzip.decompress(bundled.read_bytes())
+    # Fails closed unless the committed bytes match the manifest derived_sha256.
+    bundled_path = _fixture_paths().resolve_bundled_fixture(entry)
+    bundled = bundled_path.read_bytes()
+    payload = gzip.decompress(bundled)
+
     recompressed = derive.stable_gzip_compress(payload)
-    assert recompressed == bundled.read_bytes()
+    # Same process, same zlib build: the derivation is byte-deterministic.
+    assert derive.stable_gzip_compress(payload) == recompressed
+
+    assert recompressed[:_GZIP_HEADER_LEN] == bundled[:_GZIP_HEADER_LEN]
+    assert recompressed[-_GZIP_TRAILER_LEN:] == bundled[-_GZIP_TRAILER_LEN:]
+    assert gzip.decompress(recompressed) == payload
+
+    rewritten = tmp_path / "recompressed.mryx"
+    rewritten.write_bytes(recompressed)
+    got, want = _read_mryx(rewritten), _read_mryx(bundled_path)
+    tier = entry["tier_a_expectations"]
+    assert len(got) == len(want) == tier["n_atoms"]
+    assert got.get_chemical_symbols() == want.get_chemical_symbols()
+    np.testing.assert_array_equal(got.get_positions(), want.get_positions())
+    np.testing.assert_array_equal(np.asarray(got.cell), np.asarray(want.cell))
+    assert got.info["mryx"].get("label") == tier["structure_label"]
 
 
-def test_anonymize_upstream_twice_yields_identical_bytes(monkeypatch):
-    derive = _derive_module()
-    entry = json.loads(MANIFEST.read_text(encoding="utf-8"))["fixtures"][0]
-    bundled = _fixture_paths().resolve_bundled_fixture(entry)
-    # Round-trip: bundled → replace label back → anonymize again → same bundled bytes.
+def test_anonymize_upstream_twice_yields_identical_bytes(monkeypatch, tmp_path):
     import gzip
 
-    xml = gzip.decompress(bundled.read_bytes()).decode("utf-8")
+    import numpy as np
+
+    derive = _derive_module()
+    entry = json.loads(MANIFEST.read_text(encoding="utf-8"))["fixtures"][0]
+    bundled_path = _fixture_paths().resolve_bundled_fixture(entry)
+    bundled = bundled_path.read_bytes()
+    # Round-trip: bundled → replace label back → anonymize again → same payload.
+    xml = gzip.decompress(bundled).decode("utf-8")
     anon = entry["anonymization"]["replaces_structure_label"]
     raw = entry["anonymization"]["removed_identifiers"][0]
     restored = xml.replace(anon, raw)
     upstream_like = derive.stable_gzip_compress(restored.encode("utf-8"))
     monkeypatch.setattr("time.time", lambda: 100.0)
-    first = derive.anonymize_upstream_bytes(
-        upstream_like,
-        entry["anonymization"]["removed_identifiers"][0],
-        entry["anonymization"]["replaces_structure_label"],
-    )
+    first = derive.anonymize_upstream_bytes(upstream_like, raw, anon)
     monkeypatch.setattr("time.time", lambda: 9_999_999_999.0)
-    second = derive.anonymize_upstream_bytes(
-        upstream_like,
-        entry["anonymization"]["removed_identifiers"][0],
-        entry["anonymization"]["replaces_structure_label"],
-    )
-    assert first == second == bundled.read_bytes()
+    second = derive.anonymize_upstream_bytes(upstream_like, raw, anon)
+    # Same process: byte-identical regardless of wall clock.
+    assert first == second
+
+    # Across zlib builds: same header fields, trailer and decompressed payload;
+    # anonymization replaced the label and nothing else.
+    assert first[:_GZIP_HEADER_LEN] == bundled[:_GZIP_HEADER_LEN]
+    assert first[-_GZIP_TRAILER_LEN:] == bundled[-_GZIP_TRAILER_LEN:]
+    assert gzip.decompress(first) == gzip.decompress(bundled)
+
+    rewritten = tmp_path / "reanonymized.mryx"
+    rewritten.write_bytes(first)
+    got, want = _read_mryx(rewritten), _read_mryx(bundled_path)
+    assert got.get_chemical_symbols() == want.get_chemical_symbols()
+    np.testing.assert_array_equal(got.get_positions(), want.get_positions())
+    assert got.info["mryx"].get("label") == anon
 
 
 @pytest.mark.parametrize(

@@ -1036,6 +1036,7 @@ def interpolate_reactive_path(
         "free_atom_indices": free_indices,
         "bond_changes": bond_records,
         "bond_validation_enabled": bool(config.validate_bond_changes),
+        "bond_scale": float(config.bond_scale),
         "endpoint_max_error_A": endpoint_error,
         "free_atom_arcs": [
             {"atom_index": arc.atom_index, "pivot_index": arc.pivot_index}

@@ -11,10 +11,13 @@ exercised with a small protocol-faithful dummy constraint declared here.
 
 from __future__ import annotations
 
+import time
+
 import numpy as np
 import pytest
 from ase import Atoms
 
+from molcrys_kit.constants.config import KINEMATICS_POSITION_TOL_A
 from molcrys_kit.kinematics import (
     ConstraintKind,
     DecompositionPolicy,
@@ -482,9 +485,13 @@ def test_contact_energy_reports_exact_coincidence_without_a_spike():
     shifted[block.start + 4 : block.start + 7] += positions[0] - positions[4]
     coincident = KinematicState(shifted)
     moved = evaluate_positions(model, coincident)
-    assert np.array_equal(moved[4], moved[0])
     energy, diagnostics = contact_energy(model, coincident)
-    assert diagnostics["minimum_distance_A"] == 0.0
+    # The translation p0 - p4 is applied in floating point, so coincidence is
+    # judged by the library's declared position tolerance, not bitwise.
+    tolerance = diagnostics["coincidence_tolerance_A"]
+    assert tolerance == KINEMATICS_POSITION_TOL_A
+    assert np.linalg.norm(moved[4] - moved[0]) <= tolerance
+    assert 0.0 <= diagnostics["minimum_distance_A"] <= tolerance
     records = diagnostics["coincidences"]
     assert ("m0:a0", "m1:a0", (0, 0, 0)) in records
     assert len(records) == 4
@@ -929,6 +936,68 @@ def test_optimizer_reports_budget_exhausted_for_an_exhausted_wall_clock():
     assert "max_wall_seconds" in result.message
     assert np.array_equal(result.states[0].values, states[0].values)
     assert np.array_equal(result.states[-1].values, states[-1].values)
+
+
+def test_a_zero_wall_budget_is_exhausted_when_the_clock_has_not_ticked(monkeypatch):
+    """A clock reading equal to the deadline is a missed deadline.
+
+    ``time.monotonic`` advances in 15.6 ms steps on Windows, so the first check
+    after a zero budget often reads the very value that set the deadline. The
+    solver and the interval scanner already use ``>=``; the optimiser used
+    ``>`` and, on such a clock, ran on (145 of 300 zero-budget calls did, on
+    Windows Python 3.11). A clock that never advances makes that outcome
+    deterministic.
+    """
+    monkeypatch.setattr(time, "monotonic", lambda: 1000.0)
+    model, states = jagged_chain_path()
+    result = optimize_kinematic_states(
+        model, states, budget=SolverBudget(max_wall_seconds=0.0)
+    )
+    assert result.status is SolverStatus.BUDGET_EXHAUSTED
+    assert "max_wall_seconds" in result.message
+    assert np.array_equal(result.states[0].values, states[0].values)
+    assert np.array_equal(result.states[-1].values, states[-1].values)
+
+
+def test_a_positive_wall_budget_is_exhausted_when_the_clock_reaches_the_deadline_exactly(
+    monkeypatch,
+):
+    """The boundary case with a budget in hand: reading == deadline is exhausted.
+
+    The clock advances by half a second per reading and then stops at the
+    deadline, never passing it. With ``>`` the optimiser would wait for a
+    reading beyond the deadline that never comes and run to convergence; with
+    ``>=`` it reports the budget as spent at the reading that equals it.
+    """
+    start, budget, step = 1000.0, 2.0, 0.5
+    readings = []
+
+    def clock():
+        value = min(start + step * len(readings), start + budget)
+        readings.append(value)
+        return value
+
+    monkeypatch.setattr(time, "monotonic", clock)
+    model, states = jagged_chain_path()
+    result = optimize_kinematic_states(
+        model, states, budget=SolverBudget(max_wall_seconds=budget)
+    )
+    assert result.status is SolverStatus.BUDGET_EXHAUSTED
+    assert "max_wall_seconds" in result.message
+    assert max(readings) == start + budget
+    assert len(readings) > budget / step
+
+def test_a_positive_wall_budget_is_not_exhausted_by_a_clock_that_has_not_ticked(
+    monkeypatch,
+):
+    """Only equality with the deadline counts: a budget in hand is not spent."""
+    monkeypatch.setattr(time, "monotonic", lambda: 1000.0)
+    model, states = jagged_chain_path()
+    result = optimize_kinematic_states(
+        model, states, budget=SolverBudget(max_wall_seconds=60.0)
+    )
+    assert result.status is SolverStatus.CONVERGED
+    assert "max_wall_seconds" not in result.message
 
 
 def test_optimizer_result_reports_the_metric_scale_and_sampled_clearance():
