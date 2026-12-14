@@ -287,3 +287,94 @@ def test_variable_cell_path_unwraps_with_the_match_metric():
     )
     end = np.asarray(frames[-1].molecules[0].get_positions(), dtype=float)[0]
     assert float(np.linalg.norm(end)) == pytest.approx(MIC_LENGTH, abs=1e-6)
+
+
+def test_replica_site_image_survives_a_later_miss():
+    """A worse candidate must not replace the integer shift already chosen."""
+    from molcrys_kit.operations.builders import _site_images
+    from molcrys_kit.structures.crystal import MolecularCrystal
+    from molcrys_kit.structures.molecule import CrystalMolecule
+
+    cell = np.diag([10.0, 10.0, 10.0])
+
+    def crystal(positions):
+        molecules = [
+            CrystalMolecule(atoms=Atoms("C", positions=[pos]), check_pbc=False)
+            for pos in positions
+        ]
+        return MolecularCrystal(cell, molecules, (True, True, True))
+
+    reference = crystal([[2.0, 5.0, 5.0], [5.0, 5.0, 5.0]])
+    replica = crystal([[12.0, 5.0, 5.0]])
+    images = _site_images(replica, reference, cell)
+    np.testing.assert_array_equal(images[0], [1, 0, 0])
+
+    unmatched = _site_images(
+        crystal([[5.0, 5.0, 5.0]]),
+        crystal([[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]]),
+        cell,
+    )
+    np.testing.assert_array_equal(unmatched[0], [0, 0, 0])
+
+
+def test_squared_length_tie_is_shared_by_scalar_batch_and_fallback():
+    from molcrys_kit.constants.config import LATTICE_MIC_LENGTH_EPS
+    from molcrys_kit.utils.lattice_mic import (
+        _shifts_via_scalar,
+        _squared_length_prefers,
+        minimum_image_shifts,
+    )
+
+    # Around 1e-16 the squared-length tolerance is a distinct float, so the
+    # predicate can be checked without being rounded back to the same value.
+    best2 = 1.0e-16
+    shorter = best2 - 10.0 * LATTICE_MIC_LENGTH_EPS
+    assert shorter < best2 - LATTICE_MIC_LENGTH_EPS
+    assert _squared_length_prefers(shorter, (0, 0, 0), best2, (-1, 0, 0))
+    tied = float(np.nextafter(best2, np.inf))
+    assert 0.0 < tied - best2 <= LATTICE_MIC_LENGTH_EPS
+    assert _squared_length_prefers(tied, (-1, 0, 0), best2, (0, 0, 0))
+    assert not _squared_length_prefers(tied, (0, 0, 0), best2, (-1, 0, 0))
+
+    cubic = np.diag([10.0, 10.0, 10.0])
+    samples = [
+        (np.array([5.0, 0.0, 0.0]), cubic),
+        (np.array([5.0, 5.0, 0.0]), cubic),
+        (FRACTIONAL @ SKEW, SKEW),
+        (np.array([1.25, -4.0, 3.5]), SKEW),
+    ]
+    mask = np.ones(3, dtype=bool)
+    for delta, cell in samples:
+        batch = minimum_image_shifts(delta, cell)
+        fallback = _shifts_via_scalar(
+            np.asarray(delta, dtype=float).reshape(1, 3), cell, mask
+        )[0]
+        vector = minimum_image_cartesian(delta, cell, mask)
+        np.testing.assert_array_equal(batch, fallback)
+        np.testing.assert_allclose(delta + batch @ cell, vector, atol=1e-8)
+
+
+def test_partial_pbc_wrap_leaves_the_open_axis():
+    import networkx as nx
+
+    from molcrys_kit.analysis.disorder.solver import DisorderSolver
+
+    cell = np.diag([10.0, 10.0, 20.0])
+    info = _skew_info(
+        np.array([[0.1, 0.2, 2.4], [0.1, 0.2, 2.6]]),
+        pbc=(True, True, False),
+    )
+    solver = DisorderSolver(info, nx.Graph(), cell)
+    solver._snap_atom_to_partner(0, 1)
+    np.testing.assert_allclose(solver.info.frac_coords[0], [0.1, 0.2, 2.5])
+
+    placed = _skew_info(
+        np.array([[0.0, 0.0, 2.2], [0.0, 0.0, 2.0]]),
+        pbc=(True, True, False),
+    )
+    placed.symbols = ["H", "C"]
+    placed.labels = ["H1", "C1"]
+    hydrogen = DisorderSolver(placed, nx.Graph(), cell)
+    hydrogen._place_h_away_from_anchor_neighbors(0, 1, {0, 1})
+    assert hydrogen.info.frac_coords[0, 2] > 1.5
+    assert 0.0 <= hydrogen.info.frac_coords[0, 0] < 1.0

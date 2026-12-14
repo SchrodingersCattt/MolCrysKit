@@ -129,18 +129,20 @@ def _site_images(replica, reference, lattice: np.ndarray) -> list:
     sites = centres(reference)
     images = []
     for composition, centre in centres(replica):
-        best, image = REPLICA_SITE_MATCH_TOLERANCE_A, np.zeros(3, dtype=int)
+        best_distance = REPLICA_SITE_MATCH_TOLERANCE_A
+        best_shift = np.zeros(3, dtype=int)
         for other, site in sites:
             if other != composition:
                 continue
             fractional = centre - site
-            image = fractional_minimum_image(fractional, lattice, periodic)
-            distance = float(np.linalg.norm(image @ lattice))
-            # ``image = fractional + S``; stored offsets use the old sign, ``-S``.
-            shift = np.where(periodic, np.rint(fractional - image), 0).astype(int)
-            if distance < best:
-                best, image = distance, shift
-        images.append(image)
+            mic_delta = fractional_minimum_image(fractional, lattice, periodic)
+            distance = float(np.linalg.norm(mic_delta @ lattice))
+            # ``mic_delta = fractional + S``; stored offsets use the old sign, ``-S``.
+            shift = np.where(periodic, np.rint(fractional - mic_delta), 0).astype(int)
+            if distance < best_distance:
+                best_distance = distance
+                best_shift = shift
+        images.append(best_shift)
     return images
 
 

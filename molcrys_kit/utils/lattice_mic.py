@@ -150,6 +150,24 @@ def translations_within_cartesian(
     return shifts
 
 
+def _squared_length_prefers(length2, shift, best_length2, best_shift) -> bool:
+    """Whether ``(length2, shift)`` replaces the current shortest image.
+
+    ``length2`` is the squared Cartesian length in Å².
+    :data:`~molcrys_kit.constants.config.LATTICE_MIC_LENGTH_EPS` is an absolute
+    tolerance on that squared length. A gap inside the tolerance is a tie and
+    the lexicographically smaller integer shift wins. The scalar search, the
+    batch catalog, and the scalar fallback all use this rule.
+    """
+    if length2 < best_length2 - LATTICE_MIC_LENGTH_EPS:
+        return True
+    if abs(length2 - best_length2) > LATTICE_MIC_LENGTH_EPS:
+        return False
+    left = tuple(int(value) for value in np.asarray(shift).reshape(3))
+    right = tuple(int(value) for value in np.asarray(best_shift).reshape(3))
+    return left < right
+
+
 def minimum_image_cartesian(delta, cell, pbc=None) -> np.ndarray:
     """Shortest Cartesian image of ``delta`` under the periodic lattice."""
     delta = np.asarray(delta, dtype=float).reshape(3)
@@ -159,29 +177,25 @@ def minimum_image_cartesian(delta, cell, pbc=None) -> np.ndarray:
         return delta.copy()
     best_shift = np.zeros(3, dtype=int)
     best_vector = delta.copy()
-    best_length = float(np.dot(best_vector, best_vector))
+    best_length2 = float(np.dot(best_vector, best_vector))
     if abs(float(np.linalg.det(cell))) > LATTICE_MIC_CELL_DET_EPS:
         fractional = delta @ np.linalg.inv(cell)
         rounded = np.zeros(3, dtype=int)
         rounded[mask] = -np.rint(fractional[mask]).astype(int)
         rounded_vector = delta + rounded @ cell
-        rounded_length = float(np.dot(rounded_vector, rounded_vector))
-        if rounded_length < best_length - LATTICE_MIC_LENGTH_EPS:
+        rounded_length2 = float(np.dot(rounded_vector, rounded_vector))
+        if _squared_length_prefers(rounded_length2, rounded, best_length2, best_shift):
             best_shift = rounded
             best_vector = rounded_vector
-            best_length = rounded_length
-    radius = float(np.sqrt(max(best_length, 0.0))) + LATTICE_MIC_SHELL_PADDING_A
+            best_length2 = rounded_length2
+    radius = float(np.sqrt(max(best_length2, 0.0))) + LATTICE_MIC_SHELL_PADDING_A
     for shift in translations_within_cartesian(delta, cell, mask, radius):
         vector = delta + shift @ cell
-        length = float(np.dot(vector, vector))
-        if length < best_length - LATTICE_MIC_LENGTH_EPS or (
-            abs(length - best_length) <= LATTICE_MIC_LENGTH_EPS
-            and tuple(int(value) for value in shift)
-            < tuple(int(value) for value in best_shift)
-        ):
+        length2 = float(np.dot(vector, vector))
+        if _squared_length_prefers(length2, shift, best_length2, best_shift):
             best_shift = shift
             best_vector = vector
-            best_length = length
+            best_length2 = length2
     return best_vector
 
 
@@ -293,18 +307,20 @@ def _fractional_shifts(frac, cell, mask) -> np.ndarray:
     catalog = translations_within_cartesian(np.zeros(3), reduced, mask, radius)
     if not catalog:
         return np.zeros((count, 3), dtype=int)
-    best_length = np.full(count, np.inf)
+    best_length2 = np.full(count, np.inf)
     best_shift = np.zeros((count, 3), dtype=int)
     for raw in catalog:
         image = folded + raw
-        length = np.linalg.norm(image @ reduced, axis=1)
+        cartesian = image @ reduced
+        length2 = np.einsum("ij,ij->i", cartesian, cartesian)
         origin = (raw.reshape(1, 3) - fold_index) @ transform
         origin = np.asarray(origin, dtype=int)
         origin[:, ~mask] = 0
-        shorter = length < best_length - LATTICE_MIC_LENGTH_EPS
-        tied = np.abs(length - best_length) <= LATTICE_MIC_LENGTH_EPS
+        # Same squared-length tolerance as :func:`_squared_length_prefers`.
+        shorter = length2 < best_length2 - LATTICE_MIC_LENGTH_EPS
+        tied = np.abs(length2 - best_length2) <= LATTICE_MIC_LENGTH_EPS
         take = shorter | (tied & _lexicographic_less(origin, best_shift))
-        best_length[take] = length[take]
+        best_length2[take] = length2[take]
         best_shift[take] = origin[take]
     return best_shift
 
@@ -323,8 +339,10 @@ def minimum_image_shifts(deltas, cell, pbc=None) -> np.ndarray:
     """Integer ``S`` with ``deltas + S @ cell`` a shortest periodic image.
 
     ``deltas`` is a Cartesian displacement, shape ``(3,)`` or ``(..., 3)``.
-    Ties use the lexicographically smallest ``S``, the same rule as
-    :func:`minimum_image_cartesian`. Non-periodic components of ``S`` are zero.
+    Ties use :func:`_squared_length_prefers`: the tolerance is on squared
+    Cartesian length, and the lexicographically smallest ``S`` wins. That is
+    the same rule as :func:`minimum_image_cartesian` and the scalar fallback.
+    Non-periodic components of ``S`` are zero.
     """
     flat, matrix, mask, single, shape = _prepare_displacements(deltas, cell, pbc)
     if flat.shape[0] == 0 or not np.any(mask):

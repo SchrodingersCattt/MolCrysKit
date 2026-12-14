@@ -136,6 +136,13 @@ class DisorderSolver:
         """Shortest fractional image on the solver lattice."""
         return fractional_minimum_image(delta, self.lattice, self._periodic_axes())
 
+    def _wrap_periodic(self, fractional: np.ndarray) -> np.ndarray:
+        """Fold periodic axes into ``[0, 1)``. Open axes stay unchanged."""
+        wrapped = np.array(fractional, dtype=float, copy=True)
+        periodic = self._periodic_axes()
+        wrapped[periodic] %= 1.0
+        return wrapped
+
     def _identify_atom_groups(self):
         """
         Group atoms by key:
@@ -1473,7 +1480,7 @@ class DisorderSolver:
         partner = self.info.frac_coords[partner_atom]
         diff = partner - kept
         diff = self._mic_fractional(diff)
-        self.info.frac_coords[kept_atom] = (kept + 0.5 * diff) % 1.0
+        self.info.frac_coords[kept_atom] = self._wrap_periodic(kept + 0.5 * diff)
 
     def _place_h_away_from_anchor_neighbors(
         self, h_atom: int, anchor_atom: int, selected: set[int]
@@ -1518,7 +1525,7 @@ class DisorderSolver:
                 anchor_cart
                 + direction * DISORDER_CONFIG["SP_COMPLETION_RELOCATED_C_H_DISTANCE"]
             )
-            new_frac = np.dot(new_cart, inv_lattice) % 1.0
+            new_frac = self._wrap_periodic(np.dot(new_cart, inv_lattice))
             self.info.frac_coords[h_atom] = new_frac
 
             min_margin = np.inf
