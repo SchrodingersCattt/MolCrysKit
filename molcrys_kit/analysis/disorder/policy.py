@@ -2421,13 +2421,12 @@ def _image_offsets(metric: _Metric, points: np.ndarray, cutoff: float) -> list[n
     span of ``points``. A fixed 27-image stencil is not complete on a
     non-reduced cell.
     """
-    from ...utils.lattice_mic import translations_within_cartesian
+    from ...utils.lattice_mic import cartesian_offsets_within
 
     points = np.asarray(points, dtype=float)
     span = np.max(points, axis=0) - np.min(points, axis=0)
     radius = float(cutoff) + float(np.linalg.norm(span)) + 1.0e-4
-    shifts = translations_within_cartesian(np.zeros(3), metric.cell, metric.pbc, radius)
-    return [shift.astype(float) @ metric.cell for shift in shifts if np.any(shift)]
+    return cartesian_offsets_within(metric.cell, metric.pbc, radius)
 
 
 def _mask_for(

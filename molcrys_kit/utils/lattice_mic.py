@@ -25,6 +25,8 @@ rows still runs when periodic axes remain.
 
 from __future__ import annotations
 
+import itertools
+
 import numpy as np
 
 from ..constants.config import (
@@ -150,18 +152,40 @@ def translations_within_cartesian(
     return shifts
 
 
+# Squared lengths of the same image can differ by a few ulps when one path
+# evaluates ``(f+S) @ cell`` and another evaluates ``delta + S @ cell``.
+_SQUARED_LENGTH_ULPS = 16.0 * float(np.finfo(float).eps)
+
+
+def _tie_window(length2, other) -> float:
+    """Absolute window on squared length, in Å², inside which two images tie.
+
+    The floor is :data:`~molcrys_kit.constants.config.LATTICE_MIC_LENGTH_EPS`.
+    Above that, the window is float64 roundoff of the squared length, not a
+    looser physical distance.
+    """
+    scale = max(float(length2), float(other), 1.0)
+    return max(LATTICE_MIC_LENGTH_EPS, _SQUARED_LENGTH_ULPS * scale)
+
+
+def _tie_window_array(length2, other) -> np.ndarray:
+    other = np.where(np.isfinite(other), other, 0.0)
+    scale = np.maximum(np.maximum(length2, other), 1.0)
+    return np.maximum(LATTICE_MIC_LENGTH_EPS, _SQUARED_LENGTH_ULPS * scale)
+
+
 def _squared_length_prefers(length2, shift, best_length2, best_shift) -> bool:
     """Whether ``(length2, shift)`` replaces the current shortest image.
 
-    ``length2`` is the squared Cartesian length in Å².
-    :data:`~molcrys_kit.constants.config.LATTICE_MIC_LENGTH_EPS` is an absolute
-    tolerance on that squared length. A gap inside the tolerance is a tie and
-    the lexicographically smaller integer shift wins. The scalar search, the
-    batch catalog, and the scalar fallback all use this rule.
+    Comparison is on squared Cartesian length. A gap inside
+    :func:`_tie_window` is a tie and the lexicographically smaller integer
+    shift wins. The scalar search, the batch catalog, and the scalar fallback
+    all use this rule.
     """
-    if length2 < best_length2 - LATTICE_MIC_LENGTH_EPS:
+    window = _tie_window(length2, best_length2)
+    if length2 < best_length2 - window:
         return True
-    if abs(length2 - best_length2) > LATTICE_MIC_LENGTH_EPS:
+    if abs(length2 - best_length2) > window:
         return False
     left = tuple(int(value) for value in np.asarray(shift).reshape(3))
     right = tuple(int(value) for value in np.asarray(best_shift).reshape(3))
@@ -275,14 +299,92 @@ def _unimodular_reduction(cell: np.ndarray, mask: np.ndarray) -> np.ndarray:
     return transform
 
 
-def _fractional_shifts(frac, cell, mask) -> np.ndarray:
-    """Additive integer shifts for fractional displacements of shape ``(N, 3)``."""
-    frac = np.asarray(frac, dtype=float).reshape(-1, 3)
-    count = len(frac)
-    if count == 0 or not np.any(mask):
-        return np.zeros((count, 3), dtype=int)
-    if abs(float(np.linalg.det(cell))) <= LATTICE_MIC_CELL_DET_EPS:
-        return _shifts_via_scalar(frac @ cell, cell, mask)
+def _metric_is_orthogonal(cell: np.ndarray) -> bool:
+    """True when distinct cell rows are orthogonal down to roundoff.
+
+    Component-wise folding is then the exact minimum image. The allowance is
+    1e-12 of the metric scale, which covers CIF noise on a cubic cell and
+    rejects a real interaxial angle. A long unwrapped displacement can still
+    move a near-tie by a few ulps; :func:`_tie_window` absorbs that.
+    """
+    metric = cell @ cell.T
+    off = np.array(metric, copy=True)
+    np.fill_diagonal(off, 0.0)
+    scale = float(np.max(np.abs(np.diag(metric))))
+    return bool(np.max(np.abs(off)) <= 1e-12 * max(scale, 1.0))
+
+
+def cartesian_offsets_within(cell, pbc, radius: float) -> list[np.ndarray]:
+    """Nonzero ``S @ cell`` with ``||S @ cell|| < radius``.
+
+    An orthogonal metric uses the per-axis bound ``|n_i| < radius / ||row_i||``.
+    A wider or skewed cell keeps the general lattice walk.
+    """
+    matrix = np.asarray(cell, dtype=float).reshape(3, 3)
+    mask = _active_mask(pbc)
+    if radius <= 0.0 or not np.any(mask):
+        return []
+    boxed = _orthogonal_offset_box(matrix, mask, float(radius))
+    if boxed is not None:
+        return boxed
+    return [
+        shift.astype(float) @ matrix
+        for shift in translations_within_cartesian(np.zeros(3), matrix, mask, radius)
+        if np.any(shift)
+    ]
+
+
+def _orthogonal_offset_box(cell, mask, radius):
+    if not _metric_is_orthogonal(cell):
+        return None
+    ranges = []
+    for axis in range(3):
+        length = float(np.linalg.norm(cell[axis]))
+        if not mask[axis] or length <= LATTICE_MIC_ROW_NORM_EPS:
+            ranges.append((0,))
+            continue
+        count = int(np.floor((radius - 1.0e-15) / length))
+        if count > 8:
+            return None
+        ranges.append(range(-count, count + 1))
+    limit2 = radius * radius
+    offsets = []
+    for raw in itertools.product(*ranges):
+        if not any(raw):
+            continue
+        vector = np.asarray(raw, dtype=float) @ cell
+        if float(vector @ vector) < limit2:
+            offsets.append(vector)
+    return offsets
+
+
+def _orthogonal_shifts(frac: np.ndarray, cell: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """Exact shifts when the metric is orthogonal.
+
+    ``S = -floor(f + 1/2)`` puts a half-integer on the negative residue, which
+    is the lexicographically smaller tied shift.
+    """
+    shifts = np.zeros(frac.shape, dtype=int)
+    lengths = np.linalg.norm(cell, axis=1)
+    active = np.flatnonzero(mask & (lengths > LATTICE_MIC_ROW_NORM_EPS))
+    if active.size:
+        shifts[:, active] = -np.floor(frac[:, active] + 0.5).astype(int)
+    return shifts
+
+
+_GENERAL_CACHE: dict[tuple, tuple] = {}
+_GENERAL_CACHE_MAX = 32
+
+
+def _general_catalog(cell: np.ndarray, mask: np.ndarray):
+    """Reduced basis and a shift list that covers every folded fractional vector."""
+    key = (
+        np.ascontiguousarray(cell, dtype=np.float64).tobytes(),
+        np.ascontiguousarray(mask, dtype=np.bool_).tobytes(),
+    )
+    cached = _GENERAL_CACHE.get(key)
+    if cached is not None:
+        return cached
     transform = _unimodular_reduction(cell, mask)
     try:
         inverse = np.rint(np.linalg.inv(transform)).astype(int)
@@ -293,36 +395,101 @@ def _fractional_shifts(frac, cell, mask) -> np.ndarray:
         transform = np.eye(3, dtype=int)
         inverse = transform.copy()
     reduced = transform @ cell
-    reduced_frac = frac @ inverse
-    fold_index = np.zeros(reduced_frac.shape, dtype=int)
-    fold_index[:, mask] = np.rint(reduced_frac[:, mask]).astype(int)
-    folded = reduced_frac - fold_index
-    folded_norm = np.linalg.norm(folded @ reduced, axis=1)
-    max_norm = float(np.max(folded_norm))
-    radius = 2.0 * max_norm + 1.0e-4
+    active = np.flatnonzero(mask)
+    if active.size:
+        corners = np.array(
+            np.meshgrid(*([[-0.5, 0.5]] * active.size), indexing="ij"),
+            dtype=float,
+        ).reshape(active.size, -1).T
+        frac = np.zeros((len(corners), 3))
+        frac[:, active] = corners
+        corner_radius = float(np.max(np.linalg.norm(frac @ reduced, axis=1)))
+    else:
+        corner_radius = 0.0
+    radius = 2.0 * corner_radius + 1.0e-4
     volume = abs(float(np.linalg.det(reduced)))
-    ball = (4.0 / 3.0) * np.pi * radius**3
-    if volume <= LATTICE_MIC_CELL_DET_EPS or ball / volume > _CATALOG_SHIFT_LIMIT:
+    ball = (4.0 / 3.0) * np.pi * max(radius, 0.0) ** 3
+    if (
+        volume <= LATTICE_MIC_CELL_DET_EPS
+        or radius <= 0.0
+        or ball / max(volume, LATTICE_MIC_CELL_DET_EPS) > _CATALOG_SHIFT_LIMIT
+    ):
+        catalog = None
+    else:
+        found = translations_within_cartesian(np.zeros(3), reduced, mask, radius)
+        catalog = (
+            np.vstack(found).astype(int, copy=False)
+            if found
+            else np.zeros((0, 3), dtype=int)
+        )
+    prepared = (transform, inverse, reduced, catalog, corner_radius)
+    if len(_GENERAL_CACHE) >= _GENERAL_CACHE_MAX:
+        _GENERAL_CACHE.clear()
+    _GENERAL_CACHE[key] = prepared
+    return prepared
+
+
+def _apply_catalog(frac, cell, mask, prepared) -> np.ndarray:
+    transform, inverse, reduced, catalog, corner_radius = prepared
+    count = len(frac)
+    if catalog is None or len(catalog) == 0:
         return _shifts_via_scalar(frac @ cell, cell, mask)
-    catalog = translations_within_cartesian(np.zeros(3), reduced, mask, radius)
-    if not catalog:
+    reduced_frac = frac @ inverse
+    fold_index = np.zeros(reduced_frac.shape, dtype=np.int64)
+    fold_index[:, mask] = np.rint(reduced_frac[:, mask]).astype(np.int64)
+    folded = reduced_frac - fold_index
+    overflow = np.linalg.norm(folded @ reduced, axis=1) > corner_radius + 1.0e-6
+    catalog64 = np.asarray(catalog, dtype=np.int64)
+    mapped = catalog64 @ np.asarray(transform, dtype=np.int64)
+    shifts = np.zeros((count, 3), dtype=int)
+    transform64 = np.asarray(transform, dtype=np.int64)
+    # A short batch pays more for a Python shell loop than for one broadcast.
+    # A long batch keeps a running minimum so it does not allocate every image.
+    if count * len(catalog64) <= 65536:
+        images = folded[:, None, :] + catalog64
+        cartesian = images @ reduced
+        length2 = np.einsum("nki,nki->nk", cartesian, cartesian)
+        nearest = length2.min(axis=1)
+        eligible = length2 <= nearest[:, None] + _tie_window_array(nearest, nearest)[:, None]
+        origin = mapped[None, :, :] - (fold_index @ transform64)[:, None, :]
+        origin[:, :, ~mask] = 0
+        active = eligible
+        ceiling = np.iinfo(np.int64).max
+        for axis in range(3):
+            values = origin[:, :, axis]
+            chosen = np.where(active, values, ceiling).min(axis=1)
+            active = active & (values == chosen[:, None])
+        pick = np.argmax(active, axis=1)
+        shifts[:] = origin[np.arange(count), pick]
+    else:
+        best_length2 = np.full(count, np.inf)
+        for raw, raw_mapped in zip(catalog64, mapped):
+            cartesian = (folded + raw) @ reduced
+            length2 = np.einsum("ij,ij->i", cartesian, cartesian)
+            origin = raw_mapped.reshape(1, 3) - fold_index @ transform64
+            origin[:, ~mask] = 0
+            window = _tie_window_array(length2, best_length2)
+            shorter = ~np.isfinite(best_length2) | (length2 < best_length2 - window)
+            tied = np.isfinite(best_length2) & (np.abs(length2 - best_length2) <= window)
+            take = shorter | (tied & _lexicographic_less(origin, shifts))
+            best_length2[take] = length2[take]
+            shifts[take] = origin[take]
+    if np.any(overflow):
+        shifts[overflow] = _shifts_via_scalar(frac[overflow] @ cell, cell, mask)
+    return shifts
+
+
+def _fractional_shifts(frac, cell, mask) -> np.ndarray:
+    """Additive integer shifts for fractional displacements of shape ``(N, 3)``."""
+    frac = np.asarray(frac, dtype=float).reshape(-1, 3)
+    count = len(frac)
+    if count == 0 or not np.any(mask):
         return np.zeros((count, 3), dtype=int)
-    best_length2 = np.full(count, np.inf)
-    best_shift = np.zeros((count, 3), dtype=int)
-    for raw in catalog:
-        image = folded + raw
-        cartesian = image @ reduced
-        length2 = np.einsum("ij,ij->i", cartesian, cartesian)
-        origin = (raw.reshape(1, 3) - fold_index) @ transform
-        origin = np.asarray(origin, dtype=int)
-        origin[:, ~mask] = 0
-        # Same squared-length tolerance as :func:`_squared_length_prefers`.
-        shorter = length2 < best_length2 - LATTICE_MIC_LENGTH_EPS
-        tied = np.abs(length2 - best_length2) <= LATTICE_MIC_LENGTH_EPS
-        take = shorter | (tied & _lexicographic_less(origin, best_shift))
-        best_length2[take] = length2[take]
-        best_shift[take] = origin[take]
-    return best_shift
+    if abs(float(np.linalg.det(cell))) <= LATTICE_MIC_CELL_DET_EPS:
+        return _shifts_via_scalar(frac @ cell, cell, mask)
+    if _metric_is_orthogonal(cell):
+        return _orthogonal_shifts(frac, cell, mask)
+    return _apply_catalog(frac, cell, mask, _general_catalog(cell, mask))
 
 
 def _prepare_displacements(deltas, cell, pbc):

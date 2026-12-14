@@ -289,6 +289,44 @@ def test_variable_cell_path_unwraps_with_the_match_metric():
     assert float(np.linalg.norm(end)) == pytest.approx(MIC_LENGTH, abs=1e-6)
 
 
+def test_orthogonal_cells_match_scalar_search_and_stay_cheap():
+    """Ordinary orthogonal cells must not pay for a general lattice walk."""
+    import time
+
+    rng = np.random.default_rng(11)
+    rotation, _ = np.linalg.qr(rng.normal(size=(3, 3)))
+    if np.linalg.det(rotation) < 0:
+        rotation = rotation.copy()
+        rotation[:, 0] *= -1
+    cells = [
+        np.diag([10.0, 12.0, 15.0]),
+        np.diag([10.0, 12.0, 8.0]) @ rotation,
+    ]
+    fractionals = np.vstack(
+        [
+            rng.normal(size=(24, 3)),
+            [[0.5, 0.0, 0.0], [-0.5, 0.5, -0.5], [1.5, -2.5, 18.37]],
+        ]
+    )
+    mask = np.ones(3, dtype=bool)
+    for cell in cells:
+        got = fractional_minimum_image(fractionals, cell)
+        for row, fractional in enumerate(fractionals):
+            reference = minimum_image_cartesian(fractional @ cell, cell, mask)
+            np.testing.assert_allclose(got[row] @ cell, reference, atol=1e-8)
+    slab = fractional_minimum_image(
+        np.array([0.8, -1.4, 3.2]), np.diag([10.0, 10.0, 20.0]), (True, True, False)
+    )
+    assert slab[2] == pytest.approx(3.2)
+    assert slab[0] == pytest.approx(-0.2)
+
+    packed = rng.random((160, 160, 3))
+    started = time.perf_counter()
+    fractional_minimum_image(packed, cells[0])
+    elapsed = time.perf_counter() - started
+    assert elapsed < 0.2, f"orthogonal 160^2 MIC took {elapsed:.3f}s"
+
+
 def test_replica_site_image_survives_a_later_miss():
     """A worse candidate must not replace the integer shift already chosen."""
     from molcrys_kit.operations.builders import _site_images
@@ -318,23 +356,22 @@ def test_replica_site_image_survives_a_later_miss():
 
 
 def test_squared_length_tie_is_shared_by_scalar_batch_and_fallback():
-    from molcrys_kit.constants.config import LATTICE_MIC_LENGTH_EPS
     from molcrys_kit.utils.lattice_mic import (
         _shifts_via_scalar,
         _squared_length_prefers,
         minimum_image_shifts,
     )
 
-    # Around 1e-16 the squared-length tolerance is a distinct float, so the
-    # predicate can be checked without being rounded back to the same value.
-    best2 = 1.0e-16
-    shorter = best2 - 10.0 * LATTICE_MIC_LENGTH_EPS
-    assert shorter < best2 - LATTICE_MIC_LENGTH_EPS
+    # 5 Å image. A 1e-8 Å² gap is a real improvement. A few ulps of the
+    # squared length are still a tie, so the integer shift decides.
+    best2 = 25.0
+    shorter = best2 - 1.0e-8
     assert _squared_length_prefers(shorter, (0, 0, 0), best2, (-1, 0, 0))
-    tied = float(np.nextafter(best2, np.inf))
-    assert 0.0 < tied - best2 <= LATTICE_MIC_LENGTH_EPS
+    assert _squared_length_prefers(best2, (-1, 0, 0), best2, (0, 0, 0))
+    assert not _squared_length_prefers(best2, (0, 0, 0), best2, (-1, 0, 0))
+    tied = best2 + 4.0 * np.finfo(float).eps * best2
     assert _squared_length_prefers(tied, (-1, 0, 0), best2, (0, 0, 0))
-    assert not _squared_length_prefers(tied, (0, 0, 0), best2, (-1, 0, 0))
+    assert not _squared_length_prefers(tied, (1, 0, 0), best2, (0, 0, 0))
 
     cubic = np.diag([10.0, 10.0, 10.0])
     samples = [
