@@ -214,7 +214,11 @@ def test_rank_zero_finite_periodic_images_work_in_generic_decomposition():
         any(bond.atom2_image_shift)
         for bond in model.view.components[0].source.chemical_entity.bonds
     )
-    np.testing.assert_allclose(model.forward(model.reference_state()), atoms.positions)
+    # Reference reproduction to the same 1e-10 A bound as the sibling test
+    # below; exact zeros in the fixture must not demand bit-exact FK output.
+    np.testing.assert_allclose(
+        model.forward(model.reference_state()), atoms.positions, atol=1e-10
+    )
 
 
 def test_interleaved_components_keep_ase_order_cell_pbc_and_spectator():

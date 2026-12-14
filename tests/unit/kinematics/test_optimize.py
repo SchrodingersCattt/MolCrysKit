@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 from ase import Atoms
 
+from molcrys_kit.constants.config import KINEMATICS_POSITION_TOL_A
 from molcrys_kit.kinematics import (
     ConstraintKind,
     DecompositionPolicy,
@@ -484,9 +485,13 @@ def test_contact_energy_reports_exact_coincidence_without_a_spike():
     shifted[block.start + 4 : block.start + 7] += positions[0] - positions[4]
     coincident = KinematicState(shifted)
     moved = evaluate_positions(model, coincident)
-    assert np.array_equal(moved[4], moved[0])
     energy, diagnostics = contact_energy(model, coincident)
-    assert diagnostics["minimum_distance_A"] == 0.0
+    # The translation p0 - p4 is applied in floating point, so coincidence is
+    # judged by the library's declared position tolerance, not bitwise.
+    tolerance = diagnostics["coincidence_tolerance_A"]
+    assert tolerance == KINEMATICS_POSITION_TOL_A
+    assert np.linalg.norm(moved[4] - moved[0]) <= tolerance
+    assert 0.0 <= diagnostics["minimum_distance_A"] <= tolerance
     records = diagnostics["coincidences"]
     assert ("m0:a0", "m1:a0", (0, 0, 0)) in records
     assert len(records) == 4

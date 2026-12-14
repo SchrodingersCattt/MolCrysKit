@@ -6,8 +6,20 @@ import os
 import numpy as np
 import pytest
 
-from molcrys_kit.analysis.shape import classify_shell, cshm, cshm_fit, eta_plane, topology_signature
-from molcrys_kit.structures.polyhedra import get_polyhedron, list_polyhedra
+from molcrys_kit.analysis.shape import (
+    AMBIGUOUS_GAP,
+    DISTORTED_CSHM,
+    classify_shell,
+    cshm,
+    cshm_fit,
+    eta_plane,
+    topology_signature,
+)
+from molcrys_kit.structures.polyhedra import (
+    get_polyhedron,
+    ideal_polyhedra_for_cn,
+    list_polyhedra,
+)
 
 SY_BX10_UNIT = np.array(
     [
@@ -198,15 +210,47 @@ def test_sy_bx10_decomposes_to_bicapped_cube():
 
 
 def test_eap4_ax11_decomposes_to_tricapped_cube():
-    result = classify_shell(EAP4_AX11_UNIT, n_random_inits=4)
+    # The competing dodecahedron core fit reaches its global CShM from about
+    # 21 % of random starts (7.3 or 8.2 local minima otherwise), so 4 starts
+    # left the label to the rotation stream. With 48 starts a stream misses it
+    # with probability about 0.79**47 ~ 1e-5; the cube core needs far fewer.
+    result = classify_shell(EAP4_AX11_UNIT, n_random_inits=48, top_k=0)
 
     assert result["primary_label"] == "tricapped_cube"
-    # The coordination-centered cube core is close to a competing
-    # dodecahedron residual description, so the modifier is ambiguous.
-    assert result["label_modifier"] == "ambiguous"
     assert result["core"]["prototype"] == "cube"
     assert len(result["residuals"]) == 3
     assert {res["role"] for res in result["residuals"]} <= {"face_cap", "off_axis_cap"}
+
+    # The coordination-centered cube core is close to a competing
+    # dodecahedron residual description, so the modifier is ambiguous.
+    best = result["alternatives"][0]
+    competitor = next(
+        alt
+        for alt in result["alternatives"]
+        if alt["core"]["prototype"] == "dodecahedron"
+    )
+    assert competitor["primary_label"] == "dodecahedron + 3 face_cap"
+    # The competitor's core sits at the optimum of a high-restart reference
+    # fit (same framing: unit directions about the ligand centroid). 1e-5 CShM
+    # units is about ten times the ICP stopping tolerance (100 * 1e-7 / 8).
+    unit = EAP4_AX11_UNIT - EAP4_AX11_UNIT.mean(axis=0)
+    unit /= np.linalg.norm(unit, axis=1)[:, None]
+    reference = cshm_fit(
+        unit[competitor["core"]["indices"]],
+        ideal_polyhedra_for_cn(8)["dodecahedron"],
+        n_random_inits=512,
+        random_seed=1,
+    )
+    assert competitor["core"]["cshm"] == pytest.approx(
+        reference["cshm"], abs=1e-5, rel=0.0
+    )
+    # Both descriptions are within the ambiguity margin of each other and
+    # both are poor (above DISTORTED_CSHM) but bounded fits (scores 3.25, 3.27).
+    assert best["score"] <= competitor["score"]
+    assert competitor["score"] - best["score"] < AMBIGUOUS_GAP
+    assert DISTORTED_CSHM <= best["score"] <= 3.3
+    assert competitor["score"] <= 3.3
+    assert result["label_modifier"] == "ambiguous"
 
 
 def test_dap4_ax12_keeps_rigid_cuboctahedron_at_k0():

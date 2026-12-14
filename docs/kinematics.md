@@ -525,6 +525,9 @@ Every tolerance must be a finite, non-negative real number; zero is valid and
 boolean values are rejected.
 Invalid values are rejected on construction or override and rechecked when a
 path validator or path comparison consumes an existing instance.
+How tests choose their own tolerances and acceptance criteria, including for
+results that are not unique (a feasibility restoration stops at the first
+feasible point), is described in [numerical-testing.md](numerical-testing.md).
 
 ## 6. Endpoint contracts
 

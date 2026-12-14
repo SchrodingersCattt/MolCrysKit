@@ -9,6 +9,7 @@ from ase import Atoms
 from molcrys_kit.analysis.path_diagnostics import validate_kinematic_path
 from molcrys_kit.constants.config import KINEMATICS_CONTINUATION_MAX_SUBDIVISIONS
 from molcrys_kit.kinematics import KinematicModel, tangent_slices
+from molcrys_kit.kinematics import solver as ik_solver
 from molcrys_kit.kinematics.continuation import (
     plan_kinematic_continuation,
     resample_continuation,
@@ -19,6 +20,11 @@ from molcrys_kit.kinematics.schedules import ObservableSchedule
 from molcrys_kit.kinematics.solver import IKProblem
 from molcrys_kit.kinematics.tasks import ObservableTarget
 from molcrys_kit.operations import UniformIndexSampling, UniformProgressSampling, path_to_ase_images
+
+
+# Corrector budget of the adaptive scenarios. The coarse failure there comes
+# from refuse_wide_corrections, so these tests do not depend on this value.
+CORRECTOR_BUDGET = 200
 
 
 def position_problem(*, frozen=False, max_iterations=200):
@@ -38,6 +44,36 @@ def position_problem(*, frozen=False, max_iterations=200):
         observable, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], method="arc"
     )
     return problem, schedule
+
+
+def refuse_wide_corrections(monkeypatch, schedule):
+    """Make every corrector step longer than half the schedule span fail.
+
+    The adaptive tests need a full-span correction that fails while a half-span
+    correction succeeds. Instead of relying on the corrector's iteration budget
+    landing on that boundary, a correction whose initial guess is farther from
+    its target than the half-span chord is solved with no active degrees of
+    freedom, which is an honest, unaccepted solver result. The real solver
+    handles every other correction with the problem's own budget.
+    """
+    real = ik_solver.solve_kinematic_ik
+    # Half-span chord of the quarter arc (0.765 A); the full span is 1.414 A.
+    # The 1e-9 relative allowance only absorbs round-off in the two norms.
+    reach = float(np.linalg.norm(schedule.value(0.5) - schedule.value(0.0)))
+    refused = []
+
+    def gated(problem):
+        start = problem.model.forward(problem.initial_state)[0]
+        target = np.asarray(problem.tasks[0].target, dtype=float)
+        if np.linalg.norm(target - start) > reach * (1.0 + 1e-9):
+            refused.append(target)
+            result = real(replace(problem, active_dofs=()))
+            assert not result.accepted
+            return result
+        return real(problem)
+
+    monkeypatch.setattr(ik_solver, "solve_kinematic_ik", gated)
+    return refused
 
 
 def test_default_plan_keeps_image_count_and_sampled_certificate():
@@ -80,10 +116,12 @@ def test_waypoint_is_an_output_node_with_a_sampled_certificate():
     assert overlapped.node_roles == ("output", "waypoint", "output")
 
 
-def test_adaptive_subdivision_inserts_an_internal_node():
-    problem, schedule = position_problem(max_iterations=2)
+def test_adaptive_subdivision_inserts_an_internal_node(monkeypatch):
+    problem, schedule = position_problem(max_iterations=CORRECTOR_BUDGET)
+    refused = refuse_wide_corrections(monkeypatch, schedule)
     coarse = plan_kinematic_continuation(problem, schedule, n_images=2)
     assert coarse.path is None and not coarse.accepted
+    assert refused
 
     result = plan_kinematic_continuation(
         problem, schedule, n_images=2, adaptive=True, max_subdivisions=1
@@ -135,13 +173,17 @@ def test_adaptive_subdivision_inserts_an_internal_node():
     assert "internal" not in exact.node_roles
 
 
-def test_sampled_continuation_exports_keep_source_roles_and_full_path_report():
-    problem, schedule = position_problem(max_iterations=2)
+def test_sampled_continuation_exports_keep_source_roles_and_full_path_report(
+    monkeypatch,
+):
+    problem, schedule = position_problem(max_iterations=CORRECTOR_BUDGET)
+    refused = refuse_wide_corrections(monkeypatch, schedule)
     result = plan_kinematic_continuation(
         problem, schedule, n_images=2, adaptive=True, max_subdivisions=1
     )
     path = result.path
     assert path is not None
+    assert refused and path.node_roles == ("output", "internal", "output")
     baseline = validate_kinematic_path(path)
     reports, roles = path.reports, path.node_roles
 
@@ -173,7 +215,7 @@ def test_sampled_export_checks_required_waypoints():
         assert kept[1].info["kinematic_node_role"] == "waypoint"
 
 
-def test_crystal_export_keeps_waypoints_and_drops_internal_nodes():
+def test_crystal_export_keeps_waypoints_and_drops_internal_nodes(monkeypatch):
     from molcrys_kit.operations.kinematic_bridge import crystal_frames_from_path
     from molcrys_kit.structures.crystal import MolecularCrystal
 
@@ -191,15 +233,17 @@ def test_crystal_export_keeps_waypoints_and_drops_internal_nodes():
         model.reference_state(),
         tasks=(task,),
         active_dofs=tuple(range(root.start + 3, root.start + 6)),
-        max_iterations=2,
+        max_iterations=CORRECTOR_BUDGET,
     )
     schedule = ObservableSchedule(
         observable, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], method="arc"
     )
+    refused = refuse_wide_corrections(monkeypatch, schedule)
     adaptive = plan_kinematic_continuation(
         problem, schedule, n_images=2, adaptive=True, max_subdivisions=1
     )
     assert adaptive.path is not None
+    assert refused
     assert "internal" in adaptive.path.node_roles
     frames = crystal_frames_from_path(adaptive.path)
     assert len(frames) == 2
@@ -215,6 +259,7 @@ def test_crystal_export_keeps_waypoints_and_drops_internal_nodes():
     assert report.accepted
     assert report.n_frames == len(adaptive.path.states)
 
+    monkeypatch.undo()  # the waypoint plan below uses the unrestricted solver
     problem = replace(problem, max_iterations=200)
     marked = plan_kinematic_continuation(
         problem, schedule, progress=(0.0, 1.0), waypoints=(0.5,)
@@ -224,7 +269,7 @@ def test_crystal_export_keeps_waypoints_and_drops_internal_nodes():
     assert len(crystal_frames_from_path(marked.path)) == 3
 
 
-def test_requested_resample_keeps_a_former_internal_knot():
+def test_requested_resample_keeps_a_former_internal_knot(monkeypatch):
     """An exact image count that lands on an internal knot is still exported."""
     from molcrys_kit.operations.kinematic_bridge import (
         crystal_frames_from_path,
@@ -246,16 +291,18 @@ def test_requested_resample_keeps_a_former_internal_knot():
         model.reference_state(),
         tasks=(task,),
         active_dofs=tuple(range(root.start + 3, root.start + 6)),
-        max_iterations=2,
+        max_iterations=CORRECTOR_BUDGET,
     )
     schedule = ObservableSchedule(
         observable, [1.0, 0.0, 0.0], [0.0, 1.0, 0.0], method="arc"
     )
+    refused = refuse_wide_corrections(monkeypatch, schedule)
     adaptive = plan_kinematic_continuation(
         problem, schedule, n_images=2, adaptive=True, max_subdivisions=1
     )
     path = adaptive.path
     assert path is not None
+    assert refused
     assert path.node_roles == ("output", "internal", "output")
     np.testing.assert_allclose(path.lambdas, [0.0, 0.5, 1.0])
 
@@ -303,6 +350,7 @@ def test_requested_resample_keeps_a_former_internal_knot():
     assert near.node_roles[1] == "resampled"
     assert exported_count(near) == (3, 3)
 
+    monkeypatch.undo()  # a single full-span step with the unrestricted solver
     plain = plan_kinematic_continuation(
         replace(problem, max_iterations=200), schedule, n_images=2
     ).path
@@ -325,10 +373,12 @@ def test_adaptive_default_budget_is_the_solve_node_constant():
     assert "internal" not in path.node_roles
 
 
-def test_exhausted_subdivision_budget_is_not_a_continuous_certificate():
-    problem, schedule = position_problem(max_iterations=2)
+def test_exhausted_subdivision_budget_is_not_a_continuous_certificate(monkeypatch):
+    problem, schedule = position_problem(max_iterations=CORRECTOR_BUDGET)
+    refused = refuse_wide_corrections(monkeypatch, schedule)
     coarse = plan_kinematic_continuation(problem, schedule, n_images=2)
     assert coarse.path is None
+    assert refused
 
     result = plan_kinematic_continuation(
         problem, schedule, n_images=2, adaptive=True, max_subdivisions=0
@@ -339,6 +389,59 @@ def test_exhausted_subdivision_budget_is_not_a_continuous_certificate():
     assert "budget 0" in result.message
     assert "not a proof of infeasibility" in result.message
     assert "no continuous clearance certificate" in result.message
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_a_rejected_prediction_is_retried_from_the_previous_sample(
+    monkeypatch, adaptive
+):
+    """A sample whose tangent prediction fails is solved once more from the last one.
+
+    From the third sample on the corrector starts at a tangent prediction. The
+    solver is told to refuse exactly those starts (an honest, unaccepted result
+    with no active degrees of freedom), so the only way to converge is the
+    documented retry from the previous accepted sample. This pins that
+    behaviour without relying on how many iterations a hard problem needs.
+    """
+    problem, schedule = position_problem(max_iterations=CORRECTOR_BUDGET)
+    real = ik_solver.solve_kinematic_ik
+    accepted_states = []
+    refused_starts, retried_starts = [], []
+
+    def refuse_predictions(sub):
+        previous = accepted_states[-1] if accepted_states else None
+        is_prediction = len(accepted_states) >= 2 and not np.array_equal(
+            sub.initial_state.values, previous.values
+        )
+        if is_prediction:
+            refused_starts.append(sub.initial_state)
+            return real(replace(sub, active_dofs=()))
+        if len(accepted_states) >= 2:
+            retried_starts.append(sub.initial_state)
+        result = real(sub)
+        if result.accepted:
+            accepted_states.append(result.state)
+        return result
+
+    monkeypatch.setattr(ik_solver, "solve_kinematic_ik", refuse_predictions)
+    result = plan_kinematic_continuation(
+        problem, schedule, n_images=5, adaptive=adaptive
+    )
+
+    assert result.accepted and result.path is not None
+    path = result.path
+    # Every prediction after the second sample was refused and then retried
+    # from the sample accepted just before it.
+    assert len(refused_starts) == path.n_frames - 2
+    assert len(retried_starts) == len(refused_starts)
+    for start, retry in zip(refused_starts, retried_starts):
+        assert not np.array_equal(start.values, retry.values)
+    # The retried samples still meet the declared task tolerance.
+    for state, progress in zip(path.states, path.lambdas):
+        assert np.allclose(
+            path.model.forward(state)[0], schedule.value(float(progress)), atol=1e-8
+        )
+    assert validate_kinematic_path(path).accepted
 
 
 @pytest.mark.parametrize("waypoint", [0.0, 1.5, True])
