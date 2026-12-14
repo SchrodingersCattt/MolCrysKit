@@ -312,8 +312,16 @@ class MoleculeAlternatives:
 
         Finding more than one legal mapping or image is enough to call the
         pair ambiguous. A single discovered solution is unique only when the
-        atom-mapping search finished. An unfinished search is unknown: not
-        having listed another solution is not a proof that none exists.
+        atom-mapping search finished. An unfinished search with one solution
+        is unknown: not having listed another solution is not a proof that
+        none exists.
+
+        When the isomorphism search stopped at ``max_isomorphisms``,
+        ``ambiguous`` means more than one mapping in that prefix lies within
+        the degeneracy window of the best RMSD seen so far. An unseen
+        isomorphism can fit better and leave those mappings outside the window
+        of the true optimum. It does not certify that the global optimum is
+        degenerate. See :attr:`ambiguity_evidence`.
         """
         if self.atom_mapping_count > 1 or self.image_count > 1:
             return "ambiguous"
@@ -325,6 +333,23 @@ class MoleculeAlternatives:
     def is_unique(self) -> bool:
         """True only after a finished search with one legal mapping and one image."""
         return self.uniqueness == "unique"
+
+    @property
+    def ambiguity_evidence(self) -> str:
+        """Scope of an ``ambiguous`` result.
+
+        ``complete_search``: the atom-mapping search finished, so more than
+        one legal mapping or image was established.
+        ``discovered_prefix``: the search stopped at ``max_isomorphisms`` and
+        more than one mapping in that prefix is near the best RMSD seen so
+        far. That is not evidence that the global optimum is degenerate.
+        ``not_ambiguous``: the pair is unique or unknown.
+        """
+        if self.uniqueness != "ambiguous":
+            return "not_ambiguous"
+        if self.atom_mapping_search_truncated:
+            return "discovered_prefix"
+        return "complete_search"
 
     def to_dict(self) -> dict:
         return {
@@ -345,6 +370,7 @@ class MoleculeAlternatives:
             "atom_mapping_count_complete": self.atom_mapping_count_complete,
             "uniqueness": self.uniqueness,
             "is_unique": self.is_unique,
+            "ambiguity_evidence": self.ambiguity_evidence,
             "image_shifts": [list(shift) for shift in self.image_shifts],
             "image_displacements_angstrom": list(self.image_displacements_angstrom),
             "image_count": self.image_count,

@@ -421,6 +421,7 @@ def test_symmetric_atoms_report_every_equally_good_mapping():
     assert atoms.atom_mappings_enumerated and atoms.atom_mapping_count_complete
     assert atoms.atom_mappings_truncated and not atoms.atom_mapping_search_truncated
     assert atoms.uniqueness == "ambiguous" and not atoms.is_unique
+    assert atoms.ambiguity_evidence == "complete_search"
     # A search that stops at a smaller bound says so, and its count is not the total.
     capped = CellCorrespondenceConfig(basis_matrices=[IDENTITY], max_isomorphisms=5)
     shortened = enumerate_crystal_correspondences(source, target, config=capped)
@@ -429,6 +430,7 @@ def test_symmetric_atoms_report_every_equally_good_mapping():
     assert not capped_atoms.atom_mapping_count_complete
     assert 1 < capped_atoms.atom_mapping_count < 12
     assert capped_atoms.uniqueness == "ambiguous"
+    assert capped_atoms.ambiguity_evidence == "discovered_prefix"
 
 
 def test_equally_near_images_are_reported_and_bounded():

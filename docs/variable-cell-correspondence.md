@@ -69,6 +69,11 @@ The example assumes `source` and `target` already exist.
   `uniqueness` is `unique` only after a finished search with one mapping and
   one image, `ambiguous` when more than one was found, and `unknown` when the
   search did not finish. `is_unique` is true only for `unique`.
+  `ambiguity_evidence` is `complete_search` when that ambiguity was established
+  by a finished mapping search, and `discovered_prefix` when `max_isomorphisms`
+  stopped the search: the extra mappings are near the best RMSD in the prefix
+  already seen, which does not certify that the global optimum is degenerate.
+  A cap never certifies the optimum.
   `ambiguous_molecules` lists the ambiguous pairs;
   `unresolved_molecules` lists the unknown ones.
 - **Rigid reachability.** The planner raises `RigidReachabilityError` for a pair
