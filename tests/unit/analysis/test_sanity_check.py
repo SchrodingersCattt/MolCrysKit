@@ -327,6 +327,129 @@ class TestCheckNonbondedContacts:
         assert strict.status == "failed"
         assert any(row["symbols"] == ["O", "O"] for row in strict.details["contacts"])
 
+    def test_short_perceived_hydrogen_contact_is_not_hidden_by_the_bond(self):
+        result = check_nonbonded_contacts(_waters_hh(0.83))
+        assert result.status == "failed"
+        hydrogen_pairs = [
+            row for row in result.details["contacts"] if row["symbols"] == ["H", "H"]
+        ]
+        assert hydrogen_pairs
+        assert hydrogen_pairs[0]["distance_A"] == pytest.approx(0.83)
+
+    def test_isolated_hydrogen_and_a_bridging_hydride_pass(self):
+        hydrogen = Atoms(
+            "H2",
+            positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
+            cell=[12.0, 12.0, 12.0],
+            pbc=True,
+        )
+        assert check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(hydrogen)).passed
+        bridge = Atoms(
+            "OHO",
+            positions=[[0.0, 5.0, 5.0], [0.96, 5.0, 5.0], [1.92, 5.0, 5.0]],
+            cell=[12.0, 12.0, 12.0],
+            pbc=True,
+        )
+        assert check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(bridge)).passed
+
+    def test_explicit_terminal_bond_stays_a_path(self):
+        crystal = _waters_hh(0.83)
+        for molecule in crystal.molecules:
+            molecule.graph.graph["_molcrys_geometry_inferred"] = False
+        assert check_nonbonded_contacts(crystal).passed
+
+    def test_periodic_self_image_matches_its_supercell(self):
+        single = Atoms("O", positions=[[1.0, 1.0, 1.0]], cell=[2.0, 8.0, 8.0], pbc=True)
+        single_result = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(single))
+        assert single_result.status == "failed"
+        assert single_result.details["contacts"][0]["pair"][0] == single_result.details["contacts"][0]["pair"][1]
+        assert single_result.details["contacts"][0]["distance_A"] == pytest.approx(2.0)
+        assert any(component != 0 for component in single_result.details["contacts"][0]["image_shift"])
+
+        replica = Atoms(
+            "O2",
+            positions=[[1.0, 1.0, 1.0], [3.0, 1.0, 1.0]],
+            cell=[4.0, 8.0, 8.0],
+            pbc=True,
+        )
+        replica_result = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(replica))
+        assert replica_result.status == "failed"
+        assert any(
+            row["distance_A"] == pytest.approx(2.0) and row["symbols"] == ["O", "O"]
+            for row in replica_result.details["contacts"]
+        )
+
+        bonded = Atoms("C", positions=[[1.0, 1.0, 1.0]], cell=[1.54, 8.0, 8.0], pbc=True)
+        assert check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(bonded)).passed
+
+    def test_nonperiodic_singleton_passes(self):
+        atoms = Atoms("O", positions=[[0.0, 0.0, 0.0]], cell=[2.0, 2.0, 2.0], pbc=False)
+        assert check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(atoms)).passed
+
+    def test_triclinic_and_partial_periodicity(self):
+        triclinic = Atoms(
+            "O2",
+            positions=[[2.0, 2.0, 2.0], [4.0, 2.0, 2.0]],
+            cell=[[12.0, 0.0, 0.0], [1.5, 10.0, 0.0], [0.4, 0.8, 11.0]],
+            pbc=True,
+        )
+        triclinic_result = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(triclinic))
+        assert triclinic_result.status == "failed"
+        assert triclinic_result.details["contacts"][0]["distance_A"] == pytest.approx(2.0)
+
+        partial = Atoms(
+            "O2",
+            positions=[[0.2, 5.0, 5.0], [8.2, 5.0, 5.0]],
+            cell=[10.0, 10.0, 10.0],
+            pbc=[True, False, False],
+        )
+        partial_result = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(partial))
+        assert partial_result.status == "failed"
+        shift = partial_result.details["contacts"][0]["image_shift"]
+        assert abs(shift[0]) == 1
+        assert shift[1:] == [0, 0]
+        assert partial_result.details["contacts"][0]["distance_A"] == pytest.approx(2.0)
+
+    def test_two_hop_exemption_is_specific_to_the_bonded_image(self):
+        # O–C–O with the second C–O bond in the neighbouring cell. That image
+        # of the O···O pair is a bond angle. The other image, at the same
+        # distance, is not on that path.
+        crystal = MolecularCrystal.from_ase_atoms(
+            Atoms(
+                "OCO",
+                positions=[
+                    [1.16, 0.95, 5.0],
+                    [0.0, 0.0, 5.0],
+                    [1.16, 2.85, 5.0],
+                ],
+                cell=[10.0, 3.8, 10.0],
+                pbc=True,
+            )
+        )
+        result = check_nonbonded_contacts(crystal)
+        assert result.status == "failed"
+        oxygen_pairs = [row for row in result.details["contacts"] if row["symbols"] == ["O", "O"]]
+        assert len(oxygen_pairs) == 1
+        # The image joined by O–C–O is the bond angle and is exempt. The
+        # other image of the same pair, at the same distance, is reported.
+        assert oxygen_pairs[0]["image_shift"] == [0, 1, 0]
+        assert oxygen_pairs[0]["distance_A"] == pytest.approx(1.9, abs=0.05)
+
+    def test_invalid_floor_is_rejected_and_missing_radii_are_skipped(self):
+        crystal = _waters_oo(2.07)
+        with pytest.raises(ValueError, match="heavy_vdw_scale"):
+            check_nonbonded_contacts(crystal, heavy_vdw_scale=float("nan"))
+        with pytest.raises(ValueError, match="light_vdw_scale"):
+            check_nonbonded_contacts(crystal, light_vdw_scale=-0.1)
+        unknown = Atoms("X2", positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], cell=[8, 8, 8], pbc=True)
+        missing = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(unknown))
+        assert missing.status == "skipped"
+        assert missing.details["reason"] in {"no_vdw_radii", "missing_vdw_radius"}
+
+    def test_aggregate_accepts_a_floor_override(self):
+        report = sanity_check(_waters_oo(2.07), nonbonded_heavy_vdw_scale=0.2)
+        assert report["nonbonded_contacts"].passed
+
     @pytest.mark.parametrize(
         "name",
         [

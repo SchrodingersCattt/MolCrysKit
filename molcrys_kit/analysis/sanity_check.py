@@ -27,7 +27,7 @@ from __future__ import annotations
 from collections import Counter, deque
 from dataclasses import dataclass, field
 from functools import reduce
-from math import gcd
+from math import gcd, isfinite
 from typing import Any, Sequence
 
 import numpy as np
@@ -470,52 +470,128 @@ def _vdw_radius(symbol: str) -> float:
     return float(VDW_RADII.get(symbol, 0.0))
 
 
-def _stored_image_shift(
-    record, positions, lattice, periodic: bool
-) -> tuple[int, int, int]:
-    """Image shift of a bond in the stored-coordinate frame.
+def _finite_override(name: str, value: float, low: float, high: float) -> float:
+    """Reject NaN, infinities, and values outside the documented interval."""
+    if isinstance(value, bool) or not isinstance(value, (int, float, np.floating, np.integer)):
+        raise ValueError(f"{name} must be a finite number from {low} to {high}")
+    number = float(value)
+    if not isfinite(number) or number < low or number > high:
+        raise ValueError(f"{name} must be a finite number from {low} to {high}")
+    return number
 
-    ``BondRecord.right_image_shift`` is relative to the source sites. Neighbor
-    search translates the stored Cartesian positions, so the path graph has to
-    use that same shift. It is the lattice image that reproduces ``vector_A``.
+
+def _declared_explicit_bonds(molecule) -> bool:
+    """True only when the caller set ``_molcrys_geometry_inferred`` to False.
+
+    Building a crystal stores bond records and removes that flag, including
+    when the records were perceived from distances. A missing flag therefore
+    still uses the perceived-contact rules. An explicit False keeps every
+    covalent record as a path.
     """
-    if not periodic:
-        return (0, 0, 0)
-    direct = positions[record.right_global_index] - positions[record.left_global_index]
-    delta = np.asarray(record.vector_A, dtype=float) - direct
-    fractional = delta @ np.linalg.inv(lattice)
-    return tuple(int(np.rint(component)) for component in fractional)
+    graph = getattr(molecule, "graph", None)
+    if graph is None:
+        return False
+    return graph.graph.get("_molcrys_geometry_inferred") is False
 
 
-def _path_edges(
-    crystal, symbols, positions, lattice, periodic: bool, trusted_factor: float
-):
-    """Covalent and coordination edges used to exempt bond and angle pairs.
+def _negated_shift(shift: tuple[int, int, int]) -> tuple[int, int, int]:
+    return (-shift[0], -shift[1], -shift[2])
 
-    A covalent edge longer than ``trusted_factor`` times the covalent-radius
-    sum stays out of the path. Perception otherwise turns that clash into a
-    bond, and the contact screen would never see it. Coordination edges stay,
-    including when they are longer than the covalent factor.
+
+def _within_trusted_bond(record, symbols, trusted_factor: float) -> bool:
+    left = symbols[int(record.left_global_index)]
+    right = symbols[int(record.right_global_index)]
+    if left not in ATOMIC_RADII or right not in ATOMIC_RADII:
+        return True
+    limit = trusted_factor * (ATOMIC_RADII[left] + ATOMIC_RADII[right])
+    return float(record.distance_A) <= limit
+
+
+def _is_isolated_terminal_contact(
+    left: int,
+    right: int,
+    shift: tuple[int, int, int],
+    neighbors: list[set],
+    symbols: list[str],
+    terminal: frozenset[str],
+) -> bool:
+    """True when this image is the only covalent contact of a terminal pair.
+
+    The test is the image-aware isolated-diatomic rule from #289: each atom's
+    only covalent neighbour is the other end of this contact. A terminal atom
+    bonded only to its own image is the one-site form of that diatomic. An
+    extra covalent neighbour, such as the oxygen of a water molecule, means
+    the edge is a perceived shared contact and is not a path.
     """
-    edges: list[list[tuple[int, tuple[int, int, int]]]] = [[] for _ in symbols]
-    for record in crystal.get_bond_records():
+    if symbols[left] not in terminal or symbols[right] not in terminal:
+        return False
+    backward = _negated_shift(shift)
+    if left == right:
+        return bool(neighbors[left]) and neighbors[left] <= {(left, shift), (left, backward)}
+    return neighbors[left] == {(right, shift)} and neighbors[right] == {(left, backward)}
+
+
+def _recovered_bond_contacts(crystal):
+    """Bond contacts with the stored-frame image shift from ``periodic_contacts``.
+
+    That helper inverts the lattice once and rejects a record whose vector is
+    not an integer image of the stored atoms. A molecule it cannot recover is
+    listed in the second return value and contributes no edges.
+    """
+    from ..structures._supercell_periodic import periodic_contacts
+
+    recovered = periodic_contacts(crystal, include_direct=True)
+    unresolved = [
+        index for index in range(len(crystal.molecules)) if index not in recovered
+    ]
+    rows = []
+    for index, contacts in recovered.items():
+        perceived = not _declared_explicit_bonds(crystal.molecules[index])
+        for _local_left, _local_right, offset, record in contacts:
+            rows.append((record, tuple(int(value) for value in offset), perceived))
+    return rows, unresolved
+
+
+def _path_edges(crystal, symbols, trusted_factor: float, terminal: frozenset[str]):
+    """Covalent and coordination edges that exempt bond and angle pairs.
+
+    Explicit covalent records and every coordination record stay. A
+    geometry-inferred covalent edge is omitted when it is longer than
+    ``trusted_factor`` times the covalent-radius sum, and when it joins two
+    terminal atoms without being their isolated diatomic contact. Real H2 and
+    a bridging hydride's bonds to its heavy neighbours stay.
+    """
+    rows, unresolved = _recovered_bond_contacts(crystal)
+    neighbors: list[set] = [set() for _ in symbols]
+    for record, shift, perceived in rows:
+        if record.role != "covalent":
+            continue
         left = int(record.left_global_index)
         right = int(record.right_global_index)
         if left >= len(symbols) or right >= len(symbols):
             continue
-        if record.role == "covalent":
-            left_symbol = symbols[left]
-            right_symbol = symbols[right]
-            if left_symbol in ATOMIC_RADII and right_symbol in ATOMIC_RADII:
-                limit = trusted_factor * (
-                    ATOMIC_RADII[left_symbol] + ATOMIC_RADII[right_symbol]
-                )
-                if record.distance_A > limit:
+        if perceived and not _within_trusted_bond(record, symbols, trusted_factor):
+            continue
+        neighbors[left].add((right, shift))
+        neighbors[right].add((left, _negated_shift(shift)))
+
+    edges: list[list[tuple[int, tuple[int, int, int]]]] = [[] for _ in symbols]
+    for record, shift, perceived in rows:
+        left = int(record.left_global_index)
+        right = int(record.right_global_index)
+        if left >= len(symbols) or right >= len(symbols):
+            continue
+        if record.role == "covalent" and perceived:
+            if not _within_trusted_bond(record, symbols, trusted_factor):
+                continue
+            if symbols[left] in terminal and symbols[right] in terminal:
+                if not _is_isolated_terminal_contact(
+                    left, right, shift, neighbors, symbols, terminal
+                ):
                     continue
-        shift = _stored_image_shift(record, positions, lattice, periodic)
         edges[left].append((right, shift))
-        edges[right].append((left, tuple(-component for component in shift)))
-    return edges
+        edges[right].append((left, _negated_shift(shift)))
+    return edges, unresolved
 
 
 def _reachable_within(
@@ -623,16 +699,32 @@ def check_nonbonded_contacts(
     """Flag atom pairs closer than an element-pair floor, in any molecule.
 
     The screen does not use the molecule partition. It enumerates periodic
-    images with the geometry neighbor search and skips a pair only when a
-    covalent or coordination path of length 1 or 2 joins that image. Those
-    pairs are bonds and bond angles. A perceived covalent edge longer than
-    ``trusted_bond_factor`` times the covalent-radius sum is not a path, so a
-    heavy-atom clash that perception absorbed as a bond is still reported.
+    images, including a single site and its own image, with the geometry
+    neighbor search. A pair is skipped only when a covalent or coordination
+    path of length 1 or 2 joins that image. An empty structure or one
+    nonperiodic site has nothing to compare.
+
+    The 0.50 and 0.70 van der Waals scales are a heuristic calibrated on the
+    ordered examples that already pass ``sanity_check``. They are not a claim
+    that every shorter contact is chemically impossible. Pass another scale,
+    or omit the check with ``skip_checks=["nonbonded_contacts"]``.
+
+    A perceived covalent edge longer than ``trusted_bond_factor`` times the
+    covalent-radius sum is not a path. A perceived edge between two terminal
+    atoms (H, D, T, F) is a path only when it is their isolated diatomic
+    contact, so a perceived H–H link between two waters is still screened.
+    Coordination records stay paths. Setting a molecule graph's
+    ``_molcrys_geometry_inferred`` flag to False keeps that molecule's
+    covalent records as paths. Isolated H2 and a bridging hydride's bonds
+    to its heavy neighbours stay paths either way.
 
     Hydrogen-containing pairs, and any pair with a metal, use the light van
     der Waals scale. Other pairs use the heavy scale. A donor–hydrogen–acceptor
     triple can use a lower H···A or donor–acceptor floor so a short hydrogen
-    bond is not reported as a clash.
+    bond is not reported as a clash. Scales must be finite and lie from 0 to
+    2. The trusted factor must lie from 0 to 3, and the hydrogen-bond floors
+    from 0 to 5 Å. Missing van der Waals radii are reported as skipped rather
+    than as a pass.
 
     Parameters
     ----------
@@ -654,17 +746,39 @@ def check_nonbonded_contacts(
         labels, image shift, component ids, distance, floor, and the rule
         that set the floor.
     """
-    heavy_vdw_scale = _get_config("nonbonded_heavy_vdw_scale", heavy_vdw_scale)
-    light_vdw_scale = _get_config("intramolecular_nonbonded_vdw_scale", light_vdw_scale)
-    trusted_bond_factor = _get_config(
-        "nonbonded_trusted_bond_factor", trusted_bond_factor
+    heavy_vdw_scale = _finite_override(
+        "heavy_vdw_scale",
+        _get_config("nonbonded_heavy_vdw_scale", heavy_vdw_scale),
+        0.0,
+        2.0,
     )
-    hbond_min_h_acceptor_A = _get_config(
-        "nonbonded_hbond_min_h_acceptor_A", hbond_min_h_acceptor_A
+    light_vdw_scale = _finite_override(
+        "light_vdw_scale",
+        _get_config("intramolecular_nonbonded_vdw_scale", light_vdw_scale),
+        0.0,
+        2.0,
     )
-    hbond_min_donor_acceptor_A = _get_config(
-        "nonbonded_hbond_min_donor_acceptor_A", hbond_min_donor_acceptor_A
+    trusted_bond_factor = _finite_override(
+        "trusted_bond_factor",
+        _get_config("nonbonded_trusted_bond_factor", trusted_bond_factor),
+        0.0,
+        3.0,
     )
+    if trusted_bond_factor <= 0.0:
+        raise ValueError("trusted_bond_factor must be a finite number from 0 to 3, excluding 0")
+    hbond_min_h_acceptor_A = _finite_override(
+        "hbond_min_h_acceptor_A",
+        _get_config("nonbonded_hbond_min_h_acceptor_A", hbond_min_h_acceptor_A),
+        0.0,
+        5.0,
+    )
+    hbond_min_donor_acceptor_A = _finite_override(
+        "hbond_min_donor_acceptor_A",
+        _get_config("nonbonded_hbond_min_donor_acceptor_A", hbond_min_donor_acceptor_A),
+        0.0,
+        5.0,
+    )
+    terminal = frozenset(SANITY_CHECK_CONFIG["nonbonded_terminal_elements"])
     min_angle = float(BONDING_CONFIG["MIN_HYDROGEN_BOND_ANGLE"])
 
     mc = _ensure_molecular_crystal(crystal)
@@ -680,7 +794,10 @@ def check_nonbonded_contacts(
         "hbond_min_h_acceptor_A": hbond_min_h_acceptor_A,
         "hbond_min_donor_acceptor_A": hbond_min_donor_acceptor_A,
     }
-    if n < 2:
+    positions = np.asarray(atoms.get_positions(), dtype=float)
+    lattice = np.asarray(atoms.cell.array, dtype=float)
+    periodic_flags = np.asarray(atoms.get_pbc(), dtype=bool)
+    if n == 0 or (n == 1 and not bool(periodic_flags.any())):
         return CheckResult(
             name="nonbonded_contacts",
             passed=True,
@@ -688,20 +805,29 @@ def check_nonbonded_contacts(
             details=details,
         )
 
-    positions = np.asarray(atoms.get_positions(), dtype=float)
-    lattice = np.asarray(atoms.cell.array, dtype=float)
-    periodic_flags = np.asarray(atoms.get_pbc(), dtype=bool)
-    periodic = bool(periodic_flags.any())
     vdw = np.array([_vdw_radius(symbol) for symbol in symbols])
-    if float(np.max(vdw)) == 0.0:
+    if not bool(np.any(vdw > 0.0)):
         return CheckResult(
             name="nonbonded_contacts",
             passed=True,
-            message="No van der Waals radii available.",
-            details=details,
+            status="skipped",
+            message="No van der Waals radii available; skipped.",
+            details={**details, "reason": "no_vdw_radii"},
         )
 
-    edges = _path_edges(mc, symbols, positions, lattice, periodic, trusted_bond_factor)
+    edges, unresolved = _path_edges(mc, symbols, trusted_bond_factor, terminal)
+    if unresolved:
+        return CheckResult(
+            name="nonbonded_contacts",
+            passed=True,
+            status="skipped",
+            message="Bond images could not be recovered; skipped.",
+            details={
+                **details,
+                "reason": "bond_images_unresolved",
+                "unresolved_molecules": unresolved,
+            },
+        )
     reachable = [_reachable_within(edges, index) for index in range(n)]
     labels = [f"{symbol}{index}" for index, symbol in enumerate(symbols)]
     components = [0] * n
@@ -712,6 +838,7 @@ def check_nonbonded_contacts(
 
     cutoff = float(max(heavy_vdw_scale, light_vdw_scale) * 2.0 * np.max(vdw))
     contacts = []
+    unscored_symbols: set[str] = set()
     for image in iter_neighbor_images(positions, lattice, periodic_flags, cutoff):
         first, second, shift, distance = (
             image.first,
@@ -720,6 +847,10 @@ def check_nonbonded_contacts(
             image.distance,
         )
         if not vdw[first] or not vdw[second]:
+            if not vdw[first]:
+                unscored_symbols.add(symbols[first])
+            if not vdw[second]:
+                unscored_symbols.add(symbols[second])
             continue
         opposite = tuple(-component for component in shift)
         if (second, shift) in reachable[first] or (first, opposite) in reachable[
@@ -767,16 +898,30 @@ def check_nonbonded_contacts(
     count = len(contacts)
     details["contact_count"] = count
     details["contacts"] = contacts
-    passed = count == 0
-    message = (
-        "No nonbonded contacts below the element-pair floor."
-        if passed
-        else f"{count} nonbonded contact(s) below the element-pair floor."
-    )
+    details["missing_vdw_symbols"] = sorted(unscored_symbols)
+    if count:
+        return CheckResult(
+            name="nonbonded_contacts",
+            passed=False,
+            message=f"{count} nonbonded contact(s) below the element-pair floor.",
+            details=details,
+        )
+    if unscored_symbols:
+        return CheckResult(
+            name="nonbonded_contacts",
+            passed=True,
+            status="skipped",
+            message=(
+                "Contacts involving "
+                + ", ".join(sorted(unscored_symbols))
+                + " have no van der Waals radius; skipped."
+            ),
+            details={**details, "reason": "missing_vdw_radius"},
+        )
     return CheckResult(
         name="nonbonded_contacts",
-        passed=passed,
-        message=message,
+        passed=True,
+        message="No nonbonded contacts below the element-pair floor.",
         details=details,
     )
 
@@ -1343,6 +1488,9 @@ def sanity_check(
     max_clashes: int | None = None,
     bond_distance_min_factor: float | None = None,
     bond_distance_max_factor: float | None = None,
+    nonbonded_heavy_vdw_scale: float | None = None,
+    nonbonded_light_vdw_scale: float | None = None,
+    nonbonded_trusted_bond_factor: float | None = None,
     isolated_elements: set[str] | None = None,
     reference_formula: str | None = None,
     profile: str | None = None,
@@ -1377,6 +1525,13 @@ def sanity_check(
         Override for bond distance lower bound factor.
     bond_distance_max_factor : float, optional
         Override for bond distance upper bound factor.
+    nonbonded_heavy_vdw_scale, nonbonded_light_vdw_scale : float, optional
+        Overrides for the nonbonded-contact floors. The defaults are a
+        heuristic, not a universal chemical limit. ``skip_checks`` can omit
+        the check.
+    nonbonded_trusted_bond_factor : float, optional
+        Longest geometry-inferred covalent edge, in covalent-radius sums,
+        that still counts as a path.
     isolated_elements : set[str], optional
         Override for suspect isolated-atom element set.
     reference_formula : str, optional
@@ -1438,7 +1593,12 @@ def sanity_check(
                 max_clashes=max_clashes,
             )
         elif check_name == "nonbonded_contacts":
-            result = check_nonbonded_contacts(crystal)
+            result = check_nonbonded_contacts(
+                crystal,
+                heavy_vdw_scale=nonbonded_heavy_vdw_scale,
+                light_vdw_scale=nonbonded_light_vdw_scale,
+                trusted_bond_factor=nonbonded_trusted_bond_factor,
+            )
         elif check_name == "isolated_atoms":
             result = check_isolated_atoms(crystal, elements=isolated_elements)
         elif check_name == "hydrogen_presence":
