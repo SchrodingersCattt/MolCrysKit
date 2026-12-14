@@ -515,19 +515,19 @@ def _is_isolated_terminal_contact(
     symbols: list[str],
     terminal: frozenset[str],
 ) -> bool:
-    """True when this image is the only covalent contact of a terminal pair.
+    """True when this image is the only covalent contact of two distinct terminals.
 
-    The test is the image-aware isolated-diatomic rule from #289: each atom's
-    only covalent neighbour is the other end of this contact. A terminal atom
-    bonded only to its own image is the one-site form of that diatomic. An
-    extra covalent neighbour, such as the oxygen of a water molecule, means
-    the edge is a perceived shared contact and is not a path.
+    This is the finite isolated-diatomic rule from #289: each atom's only
+    covalent neighbour is the other end of this one contact. A bond from an
+    atom to its own image is two periodic neighbours, not that diatomic, so
+    a one-site hydrogen repeat is not exempt. An extra neighbour, such as
+    the oxygen of a water molecule, also leaves the edge off the path.
     """
+    if left == right:
+        return False
     if symbols[left] not in terminal or symbols[right] not in terminal:
         return False
     backward = _negated_shift(shift)
-    if left == right:
-        return bool(neighbors[left]) and neighbors[left] <= {(left, shift), (left, backward)}
     return neighbors[left] == {(right, shift)} and neighbors[right] == {(left, backward)}
 
 
@@ -711,12 +711,14 @@ def check_nonbonded_contacts(
 
     A perceived covalent edge longer than ``trusted_bond_factor`` times the
     covalent-radius sum is not a path. A perceived edge between two terminal
-    atoms (H, D, T, F) is a path only when it is their isolated diatomic
-    contact, so a perceived H–H link between two waters is still screened.
-    Coordination records stay paths. Setting a molecule graph's
-    ``_molcrys_geometry_inferred`` flag to False keeps that molecule's
-    covalent records as paths. Isolated H2 and a bridging hydride's bonds
-    to its heavy neighbours stay paths either way.
+    atoms (H, D, T, F) is a path only when those two atoms form one finite
+    diatomic, so a perceived H–H link between two waters is still screened.
+    A contact from an atom to its own periodic image is not that diatomic.
+    Coordination records stay paths. A bridging hydride's bonds to its heavy
+    neighbours stay paths. Setting ``_molcrys_geometry_inferred`` to False on
+    a molecule graph is an opt-in that keeps that molecule's covalent records
+    as paths; ordinary construction removes the flag, and this check does not
+    recover explicit-bond provenance from a CIF or an ASE round trip.
 
     Hydrogen-containing pairs, and any pair with a metal, use the light van
     der Waals scale. Other pairs use the heavy scale. A donor–hydrogen–acceptor
@@ -806,6 +808,8 @@ def check_nonbonded_contacts(
         )
 
     vdw = np.array([_vdw_radius(symbol) for symbol in symbols])
+    missing_vdw_symbols = sorted({symbol for symbol, radius in zip(symbols, vdw) if not radius})
+    details["missing_vdw_symbols"] = missing_vdw_symbols
     if not bool(np.any(vdw > 0.0)):
         return CheckResult(
             name="nonbonded_contacts",
@@ -898,7 +902,7 @@ def check_nonbonded_contacts(
     count = len(contacts)
     details["contact_count"] = count
     details["contacts"] = contacts
-    details["missing_vdw_symbols"] = sorted(unscored_symbols)
+    details["missing_vdw_symbols"] = missing_vdw_symbols
     if count:
         return CheckResult(
             name="nonbonded_contacts",

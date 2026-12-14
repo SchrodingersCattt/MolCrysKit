@@ -353,10 +353,31 @@ class TestCheckNonbondedContacts:
         assert check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(bridge)).passed
 
     def test_explicit_terminal_bond_stays_a_path(self):
+        # Opt-in only. Construction drops the flag, so this does not claim
+        # that a CIF or ASE round trip preserves explicit bonds.
         crystal = _waters_hh(0.83)
         for molecule in crystal.molecules:
             molecule.graph.graph["_molcrys_geometry_inferred"] = False
         assert check_nonbonded_contacts(crystal).passed
+
+    def test_hydrogen_repeat_matches_between_one_site_and_two_sites(self):
+        primitive = Atoms("H", positions=[[0.0, 5.0, 5.0]], cell=[0.74, 10.0, 10.0], pbc=True)
+        doubled = Atoms(
+            "HH",
+            positions=[[0.0, 5.0, 5.0], [0.74, 5.0, 5.0]],
+            cell=[1.48, 10.0, 10.0],
+            pbc=True,
+        )
+        primitive_result = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(primitive))
+        doubled_result = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(doubled))
+        assert primitive_result.status == "failed"
+        assert doubled_result.status == "failed"
+        assert primitive_result.details["contacts"][0]["symbols"] == ["H", "H"]
+        assert primitive_result.details["contacts"][0]["distance_A"] == pytest.approx(0.74)
+        assert any(
+            row["symbols"] == ["H", "H"] and row["distance_A"] == pytest.approx(0.74)
+            for row in doubled_result.details["contacts"]
+        )
 
     def test_periodic_self_image_matches_its_supercell(self):
         single = Atoms("O", positions=[[1.0, 1.0, 1.0]], cell=[2.0, 8.0, 8.0], pbc=True)
@@ -445,6 +466,15 @@ class TestCheckNonbondedContacts:
         missing = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(unknown))
         assert missing.status == "skipped"
         assert missing.details["reason"] in {"no_vdw_radii", "missing_vdw_radius"}
+        assert missing.details["missing_vdw_symbols"] == ["X"]
+        distant = Atoms(
+            "OX",
+            positions=[[0.0, 0.0, 0.0], [8.0, 0.0, 0.0]],
+            cell=[20.0, 20.0, 20.0],
+            pbc=True,
+        )
+        covered = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(distant))
+        assert covered.details["missing_vdw_symbols"] == ["X"]
 
     def test_aggregate_accepts_a_floor_override(self):
         report = sanity_check(_waters_oo(2.07), nonbonded_heavy_vdw_scale=0.2)
