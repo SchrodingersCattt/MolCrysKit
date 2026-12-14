@@ -300,18 +300,41 @@ def _unimodular_reduction(cell: np.ndarray, mask: np.ndarray) -> np.ndarray:
 
 
 def _metric_is_orthogonal(cell: np.ndarray) -> bool:
-    """True when distinct cell rows are orthogonal down to roundoff.
+    """True when distinct cell rows are orthogonal down to CIF-scale noise.
 
-    Component-wise folding is then the exact minimum image. The allowance is
-    1e-12 of the metric scale, which covers CIF noise on a cubic cell and
-    rejects a real interaxial angle. A long unwrapped displacement can still
-    move a near-tie by a few ulps; :func:`_tie_window` absorbs that.
+    This only admits the component-wise fast path. A residual cross term can
+    still reverse two images that sit on a half-cell boundary, so that path
+    rechecks those rows unless :func:`_orthogonal_fold_is_exact` holds.
     """
     metric = cell @ cell.T
     off = np.array(metric, copy=True)
     np.fill_diagonal(off, 0.0)
     scale = float(np.max(np.abs(np.diag(metric))))
     return bool(np.max(np.abs(off)) <= 1e-12 * max(scale, 1.0))
+
+
+def _metric_cross_bias(cell: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-axis cross-term bound and the diagonal of ``cell @ cell.T``.
+
+    Moving one fractional coordinate by 1 changes the squared length by the
+    corresponding row of the metric. The off-diagonal part of that row, with
+    every other coordinate at most 1/2, is at most half the returned bias.
+    """
+    metric = np.asarray(cell, dtype=float) @ np.asarray(cell, dtype=float).T
+    off = np.abs(metric)
+    np.fill_diagonal(off, 0.0)
+    return off.sum(axis=1), np.diag(metric)
+
+
+def _orthogonal_fold_is_exact(diag: np.ndarray, bias: np.ndarray) -> bool:
+    """True when cross terms cannot beat :func:`_tie_window` at a half-cell."""
+    length2 = 0.25 * float(np.max(np.maximum(diag, 1.0)))
+    return float(np.max(bias)) <= _tie_window(length2, length2)
+
+
+def _half_cell_margins(diag: np.ndarray, bias: np.ndarray) -> np.ndarray:
+    """Fractional distance from ±1/2 inside which the cross term can win."""
+    return 0.5 * bias / np.maximum(diag, 1.0)
 
 
 def cartesian_offsets_within(cell, pbc, radius: float) -> list[np.ndarray]:
@@ -336,6 +359,9 @@ def cartesian_offsets_within(cell, pbc, radius: float) -> list[np.ndarray]:
 
 def _orthogonal_offset_box(cell, mask, radius):
     if not _metric_is_orthogonal(cell):
+        return None
+    diag_bias = _metric_cross_bias(cell)
+    if not _orthogonal_fold_is_exact(*diag_bias):
         return None
     ranges = []
     for axis in range(3):
@@ -488,7 +514,24 @@ def _fractional_shifts(frac, cell, mask) -> np.ndarray:
     if abs(float(np.linalg.det(cell))) <= LATTICE_MIC_CELL_DET_EPS:
         return _shifts_via_scalar(frac @ cell, cell, mask)
     if _metric_is_orthogonal(cell):
-        return _orthogonal_shifts(frac, cell, mask)
+        shifts = _orthogonal_shifts(frac, cell, mask)
+        bias, diag = _metric_cross_bias(cell)
+        if _orthogonal_fold_is_exact(diag, bias):
+            return shifts
+        margins = _half_cell_margins(diag, bias)
+        folded = frac + shifts
+        lengths = np.linalg.norm(cell, axis=1)
+        active = np.flatnonzero(mask & (lengths > LATTICE_MIC_ROW_NORM_EPS))
+        near = np.zeros(count, dtype=bool)
+        for axis in active:
+            near |= (0.5 - np.abs(folded[:, axis])) <= margins[axis]
+        if not np.any(near):
+            return shifts
+        shifts = np.array(shifts, copy=True)
+        shifts[near] = _apply_catalog(
+            frac[near], cell, mask, _general_catalog(cell, mask)
+        )
+        return shifts
     return _apply_catalog(frac, cell, mask, _general_catalog(cell, mask))
 
 

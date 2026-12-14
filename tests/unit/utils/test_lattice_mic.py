@@ -195,11 +195,11 @@ def _assert_batch_is_exact_minimum(vectors, deltas, lattice):
 def test_minimum_image_batch_stays_within_enumeration_budget(monkeypatch):
     """Deterministic work budget for 256 skew-cell queries (no wall clock).
 
-    Today the batch costs 256 enumerations, about 3.75e3 squared-length
-    evaluations (about 15 per query, 12 of them fixed setup), 4.2e3 loop
-    iterations (about 16.5 per query) and 340 shell images. A fixed
-    ``{-1, 0, 1}^3`` stencil alone costs 27 per query; a loosened search
-    shell multiplies the candidate count.
+    The batch may build one shared shift catalog instead of one walk per
+    query. Squared-length evaluations, loop iterations and shell images stay
+    under a fixed multiple of the query count. A fixed ``{-1, 0, 1}^3``
+    stencil alone costs 27 per query; a loosened search shell multiplies
+    the candidate count.
     """
     from molcrys_kit.utils import lattice_mic
 
@@ -222,7 +222,8 @@ def test_minimum_image_batch_stays_within_enumeration_budget(monkeypatch):
     monkeypatch.undo()
 
     _assert_batch_is_exact_minimum(vectors, deltas, lattice)
-    assert enumerations["calls"] == len(deltas)
+    # One shared catalog is enough. The bound is the work, not the call count.
+    assert enumerations["calls"] <= len(deltas)
     assert enumerations["shifts"] <= 4 * len(deltas), enumerations
     assert counter.dot_calls <= 32 * len(deltas), counter.dot_calls
     assert loops.iterations <= 40 * len(deltas), loops.iterations

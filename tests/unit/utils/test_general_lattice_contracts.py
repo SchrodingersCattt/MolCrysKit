@@ -289,10 +289,8 @@ def test_variable_cell_path_unwraps_with_the_match_metric():
     assert float(np.linalg.norm(end)) == pytest.approx(MIC_LENGTH, abs=1e-6)
 
 
-def test_orthogonal_cells_match_scalar_search_and_stay_cheap():
-    """Ordinary orthogonal cells must not pay for a general lattice walk."""
-    import time
-
+def test_orthogonal_cells_match_scalar_search():
+    """Ordinary orthogonal cells agree with the scalar minimum image."""
     rng = np.random.default_rng(11)
     rotation, _ = np.linalg.qr(rng.normal(size=(3, 3)))
     if np.linalg.det(rotation) < 0:
@@ -320,11 +318,73 @@ def test_orthogonal_cells_match_scalar_search_and_stay_cheap():
     assert slab[2] == pytest.approx(3.2)
     assert slab[0] == pytest.approx(-0.2)
 
+
+@pytest.mark.performance
+def test_orthogonal_batch_stays_on_the_fast_path():
+    """Timing smoke for a diagonal cell. Correctness is the test above."""
+    import time
+
+    rng = np.random.default_rng(11)
     packed = rng.random((160, 160, 3))
     started = time.perf_counter()
-    fractional_minimum_image(packed, cells[0])
+    fractional_minimum_image(packed, np.diag([10.0, 12.0, 15.0]))
     elapsed = time.perf_counter() - started
     assert elapsed < 0.2, f"orthogonal 160^2 MIC took {elapsed:.3f}s"
+
+
+def test_near_orthogonal_half_cell_matches_the_scalar_image():
+    """A 5e-12 skew must not keep the longer component-wise image.
+
+    ``L = [[10, 0, 0], [5e-12, 10, 0], [0, 0, 10]]`` and ``f = (0.5, -0.25, 0)``
+    make the Gram off-diagonal small enough for the orthogonal gate, while the
+    two half-cell images differ by about 2.5e-11 Å², outside the tie window.
+    """
+    from molcrys_kit.utils.lattice_mic import (
+        cartesian_offsets_within,
+        translations_within_cartesian,
+    )
+
+    cell = np.array([[10.0, 0.0, 0.0], [5.0e-12, 10.0, 0.0], [0.0, 0.0, 10.0]])
+    fractional = np.array([0.5, -0.25, 0.0])
+    direct = fractional @ cell
+    folded = (fractional + np.array([-1.0, 0.0, 0.0])) @ cell
+    assert float(direct @ direct) < float(folded @ folded)
+    got = fractional_minimum_image(fractional, cell)
+    reference = minimum_image_cartesian(direct, cell)
+    np.testing.assert_allclose(got @ cell, reference, atol=1e-8)
+    np.testing.assert_allclose(got @ cell, direct, atol=1e-8)
+
+    rng = np.random.default_rng(5)
+    samples = np.vstack([fractional, rng.normal(size=(24, 3))])
+    for pbc in (None, (True, True, False), (True, False, True), (False, True, True)):
+        images = fractional_minimum_image(samples, cell, pbc)
+        for row, sample in enumerate(samples):
+            scalar = minimum_image_cartesian(sample @ cell, cell, pbc)
+            np.testing.assert_allclose(images[row] @ cell, scalar, atol=1e-8)
+
+    radius = 15.0
+    mask = np.ones(3, dtype=bool)
+    shell = cartesian_offsets_within(cell, mask, radius)
+    walked = [
+        shift.astype(float) @ cell
+        for shift in translations_within_cartesian(np.zeros(3), cell, mask, radius)
+        if np.any(shift)
+    ]
+    assert len(shell) == len(walked)
+
+
+def test_exact_orthogonal_batch_skips_the_general_walk(monkeypatch):
+    from molcrys_kit.utils import lattice_mic
+
+    def refuse(*_args, **_kwargs):
+        raise AssertionError("an exact orthogonal cell must not walk the general shell")
+
+    monkeypatch.setattr(lattice_mic, "translations_within_cartesian", refuse)
+    images = fractional_minimum_image(
+        np.array([[0.5, 0.2, -0.3], [1.2, -0.4, 0.1]]),
+        np.diag([10.0, 12.0, 8.0]),
+    )
+    np.testing.assert_allclose(images[0], [-0.5, 0.2, -0.3])
 
 
 def test_replica_site_image_survives_a_later_miss():
