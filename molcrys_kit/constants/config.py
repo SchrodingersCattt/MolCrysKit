@@ -404,6 +404,26 @@ SANITY_CHECK_CONFIG = {
     # Conservative severe overlap screen for nonbonded sites in one molecule.
     # Half the sum of van der Waals radii gives a 1.20 Angstrom H-H cutoff.
     "intramolecular_nonbonded_vdw_scale": 0.5,
+    # Partition-independent floors. Pairs that include hydrogen or a metal use
+    # the light scale above (H···H 1.20 Å): that flags the 1.10 Å water
+    # collision and still passes the 1.53 Å H···H contact in MAP_H and the
+    # 2.56 Å Cu···Cu contact. Other pairs use the heavy scale (O···O 2.13 Å),
+    # which flags the 2.07 Å water collision. The shortest heavy nonbonded
+    # contact in the ordered examples is about 0.79 of the van der Waals sum,
+    # so 0.70 stays under that. One scale cannot do both: O···O at 2.07 Å is
+    # 0.68 of the sum, while those H···H and Cu···Cu contacts sit near 0.64.
+    "nonbonded_heavy_vdw_scale": 0.70,
+    # A perceived covalent edge longer than this multiple of the covalent-radius
+    # sum is not a path for the nonbonded screen. Bonds in the ordered examples
+    # stay at or below 1.07; O···O at 1.60 Å is 1.21 and would otherwise be
+    # absorbed as a bond. Coordination edges always remain paths.
+    "nonbonded_trusted_bond_factor": 1.15,
+    # Donor–hydrogen–acceptor triples may use these floors instead of the van
+    # der Waals screen. H···A 1.20 Å and D···A 2.20 Å keep a short hydrogen
+    # bond, including linear O–H···O at 2.40 Å. The donor and acceptor elements
+    # and the angle minimum are the hydrogen-bond settings in BONDING_CONFIG.
+    "nonbonded_hbond_min_h_acceptor_A": 1.20,
+    "nonbonded_hbond_min_donor_acceptor_A": 2.20,
     # Elements whose single-atom molecules indicate unresolved solvent/missing H
     "isolated_atom_elements": {"O", "N", "S", "P", "Se", "Te", "B", "Si"},
 }

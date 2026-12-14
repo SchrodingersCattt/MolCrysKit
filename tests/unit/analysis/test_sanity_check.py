@@ -12,8 +12,10 @@ from molcrys_kit.analysis.sanity_check import (
     check_bond_distances,
     check_hard_clash,
     check_hydrogen_presence,
+    check_formula_consistency,
     check_intermolecular_clash,
     check_isolated_atoms,
+    check_nonbonded_contacts,
     check_topology_preservation,
     sanity_check,
 )
@@ -205,6 +207,179 @@ class TestCheckHardClash:
         assert result.details["scale_used"] == 0.4
 
 
+def _water_atoms(origin, forward, oh=0.96, angle_deg=104.5):
+    """Oxygen plus two hydrogens. ``forward`` is the first O–H direction."""
+    forward = np.asarray(forward, dtype=float)
+    forward = forward / np.linalg.norm(forward)
+    auxiliary = (
+        np.array([0.0, 0.0, 1.0])
+        if abs(forward[2]) < 0.9
+        else np.array([0.0, 1.0, 0.0])
+    )
+    side = np.cross(forward, auxiliary)
+    side = side / np.linalg.norm(side)
+    bend = np.deg2rad(angle_deg)
+    second = np.cos(bend) * forward + np.sin(bend) * side
+    origin = np.asarray(origin, dtype=float)
+    return origin, origin + oh * forward, origin + oh * second
+
+
+def _waters_crystal(positions):
+    symbols = ["O", "H", "H", "O", "H", "H"]
+    atoms = Atoms(
+        symbols=symbols,
+        positions=np.asarray(positions, dtype=float) + 10.0,
+        cell=[20.0, 20.0, 20.0],
+        pbc=True,
+    )
+    return MolecularCrystal.from_ase_atoms(atoms)
+
+
+def _waters_hh(distance):
+    """Two waters with one hydrogen of each pointing at the other."""
+    oxygen_a, hydrogen_a, hydrogen_a_other = _water_atoms(np.zeros(3), [1, 0, 0])
+    oxygen_b, hydrogen_b, hydrogen_b_other = _water_atoms(
+        hydrogen_a + np.array([distance + 0.96, 0.0, 0.0]), [-1, 0, 0]
+    )
+    return _waters_crystal(
+        [oxygen_a, hydrogen_a, hydrogen_a_other, oxygen_b, hydrogen_b, hydrogen_b_other]
+    )
+
+
+def _waters_oo(distance):
+    """Two waters with the hydrogens pointing away from the O···O contact."""
+    first = _water_atoms(np.zeros(3), [-1, 0, 0])
+    second = _water_atoms(np.array([distance, 0.0, 0.0]), [1, 0, 0])
+    return _waters_crystal([*first, *second])
+
+
+def _linear_hydrogen_bond(oxygen_oxygen):
+    """O–H···O on a line, with the acceptor hydrogens pointing away."""
+    donor = _water_atoms(np.zeros(3), [1, 0, 0])
+    acceptor = _water_atoms(np.array([oxygen_oxygen, 0.0, 0.0]), [1, 0, 0])
+    return _waters_crystal([*donor, *acceptor])
+
+
+class TestCheckNonbondedContacts:
+    @pytest.mark.parametrize("distance", [0.95, 1.10])
+    def test_intermolecular_hydrogen_contact_fails(self, distance):
+        result = check_nonbonded_contacts(_waters_hh(distance))
+        assert result.status == "failed"
+        hydrogen_pairs = [
+            row for row in result.details["contacts"] if row["symbols"] == ["H", "H"]
+        ]
+        assert hydrogen_pairs
+        assert hydrogen_pairs[0]["distance_A"] == pytest.approx(distance)
+        assert hydrogen_pairs[0]["floor_rule"] == "light_vdw"
+        assert (
+            hydrogen_pairs[0]["component_ids"][0]
+            != hydrogen_pairs[0]["component_ids"][1]
+        )
+        assert hydrogen_pairs[0]["image_shift"] == [0, 0, 0]
+        assert all(hydrogen_pairs[0]["labels"])
+
+    @pytest.mark.parametrize("distance", [1.60, 2.07])
+    def test_intermolecular_oxygen_contact_fails(self, distance):
+        result = check_nonbonded_contacts(_waters_oo(distance))
+        assert result.status == "failed"
+        oxygen_pairs = [
+            row for row in result.details["contacts"] if row["symbols"] == ["O", "O"]
+        ]
+        assert oxygen_pairs
+        assert oxygen_pairs[0]["distance_A"] == pytest.approx(distance)
+        assert oxygen_pairs[0]["floor_rule"] == "heavy_vdw"
+        assert len(oxygen_pairs[0]["component_ids"]) == 2
+        if distance > 1.65:
+            # 1.60 Å is still perceived as a bond, so the two waters share a
+            # component. The contact is reported anyway. 2.07 Å stays two molecules.
+            assert (
+                oxygen_pairs[0]["component_ids"][0]
+                != oxygen_pairs[0]["component_ids"][1]
+            )
+
+    @pytest.mark.parametrize("distance", [2.40, 2.75])
+    def test_linear_hydrogen_bond_passes(self, distance):
+        result = check_nonbonded_contacts(_linear_hydrogen_bond(distance))
+        assert result.status == "passed"
+        assert result.details["contacts"] == []
+
+    def test_short_hydrogen_bond_uses_the_relaxed_floor(self):
+        # Raise the light scale so the 1.44 Å H···O contact is under the van
+        # der Waals floor, and confirm the hydrogen-bond rule lets it pass.
+        crystal = _linear_hydrogen_bond(2.40)
+        relaxed = check_nonbonded_contacts(crystal, light_vdw_scale=0.62)
+        assert relaxed.status == "passed", relaxed.message
+        strict = check_nonbonded_contacts(
+            crystal, light_vdw_scale=0.62, hbond_min_h_acceptor_A=3.0
+        )
+        assert strict.status == "failed"
+        assert any(
+            row["floor_rule"] == "light_vdw" for row in strict.details["contacts"]
+        )
+
+    def test_short_donor_acceptor_uses_the_relaxed_floor(self):
+        crystal = _linear_hydrogen_bond(2.40)
+        relaxed = check_nonbonded_contacts(crystal, heavy_vdw_scale=0.90)
+        assert relaxed.status == "passed"
+        strict = check_nonbonded_contacts(
+            crystal, heavy_vdw_scale=0.90, hbond_min_donor_acceptor_A=3.0
+        )
+        assert strict.status == "failed"
+        assert any(row["symbols"] == ["O", "O"] for row in strict.details["contacts"])
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "298K-MPEP.cif",
+            "Acetaminophen_HXACAN.cif",
+            "BRCRIM10.cif",
+            "Cu.cif",
+            "DACMOR.cif",
+            "Diamond.cif",
+            "ISATIN.cif",
+            "MAP.cif",
+            "MAP_H.cif",
+            "NaCl.cif",
+            "OCHTET12.cif",
+            "P1_molecule.cif",
+            "PETN_PERYTN10.cif",
+            "PUBMUU03.cif",
+            "ZIF4-opted.cif",
+        ],
+    )
+    def test_ordered_examples_have_no_false_positive(self, name):
+        from pathlib import Path
+
+        from molcrys_kit.io.cif import read_mol_crystal
+
+        path = Path(__file__).resolve().parents[3] / "examples" / name
+        crystal = read_mol_crystal(str(path), attach_chemistry=False)
+        result = check_nonbonded_contacts(crystal)
+        assert result.status == "passed", result.message
+
+
+class TestCheckFormulaConsistencyStatus:
+    def test_missing_reference_is_skipped(self, simple_crystal):
+        result = check_formula_consistency(simple_crystal)
+        assert result.status == "skipped"
+        assert result.passed is True
+        assert result.details["mismatch_reason"] == "no_reference"
+
+    def test_unparsable_reference_is_skipped(self, simple_crystal):
+        result = check_formula_consistency(simple_crystal, reference_formula="@@@")
+        assert result.status == "skipped"
+        assert result.details["mismatch_reason"] == "parse_error"
+
+    def test_no_molecules_is_skipped(self):
+        atoms = Atoms(
+            symbols=[], positions=np.zeros((0, 3)), cell=[10.0, 10.0, 10.0], pbc=True
+        )
+        crystal = MolecularCrystal.from_ase_atoms(atoms)
+        result = check_formula_consistency(crystal)
+        assert result.status == "skipped"
+        assert result.details["mismatch_reason"] == "no_molecules"
+
+
 class TestCheckIntermolecularClash:
     def test_no_clash(self, simple_crystal):
         result = check_intermolecular_clash(simple_crystal)
@@ -309,7 +484,7 @@ class TestCheckTopologyPreservation:
 class TestSanityCheck:
     def test_default_all_checks(self, simple_crystal):
         report = sanity_check(simple_crystal)
-        assert len(report) == 6  # All single-crystal checks
+        assert len(report) == 7  # All single-crystal checks
         assert report.passed is True
 
     def test_select_checks(self, simple_crystal):
@@ -403,7 +578,7 @@ class TestRealStructureSmoke:
         report = sanity_check(cif_crystal)
         # We don't assert pass/fail — just that it doesn't crash and returns valid report
         assert isinstance(report, SanityReport)
-        assert len(report) == 6
+        assert len(report) == 7
         for r in report:
             assert isinstance(r, CheckResult)
             assert isinstance(r.passed, bool)

@@ -831,7 +831,7 @@ def test_analyze_sanity_check_accepts_cif() -> None:
     assert result.exit_code == 0, result.output
     report = json.loads(result.output)
     assert report["n_frames"] == 1
-    assert len(report["frames"][0]["results"]) == 6
+    assert len(report["frames"][0]["results"]) == 7
 
 
 def test_analyze_sanity_check_reads_all_extxyz_frames(tmp_path: Path) -> None:
