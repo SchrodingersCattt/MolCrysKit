@@ -215,6 +215,35 @@ def test_disorder_distance_matrix_uses_minimum_image():
     assert solver._minimum_image_distance(0, 1) == pytest.approx(MIC_LENGTH, abs=1e-8)
 
 
+def test_batched_disorder_contacts_follow_position_repairs():
+    info = _skew_info(np.vstack([np.zeros(3), FRACTIONAL, [0.0, 0.0, 0.5]]))
+    solver = DisorderSolver(info, DisorderGraphBuilder(info, SKEW).graph, SKEW)
+    selected = {0, 1, 2}
+    assert solver._bonded_neighbors(0, {0}) == []
+    assert solver._bonded_neighbors(0, selected) == [1]
+    info.frac_coords[[1, 2]] = info.frac_coords[[2, 1]]
+    assert solver._bonded_neighbors(0, selected) == [2]
+
+
+def test_disorder_valence_preserves_neighbours_and_original_indices():
+    from types import SimpleNamespace
+
+    from molcrys_kit.analysis.disorder.diagnostics import check_valence_completeness
+
+    # The first N has a carbon neighbour across the boundary. Only the
+    # second N is isolated, with one hydrogen across the same boundary.
+    atoms = Atoms(
+        "CNHN",
+        positions=[[9.8, 0, 0], [0.2, 0, 0], [9.8, 5, 0], [0.8, 5, 0]],
+        cell=[10, 10, 10],
+        pbc=True,
+    )
+    crystal = SimpleNamespace(to_ase=lambda: atoms)
+    info = SimpleNamespace(labels=[], symbols=[])
+    results = check_valence_completeness(crystal, info)
+    assert [(item.atom_idx, item.observed) for item in results] == [(3, 1)]
+
+
 def test_disorder_partial_pbc_keeps_open_axis():
     cell = np.diag([10.0, 10.0, 10.0])
     info = _skew_info(
