@@ -267,6 +267,31 @@ def test_legacy_cif_coincidence_uses_minimum_image():
     assert squared < 0.01**2
 
 
+def test_legacy_coincidence_prunes_only_impossible_images(monkeypatch):
+    from molcrys_kit.io import cif
+
+    # A shear makes the short image require a shift outside the 27 neighbours.
+    cell = np.array([[1.0, 0.0, 0.0], [500.0, 1.0, 0.0], [0.0, 0.0, 10.0]])
+    deltas = np.array([[0.0, 0.006, 0.0], [0.0, 0.012, 0.0], [1.0, 0.0, 0.0]])
+    limit = cif._legacy_fractional_limit(cell)
+    assert cif._legacy_coincidence_mask(deltas, cell, limit).tolist() == [
+        True,
+        False,
+        True,
+    ]
+    assert np.isinf(cif._legacy_fractional_limit(np.diag([1.0, 1.0, 0.0])))
+
+    def unexpected_search(*args):
+        pytest.fail("well-separated sites should bypass the lattice search")
+
+    monkeypatch.setattr(cif, "_minimum_image_squared", unexpected_search)
+    cell = np.eye(3)
+    far = np.array([[0.1, 0.0, 0.0], [0.0, 0.8, 0.0]])
+    assert not cif._legacy_coincidence_mask(
+        far, cell, cif._legacy_fractional_limit(cell)
+    ).any()
+
+
 def test_variable_cell_path_unwraps_with_the_match_metric():
     from molcrys_kit.operations.interpolation import interpolate_crystal_vc
     from molcrys_kit.structures.crystal import MolecularCrystal
