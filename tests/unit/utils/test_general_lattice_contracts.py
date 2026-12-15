@@ -215,6 +215,35 @@ def test_disorder_distance_matrix_uses_minimum_image():
     assert solver._minimum_image_distance(0, 1) == pytest.approx(MIC_LENGTH, abs=1e-8)
 
 
+def test_batched_disorder_contacts_follow_position_repairs():
+    info = _skew_info(np.vstack([np.zeros(3), FRACTIONAL, [0.0, 0.0, 0.5]]))
+    solver = DisorderSolver(info, DisorderGraphBuilder(info, SKEW).graph, SKEW)
+    selected = {0, 1, 2}
+    assert solver._bonded_neighbors(0, {0}) == []
+    assert solver._bonded_neighbors(0, selected) == [1]
+    info.frac_coords[[1, 2]] = info.frac_coords[[2, 1]]
+    assert solver._bonded_neighbors(0, selected) == [2]
+
+
+def test_disorder_valence_preserves_neighbours_and_original_indices():
+    from types import SimpleNamespace
+
+    from molcrys_kit.analysis.disorder.diagnostics import check_valence_completeness
+
+    # The first N has a carbon neighbour across the boundary. Only the
+    # second N is isolated, with one hydrogen across the same boundary.
+    atoms = Atoms(
+        "CNHN",
+        positions=[[9.8, 0, 0], [0.2, 0, 0], [9.8, 5, 0], [0.8, 5, 0]],
+        cell=[10, 10, 10],
+        pbc=True,
+    )
+    crystal = SimpleNamespace(to_ase=lambda: atoms)
+    info = SimpleNamespace(labels=[], symbols=[])
+    results = check_valence_completeness(crystal, info)
+    assert [(item.atom_idx, item.observed) for item in results] == [(3, 1)]
+
+
 def test_disorder_partial_pbc_keeps_open_axis():
     cell = np.diag([10.0, 10.0, 10.0])
     info = _skew_info(
@@ -265,6 +294,31 @@ def test_legacy_cif_coincidence_uses_minimum_image():
     squared = float(_minimum_image_squared(fractional, cell))
     assert squared == pytest.approx(0.005**2, rel=1e-8)
     assert squared < 0.01**2
+
+
+def test_legacy_coincidence_prunes_only_impossible_images(monkeypatch):
+    from molcrys_kit.io import cif
+
+    # A shear makes the short image require a shift outside the 27 neighbours.
+    cell = np.array([[1.0, 0.0, 0.0], [500.0, 1.0, 0.0], [0.0, 0.0, 10.0]])
+    deltas = np.array([[0.0, 0.006, 0.0], [0.0, 0.012, 0.0], [1.0, 0.0, 0.0]])
+    limit = cif._legacy_fractional_limit(cell)
+    assert cif._legacy_coincidence_mask(deltas, cell, limit).tolist() == [
+        True,
+        False,
+        True,
+    ]
+    assert np.isinf(cif._legacy_fractional_limit(np.diag([1.0, 1.0, 0.0])))
+
+    def unexpected_search(*args):
+        pytest.fail("well-separated sites should bypass the lattice search")
+
+    monkeypatch.setattr(cif, "_minimum_image_squared", unexpected_search)
+    cell = np.eye(3)
+    far = np.array([[0.1, 0.0, 0.0], [0.0, 0.8, 0.0]])
+    assert not cif._legacy_coincidence_mask(
+        far, cell, cif._legacy_fractional_limit(cell)
+    ).any()
 
 
 def test_variable_cell_path_unwraps_with_the_match_metric():

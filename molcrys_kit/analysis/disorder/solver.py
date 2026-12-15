@@ -1465,15 +1465,19 @@ class DisorderSolver:
         )
 
     def _bonded_neighbors(self, atom_idx: int, selected: set[int]) -> list[int]:
-        neighbors = []
-        for other in selected:
-            if other == atom_idx:
-                continue
-            if self._minimum_image_distance(atom_idx, other) < self._bond_threshold(
-                atom_idx, other
-            ):
-                neighbors.append(other)
-        return neighbors
+        others = [other for other in selected if other != atom_idx]
+        distances = self._minimum_image_distances(atom_idx, others)
+        return [
+            other
+            for other, distance in zip(others, distances)
+            if distance < self._bond_threshold(atom_idx, other)
+        ]
+
+    def _minimum_image_distances(self, atom: int, others: list[int]) -> np.ndarray:
+        """Batch one site's contacts using the current (possibly repaired) positions."""
+        coords = self.info.frac_coords
+        images = self._mic_fractional(coords[atom] - coords[others])
+        return np.linalg.norm(images @ self.lattice, axis=1)
 
     def _snap_atom_to_partner(self, kept_atom: int, partner_atom: int) -> None:
         kept = self.info.frac_coords[kept_atom]
@@ -1919,13 +1923,9 @@ class DisorderSolver:
         to_remove = set()
         heavy_atoms = [a for a in selected if self.info.symbols[a] not in ("H", "D")]
         for h_atom in [a for a in selected if self.info.symbols[a] in ("H", "D")]:
-            for heavy_atom in heavy_atoms:
-                if (
-                    self._minimum_image_distance(h_atom, heavy_atom)
-                    < DISORDER_CONFIG["SP_COMPLETION_TOO_CLOSE_H_DISTANCE"]
-                ):
-                    to_remove.add(h_atom)
-                    break
+            distances = self._minimum_image_distances(h_atom, heavy_atoms)
+            if np.any(distances < DISORDER_CONFIG["SP_COMPLETION_TOO_CLOSE_H_DISTANCE"]):
+                to_remove.add(h_atom)
 
         if to_remove:
             logger.debug(

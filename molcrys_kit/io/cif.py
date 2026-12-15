@@ -2008,6 +2008,34 @@ def _minimum_image_squared(delta: np.ndarray, lattice: np.ndarray) -> np.ndarray
     return np.einsum("...i,...i->...", cartesian, cartesian)
 
 
+def _legacy_fractional_limit(lattice: np.ndarray) -> float:
+    """Conservative fractional search radius for legacy CIF coincidences."""
+    singular = np.linalg.svd(lattice, compute_uv=False)
+    # Bypass pruning if the smallest singular value may lack relative
+    # accuracy. Otherwise leave a factor of two for roundoff.
+    if singular[-1] <= np.sqrt(np.finfo(float).eps) * singular[0]:
+        return np.inf
+    return 2 * CIF_LEGACY_COINCIDENCE_TOLERANCE_A / singular[-1]
+
+
+def _legacy_coincidence_mask(
+    deltas: np.ndarray, lattice: np.ndarray, fractional_limit: float
+) -> np.ndarray:
+    """Filter impossible site matches before the exact lattice search.
+
+    For every integer shift n, ||(d+n)L|| >= sigma_min(L) ||d+n||.
+    Rounding minimizes the fractional norm only. Its largest residual
+    component is therefore a lower bound for every fractional image.
+    """
+    possible = np.all(np.abs(deltas - np.rint(deltas)) <= fractional_limit, axis=1)
+    if np.any(possible):
+        possible[possible] = (
+            _minimum_image_squared(deltas[possible], lattice)
+            < CIF_LEGACY_COINCIDENCE_TOLERANCE_A**2
+        )
+    return possible
+
+
 def _fractional_sites_equivalent(
     coord1: np.ndarray,
     coord2: np.ndarray,
@@ -2392,26 +2420,29 @@ def scan_cif_disorder(
     coords_by_symbol: dict[str, list[np.ndarray]] = {}
     sources_by_symbol: dict[str, list[int]] = {}
     lattice_matrix = lattice.matrix
-    legacy_tol_sq = CIF_LEGACY_COINCIDENCE_TOLERANCE_A**2
+    if not is_true_asu_export:
+        fractional_limit = _legacy_fractional_limit(lattice_matrix)
 
     protected_source_mask = np.zeros((len(labels), len(labels)), dtype=bool)
     for left in range(len(labels)):
-        for right in range(left + 1, len(labels)):
-            if symbols[left] != symbols[right] or labels[left] == labels[right]:
-                continue
-            if is_true_asu_export:
-                protected = _fractional_sites_equivalent(
-                    frac_coords[left], frac_coords[right]
-                )
-            else:
-                fractional_delta = frac_coords[left] - frac_coords[right]
-                protected = bool(
-                    _minimum_image_squared(fractional_delta, lattice_matrix)
-                    < legacy_tol_sq
-                )
-            if protected:
-                protected_source_mask[left, right] = True
-                protected_source_mask[right, left] = True
+        others = [
+            right
+            for right in range(left + 1, len(labels))
+            if symbols[left] == symbols[right] and labels[left] != labels[right]
+        ]
+        if not others:
+            continue
+        if is_true_asu_export:
+            protected = [
+                _fractional_sites_equivalent(frac_coords[left], frac_coords[right])
+                for right in others
+            ]
+        else:
+            protected = _legacy_coincidence_mask(
+                frac_coords[left] - frac_coords[others], lattice_matrix, fractional_limit
+            )
+        protected_source_mask[left, others] = protected
+        protected_source_mask[others, left] = protected
 
     # For each original atom, apply each symmetry operation
     for i in range(len(labels)):
@@ -2448,9 +2479,8 @@ def scan_cif_disorder(
                         axis=1,
                     )
                 else:
-                    coincident = (
-                        _minimum_image_squared(deltas, lattice_matrix)
-                        < legacy_tol_sq
+                    coincident = _legacy_coincidence_mask(
+                        deltas, lattice_matrix, fractional_limit
                     )
                 existing_sources = np.asarray(bucket_sources, dtype=int)
                 protected = protected_source_mask[i, existing_sources]
