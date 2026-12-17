@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- `check_intramolecular_overlap` builds its neighbour list with the caller's
+  `vdw_scale`, so a scale above the default can see contacts the default
+  cutoff used to drop. A one-atom periodic repeat is checked for a covalent
+  contact with its own image. An isolated atom whose degree is zero is still
+  not an exact-degree failure. The scale must be finite and at least zero;
+  zero turns the overlap floor off.
 - `CellConstraintSet.check`, `project`, `check_path` and
   `VolumeRatioBound.accepts_trace` reject a tolerance that is not finite and
   non-negative, including when `check_path` is given a valid `SamplingSpec`.
@@ -177,6 +183,19 @@
   `cycle_translations` is exposed as `spanning_potentials` in
   `periodic._connectivity`, and the lifting gauge reuses it; the cycle
   translations are unchanged.
+- First-class sanity checks `check_intramolecular_overlap` and
+  `check_covalent_degree`, with discoverable exports
+  `CovalentDegreePolicy`, `DEFAULT_COVALENT_DEGREE_POLICY`, and
+  `expected_covalent_degree_bounds`. The default degree policy keeps the
+  strict hydrogen exact-degree rule, allows oxonium and other common
+  hypervalent/main-group maxima (including perchlorate, periodate, a bridging
+  fluorine and closo-borate boron), and skips metals. Both checks count contacts,
+  each an atom pair with the lattice offset of its image, taken from the bond
+  records. Parallel contacts to one atom count separately, a bond to an atom's
+  own image counts toward both images, and coordination contacts are not
+  covalent. A recorded bond exempts only its own contact from the overlap check;
+  an overlap entry reports the offset as `image_shift`. The degree of an atom is
+  the same in the repeat unit and in a supercell.
 - Composable cell-deformation constraints in `molcrys_kit.kinematics`
   (`VolumeRatioBound`, `TotalLogStrainBound`, `PrincipalStrainBound`,
   `ReferenceAxisShear`, `ReferencePathDeviation`, `CellConstraintSet`). One
@@ -216,6 +235,16 @@
   parent molecule list (a realization does not invent a new molecule index).
 
 ### Changed
+
+- **Compatibility.** `check_bond_distances` no longer fails because of an
+  intramolecular overlap or a covalent-degree violation, and it no longer
+  returns `intramolecular_nonbonded_contacts` or `hydrogen_degree_violations`.
+  `passed` is true when every perceived bond length lies inside
+  `[min_factor, max_factor]` times the sum of covalent radii. Those two
+  diagnostics are now `check_intramolecular_overlap` and `check_covalent_degree`.
+- Default covalent-degree maxima for phosphorus and arsenic are 6, and
+  antimony is listed at 6, so octahedral hexafluoride anions of the
+  pnictogens are admitted the same way as sulfur hexafluoride.
 
 - `find_polyhedra` defaults to `major` for the central site. Alternative
   orientations are not fused into the moiety or the centre, so a disordered
