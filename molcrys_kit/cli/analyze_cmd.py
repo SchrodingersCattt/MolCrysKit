@@ -6,7 +6,15 @@ from pathlib import Path
 
 import click
 
-from ._common import load_crystal, rows_to_json
+from ._common import (
+    INDEPENDENT_ASSEMBLIES,
+    STRICT_FORMULA,
+    collect_occupancies,
+    format_remaining_partial_occupancy_warning,
+    load_crystal,
+    rows_to_json,
+)
+from .io_cmd import _quote_cli_path
 
 
 def _miller_text(value) -> str:
@@ -407,8 +415,55 @@ def polyhedron_network(
             )
 
 
+def _partial_occupancy_warning(input: Path, frames: list[dict]) -> list[str]:
+    """Lines saying how partial occupancy bears on a sanity-check result."""
+    unresolved = [
+        frame
+        for frame in frames
+        if frame["partial_occupancy_sites"] and not frame["disorder_resolved"]
+    ]
+    if unresolved:
+        if len(frames) == 1:
+            subject = (
+                "The checked model contains "
+                f"{unresolved[0]['partial_occupancy_sites']} partial-occupancy sites"
+            )
+        else:
+            subject = (
+                f"{len(unresolved)} of {len(frames)} frames contain "
+                "partial-occupancy sites"
+            )
+        lines = [
+            f"Warning: {subject}, and every alternative position was checked as "
+            "occupied. Failures such as clashes may come from that."
+        ]
+        if input.suffix.lower() == ".cif":
+            lines.append(
+                "To check an ordered replica, re-run with --resolve-disorder, "
+                "for example:"
+            )
+            lines.append(
+                "  mck analyze sanity-check --resolve-disorder "
+                f"{_quote_cli_path(input)}"
+            )
+        return lines
+    remaining = max(frame["partial_occupancy_sites"] for frame in frames)
+    if remaining:
+        return [
+            format_remaining_partial_occupancy_warning("The checked replica", remaining)
+        ]
+    return []
+
+
 @click.command("sanity-check")
 @click.argument("input", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option(
+    "--resolve-disorder",
+    is_flag=True,
+    help="Check one ordered replica of a disordered CIF instead of every refined site.",
+)
+@STRICT_FORMULA
+@INDEPENDENT_ASSEMBLIES
 @click.option(
     "--checks",
     type=str,
@@ -505,6 +560,9 @@ def polyhedron_network(
 )
 def sanity_check_cmd(
     input: Path,
+    resolve_disorder: bool,
+    strict_formula: bool,
+    independent_assemblies: bool,
     checks: str | None,
     profile: str | None,
     skip_checks: tuple[str, ...],
@@ -523,11 +581,13 @@ def sanity_check_cmd(
     """Run structural sanity checks on a supported structure file.
 
     Multi-frame ExtXYZ files are checked frame by frame. CIF and POSCAR inputs
-    contain one structure.
+    contain one structure. The structure is checked as loaded, so a disordered
+    CIF keeps every refined site unless --resolve-disorder is given.
     """
     import json as json_mod
 
     from molcrys_kit.analysis.sanity_check import sanity_check
+    from molcrys_kit.io.cif import DisorderInfo
 
     # Parse options
     check_list = [c.strip() for c in checks.split(",")] if checks else None
@@ -535,14 +595,24 @@ def sanity_check_cmd(
         {e.strip() for e in isolated_elements.split(",")} if isolated_elements else None
     )
 
-    # Load frames
-    if input.suffix.lower() == ".extxyz":
+    # Load frames. load_crystal refuses the disorder options for formats that
+    # cannot resolve disorder, so ExtXYZ takes that route when any is given.
+    disorder_options = resolve_disorder or strict_formula or independent_assemblies
+    if input.suffix.lower() == ".extxyz" and not disorder_options:
         from molcrys_kit.io.extxyz import read_extxyz
 
         loaded = read_extxyz(str(input), index=":")
         frames = loaded if isinstance(loaded, list) else [loaded]
     else:
-        frames = [load_crystal(input, attach_chemistry=False)]
+        frames = [
+            load_crystal(
+                input,
+                attach_chemistry=False,
+                resolve_disorder=resolve_disorder,
+                strict_formula=strict_formula,
+                independent_assemblies=independent_assemblies,
+            )
+        ]
     if not frames:
         raise click.ClickException(f"No frames found in {input}")
 
@@ -567,7 +637,16 @@ def sanity_check_cmd(
         )
         if report.passed:
             n_pass += 1
-        all_reports.append({"frame": idx, **report.to_dict()})
+        all_reports.append(
+            {
+                "frame": idx,
+                **report.to_dict(),
+                "partial_occupancy_sites": DisorderInfo.count_partial_occupancies(
+                    collect_occupancies(crystal)
+                ),
+                "disorder_resolved": crystal.disorder_provenance is not None,
+            }
+        )
 
     # Output
     n_total = len(frames)
@@ -600,6 +679,8 @@ def sanity_check_cmd(
                 click.echo(f"  ... and {len(failed_frames) - show_limit} more.")
         else:
             click.echo("  All frames passed.")
+        for line in _partial_occupancy_warning(input, all_reports):
+            click.echo(line)
 
 
 def _load_net_policy(path: Path) -> dict[str, object]:

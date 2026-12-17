@@ -233,6 +233,10 @@
   `find_polyhedra` records `disorder_policy` and `disorder_component_ids`.
   `center_molecule_index` and `shell_molecule_indices` are indices into the
   parent molecule list (a realization does not invent a new molecule index).
+- `mck analyze sanity-check` takes `--resolve-disorder` (with `--strict-formula`
+  and `--independent-assemblies`) and warns when partial-occupancy sites were
+  checked. Each frame of its JSON report gains `partial_occupancy_sites` and
+  `disorder_resolved`.
 
 ### Changed
 
