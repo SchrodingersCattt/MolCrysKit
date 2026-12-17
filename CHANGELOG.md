@@ -10,6 +10,14 @@
   contact with its own image. An isolated atom whose degree is zero is still
   not an exact-degree failure. The scale must be finite and at least zero;
   zero turns the overlap floor off.
+- `CellConstraintSet.check`, `project`, `check_path` and
+  `VolumeRatioBound.accepts_trace` reject a tolerance that is not finite and
+  non-negative, including when `check_path` is given a valid `SamplingSpec`.
+  A NaN tolerance used to compare false and report a violated state as
+  unchanged or satisfied. `project(max_iterations=...)` requires a positive
+  integer. A converged Dykstra projection is feasible within the tolerance;
+  the last sweep's movement is not a bound on the distance to a nearest
+  feasible point.
 - `get_surface_basis` finds a basis for every plane. Planes with a negative `l`
   and an `h` or `k` of magnitude 3 or more, such as (-3, 0, -1) or (0, -4, -1),
   raised `ValueError` ("Could not find a suitable stacking vector"); eight of
@@ -188,7 +196,18 @@
   covalent. A recorded bond exempts only its own contact from the overlap check;
   an overlap entry reports the offset as `image_shift`. The degree of an atom is
   the same in the repeat unit and in a supercell.
-
+- Composable cell-deformation constraints in `molcrys_kit.kinematics`
+  (`VolumeRatioBound`, `TotalLogStrainBound`, `PrincipalStrainBound`,
+  `ReferenceAxisShear`, `ReferencePathDeviation`, `CellConstraintSet`). One
+  definition gives a state check, a projection that reports whether a feasible
+  point was reached, `KinematicConstraint` rows with analytic derivatives for
+  the existing optimizers, and serializable diagnostics. `check_path` verifies a
+  cell curve separately over the control nodes, the continuous curve and the
+  derived chords of one chart (log strain or lattice), and every verdict states
+  its evidence (nodes, analytic, or sampled with the declared gap and tolerance)
+  and what it does not imply. `IntervalContactOptions.volume_ratio_bounds` keeps
+  its behaviour and options and now uses the shared `VolumeRatioBound`. See
+  `docs/kinematics.md` section 7.2.
 - `MolecularCrystal.transform_cell` and `mck operate transform-cell` accept
   `position_mode="rigid_fractional_com"`: each finite molecule or ion keeps its
   intramolecular Cartesian vectors and its mass-weighted fractional centre of
