@@ -878,6 +878,7 @@ def analyze_molecular_pose(
         ):
             continue
         delta = operation.apply(anchor, wrap=False) - anchor
+        # Coordinate wrap into the fractional cube, not a minimum image.
         fractional_residual = delta - np.rint(delta)
         non_identity_residuals.append(float(np.linalg.norm(fractional_residual)))
         non_identity_residuals_A.append(
@@ -2184,8 +2185,11 @@ def _molecule_image_matches(context, source, target, operation) -> bool:
     inverse = np.linalg.inv(context.lattice)
     mapped = operation.apply(source.positions @ inverse, wrap=False)
     original = target.positions @ inverse
+    from ..utils.lattice_mic import fractional_minimum_image
+
     center_delta = mapped.mean(axis=0) - original.mean(axis=0)
-    mapped -= np.rint(center_delta)
+    nearest = fractional_minimum_image(center_delta, context.lattice)
+    mapped = mapped - (center_delta - nearest)
     delta = mapped[:, None, :] - original[None, :, :]
     cost = np.linalg.norm(delta @ context.lattice, axis=2)
     for left in range(len(source)):

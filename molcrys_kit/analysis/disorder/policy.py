@@ -2381,18 +2381,9 @@ class _Metric:
         deltas = np.asarray(deltas, dtype=float)
         if not self.enabled():
             return deltas
-        transform = getattr(self, "_inverse_cell", None)
-        if transform is None:
-            try:
-                transform = np.linalg.inv(self.cell)
-            except np.linalg.LinAlgError:
-                return deltas
-            object.__setattr__(self, "_inverse_cell", transform)
-        fractional = np.array(deltas @ transform, dtype=float, copy=True)
-        for axis, periodic in enumerate(self.pbc):
-            if periodic:
-                fractional[..., axis] -= np.round(fractional[..., axis])
-        return fractional @ self.cell
+        from ...utils.lattice_mic import minimum_image_cartesian_many
+
+        return minimum_image_cartesian_many(deltas, self.cell, self.pbc)
 
 
 def _pairs_within(
@@ -2400,7 +2391,7 @@ def _pairs_within(
     cutoff: float,
     metric: _Metric,
 ) -> list[tuple[int, int]]:
-    """Index pairs no farther than ``cutoff``, including one periodic shell."""
+    """Index pairs no farther than ``cutoff``, including every periodic image."""
     from scipy.spatial import cKDTree
 
     if len(points) < 2:
@@ -2411,7 +2402,7 @@ def _pairs_within(
         pairs.add((int(left), int(right)))
     if not metric.enabled():
         return sorted(pairs)
-    for shift in _image_offsets(metric):
+    for shift in _image_offsets(metric, points, cutoff):
         shifted = points + shift
         neighbours = tree.query_ball_point(shifted, cutoff)
         for left, hits in enumerate(neighbours):
@@ -2423,16 +2414,19 @@ def _pairs_within(
     return sorted(pairs)
 
 
-def _image_offsets(metric: _Metric) -> list[np.ndarray]:
-    offsets = []
-    ranges = [(-1, 0, 1) if periodic else (0,) for periodic in metric.pbc]
-    for ia in ranges[0]:
-        for ib in ranges[1]:
-            for ic in ranges[2]:
-                if ia == ib == ic == 0:
-                    continue
-                offsets.append(ia * metric.cell[0] + ib * metric.cell[1] + ic * metric.cell[2])
-    return offsets
+def _image_offsets(metric: _Metric, points: np.ndarray, cutoff: float) -> list[np.ndarray]:
+    """Cartesian images that can still place one pair inside ``cutoff``.
+
+    The shell is every periodic translation shorter than ``cutoff`` plus the
+    span of ``points``. A fixed 27-image stencil is not complete on a
+    non-reduced cell.
+    """
+    from ...utils.lattice_mic import cartesian_offsets_within
+
+    points = np.asarray(points, dtype=float)
+    span = np.max(points, axis=0) - np.min(points, axis=0)
+    radius = float(cutoff) + float(np.linalg.norm(span)) + 1.0e-4
+    return cartesian_offsets_within(metric.cell, metric.pbc, radius)
 
 
 def _mask_for(

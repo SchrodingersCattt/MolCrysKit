@@ -114,9 +114,12 @@ def _pairwise_min_image_distances(
     lattice: np.ndarray,
     pbc: Sequence[bool],
     tolerance_angstrom: float,
+    *,
+    matches_only: bool = False,
 ) -> np.ndarray:
     """Return Cartesian distances with shape ``(len(a), len(b))``.
 
+    With ``matches_only``, distances above the tolerance may be upper bounds.
     Every image that can lie inside ``tolerance_angstrom`` is enumerated.
     The integer box is the smallest cube implied by the metric's least
     eigenvalue, not a fixed 27-image window. An orthogonal metric reduces
@@ -134,11 +137,10 @@ def _pairwise_min_image_distances(
     rounded[..., periodic] -= np.round(rounded[..., periodic])
     lattice_array = np.asarray(lattice, dtype=float)
     # A collapsed axis can look orthogonal. Refuse it before rounding.
-    _exact_shift_half_width(lattice_array, float(tolerance_angstrom))
+    half_width = _exact_shift_half_width(lattice_array, float(tolerance_angstrom))
     if _independent_rounding_is_exact(lattice_array):
         cartesian = np.einsum("...j,jk->...k", rounded, lattice_array)
         return np.linalg.norm(cartesian, axis=-1)
-    half_width = _exact_shift_half_width(lattice_array, float(tolerance_angstrom))
     ranges = [
         range(-half_width, half_width + 1) if axis_periodic else range(1)
         for axis_periodic in periodic
@@ -153,6 +155,14 @@ def _pairwise_min_image_distances(
             "exact closest-image box exceeds the parent-symmetry pair budget; "
             "distances were not assessed"
         )
+    if matches_only:
+        # Any nonzero periodic shift of a rounded row has at least one
+        # component >= 1/2 in magnitude. Its Cartesian norm is therefore
+        # >= sigma_min / 2. Leave a factor of two for numerical error.
+        smallest = np.linalg.svd(lattice_array, compute_uv=False)[-1]
+        if smallest > 4 * tolerance_angstrom:
+            cartesian = np.einsum("...j,jk->...k", rounded, lattice_array)
+            return np.linalg.norm(cartesian, axis=-1)
     best = np.full(rounded.shape[:2], np.inf)
     for shift in itertools.product(*ranges):
         cartesian = np.einsum(
@@ -315,6 +325,7 @@ def audit_parent_symmetry(
                 lattice_array,
                 pbc,
                 float(tolerance_angstrom),
+                matches_only=True,
             )
         except ParentSymmetryNotAssessed as exc:
             notes.append(str(exc))

@@ -10,6 +10,7 @@ import networkx as nx
 from ase.neighborlist import neighbor_list
 
 from ..structures._rigid_com import finite_embedding
+from ..utils.lattice_mic import fractional_minimum_image
 from ..structures.connectivity import resolve_bond_role
 from ..structures.crystal import _structure_hash
 from ..constants.config import (
@@ -201,7 +202,7 @@ def _rigid_com_drift(reference, crystal, *, wrapped: bool) -> dict[str, float] |
             target_lattice
         ) - np.average(before, axis=0, weights=masses) @ np.linalg.inv(source_lattice)
         if wrapped:
-            delta[periodic] -= np.rint(delta[periodic])
+            delta = fractional_minimum_image(delta, target_lattice, periodic)
         fractional_residual = max(fractional_residual, float(np.abs(delta).max()))
         cartesian_residual = max(
             cartesian_residual, float(np.linalg.norm(delta @ target_lattice))

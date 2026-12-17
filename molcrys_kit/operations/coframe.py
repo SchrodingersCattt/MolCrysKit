@@ -59,6 +59,7 @@ from ..structures.molecule import (
     _refresh_contiguous_bond_geometry,
 )
 from ..utils.geometry import cart_to_frac, frac_to_cart, lattice_deformation_logm
+from ..utils.lattice_mic import fractional_minimum_image
 from ._path_core import (
     InterpolationMethod,
     coerce_interpolation_method,
@@ -616,8 +617,7 @@ def _end_frame_error(
         delta = np.asarray(frame.molecules[int(match.idx_a)].get_positions(), dtype=float) - target
         common = delta.mean(axis=0)
         fractional = cart_to_frac(common, lattice)
-        remainder = fractional.copy()
-        remainder[periodic] -= np.round(fractional[periodic])
+        remainder = fractional_minimum_image(fractional, lattice, periodic)
         worst = max(
             worst,
             float(np.max(np.linalg.norm(delta - common, axis=1))),

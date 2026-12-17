@@ -148,11 +148,11 @@ def check_valence_completeness(
     def _mic_dist_matrix(pos_a: np.ndarray, pos_b: np.ndarray) -> np.ndarray:
         """Return (n_a, n_b) pairwise distance matrix under MIC."""
         diff = pos_a[:, None, :] - pos_b[None, :, :]  # (n_a, n_b, 3)
-        if pbc.any() and cell is not None and np.linalg.det(cell) > 0:
-            inv_cell = np.linalg.inv(cell)
-            frac_diff = diff @ inv_cell
-            frac_diff -= np.round(frac_diff)
-            diff = frac_diff @ cell
+        if pbc.any() and cell is not None and abs(float(np.linalg.det(cell))) > 0:
+            from ...utils.lattice_mic import minimum_image_cartesian_many
+
+            flat = minimum_image_cartesian_many(diff.reshape(-1, 3), cell, pbc)
+            diff = flat.reshape(diff.shape)
         return np.linalg.norm(diff, axis=2)
 
     heavy_mask = ~np.isin(symbols, ["H", "D"])
@@ -167,8 +167,17 @@ def check_valence_completeness(
     heavy_pos = positions[heavy_indices]
     h_pos = positions[h_indices]
 
-    d_hh = _mic_dist_matrix(heavy_pos, heavy_pos)   # (n_heavy, n_heavy)
-    d_hH = _mic_dist_matrix(heavy_pos, h_pos)        # (n_heavy, n_H)
+    # Only elements with a valence rule can produce a diagnostic. Keep
+    # every heavy atom as a possible neighbour, including unruled elements.
+    candidates = np.flatnonzero(np.isin(symbols[heavy_indices], list(_EXPECTED_H_RANGE)))
+    if not len(candidates):
+        return []
+    distances = _mic_dist_matrix(heavy_pos[candidates], heavy_pos)
+    distances[np.arange(len(candidates)), candidates] = np.inf
+    isolated = candidates[~np.any(distances < heavy_bond_cutoff, axis=1)]
+    if not len(isolated):
+        return []
+    hydrogen_distances = _mic_dist_matrix(heavy_pos[isolated], h_pos)
 
     def _label(resolved_idx: int) -> str:
         sym = symbols[resolved_idx]
@@ -179,20 +188,10 @@ def check_valence_completeness(
 
     diagnostics: list[ValenceDiagnostic] = []
 
-    for local_i, global_i in enumerate(heavy_indices):
+    for global_i, row in zip(heavy_indices[isolated], hydrogen_distances):
         elem = symbols[global_i]
-        if elem not in _EXPECTED_H_RANGE:
-            continue
-
         exp_min, exp_max = _EXPECTED_H_RANGE[elem]
-
-        # Isolation check: no OTHER heavy atom within heavy_bond_cutoff
-        other_heavy_dists = d_hh[local_i].copy()
-        other_heavy_dists[local_i] = np.inf  # exclude self
-        if np.min(other_heavy_dists) < heavy_bond_cutoff:
-            continue  # bonded to another heavy atom -- not an isolated centre
-
-        n_H_bonded = int(np.sum(d_hH[local_i] < xh_bond_cutoff))
+        n_H_bonded = int(np.sum(row < xh_bond_cutoff))
 
         if not (exp_min <= n_H_bonded <= exp_max):
             diagnostics.append(
