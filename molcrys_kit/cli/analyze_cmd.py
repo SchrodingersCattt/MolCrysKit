@@ -488,6 +488,8 @@ def _partial_occupancy_warning(input: Path, frames: list[dict]) -> list[str]:
             "hydrogen_presence",
             "formula_consistency",
             "bond_distances",
+            "intramolecular_overlap",
+            "covalent_degree",
         ]
     ),
     multiple=True,

@@ -8,15 +8,19 @@ from ase import Atoms
 
 from molcrys_kit.analysis.sanity_check import (
     CheckResult,
+    CovalentDegreePolicy,
     SanityReport,
     check_bond_distances,
+    check_covalent_degree,
     check_hard_clash,
     check_hydrogen_presence,
     check_formula_consistency,
     check_intermolecular_clash,
+    check_intramolecular_overlap,
     check_isolated_atoms,
     check_nonbonded_contacts,
     check_topology_preservation,
+    expected_covalent_degree_bounds,
     sanity_check,
 )
 from molcrys_kit.structures.crystal import MolecularCrystal
@@ -595,22 +599,12 @@ class TestSanityProfiles:
 
 
 class TestCheckBondDistances:
-    def test_periodic_hydrogens_with_and_without_a_bond(self):
-        atoms = Atoms("CHHO", positions=[[8, 0, 0], [9.09, 0, 0],
-                                         [0.15, 0, 0], [1.11, 0, 0]], cell=[10]*3, pbc=True)
-        atoms.set_array("molecule_index", np.zeros(4, dtype=int))
-        details = check_bond_distances(atoms).details
-        pairs = details["intramolecular_nonbonded_contacts"]
-        assert [(p["pair"], p["distance_A"]) for p in pairs] == [((1, 2), pytest.approx(1.06))]
-        assert details["hydrogen_degree_violations"] == []
-        h2 = Atoms("H2", positions=[[9.69, 0, 0], [0.43, 0, 0]], cell=[10]*3, pbc=True)
-        h2.set_array("molecule_index", np.zeros(2, dtype=int))
-        assert check_bond_distances(h2).passed
-
     def test_normal_crystal(self, simple_crystal):
         result = check_bond_distances(simple_crystal)
         assert result.passed is True
         assert result.details["n_bonds_checked"] > 0
+        assert "intramolecular_nonbonded_contacts" not in result.details
+        assert "hydrogen_degree_violations" not in result.details
 
     def test_strict_factor(self, simple_crystal):
         # Very strict factor should catch even slightly non-ideal bonds
@@ -619,6 +613,291 @@ class TestCheckBondDistances:
         # So factor ≈ 1.01 — borderline, could go either way
         # Just verify the function runs without error
         assert isinstance(result, CheckResult)
+
+
+class TestIntramolecularOverlapAndDegree:
+    def test_periodic_hydrogens_shared_contact_and_isolated_h2(self):
+        atoms = Atoms(
+            "CHHO",
+            positions=[[8, 0, 0], [9.09, 0, 0], [0.15, 0, 0], [1.11, 0, 0]],
+            cell=[10] * 3,
+            pbc=True,
+        )
+        atoms.set_array("molecule_index", np.zeros(4, dtype=int))
+        overlap = check_intramolecular_overlap(atoms)
+        pairs = overlap.details["contacts"]
+        assert [(p["pair"], p["distance_A"]) for p in pairs] == [
+            ((1, 2), pytest.approx(1.06))
+        ]
+        assert check_covalent_degree(atoms).details["violations"] == []
+
+        h2 = Atoms("H2", positions=[[9.69, 0, 0], [0.43, 0, 0]], cell=[10] * 3, pbc=True)
+        h2.set_array("molecule_index", np.zeros(2, dtype=int))
+        assert check_intramolecular_overlap(h2).passed
+        assert check_covalent_degree(h2).passed
+        assert check_bond_distances(h2).passed
+
+    def test_non_hydrogen_shared_contact_overlap(self):
+        """Crowded F···F contact that is not an isolated diatomic still flags."""
+        atoms = Atoms(
+            "CFF",
+            positions=[[0.0, 0.0, 0.0], [1.35, 0.0, 0.0], [1.35, 0.90, 0.0]],
+            cell=[10.0, 10.0, 10.0],
+            pbc=True,
+        )
+        atoms.set_array("molecule_index", np.zeros(3, dtype=int))
+        overlap = check_intramolecular_overlap(atoms)
+        assert overlap.passed is False
+        assert any(set(c["pair"]) == {1, 2} for c in overlap.details["contacts"])
+        assert all(c["symbols"] == ("F", "F") for c in overlap.details["contacts"])
+
+    def test_non_hydrogen_degree_violation_and_oxonium_passes(self):
+        """Pentavalent carbon fails; oxonium oxygen (degree 3) stays within policy."""
+        assert expected_covalent_degree_bounds("C") == ("max", None, 4)
+        assert expected_covalent_degree_bounds("O") == ("max", None, 4)
+
+        # Approximate CH5: carbon with five hydrogens at bonding distance.
+        c_pos = np.array([5.0, 5.0, 5.0])
+        h_dirs = np.array(
+            [
+                [1.0, 1.0, 1.0],
+                [1.0, -1.0, -1.0],
+                [-1.0, 1.0, -1.0],
+                [-1.0, -1.0, 1.0],
+                [1.0, -1.0, 1.0],
+            ],
+            dtype=float,
+        )
+        h_dirs /= np.linalg.norm(h_dirs, axis=1)[:, None]
+        positions = np.vstack([c_pos, c_pos + 1.09 * h_dirs])
+        atoms = Atoms(
+            "CHHHHH",
+            positions=positions,
+            cell=[12.0, 12.0, 12.0],
+            pbc=True,
+        )
+        atoms.set_array("molecule_index", np.zeros(6, dtype=int))
+        degree = check_covalent_degree(atoms)
+        assert degree.passed is False
+        carbon = [v for v in degree.details["violations"] if v["symbol"] == "C"]
+        assert len(carbon) == 1
+        assert carbon[0]["degree"] == 5
+        assert carbon[0]["expected"] == {"mode": "max", "value": 4}
+
+        from molcrys_kit.io.cif import read_mol_crystal
+
+        oxonium = read_mol_crystal("tests/data/cif/synthetic_crowded_oxonium.cif")
+        ox = check_covalent_degree(oxonium)
+        assert ox.passed is True
+        assert all(v["symbol"] != "O" for v in ox.details["violations"])
+
+    def test_octahedral_hexafluoride_pnictogens_pass_and_higher_degree_fails(self):
+        """PF6- and AsF6- (degree 6) pass; a seventh P ligand fails."""
+        assert expected_covalent_degree_bounds("P") == ("max", None, 6)
+        assert expected_covalent_degree_bounds("As") == ("max", None, 6)
+        assert expected_covalent_degree_bounds("Sb") == ("max", None, 6)
+
+        def octahedral_xf6(center: str, bond: float):
+            origin = np.array([5.0, 5.0, 5.0])
+            offsets = bond * np.array(
+                [
+                    [1.0, 0.0, 0.0],
+                    [-1.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0],
+                    [0.0, -1.0, 0.0],
+                    [0.0, 0.0, 1.0],
+                    [0.0, 0.0, -1.0],
+                ]
+            )
+            atoms = Atoms(
+                f"{center}FFFFFF",
+                positions=np.vstack([origin, origin + offsets]),
+                cell=[12.0, 12.0, 12.0],
+                pbc=True,
+            )
+            atoms.set_array("molecule_index", np.zeros(7, dtype=int))
+            return atoms
+
+        pf6 = octahedral_xf6("P", 1.58)
+        pf6_result = check_covalent_degree(pf6)
+        assert pf6_result.passed is True
+        assert all(v["symbol"] != "P" for v in pf6_result.details["violations"])
+
+        asf6 = octahedral_xf6("As", 1.72)
+        assert check_covalent_degree(asf6).passed is True
+
+        # Seventh ligand along a body diagonal, still within the P–F bond cutoff
+        # but clear of F–F bonding distances.
+        extra = np.array([5.0, 5.0, 5.0]) + 1.80 * np.array([1.0, 1.0, 1.0]) / np.sqrt(3.0)
+        pf7 = Atoms(
+            "PFFFFFFF",
+            positions=np.vstack([pf6.positions, extra]),
+            cell=[12.0, 12.0, 12.0],
+            pbc=True,
+        )
+        pf7.set_array("molecule_index", np.zeros(8, dtype=int))
+        pf7_result = check_covalent_degree(pf7)
+        assert pf7_result.passed is False
+        phosphorus = [v for v in pf7_result.details["violations"] if v["symbol"] == "P"]
+        assert len(phosphorus) == 1
+        assert phosphorus[0]["degree"] == 7
+        assert phosphorus[0]["expected"] == {"mode": "max", "value": 6}
+
+
+def _chain(symbols, fractional, a, repeats=1):
+    """A periodic chain along x, written as one repeat unit and grown to a supercell."""
+    cell = np.diag([a, 10.0, 10.0])
+    atoms = Atoms(
+        symbols,
+        positions=np.asarray(fractional, dtype=float) @ cell,
+        cell=cell,
+        pbc=True,
+    )
+    crystal = MolecularCrystal.from_ase(atoms)
+    return crystal.get_supercell(repeats, 1, 1) if repeats > 1 else crystal
+
+
+def _degrees(crystal, symbol):
+    """Covalent degree of every atom of one element, via a policy that reports all."""
+    policy = CovalentDegreePolicy(
+        exact_degree={},
+        max_degree={symbol: 0},
+        terminal_elements=frozenset(),
+    )
+    violations = check_covalent_degree(crystal, policy=policy).details["violations"]
+    return sorted(v["degree"] for v in violations if v["symbol"] == symbol)
+
+
+class TestPeriodicContactCounting:
+    """Degree and overlap count contacts: an atom pair plus its lattice offset."""
+
+    @pytest.mark.parametrize("repeats", [1, 2, 3])
+    def test_parallel_contacts_count_in_primitive_cell_and_supercell(self, repeats):
+        """Each H of an H chain has two neighbours, however large the cell is.
+
+        In the repeat unit both neighbours of an atom are the same other atom,
+        reached through two different images.
+        """
+        chain = _chain("HH", [[0.0, 0.5, 0.5], [0.5, 0.5, 0.5]], a=1.48, repeats=repeats)
+        result = check_covalent_degree(chain)
+        assert not result.passed
+        assert len(result.details["violations"]) == 2 * repeats
+        assert {v["degree"] for v in result.details["violations"]} == {2}
+
+    @pytest.mark.parametrize("repeats", [1, 2, 3])
+    def test_contact_to_the_atoms_own_image_counts_toward_both_images(self, repeats):
+        """A carbon bonded to its own image and to one hydrogen has degree three."""
+        chain = _chain("CH", [[0.0, 0.5, 0.5], [0.0, 0.609, 0.5]], a=1.54, repeats=repeats)
+        assert _degrees(chain, "C") == [3] * repeats
+
+    def test_coordination_contacts_do_not_count_as_covalent(self):
+        atoms = Atoms(
+            "OHHZnZn",
+            positions=[
+                [5.0, 5.0, 5.0],
+                [5.96, 5.0, 5.0],
+                [4.76, 5.93, 5.0],
+                [5.0, 5.0, 7.1],
+                [5.0, 5.0, 2.9],
+            ],
+            cell=[10.0, 10.0, 10.0],
+            pbc=True,
+        )
+        crystal = MolecularCrystal.from_ase(atoms)
+        roles = {record.role for record in crystal.get_bond_records()}
+        assert roles == {"covalent", "coordination"}
+        assert _degrees(crystal, "O") == [2]
+
+    def test_exemption_follows_the_contact_not_the_atom_pair(self):
+        """A bonded H2 squeezed into a short cell overlaps its own neighbour image."""
+        atoms = Atoms(
+            "HH",
+            positions=[[0.0, 5.0, 5.0], [0.74, 5.0, 5.0]],
+            cell=[10.0, 10.0, 10.0],
+            pbc=True,
+        )
+        crystal = MolecularCrystal.from_ase(atoms)
+        assert check_intramolecular_overlap(crystal).passed
+
+        squeezed = crystal.transform_cell(
+            np.diag([1.25, 10.0, 10.0]), position_mode="rigid_fractional_com"
+        )
+        contacts = check_intramolecular_overlap(squeezed).details["contacts"]
+
+        assert [(c["pair"], c["image_shift"]) for c in contacts] == [((0, 1), (-1, 0, 0))]
+        assert contacts[0]["distance_A"] == pytest.approx(0.51)
+
+    def test_one_atom_repeat_counts_a_bond_to_its_own_image(self):
+        """A single atom in the cell can still have a periodic covalent degree."""
+        carbon = _chain("C", [[0.0, 0.5, 0.5]], a=1.54)
+        assert _degrees(carbon, "C") == [2]
+        assert check_covalent_degree(carbon).passed
+
+        isolated = _chain("H", [[0.0, 0.5, 0.5]], a=10.0)
+        assert check_covalent_degree(isolated).passed
+        assert check_covalent_degree(isolated).details["violations"] == []
+
+        polymer = _chain("H", [[0.0, 0.5, 0.5]], a=0.74)
+        hydrogen = check_covalent_degree(polymer)
+        assert not hydrogen.passed
+        assert hydrogen.details["violations"][0]["degree"] == 2
+        assert hydrogen.details["violations"][0]["expected"] == {"mode": "exact", "value": 1}
+
+    def test_a_larger_vdw_scale_searches_beyond_the_default_cutoff(self):
+        """Pairs inside the requested window must enter the neighbour list."""
+        # C–C at 1.25 Å is bonded; the 2.50 Å contact is not. It sits outside
+        # the default overlap cutoff and the default neighbour radius, and
+        # inside a scale of 1.
+        atoms = Atoms(
+            "CCC",
+            positions=[[8.0, 10.0, 10.0], [9.25, 10.0, 10.0], [10.50, 10.0, 10.0]],
+            cell=[20.0, 20.0, 20.0],
+            pbc=True,
+        )
+        crystal = MolecularCrystal.from_ase(atoms)
+        assert check_intramolecular_overlap(crystal).passed
+        widened = check_intramolecular_overlap(crystal, vdw_scale=1.0)
+        assert not widened.passed
+        assert widened.details["vdw_scale_used"] == 1.0
+        assert any(
+            set(contact["pair"]) == {0, 2} and contact["distance_A"] == pytest.approx(2.5)
+            for contact in widened.details["contacts"]
+        )
+
+        alone = _chain("C", [[0.0, 0.5, 0.5]], a=2.50)
+        assert check_intramolecular_overlap(alone).passed
+        self_image = check_intramolecular_overlap(alone, vdw_scale=1.0)
+        assert not self_image.passed
+        assert self_image.details["contacts"][0]["pair"] == (0, 0)
+        assert self_image.details["contacts"][0]["distance_A"] == pytest.approx(2.5)
+
+    @pytest.mark.parametrize("repeats", [1, 2, 3])
+    def test_bonded_chain_has_no_overlap_in_any_cell(self, repeats):
+        chain = _chain("CC", [[0.0, 0.5, 0.5], [0.5, 0.58, 0.5]], a=2.55, repeats=repeats)
+        assert check_intramolecular_overlap(chain).passed
+        assert check_covalent_degree(chain).passed
+
+    def test_vdw_scale_must_be_finite_and_nonnegative(self):
+        crystal = _chain("C", [[0.0, 0.5, 0.5]], a=2.50)
+        for bad in (float("nan"), float("inf"), float("-inf"), -0.1, True):
+            with pytest.raises(ValueError, match="vdw_scale"):
+                check_intramolecular_overlap(crystal, vdw_scale=bad)
+        assert check_intramolecular_overlap(crystal, vdw_scale=0.0).passed
+        widened = check_intramolecular_overlap(crystal, vdw_scale=1.0)
+        assert not widened.passed
+
+    def test_skew_cell_and_open_axis_keep_the_image_resolved_degree(self):
+        """A short image counts on a skew cell, and an open axis does not."""
+        skew = np.array([[1.54, 0.2, 0.1], [0.3, 10.0, 0.0], [0.1, 0.4, 12.0]])
+        atoms = Atoms("C", positions=[[0.0, 5.0, 6.0]], cell=skew, pbc=True)
+        assert _degrees(MolecularCrystal.from_ase(atoms), "C") == [2]
+
+        open_along_the_bond = Atoms(
+            "C", positions=[[0.0, 5.0, 6.0]], cell=skew, pbc=(False, True, True)
+        )
+        isolated = check_covalent_degree(MolecularCrystal.from_ase(open_along_the_bond))
+        assert isolated.passed
+        assert isolated.details["violations"] == []
 
 
 class TestCheckTopologyPreservation:
@@ -637,7 +916,7 @@ class TestCheckTopologyPreservation:
 class TestSanityCheck:
     def test_default_all_checks(self, simple_crystal):
         report = sanity_check(simple_crystal)
-        assert len(report) == 7  # All single-crystal checks
+        assert len(report) == 9  # All single-crystal checks
         assert report.passed is True
 
     def test_select_checks(self, simple_crystal):
@@ -731,7 +1010,7 @@ class TestRealStructureSmoke:
         report = sanity_check(cif_crystal)
         # We don't assert pass/fail — just that it doesn't crash and returns valid report
         assert isinstance(report, SanityReport)
-        assert len(report) == 7
+        assert len(report) == 9
         for r in report:
             assert isinstance(r, CheckResult)
             assert isinstance(r.passed, bool)
@@ -748,6 +1027,10 @@ class TestRealStructureSmoke:
         result = check_hydrogen_presence(cif_crystal)
         assert isinstance(result, CheckResult)
         result = check_bond_distances(cif_crystal)
+        assert isinstance(result, CheckResult)
+        result = check_intramolecular_overlap(cif_crystal)
+        assert isinstance(result, CheckResult)
+        result = check_covalent_degree(cif_crystal)
         assert isinstance(result, CheckResult)
 
 
@@ -781,3 +1064,78 @@ def test_a_centred_hydrogen_bond_is_not_a_nonbonded_contact(heavy, half_bond):
 def test_other_hydrogens_between_two_atoms_are_still_screened(heavy, half_bond, angle):
     result = check_nonbonded_contacts(_centred_hydrogen(heavy, half_bond, angle))
     assert result.status == "failed"
+
+
+# Unit vectors towards the corners of a tetrahedron and the faces of a cube.
+_TETRAHEDRON = np.array([[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]]) / np.sqrt(3)
+_OCTAHEDRON = np.vstack([np.eye(3), -np.eye(3)])
+
+
+def _cluster(symbols, positions, box=16.0):
+    positions = np.asarray(positions, dtype=float)
+    positions = positions - positions.mean(axis=0) + box / 2
+    atoms = Atoms(symbols, positions=positions, cell=[box] * 3, pbc=True)
+    return MolecularCrystal.from_ase_atoms(atoms)
+
+
+def _oxoanion(element, bond, directions):
+    return _cluster(
+        [element] + ["O"] * len(directions),
+        np.vstack([np.zeros(3), bond * directions]),
+    )
+
+
+def _diantimony_undecafluoride():
+    antimony = np.array([[0.0, 0.0, 0.0], [4.04, 0.0, 0.0]])
+    fluorine = [np.array([2.02, 0.0, 0.0])]
+    for centre, outward in zip(antimony, (-1.0, 1.0)):
+        for direction in ([0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1], [outward, 0, 0]):
+            fluorine.append(centre + 1.86 * np.asarray(direction))
+    return _cluster(["Sb"] * 2 + ["F"] * 11, np.vstack([antimony, fluorine]))
+
+
+def _closo_dodecaborate():
+    """Icosahedral B12H12: every boron has five boron and one hydrogen neighbour."""
+    golden = (1 + 5**0.5) / 2
+    corners = []
+    for first in (-1, 1):
+        for second in (-golden, golden):
+            corners += [(0, first, second), (first, second, 0), (second, 0, first)]
+    directions = np.array(corners) / np.linalg.norm(corners[0])
+    return _cluster(
+        ["B"] * 12 + ["H"] * 12, np.vstack([1.70 * directions, 2.89 * directions])
+    )
+
+
+@pytest.mark.parametrize(
+    "build, symbol, degree",
+    [
+        (lambda: _oxoanion("Cl", 1.44, _TETRAHEDRON), "Cl", 4),
+        (lambda: _oxoanion("Br", 1.61, _TETRAHEDRON), "Br", 4),
+        (lambda: _oxoanion("I", 1.89, _OCTAHEDRON), "I", 6),
+        (_diantimony_undecafluoride, "F", 2),
+        (_closo_dodecaborate, "B", 6),
+    ],
+    ids=["perchlorate", "perbromate", "orthoperiodate", "Sb2F11", "B12H12"],
+)
+def test_common_hypervalent_and_bridging_species_pass_covalent_degree(
+    build, symbol, degree
+):
+    crystal = build()
+    result = check_covalent_degree(crystal)
+    assert result.passed, result.details["violations"]
+    # The species really has that degree: a tighter override reports it.
+    strict = CovalentDegreePolicy(
+        exact_degree={}, max_degree={symbol: degree - 1}, terminal_elements=frozenset()
+    )
+    violations = check_covalent_degree(crystal, policy=strict).details["violations"]
+    assert {item["degree"] for item in violations} == {degree}
+    report = sanity_check(crystal, checks=["covalent_degree"])
+    assert report.passed
+
+
+def test_an_overcoordinated_halogen_still_fails():
+    positions = np.vstack([np.zeros(3), 1.75 * _OCTAHEDRON])
+    result = check_covalent_degree(_cluster(["Cl"] + ["O"] * 6, positions))
+    assert not result.passed
+    assert [item["symbol"] for item in result.details["violations"]] == ["Cl"]
