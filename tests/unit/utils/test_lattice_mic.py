@@ -11,6 +11,7 @@ from ase.geometry import cellpar_to_cell
 
 from molcrys_kit.utils.geometry import frac_to_cart, minimum_image_vector
 from molcrys_kit.utils.lattice_mic import (
+    LatticeEnumerationLimit,
     fractional_minimum_image,
     minimum_image_cartesian,
     minimum_image_shifts,
@@ -141,6 +142,18 @@ def test_enumeration_lists_only_strict_ball_members():
     for shift in shifts:
         length = float(np.linalg.norm(delta + shift @ cell))
         assert length < radius
+
+
+def test_shell_enumeration_stops_at_its_own_budget():
+    cell = np.eye(3) * 4.0
+    delta = np.array([0.2, 0.0, 0.0])
+    periodic = np.ones(3, dtype=bool)
+    with pytest.raises(LatticeEnumerationLimit, match="shell"):
+        translations_within_cartesian(delta, cell, periodic, 30.0, max_evaluations=1)
+    shifts = translations_within_cartesian(
+        delta, cell, periodic, 2.0, max_evaluations=1000
+    )
+    assert shifts
 
 
 class _CountingNumpy:

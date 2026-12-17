@@ -81,13 +81,24 @@ def _gram_schmidt_rows(basis: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.nd
     return mu, orthogonal, norm2
 
 
+class LatticeEnumerationLimit(ValueError):
+    """The lattice-shell walk exceeded its evaluation budget."""
+
+
 def translations_within_cartesian(
     delta,
     cell,
     pbc,
     radius: float,
+    *,
+    max_evaluations: int | None = None,
 ) -> list[np.ndarray]:
-    """Integer shifts ``S`` with ``||delta + S @ cell|| < radius``."""
+    """Integer shifts ``S`` with ``||delta + S @ cell|| < radius``.
+
+    ``max_evaluations`` counts coefficients the shell walk tries. Past that
+    budget the walk raises :class:`LatticeEnumerationLimit` instead of
+    continuing. ``None`` does not limit it.
+    """
     delta = np.asarray(delta, dtype=float).reshape(3)
     cell = np.asarray(cell, dtype=float).reshape(3, 3)
     mask = periodic_mask(pbc)
@@ -119,8 +130,10 @@ def translations_within_cartesian(
         return []
     found: list[np.ndarray] = []
     coeffs = np.zeros(len(active), dtype=int)
+    evaluated = 0
 
     def walk(level: int, used2: float) -> None:
+        nonlocal evaluated
         if norm2[level] <= LATTICE_MIC_GRAM_SCHMIDT_EPS:
             coeffs[level] = 0
             if level == 0:
@@ -138,6 +151,12 @@ def translations_within_cartesian(
         low = int(np.ceil(-reach - extra - LATTICE_MIC_ENUM_MARGIN))
         high = int(np.floor(reach - extra + LATTICE_MIC_ENUM_MARGIN))
         for coeff in range(low, high + 1):
+            evaluated += 1
+            if max_evaluations is not None and evaluated > max_evaluations:
+                raise LatticeEnumerationLimit(
+                    "lattice shell enumeration exceeded "
+                    f"{max_evaluations} evaluations"
+                )
             coeffs[level] = coeff
             used_next = used2 + (coeff + extra) ** 2 * float(norm2[level])
             if used_next > limit2 + LATTICE_MIC_ENUM_EPS:
@@ -209,7 +228,9 @@ def _require_reducible(values: np.ndarray) -> None:
         )
 
 
-def minimum_image_cartesian(delta, cell, pbc=None) -> np.ndarray:
+def minimum_image_cartesian(
+    delta, cell, pbc=None, *, max_evaluations: int | None = None
+) -> np.ndarray:
     """Shortest Cartesian image of ``delta`` under the periodic lattice."""
     delta = np.asarray(delta, dtype=float).reshape(3)
     _require_reducible(delta)
@@ -231,7 +252,9 @@ def minimum_image_cartesian(delta, cell, pbc=None) -> np.ndarray:
             best_vector = rounded_vector
             best_length2 = rounded_length2
     radius = float(np.sqrt(max(best_length2, 0.0))) + LATTICE_MIC_SHELL_PADDING_A
-    for shift in translations_within_cartesian(delta, cell, mask, radius):
+    for shift in translations_within_cartesian(
+        delta, cell, mask, radius, max_evaluations=max_evaluations
+    ):
         vector = delta + shift @ cell
         length2 = float(np.dot(vector, vector))
         if _squared_length_prefers(length2, shift, best_length2, best_shift):

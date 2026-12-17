@@ -26,6 +26,11 @@
   4e-8 Å, and `interpolate_coframe(mode="rigid")` missed its end structure by
   twice `COFRAME_ENDPOINT_TOLERANCE_A`. The inverse Jacobian also lost digits
   just short of a half turn (an error of 7e-9 at 1e-8 rad from it).
+- The base image reported by `search_path_detours` is the image `lift_path`
+  chooses for that segment, including the lifting search margin. Images from
+  the wider detour shell are alternatives and do not replace that base.
+  `max_shell_evaluations` bounds the lattice-shell walk; `max_evaluations`
+  still bounds only whole-structure scores.
 - Molecule and atom edits keep the graph offsets of bonds recovered
   after ASE wrapping. Rotations use the intact finite molecule's centroid
   or centre of mass. Bond roles survive coordinate changes and replication.
@@ -148,6 +153,22 @@
 
 ### Added
 
+- Molecular-aware lifting and segment geometry for periodic paths:
+  `LiftingPlan.from_crystal` / `from_edges`, `lift_path`, and
+  `search_path_detours` (with `LiftingConfig`, `DetourConfig`, `LiftedPath`,
+  `DetourSearchResult`). Each finite molecule is lifted whole along a frame
+  sequence, with its intramolecular bond images on their declared branches;
+  an image the caller pins is used verbatim and never replaced by a minimum
+  image. Segment vectors between unequal cells follow an explicit convention
+  (`SegmentConvention.MEAN_CELL`, default, or `CARTESIAN`), and the metric is
+  injectable (default `ArcLengthMetric`, so no existing behaviour changes).
+  The detour search is separate from `interpolate_periodic_paths`: it lists a
+  bounded, ranked family of end images, reports its size and truncation, and
+  chooses none. No optimizer or energy is involved. See
+  `docs/periodic-path.md`. Internally, the spanning-forest walk of
+  `cycle_translations` is exposed as `spanning_potentials` in
+  `periodic._connectivity`, and the lifting gauge reuses it; the cycle
+  translations are unchanged.
 - `MolecularCrystal.transform_cell` and `mck operate transform-cell` accept
   `position_mode="rigid_fractional_com"`: each finite molecule or ion keeps its
   intramolecular Cartesian vectors and its mass-weighted fractional centre of
