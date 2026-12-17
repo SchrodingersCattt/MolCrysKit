@@ -4,8 +4,10 @@
 whose cells may differ in setting and in shape. It answers four questions, one
 per level, and keeps the alternatives at every level instead of choosing one:
 
-1. **Cell.** Which integer change of basis ``B`` (``det B = +1``, bounded
-   entries) makes ``B @ L_target`` close to ``L_source`` up to a rigid rotation?
+1. **Cell.** Which integer change of basis ``B`` (``det B = +1``) makes
+   ``B @ L_target`` close to ``L_source`` up to a rigid rotation? The entries of
+   the enumerated changes are bounded between the Minkowski-reduced settings of
+   the two cells, so writing either cell in another basis does not hide a match.
    Each candidate reports its Hencky strain, the rotation that aligns it with the
    source frame and the volume ratio.
 2. **Molecule.** For one cell, which one-to-one assignment of source to target
@@ -33,7 +35,8 @@ rigid-reachability tolerance: it reports ``rigid_reachable`` and the errors.
 Limits. Both crystals must be periodic along all three axes and contain the same
 number of molecules (supercell relations are not searched). A molecule joined to
 its own images by periodic contacts (a chain, layer or framework) is fitted only
-in a cell that equals the source cell, because its contacts fix the period.
+in a cell that equals the source cell up to a rigid rotation, because its
+contacts fix the period.
 Molecules are compared by element and bond graph; stereochemistry is not
 checked beyond the proper-rotation fit. ``MoleculeAlternatives.uniqueness``
 is ``unknown`` when the atom-mapping search did not finish: a single
@@ -107,17 +110,26 @@ _ELEMENT_ORDER_IDENTITY = "element_order_identity"
 _GRAPH_ISOMORPHISM = "element_graph_isomorphism"
 
 
+def _is_real_scalar(value) -> bool:
+    """A real number, not a boolean, a string or ``None``."""
+    return np.ndim(value) == 0 and np.asarray(value).dtype.kind in "iuf"
+
+
 def _positive_integer(value, name: str) -> int:
-    if isinstance(value, bool) or int(value) != value or value < 1:
+    if (
+        not _is_real_scalar(value)
+        or not np.isfinite(value)
+        or int(value) != value
+        or value < 1
+    ):
         raise ValueError(f"{name} must be an integer >= 1")
     return int(value)
 
 
 def _non_negative(value, name: str) -> float:
-    number = float(value)
-    if not np.isfinite(number) or number < 0:
+    if not _is_real_scalar(value) or not np.isfinite(value) or value < 0:
         raise ValueError(f"{name} must be finite and non-negative")
-    return number
+    return float(value)
 
 
 def _basis_matrix(value) -> tuple[tuple[int, int, int], ...]:
@@ -137,7 +149,9 @@ def _basis_matrix(value) -> tuple[tuple[int, int, int], ...]:
 class CellCorrespondenceConfig:
     """Bounds and tolerances of the variable-cell correspondence search.
 
-    ``max_basis_entry`` bounds the entries of an enumerated basis change and
+    ``max_basis_entry`` bounds the entries of an enumerated basis change between
+    the Minkowski-reduced settings of the two cells (the reported ``basis``
+    refers to the given settings and may have larger entries) and
     ``max_cell_strain`` the Hencky strain it may imply; ``max_cell_candidates``
     keeps the best cells. ``basis_matrices`` replaces the enumeration with an
     explicit list (each ``det = +1``); such cells are reported with their
@@ -171,6 +185,8 @@ class CellCorrespondenceConfig:
     allow_partial_occupancy: bool = False
 
     def __post_init__(self) -> None:
+        if not isinstance(self.allow_partial_occupancy, (bool, np.bool_)):
+            raise ValueError("allow_partial_occupancy must be True or False")
         entry = _positive_integer(self.max_basis_entry, "max_basis_entry")
         if entry > CELL_CORRESPONDENCE_BASIS_ENTRY_LIMIT:
             raise ValueError(
@@ -588,19 +604,36 @@ def _identity_distance(matrix: np.ndarray) -> int:
     return int(np.abs(matrix - np.eye(3, dtype=int)).sum())
 
 
+def _reduced_setting(lattice: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Minkowski-reduced rows and the ``U`` with ``det U = +1`` and ``rows = U @ lattice``."""
+    from ase.geometry import minkowski_reduce
+
+    _, operation = minkowski_reduce(lattice, pbc=True)
+    operation = np.rint(operation).astype(int)
+    if np.linalg.det(operation) < 0:
+        operation = -operation
+    return operation @ lattice, operation
+
+
 def _enumerate_bases(
     source_lattice: np.ndarray,
     target_lattice: np.ndarray,
     config: CellCorrespondenceConfig,
 ):
-    """List ``(matrix, strain)`` pairs of every basis within the strain bound.
+    """List ``(matrix, strain)`` pairs of the bases within the strain bound.
 
-    Each row of ``B`` is an integer vector with bounded entries whose length in
-    the target lattice is within ``exp(max_cell_strain)`` of the matching source
-    cell vector: no deformation with a Hencky strain below the bound changes a
-    vector by more. Triples of such rows with ``det B = +1`` are then compared by
-    the full strain, the generalized eigenvalues of the two metric tensors.
+    The search runs between the Minkowski-reduced settings of the two cells, so
+    its result does not depend on the bases they were written in. Each row of the
+    reduced change is an integer vector with bounded entries whose length in the
+    reduced target lattice is within ``exp(max_cell_strain)`` of the matching
+    reduced source vector: no deformation with a Hencky strain below the bound
+    changes a vector by more. Triples of such rows with ``det = +1`` are compared
+    by the full strain, the generalized eigenvalues of the two metric tensors,
+    and are then expressed in the given settings.
     """
+    source_lattice, source_operation = _reduced_setting(source_lattice)
+    target_lattice, target_operation = _reduced_setting(target_lattice)
+    back = np.rint(np.linalg.inv(source_operation)).astype(int)
     bound = config.max_basis_entry
     vectors = np.array(list(product(range(-bound, bound + 1), repeat=3)), dtype=int)
     vectors = vectors[np.any(vectors != 0, axis=1)]
@@ -636,7 +669,7 @@ def _enumerate_bases(
     strain = 0.5 * np.log(np.linalg.eigvalsh(reduced))
     norms = np.sqrt(np.sum(strain**2, axis=1))
     found = [
-        (matrices[index], float(norms[index]))
+        (back @ matrices[index] @ target_operation, float(norms[index]))
         for index in np.flatnonzero(norms <= config.max_cell_strain)
     ]
     return found, combinations
@@ -710,6 +743,8 @@ def _validate_endpoints(source, target, config) -> None:
         if np.linalg.det(lattice) <= 0:
             raise ValueError(f"{label} lattice must be right-handed and nonsingular")
         require_resolved_occupancy(crystal, config.allow_partial_occupancy, label)
+        if not all(np.isfinite(item.positions).all() for item in crystal.molecules):
+            raise ValueError(f"{label} atom positions must be finite")
 
 
 def _mean_lattice_displacement(
@@ -807,6 +842,11 @@ class _CellTarget:
     geometry: MolecularCrystal
     contacts: dict
     lattice: np.ndarray
+    #: Rotation still to be applied to a fitted rotation to express it in the
+    #: source frame; the identity when ``geometry`` is already in that frame.
+    rotation: np.ndarray
+    #: False when ``geometry`` was turned for this cell, so fits are not reused.
+    reusable: bool = True
     reason: str | None = None
 
 
@@ -822,30 +862,44 @@ def _cell_target(
 
     Without periodic contacts the lifted molecules do not depend on the basis,
     only the lattice does. Molecules joined by periodic contacts keep their
-    period only in a cell equal to the source cell, and are then read from the
-    crystal transformed into that basis.
+    period only in a cell equal to the source cell up to a rigid rotation. They
+    are read from the crystal transformed into that basis and, when the target
+    frame is rotated, turned into the source frame, where the periods are fitted.
     """
     matrix = np.rint(cell.basis.matrix)
     lattice = matrix @ np.asarray(target.lattice, dtype=float)
+    turn = cell.lattice_rotation
     if not has_contacts:
-        return _CellTarget(target_fit, target_contacts, lattice)
-    if not np.allclose(
-        lattice,
-        source.lattice,
-        rtol=0.0,
-        atol=CELL_CORRESPONDENCE_CONTACT_LATTICE_TOLERANCE_A,
-    ):
+        return _CellTarget(target_fit, target_contacts, lattice, turn)
+
+    def is_source_cell(candidate) -> bool:
+        return np.allclose(
+            candidate,
+            source.lattice,
+            rtol=0.0,
+            atol=CELL_CORRESPONDENCE_CONTACT_LATTICE_TOLERANCE_A,
+        )
+
+    if not is_source_cell(cell.aligned_lattice):
         return _CellTarget(
             target_fit,
             target_contacts,
             lattice,
-            "molecules joined by periodic contacts need a candidate cell equal "
-            "to the source cell",
+            turn,
+            reason="molecules joined by periodic contacts need a candidate cell "
+            "equal to the source cell",
         )
-    if np.array_equal(matrix, np.eye(3)):
-        return _CellTarget(target_fit, target_contacts, lattice)
+    same_frame = is_source_cell(lattice)
+    if same_frame and np.array_equal(matrix, np.eye(3)):
+        return _CellTarget(target_fit, target_contacts, lattice, turn)
     geometry, contacts = rigid_geometry(apply_cell_basis(target, cell))
-    return _CellTarget(geometry, contacts, lattice)
+    if same_frame:
+        return _CellTarget(geometry, contacts, lattice, turn)
+    for molecule in geometry.molecules:
+        molecule.positions[:] = molecule.positions @ turn.T
+    return _CellTarget(
+        geometry, contacts, cell.aligned_lattice, np.eye(3), reusable=False
+    )
 
 
 def _evaluate_cell(
@@ -873,7 +927,7 @@ def _evaluate_cell(
     for i, first in enumerate(source_fit.molecules):
         for j, second in enumerate(view.geometry.molecules):
             contacts = (source_contacts.get(i), view.contacts.get(j))
-            cacheable = not any(contacts)
+            cacheable = view.reusable and not any(contacts)
             if cacheable and (i, j) in fit_cache:
                 fit = fit_cache[i, j]
             else:
@@ -940,7 +994,7 @@ def _assemble(
                 target_molecule_index=int(j),
                 atom_correspondence=atoms[0][0],
                 target_image_shift_fractional=np.asarray(item.shift, dtype=float),
-                proper_rotation=cell.lattice_rotation @ fit.rotation,
+                proper_rotation=view.rotation @ fit.rotation,
                 com_translation_cartesian=item.vector,
                 mass_weighted_rmsd_angstrom=fit.weighted_rmsd,
                 max_bond_relative_error=fit.bond_error,

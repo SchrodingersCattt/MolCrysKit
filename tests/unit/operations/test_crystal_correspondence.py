@@ -651,11 +651,20 @@ def test_periodic_contacts_equal_cell_control_matches_the_fixed_cell_planner():
     assert not first.alternatives[0].is_unique
     assert first.unresolved_molecules == (0,)
     assert first.ambiguous_molecules == ()
-    # The other strain-free settings of this cell turn the period away from x.
+    # The cell is tetragonal. Settings that turn the chain about its own axis
+    # keep the period and are candidates, as they are for finite molecules;
+    # settings that reverse the chain cannot be matched and say so.
+    for candidate in result.candidates:
+        turn_of = candidate.correspondence.molecule_matches[0].proper_rotation
+        np.testing.assert_allclose(turn_of[:, 0], [1.0, 0.0, 0.0], atol=1e-8)
+        np.testing.assert_allclose(turn_of[0], [1.0, 0.0, 0.0], atol=1e-8)
     assert result.report.cell_rejections
     assert all(
-        "periodic contacts" in item.reason for item in result.report.cell_rejections
+        item.reason == "no feasible one-to-one molecule assignment"
+        for item in result.report.cell_rejections
     )
+    matched = len(result.candidates) + len(result.report.cell_rejections)
+    assert matched == result.report.cells_evaluated
 
 
 def test_periodic_contacts_follow_a_change_of_basis_into_the_source_cell():
@@ -766,3 +775,82 @@ def test_an_oversized_cell_search_is_refused_not_cut():
     config = CellCorrespondenceConfig(max_basis_entry=4, max_cell_strain=1.5)
     with pytest.raises(ValueError, match="basis combinations"):
         enumerate_crystal_correspondences(source, target, config=config)
+
+
+@pytest.mark.parametrize(
+    "rebase",
+    [
+        [[1, 2, 0], [0, 1, 0], [0, 0, 1]],
+        [[1, 0, 0], [3, 1, 0], [-2, 0, 1]],
+    ],
+)
+def test_the_same_crystal_in_another_setting_is_found_with_default_bounds(rebase):
+    """The entry bound applies between reduced cells, not between given ones."""
+    source, _, _ = three_molecule_crystal()
+    target = source.transform_cell(matrix=np.array(rebase), wrap_mode="none")
+    result = enumerate_crystal_correspondences(source, target)
+    best = result.candidates[0]
+    expected = np.rint(np.linalg.inv(rebase)).astype(int)
+    assert np.abs(expected).max() > 1  # outside the bound in the given setting
+    np.testing.assert_array_equal(np.rint(best.cell.matrix).astype(int), expected)
+    assert best.cell.strain_norm == pytest.approx(0.0, abs=1e-10)
+    for match in best.correspondence.molecule_matches:
+        assert match.target_molecule_index == match.source_molecule_index
+        assert match.mass_weighted_rmsd_angstrom == pytest.approx(0.0, abs=1e-8)
+
+
+@pytest.mark.parametrize(
+    "rebase", [np.eye(3, dtype=int), np.array([[1, 0, 0], [1, 1, 0], [0, 0, 1]])]
+)
+def test_periodic_contacts_follow_a_rigid_rotation_of_the_target(rebase):
+    """The period is compared by shape, then the target is turned to fit it."""
+    source = chain()
+    rotation = turn([0.3, -0.2, 0.5])
+    moved = source.transform_cell(matrix=rebase, wrap_mode="none").to_ase()
+    target = MolecularCrystal.from_ase(
+        Atoms(
+            moved.get_chemical_symbols(),
+            positions=moved.positions @ rotation,
+            cell=np.array(moved.cell) @ rotation,
+            pbc=True,
+        )
+    )
+    result = enumerate_crystal_correspondences(
+        source, target, config=CellCorrespondenceConfig(max_cell_strain=0.5)
+    )
+    best = result.candidates[0]
+    match = best.correspondence.molecule_matches[0]
+    assert best.cell.strain_norm == pytest.approx(0.0, abs=1e-10)
+    assert match.mass_weighted_rmsd_angstrom == pytest.approx(0.0, abs=1e-8)
+    # `lattice_rotation` carries the frame change, so the molecule, seen in the
+    # source frame, has not turned.
+    np.testing.assert_allclose(best.cell.lattice_rotation, rotation, atol=1e-8)
+    np.testing.assert_allclose(match.proper_rotation, np.eye(3), atol=1e-8)
+    np.testing.assert_allclose(match.com_translation_cartesian, 0.0, atol=1e-8)
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_non_finite_atom_positions_are_refused(bad):
+    source, _, _ = three_molecule_crystal()
+    target, _, _ = three_molecule_crystal()
+    target.molecules[0].positions[0, 0] = bad
+    with pytest.raises(ValueError, match="positions must be finite"):
+        enumerate_crystal_correspondences(source, target)
+    with pytest.raises(ValueError, match="positions must be finite"):
+        enumerate_crystal_correspondences(target, source)
+
+
+@pytest.mark.parametrize(
+    "kwargs, message",
+    [
+        ({"allow_partial_occupancy": "no"}, "allow_partial_occupancy"),
+        ({"max_candidates": None}, "max_candidates"),
+        ({"max_candidates": True}, "max_candidates"),
+        ({"max_cell_candidates": float("inf")}, "max_cell_candidates"),
+        ({"max_cell_strain": True}, "max_cell_strain"),
+        ({"image_window_angstrom": None}, "image_window"),
+    ],
+)
+def test_configuration_refuses_non_numbers_with_value_error(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        CellCorrespondenceConfig(**kwargs)

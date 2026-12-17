@@ -12,7 +12,9 @@
   carries its errors and whether it meets the rigid tolerance, and
   `CorrespondenceSearchReport` states every bound that truncated the list. It
   selects no path. With equal cells and the identity basis the first candidate
-  equals the correspondence `build_symmetry_path_plan` builds.
+  equals the correspondence `build_symmetry_path_plan` builds. The cell search
+  runs between Minkowski-reduced settings, so writing either crystal in another
+  basis does not hide a match.
   `apply_cell_basis` renumbers a crystal into a candidate basis. See
   `docs/variable-cell-correspondence.md`.
 

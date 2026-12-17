@@ -12,8 +12,9 @@ from .coframe import (
 )
 
 # Candidate cells. A candidate is an integer 3x3 matrix B with det B = +1 and
-# the target lattice B @ L_target. Entries are bounded by MAX_BASIS_ENTRY and
-# the bound cannot be configured above BASIS_ENTRY_LIMIT.
+# the target lattice B @ L_target. MAX_BASIS_ENTRY bounds the entries of the
+# change of basis between the Minkowski-reduced settings of the two cells (not of
+# B itself), and the bound cannot be configured above BASIS_ENTRY_LIMIT.
 CELL_CORRESPONDENCE_MAX_BASIS_ENTRY = 1
 CELL_CORRESPONDENCE_BASIS_ENTRY_LIMIT = 4
 

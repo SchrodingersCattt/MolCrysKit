@@ -6,7 +6,7 @@ level, and keeps the alternatives at every level instead of choosing one:
 
 | Level | Question | Candidate |
 |---|---|---|
-| Cell | Which integer change of basis `B` (`det B = +1`, bounded entries) makes `B @ L_target` close to `L_source` up to a rigid rotation? | `CellBasisCandidate` |
+| Cell | Which integer change of basis `B` (`det B = +1`) makes `B @ L_target` close to `L_source` up to a rigid rotation? | `CellBasisCandidate` |
 | Molecule | For that cell, which one-to-one assignment of source to target molecules is best, second best, and so on? | `CrystalCorrespondenceCandidate` |
 | Atom | For one molecule pair, which element-graph isomorphisms fit as well as the chosen one? | `MoleculeAlternatives` |
 | Periodic image | For one molecule pair, which lattice translations of the target molecule are about as close as the nearest? | `MoleculeAlternatives` |
@@ -42,7 +42,10 @@ The example assumes `source` and `target` already exist.
 
 ## What a candidate carries
 
-- **Cell.** `matrix` is the integer basis change. `strain_norm` is the Hencky
+- **Cell.** `matrix` is the integer basis change. The search runs between the
+  Minkowski-reduced settings of the two cells and composes the result back, so
+  writing either crystal in another basis does not change which lattices are
+  found. `strain_norm` is the Hencky
   strain, the Euclidean norm of the logarithms of the singular values of the
   deformation gradient (`principal_strains`); it does not depend on how either
   cell is oriented. `lattice_rotation` is the proper rotation `Q` for which
@@ -74,6 +77,9 @@ The example assumes `source` and `target` already exist.
   stopped the search: the extra mappings are near the best RMSD in the prefix
   already seen, which does not certify that the global optimum is degenerate.
   A cap never certifies the optimum.
+  Which of several equally good mappings is listed first follows the planner's
+  strict minimum, so round-off can change it; compare the set of mappings, not
+  the first entry.
   `ambiguous_molecules` lists the ambiguous pairs;
   `unresolved_molecules` lists the unknown ones.
 - **Rigid reachability.** The planner raises `RigidReachabilityError` for a pair
@@ -94,6 +100,7 @@ so in `CorrespondenceSearchReport` instead of dropping candidates silently:
 
 | Bound | Reported by |
 |---|---|
+| `max_basis_entry` (entries of the change between the reduced cells) | not detected: it defines which bases are searched, so an empty result does not prove that none exists beyond it |
 | `max_cell_candidates` (cells kept after the strain filter) | `cells_truncated`, `cells_within_strain_tolerance` (an explicit basis outside the strain bound is evaluated and not counted) |
 | `max_assignments_per_cell` | `assignments_truncated_cells` (the cell ranks) |
 | `max_candidates` | `candidates_truncated`, `candidates_found` |
@@ -133,8 +140,8 @@ candidate cells whenever it lies within the strain bound; a test pins this.
   number of molecules. Open axes and supercell relations raise or are not
   searched; use `build_symmetry_path_plan` for open axes.
 - A molecule joined to its own images by periodic contacts (a chain, layer or
-  framework) is fitted only in a candidate cell equal to the source cell,
-  because its contacts fix the period. Other cells are listed in
+  framework) is fitted only in a candidate cell equal to the source cell up to
+  a rigid rotation, because its contacts fix the period. Other cells are listed in
   `cell_rejections`.
 - Molecules are compared by element and bond graph. Stereochemistry is not
   checked beyond the proper-rotation fit. A search that did not finish does
