@@ -1101,3 +1101,90 @@ def test_current_lattice_of_a_projected_state_satisfies_the_volume_bound(model):
     result = members.project(_state(model, [0.06, 0.02, 0.01, 0.02, 0.0, 0.0]))
     ratio = np.linalg.det(current_lattice(model, result.state)) / np.linalg.det(LATTICE)
     assert ratio == pytest.approx(1.02, abs=1e-10)
+
+
+@pytest.mark.parametrize("bad", [True, np.bool_(True), "1e-9", None])
+def test_a_boolean_or_non_number_is_never_read_as_a_tolerance(chart, bad):
+    """``float(True)`` is 1.0, which would accept this violated state."""
+    members = CellConstraintSet(
+        chart, [VolumeRatioBound(0.96, 1.03)], include_chart_bound=False
+    )
+    violated = np.array([0.2, 0.0, 0.0, 0.0, 0.0, 0.0])
+    assert not members.check(violated).satisfied
+    with pytest.raises(ConstraintError, match="tolerance"):
+        SamplingSpec(tolerance=bad)
+    with pytest.raises(ConstraintError, match="tolerance"):
+        CellKinematicConstraint(VolumeRatioBound(0.96, 1.03), chart, tolerance=bad)
+    if bad is None:
+        return  # None means the default tolerance for check and project
+    with pytest.raises(ConstraintError, match="tolerance"):
+        members.check(violated, tolerance=bad)
+    with pytest.raises(ConstraintError, match="tolerance"):
+        members.project(violated, tolerance=bad)
+    with pytest.raises(ConstraintError, match="tolerance"):
+        members.check_path(_swap_curve(chart), tolerance=bad)
+
+
+@pytest.mark.parametrize(
+    "build",
+    [
+        lambda: SamplingSpec(max_gap=True),
+        lambda: VolumeRatioBound(True, 2.0),
+        lambda: TotalLogStrainBound(True),
+        lambda: PrincipalStrainBound(upper=np.bool_(True)),
+        lambda: ReferenceAxisShear(True),
+        lambda: ReferenceAxisShear((False, 0.1)),
+        lambda: ReferencePathDeviation(
+            ReferenceCellPath.piecewise_linear([0, 1], np.zeros((2, 6))), True
+        ),
+    ],
+)
+def test_a_boolean_is_never_read_as_a_bound_or_a_sampling_gap(build):
+    with pytest.raises(ConstraintError):
+        build()
+
+
+def test_reports_stay_json_serializable_for_numpy_scalar_arguments(chart):
+    members = CellConstraintSet(
+        chart,
+        [VolumeRatioBound(np.float32(0.5), np.int64(2))],
+        include_chart_bound=False,
+    )
+    state = np.zeros(6)
+    json.dumps(members.check(state, progress=np.int64(0)).to_dict())
+    json.dumps(members.check(state, progress=np.float32(0.5)).to_dict())
+    json.dumps(members.project(state, progress=np.int64(1)).to_dict())
+    spec = SamplingSpec(max_gap=np.int64(1), tolerance=np.float32(1e-9))
+    json.dumps(members.check_path(_swap_curve(chart), sampling=spec).to_dict())
+
+
+def test_a_curve_function_must_pass_through_its_control_nodes(chart):
+    """Otherwise node and chord verdicts would speak for a different curve."""
+    nodes = [np.zeros(6), np.zeros(6)]
+
+    def elsewhere(progress):
+        return np.array([0.5, 0.0, 0.0, 0.0, 0.0, 0.0])
+
+    with pytest.raises(ConstraintError, match="control node"):
+        CellCurve(chart, [0.0, 1.0], nodes, function=elsewhere)
+
+    def round_off(progress):
+        return np.full(6, 1e-13 * progress)
+
+    assert not CellCurve(chart, [0.0, 1.0], nodes, function=round_off).is_native
+
+
+@pytest.mark.parametrize("max_gap", [1e-300, 5e-324, 1e-7])
+def test_a_sampling_gap_that_needs_an_unbounded_grid_is_refused(chart, max_gap):
+    members = CellConstraintSet(
+        chart, [TotalLogStrainBound(0.1)], include_chart_bound=False
+    )
+    curve = CellCurve(
+        chart, [0.0, 1.0], [np.zeros(6), np.zeros(6)], function=lambda p: np.zeros(6)
+    )
+    with pytest.raises(ConstraintError, match="samples"):
+        members.check_path(
+            curve,
+            scopes=[AcceptanceScope.CONTINUOUS_CURVE],
+            sampling=SamplingSpec(max_gap=max_gap),
+        )

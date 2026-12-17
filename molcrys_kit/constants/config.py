@@ -604,6 +604,12 @@ KINEMATICS_CELL_CONSTRAINT_TOL = KINEMATICS_POSITION_TOL_A
 # Largest progress gap of the declared sampling used for a curve or chord that
 # has no analytic bound. It is a stated density, never a continuity proof.
 KINEMATICS_CELL_SAMPLING_MAX_GAP = 0.05
+# Most progress values one sampled verdict may evaluate. A smaller ``max_gap``
+# is refused instead of building an unbounded grid.
+KINEMATICS_CELL_SAMPLING_MAX_POINTS = 1_000_000
+# Largest log-strain mismatch (dimensionless) accepted between a declared curve
+# function and its control nodes. It allows interpolation round-off only.
+KINEMATICS_CELL_CURVE_NODE_TOL = 1e-10
 # Dykstra budget and stopping tolerance for a cell strain outside the
 # intersection of several constraints (dimensionless Frobenius units).
 KINEMATICS_CELL_PROJECTION_MAX_ITERATIONS = 500

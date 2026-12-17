@@ -79,9 +79,11 @@ import numpy as np
 from ..constants.config import (
     KINEMATICS_CELL_AXES_TOL,
     KINEMATICS_CELL_CONSTRAINT_TOL,
+    KINEMATICS_CELL_CURVE_NODE_TOL,
     KINEMATICS_CELL_PROJECTION_MAX_ITERATIONS,
     KINEMATICS_CELL_PROJECTION_TOL,
     KINEMATICS_CELL_SAMPLING_MAX_GAP,
+    KINEMATICS_CELL_SAMPLING_MAX_POINTS,
 )
 from ._feasibility import BOUND_TOLERANCE
 from .constraints import ConstraintKind
@@ -165,8 +167,8 @@ class ProjectionStatus(str, Enum):
     UNCHANGED = "unchanged"
     #: A feasible point that is the Frobenius-nearest one (one closed-form set).
     EXACT = "exact"
-    #: A feasible point from alternating projection, nearest up to the
-    #: iteration tolerance.
+    #: A feasible point from alternating projection whose last sweep changed the
+    #: strain by at most the tolerance; it is not certified to be the nearest.
     CONVERGED = "converged"
     #: No feasible point was reached inside the iteration budget; the returned
     #: strain still violates. This is not a proof that the feasible set is empty.
@@ -197,10 +199,16 @@ class SamplingSpec:
     tolerance: float = BOUND_TOLERANCE
 
     def __post_init__(self) -> None:
-        if not (np.isfinite(self.max_gap) and self.max_gap > 0.0):
-            raise ConstraintError("sampling max_gap must be finite and positive")
-        if not (np.isfinite(self.tolerance) and self.tolerance >= 0.0):
-            raise ConstraintError("sampling tolerance must be finite and non-negative")
+        message = "sampling max_gap must be finite and positive"
+        max_gap = _real_scalar(self.max_gap, message)
+        if max_gap <= 0.0:
+            raise ConstraintError(message)
+        message = "sampling tolerance must be finite and non-negative"
+        tolerance = _real_scalar(self.tolerance, message)
+        if tolerance < 0.0:
+            raise ConstraintError(message)
+        object.__setattr__(self, "max_gap", max_gap)
+        object.__setattr__(self, "tolerance", tolerance)
 
 
 class _Component(NamedTuple):
@@ -213,6 +221,27 @@ class _Component(NamedTuple):
 # ---------------------------------------------------------------------------
 # Small chart helpers (all of them wrap an existing canonical operation)
 # ---------------------------------------------------------------------------
+
+
+def _real_scalar(value: Any, message: str) -> float:
+    """A finite real number as ``float``; booleans and non-numbers are refused.
+
+    ``float(True)`` is 1.0, so a boolean would silently become a tolerance or a
+    bound of one unit and could report a violated state as satisfied. NumPy
+    scalars are converted, which also keeps ``to_dict`` output JSON-serializable.
+    """
+    if np.ndim(value) != 0 or np.asarray(value).dtype.kind not in "iuf":
+        raise ConstraintError(message)
+    result = float(value)
+    if not np.isfinite(result):
+        raise ConstraintError(message)
+    return result
+
+
+def _optional_progress(progress: Any) -> float | None:
+    if progress is None:
+        return None
+    return _real_scalar(progress, "progress must be a finite number")
 
 
 def _strain_vector(strain: Any) -> np.ndarray:
@@ -428,8 +457,19 @@ class CellCurve:
         strains.setflags(write=False)
         object.__setattr__(self, "progress", knots)
         object.__setattr__(self, "strains", strains)
-        if self.function is not None and not callable(self.function):
+        if self.function is None:
+            return
+        if not callable(self.function):
             raise ConstraintError("a curve function must be callable")
+        # The node and chord verdicts read ``strains``; they speak for this curve
+        # only if the function really passes through them.
+        for knot, node in zip(knots, strains):
+            value = _strain_vector(self.function(float(knot)))
+            if np.abs(value - node).max() > KINEMATICS_CELL_CURVE_NODE_TOL:
+                raise ConstraintError(
+                    "the curve function does not pass through the control node "
+                    f"at progress {knot:g}"
+                )
 
     @property
     def is_native(self) -> bool:
@@ -580,17 +620,13 @@ class VolumeRatioBound(CellDeformationConstraint):
     name: str = "volume_ratio"
 
     def __post_init__(self) -> None:
-        bounds = np.asarray((self.lower, self.upper), dtype=float)
-        if (
-            bounds.shape != (2,)
-            or not np.isfinite(bounds).all()
-            or not 0 < bounds[0] < bounds[1]
-        ):
-            raise ConstraintError(
-                "volume ratio bounds must be positive, finite and increasing"
-            )
-        object.__setattr__(self, "lower", float(bounds[0]))
-        object.__setattr__(self, "upper", float(bounds[1]))
+        message = "volume ratio bounds must be positive, finite and increasing"
+        lower = _real_scalar(self.lower, message)
+        upper = _real_scalar(self.upper, message)
+        if not 0 < lower < upper:
+            raise ConstraintError(message)
+        object.__setattr__(self, "lower", lower)
+        object.__setattr__(self, "upper", upper)
 
     @property
     def log_bounds(self) -> np.ndarray:
@@ -701,10 +737,13 @@ class TotalLogStrainBound(CellDeformationConstraint):
     name: str = "total_log_strain"
 
     def __post_init__(self) -> None:
-        if self.max_norm is not None and not (
-            np.isfinite(self.max_norm) and self.max_norm >= 0.0
-        ):
-            raise ConstraintError("max_norm must be finite and non-negative")
+        if self.max_norm is None:
+            return
+        message = "max_norm must be finite and non-negative"
+        max_norm = _real_scalar(self.max_norm, message)
+        if max_norm < 0.0:
+            raise ConstraintError(message)
+        object.__setattr__(self, "max_norm", max_norm)
 
     def radius(self, chart: CellChart) -> float:
         return float(chart.max_strain if self.max_norm is None else self.max_norm)
@@ -747,11 +786,13 @@ class PrincipalStrainBound(CellDeformationConstraint):
     name: str = "principal_strain"
 
     def __post_init__(self) -> None:
-        bounds = [value for value in (self.lower, self.upper) if value is not None]
-        if not bounds or not all(np.isfinite(value) for value in bounds):
-            raise ConstraintError(
-                "a principal strain bound needs a finite lower or upper value"
-            )
+        message = "a principal strain bound needs a finite lower or upper value"
+        if self.lower is None and self.upper is None:
+            raise ConstraintError(message)
+        for side in ("lower", "upper"):
+            value = getattr(self, side)
+            if value is not None:
+                object.__setattr__(self, side, _real_scalar(value, message))
         if (
             self.lower is not None
             and self.upper is not None
@@ -831,15 +872,18 @@ class ReferenceAxisShear(CellDeformationConstraint):
     name: str = "reference_axis_shear"
 
     def __post_init__(self) -> None:
-        raw = np.atleast_1d(np.asarray(self.bounds, dtype=float))
-        if raw.size == 1 and np.isfinite(raw[0]) and raw[0] >= 0.0:
-            low, high = -float(raw[0]), float(raw[0])
-        elif raw.shape == (2,) and np.isfinite(raw).all() and raw[0] < raw[1]:
-            low, high = float(raw[0]), float(raw[1])
+        message = (
+            "shear bounds must be one non-negative magnitude or an increasing "
+            "(lower, upper) pair"
+        )
+        given = (self.bounds,) if np.ndim(self.bounds) == 0 else tuple(self.bounds)
+        raw = [_real_scalar(value, message) for value in given]
+        if len(raw) == 1 and raw[0] >= 0.0:
+            low, high = -raw[0], raw[0]
+        elif len(raw) == 2 and raw[0] < raw[1]:
+            low, high = raw[0], raw[1]
         else:
-            raise ConstraintError(
-                "shear bounds must be one non-negative magnitude or an increasing (lower, upper) pair"
-            )
+            raise ConstraintError(message)
         pairs = tuple((int(p), int(q)) for p, q in self.pairs)
         if (
             not pairs
@@ -925,8 +969,11 @@ class ReferencePathDeviation(CellDeformationConstraint):
     def __post_init__(self) -> None:
         if not isinstance(self.reference, ReferenceCellPath):
             raise ConstraintError("reference must be a ReferenceCellPath")
-        if not (np.isfinite(self.max_norm) and self.max_norm >= 0.0):
-            raise ConstraintError("max_norm must be finite and non-negative")
+        message = "max_norm must be finite and non-negative"
+        max_norm = _real_scalar(self.max_norm, message)
+        if max_norm < 0.0:
+            raise ConstraintError(message)
+        object.__setattr__(self, "max_norm", max_norm)
 
     def _offset(self, chart, strain, progress):
         return _strain_vector(strain) - self.reference.strain_at(
@@ -1170,8 +1217,8 @@ class CellKinematicConstraint:
     tolerance: float = KINEMATICS_CELL_CONSTRAINT_TOL
 
     def __post_init__(self) -> None:
-        if not (np.isfinite(self.tolerance) and self.tolerance >= 0.0):
-            raise ConstraintError("tolerance must be finite and non-negative")
+        object.__setattr__(self, "tolerance", _acceptance_tolerance(self.tolerance))
+        object.__setattr__(self, "progress", _optional_progress(self.progress))
         self.constraint._progress(self.progress)
         rows = []
         for index, part in enumerate(self.constraint.components(self.chart)):
@@ -1248,13 +1295,11 @@ class CellKinematicConstraint:
 
 
 def _acceptance_tolerance(tolerance: float) -> float:
-    """Finite, non-negative tolerance. NaN must not make a comparison pass."""
-    try:
-        value = float(tolerance)
-    except (TypeError, ValueError):
-        raise ConstraintError("tolerance must be finite and non-negative") from None
-    if not np.isfinite(value) or value < 0.0:
-        raise ConstraintError("tolerance must be finite and non-negative")
+    """Finite, non-negative tolerance. NaN or True must not make a comparison pass."""
+    message = "tolerance must be finite and non-negative"
+    value = _real_scalar(tolerance, message)
+    if value < 0.0:
+        raise ConstraintError(message)
     return value
 
 
@@ -1387,6 +1432,7 @@ class CellConstraintSet:
         ``(6,)`` or a lattice ``(3, 3)``. ``tolerance`` must be finite and
         non-negative.
         """
+        progress = _optional_progress(progress)
         tolerance = _acceptance_tolerance(tolerance)
         strain, _ = self._strain(state)
         rows = []
@@ -1434,6 +1480,7 @@ class CellConstraintSet:
         comparison does not count as satisfaction. Only the cell block of a
         :class:`KinematicState` is replaced.
         """
+        progress = _optional_progress(progress)
         tol = (
             KINEMATICS_CELL_PROJECTION_TOL
             if tolerance is None
@@ -1630,6 +1677,13 @@ def _verdict(
 
 def _grid(knots: np.ndarray, max_gap: float) -> tuple[np.ndarray, float]:
     """Sample progress values: every knot plus uniform subdivisions below ``max_gap``."""
+    if (float(knots[-1]) - float(knots[0])) / max_gap > (
+        KINEMATICS_CELL_SAMPLING_MAX_POINTS
+    ):
+        raise ConstraintError(
+            f"sampling max_gap {max_gap:g} needs more than "
+            f"{KINEMATICS_CELL_SAMPLING_MAX_POINTS} samples; use a larger max_gap"
+        )
     points = [float(knots[0])]
     realized = 0.0
     for low, high in zip(knots[:-1], knots[1:]):

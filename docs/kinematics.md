@@ -824,6 +824,10 @@ four views of the same definitions:
   repeated.
 * **Diagnostics**: `CellStateReport`, `CellProjection`, `CellPathReport` and
   `ScopeVerdict` all provide `to_dict()` with JSON-serializable content.
+* **Numeric arguments**: bounds, tolerances, sampling gaps and progress values
+  must be finite real numbers. Booleans and strings raise `ConstraintError`. A
+  `SamplingSpec.max_gap` that would need more than
+  `KINEMATICS_CELL_SAMPLING_MAX_POINTS` samples is refused.
 
 ### Acceptance scopes
 
@@ -844,7 +848,9 @@ exporter that interpolates cells instead draws the `lattice` chord
 (`(1 - t) L_0 + t L_1`, fractional coordinates fixed). The two chords differ and
 so do their verdicts. A `CellCurve` can also carry an arbitrary continuous
 `function` through the same nodes; the nodes and the node-derived chords are
-then unaffected.
+then unaffected. Construction evaluates the function at every control node and
+raises `ConstraintError` if it misses one by more than
+`KINEMATICS_CELL_CURVE_NODE_TOL`.
 
 Each verdict also names its evidence (`ScopeVerdict.evidence`):
 
