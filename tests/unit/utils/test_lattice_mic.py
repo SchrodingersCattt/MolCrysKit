@@ -12,7 +12,9 @@ from ase.geometry import cellpar_to_cell
 from molcrys_kit.utils.geometry import frac_to_cart, minimum_image_vector
 from molcrys_kit.utils.lattice_mic import (
     LatticeEnumerationLimit,
+    fractional_minimum_image,
     minimum_image_cartesian,
+    minimum_image_shifts,
     periodic_mask,
     translations_within_cartesian,
 )
@@ -251,3 +253,30 @@ def test_minimum_image_batch_performance_smoke():
     elapsed = time.perf_counter() - started
     assert elapsed < 2.0, f"256 skew-cell MIC queries took {elapsed:.2f}s"
     _assert_batch_is_exact_minimum(vectors, deltas, lattice)
+
+@pytest.mark.parametrize(
+    "cell, pbc, fraction",
+    [
+        (np.diag([10.0, 10.0, 1000.0]), (True, True, True), (0.5 - 1e-12, 0.0, 0.25)),
+        (np.diag([10.0, 10.0, 10.0]), (True, False, False), (0.5 - 1e-12, 100.0, 0.0)),
+    ],
+)
+def test_batch_shifts_follow_the_scalar_tie_rule_for_long_images(cell, pbc, fraction):
+    """A gap inside the scalar tie window must not be certified by the fast fold."""
+    delta = np.asarray(fraction) @ cell
+    image = minimum_image_cartesian(delta, cell, pbc)
+    expected = np.rint((image - delta) @ np.linalg.inv(cell)).astype(int)
+    np.testing.assert_array_equal(minimum_image_shifts(delta, cell, pbc), expected)
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf, 1e19])
+@pytest.mark.parametrize(
+    "cell", [np.eye(3) * 10.0, np.array([[10.0, 0, 0], [4.0, 9.0, 0], [0, 0, 8.0]])]
+)
+def test_unusable_displacements_are_refused_instead_of_corrupting_others(cell, bad):
+    deltas = np.array([[0.1, 0.2, 0.3], [bad, 0.2, 0.3]])
+    for function in (minimum_image_shifts, fractional_minimum_image):
+        with pytest.raises(ValueError, match="finite"):
+            function(deltas, cell)
+    with pytest.raises(ValueError, match="finite"):
+        minimum_image_cartesian(deltas[1], cell)

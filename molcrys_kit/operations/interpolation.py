@@ -599,7 +599,7 @@ def match_molecules_vc(
             frac_com_b = cart_to_frac(com_b_cart, lattice_b)
             # MIC in mean lattice
             frac_delta = frac_com_b - frac_com_a
-            cart_delta = minimum_image_vector(frac_delta, lattice_mean)
+            cart_delta = minimum_image_vector(frac_delta, lattice_mean, crystal_a.pbc)
             return float(np.linalg.norm(cart_delta))
 
         best_idx_b = min(candidates, key=_distance)
