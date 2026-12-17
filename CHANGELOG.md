@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Added
+
+- `enumerate_crystal_correspondences` relates two fully periodic molecular
+  crystals whose cells differ in setting or shape, and returns a bounded,
+  ordered set of candidates at four levels: integer cell basis changes (with
+  Hencky strain and the aligning rotation), global molecule assignments (the k
+  best), equally good atom mappings, and nearby periodic images. Each candidate
+  carries its errors and whether it meets the rigid tolerance, and
+  `CorrespondenceSearchReport` states every bound that truncated the list. It
+  selects no path. With equal cells and the identity basis the first candidate
+  equals the correspondence `build_symmetry_path_plan` builds. The cell search
+  runs between Minkowski-reduced settings, so writing either crystal in another
+  basis does not hide a match.
+  `apply_cell_basis` renumbers a crystal into a candidate basis. See
+  `docs/variable-cell-correspondence.md`.
+
+### Changed
+
+- The molecule fit, the lifting of molecules bonded across cell faces and the
+  assignment cost that `build_symmetry_path_plan` defined privately moved to
+  the private module `operations/_correspondence_core.py`, which the new
+  enumeration also uses. Behavior and public signatures are unchanged.
+
 ### Fixed
 
 - `check_intramolecular_overlap` builds its neighbour list with the caller's
@@ -18,6 +41,15 @@
   integer. A converged Dykstra projection is feasible within the tolerance;
   the last sweep's movement is not a bound on the distance to a nearest
   feasible point.
+- `MoleculeAlternatives.is_unique` is true only when `uniqueness` is
+  `unique`: the atom-mapping search finished and one mapping and one image
+  were found. Several discovered solutions are `ambiguous`. An unfinished
+  search, including a molecule fitted only through periodic contacts, is
+  `unknown`. `atom_mappings_truncated` is set when `max_atom_mappings` omits
+  discovered mappings. `atom_mapping_count` is the number discovered, and is
+  the total only when `atom_mapping_count_complete` is true. An explicit
+  basis outside the strain bound is not included in
+  `cells_within_strain_tolerance`.
 - `get_surface_basis` finds a basis for every plane. Planes with a negative `l`
   and an `h` or `k` of magnitude 3 or more, such as (-3, 0, -1) or (0, -4, -1),
   raised `ValueError` ("Could not find a suitable stacking vector"); eight of
