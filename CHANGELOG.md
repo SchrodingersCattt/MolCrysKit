@@ -148,6 +148,10 @@
 
 ### Added
 
+- `mck analyze sanity-check` takes `--resolve-disorder` (with `--strict-formula`
+  and `--independent-assemblies`) and warns when partial-occupancy sites were
+  checked. Each frame of its JSON report gains `partial_occupancy_sites` and
+  `disorder_resolved`.
 - `MolecularCrystal.transform_cell` and `mck operate transform-cell` accept
   `position_mode="rigid_fractional_com"`: each finite molecule or ion keeps its
   intramolecular Cartesian vectors and its mass-weighted fractional centre of
