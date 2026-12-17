@@ -578,13 +578,16 @@ def _stored_image_matches_minimum_image(positions, lattice, pbc) -> bool:
     positions = np.asarray(positions, dtype=float)
     if len(positions) <= 1:
         return True
+    from ..utils.lattice_mic import fractional_minimum_image
+
     fractional = positions @ np.linalg.inv(lattice)
     delta = fractional - fractional[:1]
-    nearest = delta.copy()
     periodic = np.asarray(pbc, dtype=bool)
-    nearest[:, periodic] -= np.rint(nearest[:, periodic])
-    mismatch = np.linalg.norm((delta - nearest) @ lattice, axis=1)
-    return bool(np.max(mismatch) <= SHELL_TIER_DISTANCE_TOLERANCE_A)
+    stored = delta @ lattice
+    nearest = fractional_minimum_image(delta, lattice, periodic) @ lattice
+    # Any tied minimum image is acceptable; do not lock one lattice shift.
+    excess = np.linalg.norm(stored, axis=1) - np.linalg.norm(nearest, axis=1)
+    return bool(np.max(excess) <= SHELL_TIER_DISTANCE_TOLERANCE_A)
 
 
 def _unwrap_molecule_positions(molecule, positions, symbols) -> np.ndarray:

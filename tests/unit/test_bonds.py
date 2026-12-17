@@ -153,6 +153,45 @@ def test_triclinic_periodic_candidate_fallback_is_correct() -> None:
     np.testing.assert_allclose(batch.distances[0], 0.3, atol=1.0e-6)
 
 
+def test_skew_cell_bond_uses_minimum_image_not_fractional_rounding() -> None:
+    """A candidate found on a skew cell must not be dropped by fractional rounding."""
+    cell = np.array([[10.0, 0.0, 0.0], [9.0, 3.0, 0.0], [1.0, 2.0, 12.0]])
+    fractional = np.array([[0.0, 0.0, 0.0], [0.49, 0.49, 0.0]])
+    positions = fractional @ cell
+    rounded = float(np.linalg.norm(fractional[1] @ cell))
+    assert rounded > _threshold("C", "C")
+    batch = infer_bond_pairs(
+        positions,
+        np.asarray([6, 6]),
+        cell=cell,
+        pbc=(True, True, True),
+    )
+    assert batch.pairs.tolist() == [[0, 1]]
+    np.testing.assert_allclose(batch.distances[0], 1.561089363233252, atol=1e-5)
+
+
+def test_nonreduced_cell_bond_outside_27_image_stencil() -> None:
+    """The nearest bond image can lie outside a fixed {-1, 0, 1}^3 stencil."""
+    reduced = np.array([[10.0, 0.0, 0.0], [9.0, 3.0, 0.0], [1.0, 2.0, 12.0]])
+    change = np.array([[1.0, 0.0, 0.0], [5.0, 1.0, 0.0], [0.0, 0.0, 1.0]])
+    cell = change @ reduced
+    short = np.array([0.49, -0.51, 0.0])
+    fractional = np.vstack(
+        [
+            np.zeros(3),
+            short @ np.linalg.inv(change) + np.array([3.0, -1.0, 0.0]),
+        ]
+    )
+    batch = infer_bond_pairs(
+        fractional @ cell,
+        np.asarray([6, 6]),
+        cell=cell,
+        pbc=(True, True, True),
+    )
+    assert batch.pairs.tolist() == [[0, 1]]
+    np.testing.assert_allclose(batch.distances[0], 1.561089363233252, atol=1e-5)
+
+
 def test_rotated_orthogonal_cell_uses_general_periodic_path() -> None:
     angle = np.pi / 4.0
     rotation = np.asarray(
@@ -174,12 +213,15 @@ def test_rotated_orthogonal_cell_uses_general_periodic_path() -> None:
     np.testing.assert_allclose(batch.distances[0], 0.2, atol=1.0e-6)
 
 
-@pytest.mark.parametrize("pbc", [
-    (True, True, True),
-    (True, True, False),
-    (True, False, False),
-    (False, True, True),
-])
+@pytest.mark.parametrize(
+    "pbc",
+    [
+        (True, True, True),
+        (True, True, False),
+        (True, False, False),
+        (False, True, True),
+    ],
+)
 def test_triclinic_candidates_match_ase_reference(pbc) -> None:
     rng = np.random.default_rng(812)
     cell = np.asarray([[24.0, 0.0, 0.0], [-8.0, 21.0, 0.0], [2.0, 1.0, 18.0]])

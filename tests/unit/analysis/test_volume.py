@@ -87,9 +87,14 @@ class TestGetRadius:
     def test_vdw_fallback_to_covalent(self, monkeypatch):
         """Element with covalent but no vdw should use covalent×1.2."""
         import molcrys_kit.analysis.volume as vol_mod
+
         # Temporarily make has_vdw_radius return False for "C"
         original_has_vdw = vol_mod.has_vdw_radius
-        monkeypatch.setattr(vol_mod, "has_vdw_radius", lambda s: False if s == "C" else original_has_vdw(s))
+        monkeypatch.setattr(
+            vol_mod,
+            "has_vdw_radius",
+            lambda s: False if s == "C" else original_has_vdw(s),
+        )
 
         with warnings.catch_warnings(record=True) as w:
             warnings.simplefilter("always")
@@ -97,6 +102,7 @@ class TestGetRadius:
 
         # Should return covalent × 1.2
         from molcrys_kit.constants import get_atomic_radius
+
         expected = get_atomic_radius("C") * 1.2
         np.testing.assert_allclose(r, expected, rtol=1e-10)
         assert len(w) == 1
@@ -148,12 +154,12 @@ class TestCalculateAtomicVolumes:
 
         # Oxygen VdW radius ~1.52 Å → volume = 4/3 * π * 1.52³ ≈ 14.71 ų
         r_o = _get_radius("O", "vdw")
-        expected_o = (4.0 / 3.0) * np.pi * r_o ** 3
+        expected_o = (4.0 / 3.0) * np.pi * r_o**3
         np.testing.assert_allclose(vols[0], expected_o, rtol=1e-10)
 
         # Hydrogen VdW radius ~1.20 Å → volume = 4/3 * π * 1.20³ ≈ 7.24 ų
         r_h = _get_radius("H", "vdw")
-        expected_h = (4.0 / 3.0) * np.pi * r_h ** 3
+        expected_h = (4.0 / 3.0) * np.pi * r_h**3
         np.testing.assert_allclose(vols[1], expected_h, rtol=1e-10)
         np.testing.assert_allclose(vols[2], expected_h, rtol=1e-10)
 
@@ -312,11 +318,13 @@ class TestMinDistanceToBoundary:
     def test_triclinic_cell(self):
         """Triclinic cell should still produce correct minimum image distances."""
         # 60-degree sheared cell
-        lattice = np.array([
-            [10.0, 0.0, 0.0],
-            [5.0, 8.66, 0.0],
-            [0.0, 0.0, 10.0],
-        ])
+        lattice = np.array(
+            [
+                [10.0, 0.0, 0.0],
+                [5.0, 8.66, 0.0],
+                [0.0, 0.0, 10.0],
+            ]
+        )
         boundary = np.array([[0.0, 0.0, 0.0]])
         query = np.array([[9.5, 0.0, 0.0]])  # fractional ~ (0.95, 0, 0)
 
@@ -326,3 +334,17 @@ class TestMinDistanceToBoundary:
         # In fractional: delta = (0.95, 0, 0) → rounded to (-0.05, 0, 0)
         # Cartesian: -0.05 * [10, 0, 0] = [-0.5, 0, 0] → distance = 0.5
         np.testing.assert_allclose(dists, [0.5], atol=1e-10)
+
+    def test_skew_cell_where_fractional_rounding_is_wrong(self):
+        """Fractional rounding is not the minimum image on a general cell."""
+        lattice = np.array([[10.0, 0.0, 0.0], [9.0, 3.0, 0.0], [1.0, 2.0, 12.0]])
+        query = np.array([[0.49, 0.49, 0.0]]) @ lattice
+        dists = min_distance_to_boundary(
+            query,
+            np.zeros((1, 3)),
+            lattice=lattice,
+            pbc=[True, True, True],
+        )
+        rounded = np.linalg.norm(np.array([0.49, 0.49, 0.0]) @ lattice)
+        assert rounded == pytest.approx(9.425337, abs=1e-5)
+        np.testing.assert_allclose(dists, [1.561089363233252], atol=1e-8)

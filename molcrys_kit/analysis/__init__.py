@@ -92,6 +92,7 @@ _EXPORTS = {
     "check_hard_clash": (".sanity_check", "check_hard_clash"),
     "check_hydrogen_presence": (".sanity_check", "check_hydrogen_presence"),
     "check_intermolecular_clash": (".sanity_check", "check_intermolecular_clash"),
+    "check_nonbonded_contacts": (".sanity_check", "check_nonbonded_contacts"),
     "check_intramolecular_overlap": (".sanity_check", "check_intramolecular_overlap"),
     "check_isolated_atoms": (".sanity_check", "check_isolated_atoms"),
     "check_topology_preservation": (".sanity_check", "check_topology_preservation"),

@@ -479,6 +479,27 @@ def test_degenerate_metric_is_not_a_false_parent_closure():
     assert audit.operations == ()
 
 
+def test_skew_matching_keeps_all_and_only_in_tolerance_images(monkeypatch):
+    from molcrys_kit.analysis.disorder import symmetry_audit
+
+    cell = np.array([[8.0, 0.0, 0.0], [3.0, 7.0, 0.0], [0.0, 0.0, 9.0]])
+    rows = np.array([[0.0, 0.0, 0.0], [0.99, 0.0, 0.0], [0.49, 0.49, 0.0]])
+    args = (rows, rows, cell, (True, True, True), 0.35)
+    expected = _pairwise_min_image_distances(*args)
+
+    def unexpected_box(*args):
+        pytest.fail("no nonzero shift can enter the matching tolerance")
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(symmetry_audit, "itertools", SimpleNamespace(product=unexpected_box))
+    actual = _pairwise_min_image_distances(*args, matches_only=True)
+    matches = expected <= 0.35
+    np.testing.assert_array_equal(actual <= 0.35, matches)
+    # Agreement to floating-point roundoff in angstroms on the matched pairs.
+    np.testing.assert_allclose(actual[matches], expected[matches], atol=1e-14, rtol=0)
+
+
 def test_exact_image_search_enumerates_one_image_on_an_orthogonal_cell(monkeypatch):
     """Deterministic image count instead of wall clock.
 
