@@ -704,3 +704,78 @@ class TestRealStructureSmoke:
         assert isinstance(result, CheckResult)
         result = check_covalent_degree(cif_crystal)
         assert isinstance(result, CheckResult)
+
+
+# Unit vectors towards the corners of a tetrahedron and the faces of a cube.
+_TETRAHEDRON = np.array([[1, 1, 1], [1, -1, -1], [-1, 1, -1], [-1, -1, 1]]) / np.sqrt(3)
+_OCTAHEDRON = np.vstack([np.eye(3), -np.eye(3)])
+
+
+def _cluster(symbols, positions, box=16.0):
+    positions = np.asarray(positions, dtype=float)
+    positions = positions - positions.mean(axis=0) + box / 2
+    atoms = Atoms(symbols, positions=positions, cell=[box] * 3, pbc=True)
+    return MolecularCrystal.from_ase_atoms(atoms)
+
+
+def _oxoanion(element, bond, directions):
+    return _cluster(
+        [element] + ["O"] * len(directions),
+        np.vstack([np.zeros(3), bond * directions]),
+    )
+
+
+def _diantimony_undecafluoride():
+    antimony = np.array([[0.0, 0.0, 0.0], [4.04, 0.0, 0.0]])
+    fluorine = [np.array([2.02, 0.0, 0.0])]
+    for centre, outward in zip(antimony, (-1.0, 1.0)):
+        for direction in ([0, 1, 0], [0, -1, 0], [0, 0, 1], [0, 0, -1], [outward, 0, 0]):
+            fluorine.append(centre + 1.86 * np.asarray(direction))
+    return _cluster(["Sb"] * 2 + ["F"] * 11, np.vstack([antimony, fluorine]))
+
+
+def _closo_dodecaborate():
+    """Icosahedral B12H12: every boron has five boron and one hydrogen neighbour."""
+    golden = (1 + 5**0.5) / 2
+    corners = []
+    for first in (-1, 1):
+        for second in (-golden, golden):
+            corners += [(0, first, second), (first, second, 0), (second, 0, first)]
+    directions = np.array(corners) / np.linalg.norm(corners[0])
+    return _cluster(
+        ["B"] * 12 + ["H"] * 12, np.vstack([1.70 * directions, 2.89 * directions])
+    )
+
+
+@pytest.mark.parametrize(
+    "build, symbol, degree",
+    [
+        (lambda: _oxoanion("Cl", 1.44, _TETRAHEDRON), "Cl", 4),
+        (lambda: _oxoanion("Br", 1.61, _TETRAHEDRON), "Br", 4),
+        (lambda: _oxoanion("I", 1.89, _OCTAHEDRON), "I", 6),
+        (_diantimony_undecafluoride, "F", 2),
+        (_closo_dodecaborate, "B", 6),
+    ],
+    ids=["perchlorate", "perbromate", "orthoperiodate", "Sb2F11", "B12H12"],
+)
+def test_common_hypervalent_and_bridging_species_pass_covalent_degree(
+    build, symbol, degree
+):
+    crystal = build()
+    result = check_covalent_degree(crystal)
+    assert result.passed, result.details["violations"]
+    # The species really has that degree: a tighter override reports it.
+    strict = CovalentDegreePolicy(
+        exact_degree={}, max_degree={symbol: degree - 1}, terminal_elements=frozenset()
+    )
+    violations = check_covalent_degree(crystal, policy=strict).details["violations"]
+    assert {item["degree"] for item in violations} == {degree}
+    report = sanity_check(crystal, checks=["covalent_degree"])
+    assert report.passed
+
+
+def test_an_overcoordinated_halogen_still_fails():
+    positions = np.vstack([np.zeros(3), 1.75 * _OCTAHEDRON])
+    result = check_covalent_degree(_cluster(["Cl"] + ["O"] * 6, positions))
+    assert not result.passed
+    assert [item["symbol"] for item in result.details["violations"]] == ["Cl"]

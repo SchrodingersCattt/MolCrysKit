@@ -794,8 +794,10 @@ class CovalentDegreePolicy:
 
     Other main-group elements are flagged only when covalent degree exceeds a
     generous upper bound that still admits common protonated and hypervalent
-    species (oxonium, ammonium, SF6, and hexafluoride pnictogen anions).
-    Under-coordination is
+    species: oxonium, ammonium, SF6, hexafluoride pnictogen anions, halogen
+    oxoanions and fluorides (perchlorate, periodate, IF7), one bridging
+    fluorine (Sb2F11-) and closo-borate boron. Bridging hydrogen, as in
+    diborane, is still reported. Under-coordination is
     not flagged here: it is often an incomplete model or a deliberate fragment
     and is left to other checks or human review.
 
@@ -814,10 +816,10 @@ class CovalentDegreePolicy:
 DEFAULT_COVALENT_DEGREE_POLICY = CovalentDegreePolicy(
     exact_degree={"H": 1, "D": 1, "T": 1},
     max_degree={
-        "F": 1,
-        "Cl": 3,
-        "Br": 3,
-        "I": 3,
+        "F": 2,
+        "Cl": 5,
+        "Br": 6,
+        "I": 7,
         "O": 4,
         "S": 6,
         "Se": 6,
@@ -828,7 +830,7 @@ DEFAULT_COVALENT_DEGREE_POLICY = CovalentDegreePolicy(
         "Sb": 6,
         "C": 4,
         "Si": 6,
-        "B": 4,
+        "B": 6,
     },
     terminal_elements=frozenset({"H", "D", "T", "F"}),
 )

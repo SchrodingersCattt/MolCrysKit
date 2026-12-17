@@ -159,7 +159,8 @@
   `CovalentDegreePolicy`, `DEFAULT_COVALENT_DEGREE_POLICY`, and
   `expected_covalent_degree_bounds`. The default degree policy keeps the
   strict hydrogen exact-degree rule, allows oxonium and other common
-  hypervalent/main-group maxima, and skips metals. Both checks count contacts,
+  hypervalent/main-group maxima (including perchlorate, periodate, a bridging
+  fluorine and closo-borate boron), and skips metals. Both checks count contacts,
   each an atom pair with the lattice offset of its image, taken from the bond
   records. Parallel contacts to one atom count separately, a bond to an atom's
   own image counts toward both images, and coordination contacts are not
