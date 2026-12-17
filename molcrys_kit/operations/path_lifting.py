@@ -19,7 +19,9 @@ point by ``s @ L``. Non-periodic rows are replaced by the orthonormal
 completion used by the periodic path constructor
 (:func:`molcrys_kit.operations._periodic_path_geometry.complete_periodic_cell`),
 so every cell used here is invertible. Fractional coordinates are
-``f = x @ inv(L)``.
+``f = x @ inv(L)``. With one periodic direction the two open rows are free, so
+each later frame takes the rows of the previous one, turned by the rotation that
+carries the previous periodic axis onto the new one.
 
 A :class:`LiftingPlan` fixes the *units* of lifting. A unit is a finite
 molecule: a connected component of the bond graph whose translation subgroup
@@ -39,7 +41,8 @@ atom ``a`` of unit ``u`` in frame ``k`` is::
 is either given by the caller (*pinned*, used verbatim) or chosen so that the
 unit continues the previous lifted frame: the integer that minimizes the
 injected metric between the previous lifted unit and the new one, among the
-images within a bounded neighbourhood of the nearest one. Frame 0 is the
+images within a bounded neighbourhood of the nearest one, which is the image with
+the shortest centroid segment of the chosen convention. Frame 0 is the
 anchor: its unit images are zero unless pinned.
 
 Segment convention
@@ -77,6 +80,7 @@ import numpy as np
 from ase import Atoms
 
 from ..constants.config import LATTICE_MIC_SHELL_PADDING_A
+from ..constants.periodic_path import PERIODIC_PATH_CELL_TOLERANCE
 from ..constants.path_lifting import (
     PATH_LIFTING_MAX_RELATIVE_CELL_STEP,
     PATH_LIFTING_STEP_MARGIN_CELL_FRACTION,
@@ -613,7 +617,7 @@ def _prepare_frames(
         if not np.all(np.isfinite(cell)) or not np.all(np.isfinite(coordinates)):
             raise PathLiftingError(f"frame {index} positions and cell must be finite")
         try:
-            full = complete_periodic_cell(cell, mask)
+            full = _complete_cell(cell, mask, completed[-1] if completed else None)
         except ValueError as error:
             raise PathLiftingError(f"frame {index} cell is not usable: {error}") from None
         positions.append(coordinates)
@@ -656,6 +660,35 @@ def _prepare_frames(
         mask=mask,
         frames=tuple(frame.copy() for frame in sequence),
     )
+
+
+def _complete_cell(
+    cell: np.ndarray, mask: np.ndarray, previous: np.ndarray | None
+) -> np.ndarray:
+    """Invertible cell of a frame whose open rows follow the previous frame.
+
+    Two periodic axes fix the open direction. With one periodic axis any
+    orthonormal pair perpendicular to it describes the same structure, and the
+    canonical pair can jump between two nearly equal frames. Such a frame takes
+    the previous pair turned by the minimal rotation between the two axes, so
+    tilting a whole frame adds no motion and a reversed path reverses its
+    segments. A twist about the axis is motion relative to the lattice.
+    """
+    full = complete_periodic_cell(cell, mask)
+    if previous is None or int(mask.sum()) != 1:
+        return full
+    axis = int(np.flatnonzero(mask)[0])
+    old = previous[axis] / np.linalg.norm(previous[axis])
+    new = full[axis] / np.linalg.norm(full[axis])
+    cosine = float(old @ new)
+    if 1.0 + cosine <= PERIODIC_PATH_CELL_TOLERANCE:
+        # A reversed axis has no minimal rotation; the cell-change check refuses it.
+        return full
+    x, y, z = np.cross(old, new)
+    skew = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+    rotation = np.eye(3) + skew + skew @ skew / (1.0 + cosine)
+    full[~mask] = previous[~mask] @ rotation.T
+    return full
 
 
 def _shortest_periodic_vector(cell: np.ndarray, mask: np.ndarray) -> float:
@@ -725,6 +758,29 @@ def _tie_ordered(rows: Sequence[tuple], tolerance: float) -> list[tuple]:
     return ordered
 
 
+def _centroid_step(
+    previous: np.ndarray,
+    fresh: np.ndarray,
+    first_cell: np.ndarray,
+    second_cell: np.ndarray,
+    convention: SegmentConvention,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Centroid segment of a unit and the lattice its image shift moves it on.
+
+    Shifting the unit by ``s`` adds ``s @ lattice`` to the segment vector of
+    every atom, with ``lattice`` the mean cell for ``MEAN_CELL`` and the later
+    cell for ``CARTESIAN``. The Euclidean metric is therefore minimized by the
+    minimum image of the centroid segment on that lattice.
+    """
+    if convention is SegmentConvention.MEAN_CELL:
+        mean = 0.5 * (first_cell + second_cell)
+        return (fresh.mean(axis=0) - previous.mean(axis=0)) @ mean, mean
+    return (
+        fresh.mean(axis=0) @ second_cell - previous.mean(axis=0) @ first_cell,
+        second_cell,
+    )
+
+
 def _choose_image(
     previous: np.ndarray,
     fresh: np.ndarray,
@@ -737,10 +793,12 @@ def _choose_image(
 ) -> tuple[np.ndarray, list[np.ndarray]]:
     """Image of one unit that continues ``previous`` under the metric."""
     mean = 0.5 * (first_cell + second_cell)
-    delta = (fresh.mean(axis=0) - previous.mean(axis=0)) @ mean
+    delta, lattice = _centroid_step(
+        previous, fresh, first_cell, second_cell, config.convention
+    )
     extra = config.step_margin_cell_fraction * _shortest_periodic_vector(mean, mask)
     candidates = _unit_candidates(
-        delta, mean, mask, extra, max_shell_evaluations=max_shell_evaluations
+        delta, lattice, mask, extra, max_shell_evaluations=max_shell_evaluations
     )
     metric = config.resolved_metric
     scores = [

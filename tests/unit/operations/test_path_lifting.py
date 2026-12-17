@@ -7,6 +7,7 @@ in cubic, skewed and strained cells. Nothing depends on a published structure.
 import numpy as np
 import pytest
 from ase import Atoms
+from scipy.spatial.transform import Rotation
 
 from molcrys_kit.operations import (
     ArcLengthMetric,
@@ -554,3 +555,74 @@ def test_default_margin_follows_the_supplied_basis_not_the_lattice():
     rebased = np.array([[1, -1, 0], [0, 1, 0], [0, 0, 1]], dtype=float) @ cell
     assert _shortest_periodic_vector(rebased, mask) == pytest.approx(shorter)
     assert abs(np.linalg.det(rebased)) == pytest.approx(abs(np.linalg.det(cell)))
+
+
+@pytest.mark.parametrize("anchor", [0, 10, 50])
+def test_cartesian_lifting_takes_the_shortest_step_far_from_the_origin(anchor):
+    """The strain drift grows with the image index; the search must follow it."""
+    cells = [CUBE, np.diag([10.2, 10.0, 10.0])]
+    frames = [_molecules([[1.0, 1.0, 1.0]], cells[0])]
+    frames.append(_molecules([[1.1, 1.0, 1.0]], cells[1]))
+    plan = _plan(1)
+    config = LiftingConfig(convention="cartesian")
+
+    def length(image):
+        pins = {(0, 0): (anchor, 0, 0), (1, 0): (image, 0, 0)}
+        return lift_path(frames, plan, pinned=pins, config=config).segment_lengths()[0]
+
+    lifted = lift_path(frames, plan, pinned={(0, 0): (anchor, 0, 0)}, config=config)
+    best = min(range(anchor - 6, anchor + 7), key=length)
+    assert lifted.unit_images[1, 0].tolist() == [best, 0, 0]
+    assert lifted.segment_lengths()[0] == pytest.approx(length(best), abs=1e-9)
+
+
+def _chain_frames(axis_start, axis_end, positions_start, positions_end):
+    """Two frames of one molecule in a cell that is periodic along one row."""
+    pbc = (True, False, False)
+    frames = []
+    for axis, positions in ((axis_start, positions_start), (axis_end, positions_end)):
+        cell = np.array([axis, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
+        frames.append(Atoms("OHH", positions=positions, cell=cell, pbc=pbc))
+    return frames, _plan(1, pbc)
+
+
+def test_a_slightly_tilted_one_dimensional_cell_is_not_refused():
+    """The canonical open rows of these two nearly equal cells differ."""
+    frames, plan = _chain_frames(
+        [10.0, 0.0, 1e-3],
+        [10.0, 1e-3, 0.0],
+        SHAPE + [1.0, 2.0, 3.0],
+        SHAPE + [1.1, 2.0, 3.0],
+    )
+    lifted = lift_path(frames, plan)
+    moved = frames[1].positions - frames[0].positions
+    np.testing.assert_allclose(lifted.segment_vectors()[0], moved, atol=1e-3)
+
+
+def _tilt(axis, direction, angle):
+    """Rotation that tilts ``axis`` without turning anything about it."""
+    normal = np.cross(axis, direction)
+    return Rotation.from_rotvec(angle * normal / np.linalg.norm(normal)).as_matrix()
+
+
+@pytest.mark.parametrize("direction", [[0.0, 1.0, 0.0], [0.0, -0.4, 1.0]])
+def test_tilting_a_one_dimensional_frame_rigidly_adds_no_motion(direction):
+    axis = np.array([10.0, 0.0, 1e-3])
+    rotation = _tilt(axis, direction, 0.2)
+    start = SHAPE + [1.0, 2.0, 3.0]
+    frames, plan = _chain_frames(axis, axis @ rotation, start, start @ rotation)
+    np.testing.assert_allclose(lift_path(frames, plan).segment_vectors(), 0.0, atol=1e-9)
+
+
+def test_reversing_a_one_dimensional_path_reverses_its_segment():
+    axis = np.array([10.0, 0.0, 1e-3])
+    rotation = _tilt(axis, [0.0, -0.4, 1.0], 0.2)
+    start = SHAPE + [1.0, 2.0, 3.0]
+    end = (start + [0.3, -0.2, 0.4]) @ rotation
+    forward, plan = _chain_frames(axis, axis @ rotation, start, end)
+    backward, _ = _chain_frames(axis @ rotation, axis, end, start)
+    np.testing.assert_allclose(
+        lift_path(backward, plan).segment_vectors(),
+        -lift_path(forward, plan).segment_vectors(),
+        atol=1e-9,
+    )

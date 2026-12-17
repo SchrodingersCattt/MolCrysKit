@@ -494,3 +494,24 @@ def test_inputs_are_validated():
     other.set_chemical_symbols(["N", "H", "H"])
     with pytest.raises(PathLiftingError, match="identical atom order"):
         search_path_detours(start, other, _plan(1))
+
+
+def test_cartesian_detours_start_from_the_shortest_step_far_from_the_origin():
+    cell_end = np.diag([10.2, 10.0, 10.0])
+    start = _molecules([[501.0, 1.0, 1.0]])
+    end = _molecules([[501.1, 1.0, 1.0]], cell_end)
+    plan = _plan(1)
+    lifting = LiftingConfig(convention="cartesian")
+    result = search_path_detours(start, end, plan, lifting=lifting)
+    base = result.candidates[0]
+    assert base.is_base
+    # Nine whole cells of 0.2 A strain drift separate the two conventions' nearest image.
+    assert base.cost < 0.5 * np.sqrt(len(start)) * 0.2 + 1.0
+    lifted = lift_path([start, end], plan, config=lifting)
+    np.testing.assert_array_equal(lifted.unit_images[1], base.unit_images)
+    for candidate in result.candidates:
+        pinned = lift_path(
+            [start, end], plan, pinned=candidate.pinned_images(), config=lifting
+        )
+        step = np.linalg.norm(pinned.unit_segment_vectors()[0], axis=1).max()
+        assert candidate.max_unit_displacement_A == pytest.approx(step, abs=1e-9)

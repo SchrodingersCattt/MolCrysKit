@@ -163,7 +163,8 @@ lifting chooses:
   images zero unless pinned). For each later frame the unit takes the integer
   image that minimizes the metric of the segment from the previous lifted frame,
   among the images within half a shortest supplied periodic basis row of the
-  nearest one. That length is the shortest row of the cell that was passed in,
+  nearest one, the image with the shortest centroid segment of the chosen
+  convention. That length is the shortest row of the cell that was passed in,
   not the shortest nonzero vector of the lattice, so the default margin changes
   when the same cell is written on a different basis. With
   the default metric this is the minimum-image step in any cell, skewed ones
@@ -181,7 +182,9 @@ lifting chooses:
 
 Let `f_k` be the lifted fractional coordinates and `L_k` the cell of frame `k`
 (non-periodic rows completed to an invertible matrix, as in the periodic path
-constructor). `LiftingConfig(convention=...)` selects one explicit definition
+constructor; with one periodic direction a later frame takes the two open rows of
+the previous one, turned with the periodic axis, so tilting a whole frame adds
+no motion). `LiftingConfig(convention=...)` selects one explicit definition
 of the segment vector `v` from frame `k` to `k + 1`:
 
 | `SegmentConvention` | vector | properties |
@@ -227,7 +230,7 @@ built, and the single-component winding family of that function is not used.
   lattice-shell walk, not a sum over the search; the scoring budget does not
   cover those walks. In a unit report, `best_image` and `best_cost` are the
   lifting base, which need not minimize the cost of the wider shell.
-  `truncated` says the family is larger than the returned list;
+  `truncated` says the family is larger than `max_candidates`;
   `evaluation_truncated` says scoring stopped early;
   `search_complete_within_family` is true only when every member was scored.
   Nothing outside the family is searched.

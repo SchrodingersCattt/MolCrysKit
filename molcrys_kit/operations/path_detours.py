@@ -62,6 +62,7 @@ from .path_lifting import (
     LiftingConfig,
     LiftingPlan,
     PathLiftingError,
+    _centroid_step,
     _choose_image,
     _prepare_frames,
     _score,
@@ -80,8 +81,8 @@ class DetourConfig:
 
     ``max_extra_length_A`` is the extra length, beyond the shortest image of a
     unit, out to which alternative images are listed. ``None`` uses
-    ``extra_length_cell_fraction`` times the shortest periodic cell vector of
-    the mean cell, which reaches the neighbouring images of any unit. The
+    ``extra_length_cell_fraction`` times the shortest supplied periodic basis
+    row of the mean cell, which reaches the neighbouring images of any unit. The
     base image is not taken from that shell: it is the image ``lift_path``
     chooses. ``max_shell_evaluations`` is the budget of one lattice-shell
     walk, not a cumulative budget for the whole search. ``max_evaluations``
@@ -284,9 +285,11 @@ def search_path_detours(
             lifting,
             max_shell_evaluations=shell_budget,
         )
-        delta = (fresh.mean(axis=0) - previous.mean(axis=0)) @ mean
+        delta, lattice = _centroid_step(
+            previous, fresh, first_cell, second_cell, convention
+        )
         shifts = _unit_candidates(
-            delta, mean, mask, extra, max_shell_evaluations=shell_budget
+            delta, lattice, mask, extra, max_shell_evaluations=shell_budget
         )
         scored: dict[tuple[int, int, int], tuple[float, np.ndarray]] = {}
         shell_keys: list[tuple[int, int, int]] = []
@@ -380,11 +383,14 @@ def search_path_detours(
     for rank, (cost, _key, units, images) in enumerate(chosen):
         displacement = 0.0
         for index, atoms in enumerate(unit_atoms):
-            vector = (
-                end_fractional[atoms].mean(axis=0)
-                + images[index]
-                - start_fractional[atoms].mean(axis=0)
-            ) @ mean
+            step, lattice = _centroid_step(
+                start_fractional[atoms],
+                end_fractional[atoms],
+                first_cell,
+                second_cell,
+                convention,
+            )
+            vector = step + images[index] @ lattice
             displacement = max(displacement, float(np.linalg.norm(vector)))
         candidates.append(
             DetourCandidate(
