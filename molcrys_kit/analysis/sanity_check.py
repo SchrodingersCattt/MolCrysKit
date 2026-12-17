@@ -552,16 +552,67 @@ def _recovered_bond_contacts(crystal):
     return rows, unresolved
 
 
-def _path_edges(crystal, symbols, trusted_factor: float, terminal: frozenset[str]):
+def _centred_hydrogen_edges(
+    rows, symbols, trusted_factor: float, min_angle: float, min_donor_acceptor_A: float
+) -> set[int]:
+    """Rows of the two half bonds of a centred hydrogen bond.
+
+    A hydrogen midway between donor and acceptor (H5O2+, FHF-) has no covalent
+    edge inside the trusted length, so the hydrogen-bond floors never see it.
+    It qualifies when all its covalent contacts are perceived and too long, there
+    are exactly two, both reach a hydrogen-bond element, the angle at hydrogen is
+    at least ``min_angle`` and the two heavy atoms are no closer than the
+    donor–acceptor floor.
+    """
+    contacts: dict[int, list] = {}
+    for index, (record, _shift, perceived) in enumerate(rows):
+        if record.role != "covalent":
+            continue
+        ends = (int(record.left_global_index), int(record.right_global_index))
+        if max(ends) >= len(symbols):
+            continue
+        vector = np.asarray(record.vector_A, dtype=float)
+        long_edge = perceived and not _within_trusted_bond(record, symbols, trusted_factor)
+        for atom, other, outward in ((*ends, vector), (*ends[::-1], -vector)):
+            if _is_hydrogen(symbols[atom]):
+                contacts.setdefault(atom, []).append((index, other, outward, long_edge))
+
+    centred: set[int] = set()
+    for pair in contacts.values():
+        if len(pair) != 2 or not all(long_edge for *_, long_edge in pair):
+            continue
+        if any(symbols[other] not in _HBOND_ELEMENTS for _, other, _, _ in pair):
+            continue
+        first, second = pair[0][2], pair[1][2]
+        if (
+            _angle_deg(first, second) >= min_angle
+            and np.linalg.norm(second - first) >= min_donor_acceptor_A
+        ):
+            centred.update((pair[0][0], pair[1][0]))
+    return centred
+
+
+def _path_edges(
+    crystal,
+    symbols,
+    trusted_factor: float,
+    terminal: frozenset[str],
+    min_angle: float,
+    min_donor_acceptor_A: float,
+):
     """Covalent and coordination edges that exempt bond and angle pairs.
 
     Explicit covalent records and every coordination record stay. A
     geometry-inferred covalent edge is omitted when it is longer than
     ``trusted_factor`` times the covalent-radius sum, and when it joins two
-    terminal atoms without being their isolated diatomic contact. Real H2 and
-    a bridging hydride's bonds to its heavy neighbours stay.
+    terminal atoms without being their isolated diatomic contact. Real H2, a
+    bridging hydride's bonds to its heavy neighbours and the two halves of a
+    centred hydrogen bond (:func:`_centred_hydrogen_edges`) stay.
     """
     rows, unresolved = _recovered_bond_contacts(crystal)
+    centred = _centred_hydrogen_edges(
+        rows, symbols, trusted_factor, min_angle, min_donor_acceptor_A
+    )
     neighbors: list[set] = [set() for _ in symbols]
     for record, shift, perceived in rows:
         if record.role != "covalent":
@@ -576,12 +627,12 @@ def _path_edges(crystal, symbols, trusted_factor: float, terminal: frozenset[str
         neighbors[right].add((left, _negated_shift(shift)))
 
     edges: list[list[tuple[int, tuple[int, int, int]]]] = [[] for _ in symbols]
-    for record, shift, perceived in rows:
+    for index, (record, shift, perceived) in enumerate(rows):
         left = int(record.left_global_index)
         right = int(record.right_global_index)
         if left >= len(symbols) or right >= len(symbols):
             continue
-        if record.role == "covalent" and perceived:
+        if record.role == "covalent" and perceived and index not in centred:
             if not _within_trusted_bond(record, symbols, trusted_factor):
                 continue
             if symbols[left] in terminal and symbols[right] in terminal:
@@ -715,7 +766,10 @@ def check_nonbonded_contacts(
     diatomic, so a perceived H–H link between two waters is still screened.
     A contact from an atom to its own periodic image is not that diatomic.
     Coordination records stay paths. A bridging hydride's bonds to its heavy
-    neighbours stay paths. Setting ``_molcrys_geometry_inferred`` to False on
+    neighbours stay paths, and so do the two halves of a centred hydrogen bond:
+    a hydrogen with no covalent contact inside the trusted length, perceived
+    between exactly two of N, O and F at the hydrogen-bond angle minimum, with
+    those two at least the donor–acceptor floor apart. Setting ``_molcrys_geometry_inferred`` to False on
     a molecule graph is an opt-in that keeps that molecule's covalent records
     as paths; ordinary construction removes the flag, and this check does not
     recover explicit-bond provenance from a CIF or an ASE round trip.
@@ -819,7 +873,14 @@ def check_nonbonded_contacts(
             details={**details, "reason": "no_vdw_radii"},
         )
 
-    edges, unresolved = _path_edges(mc, symbols, trusted_bond_factor, terminal)
+    edges, unresolved = _path_edges(
+        mc,
+        symbols,
+        trusted_bond_factor,
+        terminal,
+        min_angle,
+        hbond_min_donor_acceptor_A,
+    )
     if unresolved:
         return CheckResult(
             name="nonbonded_contacts",

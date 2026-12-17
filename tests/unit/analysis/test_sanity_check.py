@@ -749,3 +749,35 @@ class TestRealStructureSmoke:
         assert isinstance(result, CheckResult)
         result = check_bond_distances(cif_crystal)
         assert isinstance(result, CheckResult)
+
+
+def _centred_hydrogen(heavy, half_bond, angle_deg=180.0):
+    """One hydrogen at ``half_bond`` from two ``heavy`` atoms, alone in a box."""
+    half = np.radians(angle_deg) / 2.0
+    arm = half_bond * np.array([np.sin(half), np.cos(half), 0.0])
+    mirrored = arm * [-1.0, 1.0, 1.0]
+    atoms = Atoms(
+        [heavy, "H", heavy],
+        positions=np.array([mirrored, np.zeros(3), arm]) + 6.0,
+        cell=[12.0, 12.0, 12.0],
+        pbc=True,
+    )
+    return MolecularCrystal.from_ase_atoms(atoms)
+
+
+@pytest.mark.parametrize(
+    "heavy, half_bond", [("O", 1.20), ("F", 1.13)], ids=["H5O2-core", "bifluoride"]
+)
+def test_a_centred_hydrogen_bond_is_not_a_nonbonded_contact(heavy, half_bond):
+    result = check_nonbonded_contacts(_centred_hydrogen(heavy, half_bond))
+    assert result.status == "passed", result.details["contacts"]
+
+
+@pytest.mark.parametrize(
+    "heavy, half_bond, angle",
+    [("O", 1.20, 130.0), ("C", 1.30, 180.0)],
+    ids=["heavy-atoms-too-close", "not-hydrogen-bond-elements"],
+)
+def test_other_hydrogens_between_two_atoms_are_still_screened(heavy, half_bond, angle):
+    result = check_nonbonded_contacts(_centred_hydrogen(heavy, half_bond, angle))
+    assert result.status == "failed"

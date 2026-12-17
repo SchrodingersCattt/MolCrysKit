@@ -425,9 +425,9 @@ SANITY_CHECK_CONFIG = {
     "nonbonded_hbond_min_h_acceptor_A": 1.20,
     "nonbonded_hbond_min_donor_acceptor_A": 2.20,
     # Terminal elements for a geometry-inferred shared contact. An edge between
-    # two of these is a path only when it is an isolated diatomic (H2, F2, or
-    # one atom bonded only to its own image). The set matches the overlap
-    # exception on #289; fold the two checks onto one helper when that lands.
+    # two of these is a path only when it is an isolated diatomic (H2, F2). The
+    # set matches the overlap exception on #289; fold the two checks onto one
+    # helper when that lands.
     "nonbonded_terminal_elements": frozenset({"H", "D", "T", "F"}),
     # Elements whose single-atom molecules indicate unresolved solvent/missing H
     "isolated_atom_elements": {"O", "N", "S", "P", "Se", "Te", "B", "Si"},
