@@ -177,6 +177,29 @@ from .schedules import CompositeSchedule, ObservableSchedule
 from .solver import IKProblem, IKResult, IKStatus, solve_kinematic_ik
 from .tasks import ObservableTarget, TaskReport
 from .joint_constraints import FixedJointConstraint
+from .cell_constraints import (
+    AcceptanceScope,
+    CellConstraintSet,
+    CellCurve,
+    CellDeformationConstraint,
+    CellKinematicConstraint,
+    CellPathReport,
+    CellProjection,
+    CellStateReport,
+    ChordChart,
+    ComponentDiagnostic,
+    EvidenceKind,
+    PrincipalStrainBound,
+    ProjectionStatus,
+    ReferenceAxisShear,
+    ReferenceCellPath,
+    ReferencePathDeviation,
+    SamplingSpec,
+    ScopeVerdict,
+    TotalLogStrainBound,
+    VerdictStatus,
+    VolumeRatioBound,
+)
 from .transformed_observable import CosineObservable
 
 def __getattr__(name):
@@ -192,6 +215,27 @@ def __getattr__(name):
 __all__ = [
     "TemplateKinematics",
     "materialize_molecular_instances",
+    "AcceptanceScope",
+    "CellConstraintSet",
+    "CellCurve",
+    "CellDeformationConstraint",
+    "CellKinematicConstraint",
+    "CellPathReport",
+    "CellProjection",
+    "CellStateReport",
+    "ChordChart",
+    "ComponentDiagnostic",
+    "EvidenceKind",
+    "PrincipalStrainBound",
+    "ProjectionStatus",
+    "ReferenceAxisShear",
+    "ReferenceCellPath",
+    "ReferencePathDeviation",
+    "SamplingSpec",
+    "ScopeVerdict",
+    "TotalLogStrainBound",
+    "VerdictStatus",
+    "VolumeRatioBound",
     "ContactPolicy",
     "ConservedBond",
     "ConservedSkeleton",

@@ -56,14 +56,21 @@ def _adjacency(
     return neighbors
 
 
-def cycle_translations(
+def spanning_potentials(
     nodes: Sequence[Node],
     edges: Sequence[tuple[Node, Node, ImageShift]],
     *,
     neighbor_key: Callable[[tuple[Node, ImageShift, int]], Any] | None = None,
     breadth_first: bool = False,
-) -> Iterable[tuple[int, ImageShift]]:
-    """Yield each cotree edge index and its fundamental-cycle translation."""
+) -> tuple[dict[Node, ImageShift], set[int]]:
+    """Return spanning-forest node potentials and the tree edge indices.
+
+    The root of each component is the first unvisited node in ``nodes`` and
+    has the zero potential. Walking an edge ``(source, target, shift)`` from
+    ``source`` to ``target`` adds ``shift``, so a tree edge satisfies
+    ``potential[target] - potential[source] == shift``. The potentials are
+    the node-image gauge that makes every tree edge's shift vanish.
+    """
     neighbors = _adjacency(nodes, edges)
     if neighbor_key is not None:
         for incident in neighbors.values():
@@ -83,6 +90,20 @@ def cycle_translations(
                     potentials[other] = add(potentials[node], shift)
                     tree.add(index)
                     pending.append(other)
+    return potentials, tree
+
+
+def cycle_translations(
+    nodes: Sequence[Node],
+    edges: Sequence[tuple[Node, Node, ImageShift]],
+    *,
+    neighbor_key: Callable[[tuple[Node, ImageShift, int]], Any] | None = None,
+    breadth_first: bool = False,
+) -> Iterable[tuple[int, ImageShift]]:
+    """Yield each cotree edge index and its fundamental-cycle translation."""
+    potentials, tree = spanning_potentials(
+        nodes, edges, neighbor_key=neighbor_key, breadth_first=breadth_first
+    )
     for index, (source, target, shift) in enumerate(edges):
         if index not in tree:
             yield index, sub(add(potentials[source], shift), potentials[target])

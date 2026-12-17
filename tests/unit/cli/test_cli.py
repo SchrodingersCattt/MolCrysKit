@@ -10,6 +10,7 @@ from ase import Atoms
 from ase.io import read, write
 from click.testing import CliRunner
 
+from molcrys_kit.analysis.sanity_check import _SINGLE_CRYSTAL_CHECKS
 from molcrys_kit.cli import main
 from molcrys_kit.__main__ import main as module_main
 
@@ -831,7 +832,10 @@ def test_analyze_sanity_check_accepts_cif() -> None:
     assert result.exit_code == 0, result.output
     report = json.loads(result.output)
     assert report["n_frames"] == 1
-    assert len(report["frames"][0]["results"]) == 6
+    names = [item["name"] for item in report["frames"][0]["results"]]
+    assert names == list(_SINGLE_CRYSTAL_CHECKS)
+    assert "intramolecular_overlap" in names
+    assert "covalent_degree" in names
 
 
 def test_analyze_sanity_check_reads_all_extxyz_frames(tmp_path: Path) -> None:
@@ -978,6 +982,109 @@ def test_analyze_sanity_check_skip_check_option(tmp_path: Path) -> None:
     frame = json.loads(result.output)["frames"][0]
     hydrogen = next(item for item in frame["results"] if item["name"] == "hydrogen_presence")
     assert hydrogen["status"] == "skipped"
+
+
+def _write_split_site_cif(path: Path) -> Path:
+    """One silver position split over two alternatives 0.6 Angstrom apart."""
+    path.write_text(
+        """data_split_site
+_cell_length_a 10
+_cell_length_b 10
+_cell_length_c 10
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_symmetry_space_group_name_H-M 'P 1'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+_atom_site_disorder_group
+Ag1 Ag 0.20 0.20 0.20 0.9 1
+Ag1A Ag 0.26 0.20 0.20 0.1 2
+""",
+        encoding="utf-8",
+    )
+    return path
+
+
+def _only_frame(args: list[str]) -> dict:
+    result = CliRunner().invoke(main, [*args, "--json"])
+    assert result.exit_code == 0, result.output
+    return json.loads(result.stdout)["frames"][0]
+
+
+def test_analyze_sanity_check_resolve_disorder(tmp_path: Path) -> None:
+    from molcrys_kit.cli.io_cmd import _quote_cli_path
+
+    source = _write_split_site_cif(tmp_path / "split site.cif")
+    args = ["analyze", "sanity-check", str(source), "--checks", "hard_clash"]
+
+    raw = CliRunner().invoke(main, args)
+    assert raw.exit_code == 0, raw.output
+    assert "0/1 frames passed" in raw.output
+    assert "The checked model contains 2 partial-occupancy sites" in raw.output
+    command = f"mck analyze sanity-check --resolve-disorder {_quote_cli_path(source)}"
+    assert command in raw.output
+    frame = _only_frame(args)
+    assert frame["partial_occupancy_sites"] == 2
+    assert frame["disorder_resolved"] is False
+
+    resolved = CliRunner().invoke(main, [*args, "--resolve-disorder"])
+    assert resolved.exit_code == 0, resolved.output
+    assert "1/1 frames passed" in resolved.output
+    assert "partial-occupancy sites" not in resolved.stdout
+    frame = _only_frame([*args, "--resolve-disorder"])
+    assert frame["partial_occupancy_sites"] == 0
+    assert frame["disorder_resolved"] is True
+
+
+def test_analyze_sanity_check_warns_when_replica_keeps_partial_sites() -> None:
+    result = CliRunner().invoke(
+        main, ["analyze", "sanity-check", str(DAP4), "--resolve-disorder"]
+    )
+    assert result.exit_code == 0, result.output
+    assert "1/1 frames passed" in result.output
+    assert "The checked replica still contains 32 partial-occupancy sites" in result.output
+    assert "re-run with --resolve-disorder" not in result.output
+
+
+def test_analyze_sanity_check_ordered_input_has_no_occupancy_warning() -> None:
+    result = CliRunner().invoke(main, ["analyze", "sanity-check", str(PETN)])
+    assert result.exit_code == 0, result.output
+    assert "partial-occupancy" not in result.stdout
+    frame = _only_frame(["analyze", "sanity-check", str(PETN)])
+    assert frame["partial_occupancy_sites"] == 0
+
+
+def test_analyze_sanity_check_counts_partial_frames_in_extxyz(tmp_path: Path) -> None:
+    from molcrys_kit.io import read_mol_crystal, write_extxyz
+
+    source = str(_write_split_site_cif(tmp_path / "split.cif"))
+    path = tmp_path / "frames.extxyz"
+    write_extxyz(
+        [
+            read_mol_crystal(source, resolve_disorder=True),
+            read_mol_crystal(source),
+        ],
+        str(path),
+    )
+    args = ["analyze", "sanity-check", str(path), "--checks", "hard_clash"]
+
+    result = CliRunner().invoke(main, args)
+    assert result.exit_code == 0, result.output
+    assert "1 of 2 frames contain partial-occupancy sites" in result.output
+    assert "re-run with --resolve-disorder" not in result.output
+
+    refused = CliRunner().invoke(main, [*args, "--resolve-disorder"])
+    assert refused.exit_code != 0
+    assert "ExtXYZ disorder resolution is not supported" in refused.output
+    refused = CliRunner().invoke(main, [*args, "--strict-formula"])
+    assert refused.exit_code != 0
+    assert "resolve_disorder is true" in refused.output
 
 
 def test_analyze_summary_json() -> None:
@@ -2575,6 +2682,7 @@ def test_operate_disorder_supercell_forwards_semantics_flags(tmp_path, monkeypat
     ("command", "tail"),
     [
         ("io info", []),
+        ("analyze sanity-check", []),
         ("io molecules", []),
         ("io convert", ["-o", "{output}"]),
         ("io extract-molecule", ["-o", "{output}"]),

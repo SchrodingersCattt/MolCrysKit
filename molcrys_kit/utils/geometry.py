@@ -549,66 +549,47 @@ def dihedral_angle(
     return angle
 
 
-def minimum_image_vector(frac_delta: np.ndarray, lattice: np.ndarray) -> np.ndarray:
+def minimum_image_fractional(
+    frac_delta: np.ndarray,
+    lattice: np.ndarray,
+    pbc=None,
+) -> np.ndarray:
+    """Fractional form of one shortest Cartesian lattice image.
+
+    ``pbc is None`` keeps every axis periodic. Non-periodic components of the
+    returned displacement are not shifted.
+    """
+    from .lattice_mic import fractional_minimum_image
+
+    return fractional_minimum_image(frac_delta, lattice, pbc)
+
+
+def minimum_image_vector(
+    frac_delta: np.ndarray,
+    lattice: np.ndarray,
+    pbc=None,
+) -> np.ndarray:
     """Return the shortest Cartesian lattice image for fractional displacement(s).
 
-    Each row of ``frac_delta`` is treated as a displacement in fractional
-    coordinates on a fully periodic 3D cell (all axes periodic). The search is
-    exact on general cells via Fincke–Pohst enumeration in
-    :mod:`molcrys_kit.utils.lattice_mic` (not a fixed ``{-1,0,1}³`` stencil).
-
-    Parameters
-    ----------
-    frac_delta : np.ndarray
-        Shape ``(3,)`` or ``(N, 3)`` fractional displacement(s).
-    lattice : np.ndarray
-        ``(3, 3)`` lattice with row vectors.
-
-    Returns
-    -------
-    np.ndarray
-        Minimum-image Cartesian vector(s), same batching as the input.
-
-    Notes
-    -----
-    For partial periodicity use the private compat carrier or provide a custom
-    wrapper around :func:`~molcrys_kit.utils.lattice_mic.minimum_image_cartesian`.
-
-    Batched inputs ``(N, 3)`` are handled by a per-row Python loop over exact
-    searches; batching preserves array shape but is not an array-wide vectorized
-    MIC kernel.
-
-    Very flat or nearly singular cells can require exploring many integer
-    shifts for long unwraped displacements; cost scales with the volume of the
-    search ball, not with a fixed image count. Neighbor-list-scale workloads
-    should keep cutoffs modest on skew cells. When ``|det(lattice)|`` is below
-    :data:`~molcrys_kit.constants.config.LATTICE_MIC_CELL_DET_EPS`, periodic
-    rows with negligible length are ignored and the raw displacement is a
-    feasible image along those directions.
+    ``frac_delta`` has shape ``(3,)`` or ``(..., 3)`` and ``lattice`` is a
+    ``(3, 3)`` matrix of row vectors. ``pbc is None`` keeps every axis
+    periodic. The search is the general-lattice minimum image, not fractional
+    rounding and not a fixed ``{-1, 0, 1}³`` stencil. Ties break on the
+    lexicographically smallest integer shift.
     """
-    from .lattice_mic import minimum_image_cartesian
-
-    single = np.ndim(frac_delta) == 1
-    frac_delta = np.atleast_2d(np.asarray(frac_delta, dtype=float))
-    lattice = np.asarray(lattice, dtype=float).reshape(3, 3)
-    cart_batch = np.dot(frac_delta, lattice)
-    pbc = np.ones(3, dtype=bool)
-    best = np.empty_like(cart_batch)
-    for index, cart_delta in enumerate(cart_batch):
-        best[index] = minimum_image_cartesian(cart_delta, lattice, pbc)
-    if single:
-        return best[0]
-    return best
+    image = minimum_image_fractional(frac_delta, lattice, pbc)
+    return image @ np.asarray(lattice, dtype=float).reshape(3, 3)
 
 
 def minimum_image_distance(
-    frac1: np.ndarray, frac2: np.ndarray, lattice: np.ndarray
+    frac1: np.ndarray,
+    frac2: np.ndarray,
+    lattice: np.ndarray,
+    pbc=None,
 ) -> float:
-    """
-    Calculate the minimum image distance between two fractional coordinates.
-    """
+    """Minimum-image distance between two fractional coordinates."""
     delta = frac1 - frac2
-    min_vector = minimum_image_vector(delta, lattice)
+    min_vector = minimum_image_vector(delta, lattice, pbc)
     return np.linalg.norm(min_vector)
 
 

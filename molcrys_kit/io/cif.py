@@ -9,7 +9,6 @@ from typing import Dict, Iterable, Iterator, List, Optional, Tuple
 import base64
 import copy
 import json
-import itertools
 import warnings
 import re
 import logging
@@ -1996,6 +1995,47 @@ def read_cif_symmetry(
     )
 
 
+def _minimum_image_squared(delta: np.ndarray, lattice: np.ndarray) -> np.ndarray:
+    """Squared minimum-image lengths of fractional displacements.
+
+    Cartesian site coincidence uses this length. It is the general-lattice
+    minimum image, not fractional rounding and not a fixed 27-image stencil.
+    """
+    from ..utils.lattice_mic import fractional_minimum_image
+
+    matrix = np.asarray(lattice, dtype=float)
+    cartesian = fractional_minimum_image(delta, matrix) @ matrix
+    return np.einsum("...i,...i->...", cartesian, cartesian)
+
+
+def _legacy_fractional_limit(lattice: np.ndarray) -> float:
+    """Conservative fractional search radius for legacy CIF coincidences."""
+    singular = np.linalg.svd(lattice, compute_uv=False)
+    # Bypass pruning if the smallest singular value may lack relative
+    # accuracy. Otherwise leave a factor of two for roundoff.
+    if singular[-1] <= np.sqrt(np.finfo(float).eps) * singular[0]:
+        return np.inf
+    return 2 * CIF_LEGACY_COINCIDENCE_TOLERANCE_A / singular[-1]
+
+
+def _legacy_coincidence_mask(
+    deltas: np.ndarray, lattice: np.ndarray, fractional_limit: float
+) -> np.ndarray:
+    """Filter impossible site matches before the exact lattice search.
+
+    For every integer shift n, ||(d+n)L|| >= sigma_min(L) ||d+n||.
+    Rounding minimizes the fractional norm only. Its largest residual
+    component is therefore a lower bound for every fractional image.
+    """
+    possible = np.all(np.abs(deltas - np.rint(deltas)) <= fractional_limit, axis=1)
+    if np.any(possible):
+        possible[possible] = (
+            _minimum_image_squared(deltas[possible], lattice)
+            < CIF_LEGACY_COINCIDENCE_TOLERANCE_A**2
+        )
+    return possible
+
+
 def _fractional_sites_equivalent(
     coord1: np.ndarray,
     coord2: np.ndarray,
@@ -2380,35 +2420,29 @@ def scan_cif_disorder(
     coords_by_symbol: dict[str, list[np.ndarray]] = {}
     sources_by_symbol: dict[str, list[int]] = {}
     lattice_matrix = lattice.matrix
-    legacy_tol_sq = CIF_LEGACY_COINCIDENCE_TOLERANCE_A**2
-    legacy_shifts_frac = np.array(
-        list(itertools.product([-1, 0, 1], repeat=3)), dtype=float
-    )
+    if not is_true_asu_export:
+        fractional_limit = _legacy_fractional_limit(lattice_matrix)
 
     protected_source_mask = np.zeros((len(labels), len(labels)), dtype=bool)
     for left in range(len(labels)):
-        for right in range(left + 1, len(labels)):
-            if symbols[left] != symbols[right] or labels[left] == labels[right]:
-                continue
-            if is_true_asu_export:
-                protected = _fractional_sites_equivalent(
-                    frac_coords[left], frac_coords[right]
-                )
-            else:
-                fractional_delta = frac_coords[left] - frac_coords[right]
-                fractional_delta -= np.rint(fractional_delta)
-                candidate_cartesian = (
-                    fractional_delta[None, :] + legacy_shifts_frac
-                ) @ lattice_matrix
-                protected = (
-                    np.min(
-                        np.einsum("ij,ij->i", candidate_cartesian, candidate_cartesian)
-                    )
-                    < legacy_tol_sq
-                )
-            if protected:
-                protected_source_mask[left, right] = True
-                protected_source_mask[right, left] = True
+        others = [
+            right
+            for right in range(left + 1, len(labels))
+            if symbols[left] == symbols[right] and labels[left] != labels[right]
+        ]
+        if not others:
+            continue
+        if is_true_asu_export:
+            protected = [
+                _fractional_sites_equivalent(frac_coords[left], frac_coords[right])
+                for right in others
+            ]
+        else:
+            protected = _legacy_coincidence_mask(
+                frac_coords[left] - frac_coords[others], lattice_matrix, fractional_limit
+            )
+        protected_source_mask[left, others] = protected
+        protected_source_mask[others, left] = protected
 
     # For each original atom, apply each symmetry operation
     for i in range(len(labels)):
@@ -2445,14 +2479,9 @@ def scan_cif_disorder(
                         axis=1,
                     )
                 else:
-                    candidate_fractional = (
-                        deltas[:, None, :] + legacy_shifts_frac[None, :, :]
+                    coincident = _legacy_coincidence_mask(
+                        deltas, lattice_matrix, fractional_limit
                     )
-                    candidate_cartesian = candidate_fractional @ lattice_matrix
-                    distance_squared = np.einsum(
-                        "ijk,ijk->ij", candidate_cartesian, candidate_cartesian
-                    )
-                    coincident = np.min(distance_squared, axis=1) < legacy_tol_sq
                 existing_sources = np.asarray(bucket_sources, dtype=int)
                 protected = protected_source_mask[i, existing_sources]
                 if np.any(coincident & ~protected):
@@ -3593,10 +3622,8 @@ def _identify_molecules_asu_first(
                 [anchor_index] if asu_mol_idx in complete_h_centres else slice(None)
             )
             deltas = ex_frac[compare] - new_frac[compare]
-            deltas -= np.round(deltas)
-            cart_deltas = deltas @ lattice_matrix
-            dists = np.linalg.norm(cart_deltas, axis=1)
-            if np.max(dists) < special_position_tol:
+            squared = _minimum_image_squared(deltas, lattice_matrix)
+            if np.max(squared) < special_position_tol ** 2:
                 return True
         return False
 
@@ -3759,9 +3786,10 @@ def _identify_molecules_asu_first(
                         if not keep_mask[j]:
                             continue
                         delta = frac_sp[i] - frac_sp[j]
-                        delta -= np.round(delta)
-                        cart_d = delta @ lattice_matrix
-                        if np.linalg.norm(cart_d) < special_position_tol:
+                        if (
+                            _minimum_image_squared(delta, lattice_matrix)
+                            < special_position_tol ** 2
+                        ):
                             keep_mask[j] = False
 
             keep_idx = np.where(keep_mask)[0]

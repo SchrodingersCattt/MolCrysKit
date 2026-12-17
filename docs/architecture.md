@@ -26,6 +26,7 @@ request with a linked issue, responsible owner, rationale and exit gate.
 | Contact rules | `geometry/contacts.py` | Radius, type, atom-pair and image-pair limits with explicit exclusions. `kinematics/contact_policy.py` and `kinematics/_contact_geometry.py` adapt it; independent acceptance rebuilds from current coordinates |
 | Spatial region primitives | `geometry/regions.py` | NumPy-only implicit shapes and boundary residuals. `_bfdh_shape.py` builds the BFDH field; `operations/implicit_shape.py` is a compatibility facade |
 | Molecular motion, internal coordinates, FK/JVP/VJP and constrained solvers | `kinematics/` | Canonical articulated representation, including the per-template adapter in `kinematics/templates.py`. Operation-level path and packing workflows use its model and solvers |
+| Bounds on the strain of a variable cell: check, projection and scoped path acceptance | `kinematics/cell_constraints.py` | Volume, log-strain, principal-strain, reference-axis shear and reference-path-deviation constraints over `CellChart` and `clip_state`, consumed unchanged by the optimizers, IK and the path validator. `operations/kinematic_interval.py` keeps only the step mapping of `volume_ratio_bounds` and delegates the bound to `VolumeRatioBound`. A verdict names its scope (control nodes, continuous curve or derived chords in one chart) and never extends to another |
 | Rigid-motion, image and frame primitives for paths | `operations/_path_core.py` | Shared by the ordinary, reactive, symmetry-path and CoFrame adapters |
 | Crystal-level molecule, atom and periodic-image correspondence, fixed and variable cell | `operations/symmetry_path.py` (correspondence types, fixed-cell planner) and `operations/crystal_correspondence.py` (variable-cell candidates), both over `operations/_correspondence_core.py` | One molecule fit, one bonded-piece lifting and one assignment cost serve both, so equal cells give the same correspondence (tested). Graph-isomorphism enumeration stays in `operations/interpolation.py`, basis changes in `structures/symmetry.py`, minimum images in `utils/lattice_mic.py`. The enumeration selects no path. `match_molecules` and `match_molecules_vc` keep their greedy interpolation policy and are not migrated onto the shared assignment here |
 | Molecule-wise path initialization (CoFrame, VC-CoFrame) | `operations/coframe.py` (`interpolate_coframe`) over `operations/interpolation.py` (`interpolate_crystal`, `interpolate_crystal_vc`, molecule matching) | `coframe.py` owns no matching, quaternion, lattice or minimum-image code. It validates inputs, selects a residual policy and records provenance; the rigid mode delegates to `interpolation.py` without changing its geometry, and the mode is never switched implicitly. A geometric initializer, separate from `kinematics/` and `operations/kinematic_*.py`. Naming, entry-point and baseline consolidation is open work in #290 |
@@ -128,6 +129,15 @@ does not infer a reaction mechanism, electronic state, or chemical target.
    electronic assumptions. Soft-residual diagnostics do not certify physical
    correctness or even exact restraint satisfaction. An external physical
    potential and path optimizer remain necessary for energy-based conclusions.
+6. `lift_path` and `search_path_detours` are the molecule-level lifting and
+   segment-geometry layer for frame sequences that already exist, in any
+   cell. A `LiftingPlan` takes its units and image gauge from the periodic
+   quotient graph (`analyze_periodic_graph` and its spanning potentials), not
+   from a second graph. Image choices a caller makes are kept verbatim; only
+   the continuation of an unpinned unit uses an injectable metric, which
+   defaults to `ArcLengthMetric`. The detour search lists a bounded, ranked
+   family of end images and selects none. Neither function interpolates,
+   optimizes, or computes an energy. See [periodic paths](periodic-path.md#molecular-path-lifting-and-segment-geometry).
 
 6. The boundary to an energy-based path optimizer is a data contract, not a
    solver. `operations.reactive_endpoints` turns one frame and a declared
@@ -433,6 +443,18 @@ and pose conventions. Forward construction retains its public imports and
 chemical editing uses the shared records directly. The per-template adapter
 in `kinematics.templates` compiles declared finite connectivity before placing
 copies, so overlapping trial configurations do not influence decomposition.
+
+`kinematics.cell_constraints` owns the bounds on the strain of a variable cell:
+volume, total and principal log strain, reference-axis shear and deviation
+from a reference cell path. It reuses `CellChart` and `clip_state` from
+`kinematics.coordinates`, the constraint protocol of `kinematics.constraints`
+and the bound tolerance of `kinematics._feasibility`, so the optimizers, the IK
+solver and the path validator take its constraints unchanged. The private
+volume guard of `operations.kinematic_interval` delegates to its shared
+`VolumeRatioBound` and keeps only the mapping onto restoration steps;
+`operations` imports `kinematics`, never the reverse. A verdict on a cell curve
+always names the scope it covers (control nodes, continuous curve, or chords in
+one chart) and never extends to another.
 
 ## Pull request expectations
 

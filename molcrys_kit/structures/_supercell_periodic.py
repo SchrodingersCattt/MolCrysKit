@@ -30,7 +30,11 @@ from ..constants.config import (
     RESTORED_CONTACT_MAX_CHANGE_A,
 )
 from ..utils.geometry import unwrap_positions_along_bonds
-from ..utils.lattice_mic import minimum_image_cartesian
+from ..utils.lattice_mic import (
+    fractional_minimum_image,
+    minimum_image_cartesian,
+    minimum_image_shifts,
+)
 from .molecule import CrystalMolecule
 
 
@@ -409,7 +413,7 @@ def _atoms_with_images(positions, symbols, lattice, pbc):
         hits = []
         for index in tree.query_ball_point(wrapped(point), radius):
             delta = (point - positions[index]) @ inverse
-            delta -= np.where(pbc, np.rint(delta), 0)
+            delta = fractional_minimum_image(delta, lattice, pbc)
             if (
                 symbols[index] == symbol
                 and np.linalg.norm(delta @ lattice)
@@ -692,7 +696,10 @@ def contact_images(
     half = min([np.inf, *(0.5 * spacings[pbc])])
 
     def images(vector):
-        return np.where(pbc, np.rint((vector - separation) @ inverse), 0).astype(int)
+        # Integer image of ``separation`` nearest to ``vector``.
+        return minimum_image_shifts(
+            separation - np.asarray(vector, dtype=float), lattice, pbc
+        )
 
     offset = images(previous)
     change = np.linalg.norm(separation + offset @ lattice - previous)

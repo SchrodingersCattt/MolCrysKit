@@ -26,6 +26,7 @@ from ..kinematics._contact_objective import (
     contact_energy_gradient,
 )
 from ..kinematics._feasibility import BOUND_TOLERANCE
+from ..kinematics.cell_constraints import VOLUME_STRETCH_AXES, VolumeRatioBound
 from ..kinematics.coordinates import KinematicState, clip_state, root_rotation
 from ..kinematics.constraints import DistanceConstraint, _DEGENERATE_LENGTH_A, constraint_residuals, evaluate_constraint
 from ..kinematics.errors import KinematicError
@@ -185,30 +186,31 @@ class _SampledDistanceGuards:
 
 
 class _VolumeGuard:
-    """Restrict the log-cell trace and leave the shear/shape directions free."""
+    """Restrict the log-cell trace and leave the shear/shape directions free.
+
+    The bound, its acceptance test and the trace retraction are the shared
+    :class:`~molcrys_kit.kinematics.cell_constraints.VolumeRatioBound`; this
+    class only maps them onto the restoration's states and tangent steps.
+    """
 
     # Columns are the isotropic and two traceless orthonormal stretch axes.
-    _STRETCH_AXES = np.column_stack((
-        np.array([1., 1., 1.])/np.sqrt(3.),
-        np.array([1., -1., 0.])/np.sqrt(2.),
-        np.array([1., 1., -2.])/np.sqrt(6.),
-    ))
+    _STRETCH_AXES = VOLUME_STRETCH_AXES
 
     def __init__(self, model, bounds):
         if model.view.lattice is None or np.linalg.det(model.view.lattice) <= 0.:
             raise KinematicError("volume_ratio_bounds requires a positive-volume model lattice")
         self.model = model
         self.bounds = bounds
-        self.log_bounds = np.log(bounds)
+        self.bound = VolumeRatioBound(*bounds)
+        self.log_bounds = self.bound.log_bounds
         self.chart = model.cell_chart if model.cell_chart and model.cell_chart.max_strain else None
         self.cell = model.layout.slice_for("cell") if self.chart is not None else None
 
     def trace(self, state):
-        return 0. if self.cell is None else float(np.sum(state.values[self.cell.start:self.cell.start + 3]))
+        return 0. if self.cell is None else self.bound.trace(state.values[self.cell])
 
     def accepts(self, state):
-        lo, hi = self.log_bounds
-        return lo - BOUND_TOLERANCE <= self.trace(state) <= hi + BOUND_TOLERANCE
+        return self.bound.accepts_trace(self.trace(state))
 
     def retract(self, original, clipped):
         if self.cell is None or self.accepts(clipped):
@@ -216,16 +218,10 @@ class _VolumeGuard:
         # The trace is orthogonal to all traceless strain, including shear.
         # When the strain-ball projection leaves the trace slab, project onto
         # the ball's cross-section on the nearer boundary plane.
-        trace = float(np.clip(self.trace(clipped), *self.log_bounds))
         values = clipped.as_array()
-        strain = original.values[self.cell].copy()
-        strain[:3] -= np.mean(strain[:3])
-        transverse_limit = np.sqrt(max(0., self.chart.max_strain**2 - trace**2/3.))
-        norm = self.chart.strain_norm(strain)
-        if norm > transverse_limit:
-            strain *= transverse_limit/norm
-        strain[:3] += trace/3.
-        values[self.cell] = strain
+        values[self.cell] = self.bound.retract(
+            self.chart, original.values[self.cell], clipped.values[self.cell]
+        )
         return KinematicState(values)
 
     def initial_states(self, path, free):

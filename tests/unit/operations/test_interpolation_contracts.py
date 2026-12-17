@@ -364,3 +364,20 @@ def test_match_molecules_unmatched_formula_raises():
     )
     with pytest.raises(ValueError, match="No unmatched molecule"):
         match_molecules(ca, cb)
+
+def test_variable_cell_matching_does_not_wrap_an_open_axis():
+    """A slab's open axis is not periodic for the pairing, as for the path."""
+
+    def slab(heights):
+        molecules = [
+            CrystalMolecule(Atoms("C", positions=[[5.0, 5.0, z]]), check_pbc=False)
+            for z in heights
+        ]
+        return MolecularCrystal(np.diag([10.0, 10.0, 20.0]), molecules, (True, True, False))
+
+    start, end = slab([1.0, 12.0]), slab([19.0, 6.0])
+    matches = match_molecules_vc(start, end)
+    assert [(match.idx_a, match.idx_b) for match in matches] == [(0, 1), (1, 0)]
+    middle = interpolate_crystal_vc(start, end, n_images=1, include_endpoints=False)[0]
+    heights = [float(molecule.get_positions()[0, 2]) for molecule in middle.molecules]
+    np.testing.assert_allclose(heights, [3.5, 15.5], atol=1e-9)

@@ -27,6 +27,20 @@
 
 ### Fixed
 
+- `check_intramolecular_overlap` builds its neighbour list with the caller's
+  `vdw_scale`, so a scale above the default can see contacts the default
+  cutoff used to drop. A one-atom periodic repeat is checked for a covalent
+  contact with its own image. An isolated atom whose degree is zero is still
+  not an exact-degree failure. The scale must be finite and at least zero;
+  zero turns the overlap floor off.
+- `CellConstraintSet.check`, `project`, `check_path` and
+  `VolumeRatioBound.accepts_trace` reject a tolerance that is not finite and
+  non-negative, including when `check_path` is given a valid `SamplingSpec`.
+  A NaN tolerance used to compare false and report a violated state as
+  unchanged or satisfied. `project(max_iterations=...)` requires a positive
+  integer. A converged Dykstra projection is feasible within the tolerance;
+  the last sweep's movement is not a bound on the distance to a nearest
+  feasible point.
 - `MoleculeAlternatives.is_unique` is true only when `uniqueness` is
   `unique`: the atom-mapping search finished and one mapping and one image
   were found. Several discovered solutions are `ambiguous`. An unfinished
@@ -58,6 +72,11 @@
   4e-8 Å, and `interpolate_coframe(mode="rigid")` missed its end structure by
   twice `COFRAME_ENDPOINT_TOLERANCE_A`. The inverse Jacobian also lost digits
   just short of a half turn (an error of 7e-9 at 1e-8 rad from it).
+- The base image reported by `search_path_detours` is the image `lift_path`
+  chooses for that segment, including the lifting search margin. Images from
+  the wider detour shell are alternatives and do not replace that base.
+  `max_shell_evaluations` bounds the lattice-shell walk; `max_evaluations`
+  still bounds only whole-structure scores.
 - Molecule and atom edits keep the graph offsets of bonds recovered
   after ASE wrapping. Rotations use the intact finite molecule's centroid
   or centre of mass. Bond roles survive coordinate changes and replication.
@@ -180,6 +199,47 @@
 
 ### Added
 
+- Molecular-aware lifting and segment geometry for periodic paths:
+  `LiftingPlan.from_crystal` / `from_edges`, `lift_path`, and
+  `search_path_detours` (with `LiftingConfig`, `DetourConfig`, `LiftedPath`,
+  `DetourSearchResult`). Each finite molecule is lifted whole along a frame
+  sequence, with its intramolecular bond images on their declared branches;
+  an image the caller pins is used verbatim and never replaced by a minimum
+  image. Segment vectors between unequal cells follow an explicit convention
+  (`SegmentConvention.MEAN_CELL`, default, or `CARTESIAN`), and the metric is
+  injectable (default `ArcLengthMetric`, so no existing behaviour changes).
+  The detour search is separate from `interpolate_periodic_paths`: it lists a
+  bounded, ranked family of end images, reports its size and truncation, and
+  chooses none. No optimizer or energy is involved. See
+  `docs/periodic-path.md`. Internally, the spanning-forest walk of
+  `cycle_translations` is exposed as `spanning_potentials` in
+  `periodic._connectivity`, and the lifting gauge reuses it; the cycle
+  translations are unchanged.
+- First-class sanity checks `check_intramolecular_overlap` and
+  `check_covalent_degree`, with discoverable exports
+  `CovalentDegreePolicy`, `DEFAULT_COVALENT_DEGREE_POLICY`, and
+  `expected_covalent_degree_bounds`. The default degree policy keeps the
+  strict hydrogen exact-degree rule, allows oxonium and other common
+  hypervalent/main-group maxima (including perchlorate, periodate, a bridging
+  fluorine and closo-borate boron), and skips metals. Both checks count contacts,
+  each an atom pair with the lattice offset of its image, taken from the bond
+  records. Parallel contacts to one atom count separately, a bond to an atom's
+  own image counts toward both images, and coordination contacts are not
+  covalent. A recorded bond exempts only its own contact from the overlap check;
+  an overlap entry reports the offset as `image_shift`. The degree of an atom is
+  the same in the repeat unit and in a supercell.
+- Composable cell-deformation constraints in `molcrys_kit.kinematics`
+  (`VolumeRatioBound`, `TotalLogStrainBound`, `PrincipalStrainBound`,
+  `ReferenceAxisShear`, `ReferencePathDeviation`, `CellConstraintSet`). One
+  definition gives a state check, a projection that reports whether a feasible
+  point was reached, `KinematicConstraint` rows with analytic derivatives for
+  the existing optimizers, and serializable diagnostics. `check_path` verifies a
+  cell curve separately over the control nodes, the continuous curve and the
+  derived chords of one chart (log strain or lattice), and every verdict states
+  its evidence (nodes, analytic, or sampled with the declared gap and tolerance)
+  and what it does not imply. `IntervalContactOptions.volume_ratio_bounds` keeps
+  its behaviour and options and now uses the shared `VolumeRatioBound`. See
+  `docs/kinematics.md` section 7.2.
 - `MolecularCrystal.transform_cell` and `mck operate transform-cell` accept
   `position_mode="rigid_fractional_com"`: each finite molecule or ion keeps its
   intramolecular Cartesian vectors and its mass-weighted fractional centre of
@@ -205,8 +265,22 @@
   `find_polyhedra` records `disorder_policy` and `disorder_component_ids`.
   `center_molecule_index` and `shell_molecule_indices` are indices into the
   parent molecule list (a realization does not invent a new molecule index).
+- `mck analyze sanity-check` takes `--resolve-disorder` (with `--strict-formula`
+  and `--independent-assemblies`) and warns when partial-occupancy sites were
+  checked. Each frame of its JSON report gains `partial_occupancy_sites` and
+  `disorder_resolved`.
 
 ### Changed
+
+- **Compatibility.** `check_bond_distances` no longer fails because of an
+  intramolecular overlap or a covalent-degree violation, and it no longer
+  returns `intramolecular_nonbonded_contacts` or `hydrogen_degree_violations`.
+  `passed` is true when every perceived bond length lies inside
+  `[min_factor, max_factor]` times the sum of covalent radii. Those two
+  diagnostics are now `check_intramolecular_overlap` and `check_covalent_degree`.
+- Default covalent-degree maxima for phosphorus and arsenic are 6, and
+  antimony is listed at 6, so octahedral hexafluoride anions of the
+  pnictogens are admitted the same way as sulfur hexafluoride.
 
 - `find_polyhedra` defaults to `major` for the central site. Alternative
   orientations are not fused into the moiety or the centre, so a disordered
