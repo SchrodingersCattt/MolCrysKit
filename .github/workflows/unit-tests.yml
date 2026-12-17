@@ -85,9 +85,10 @@ jobs:
 
   unit-tests:
     runs-on: ubuntu-latest
-    # Coverage + xdist on 3.12 routinely needs more than a short matrix slot
-    # once disorder provenance audits run on every ordered replica.
-    timeout-minutes: 15
+    # The full matrix can reach 99% at 15 minutes on slower hosted runners.
+    # Allow the remaining replica audits to finish and pytest to report any
+    # failures. Each individual test retains its 180-second timeout.
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -117,11 +118,11 @@ jobs:
         if: matrix.python-version == '3.12'
         env:
           COVERAGE_CORE: sysmon
-        run: pytest tests/unit -m "not performance" --cov=molcrys_kit --cov-report=term-missing -n 8 --dist worksteal --timeout=180
+        run: pytest tests/unit -m "not performance" --cov=molcrys_kit --cov-report=term-missing -n 8 --dist worksteal --timeout=180 --durations=10
 
       - name: Run unit tests
         if: matrix.python-version != '3.12'
-        run: pytest tests/unit -m "not performance" -n 8 --dist worksteal --timeout=180
+        run: pytest tests/unit -m "not performance" -n 8 --dist worksteal --timeout=180 --durations=10
 
   # Lightweight scenarios whose result is not unique (feasibility searches,
   # ties): they must hold on every operating system and BLAS, with an
