@@ -42,6 +42,7 @@ from ..constants.config import (
     LATTICE_MIC_ENUM_MARGIN,
     LATTICE_MIC_GRAM_SCHMIDT_EPS,
     LATTICE_MIC_LENGTH_EPS,
+    LATTICE_MIC_MAX_DISPLACEMENT,
     LATTICE_MIC_ROW_NORM_EPS,
     LATTICE_MIC_SHELL_PADDING_A,
 )
@@ -199,9 +200,19 @@ def _squared_length_prefers(length2, shift, best_length2, best_shift) -> bool:
     return left < right
 
 
+def _require_reducible(values: np.ndarray) -> None:
+    """Refuse NaN, Inf and magnitudes at which an integer shift has no meaning."""
+    if not np.all(np.abs(values) <= LATTICE_MIC_MAX_DISPLACEMENT):
+        raise ValueError(
+            "displacements must be finite and at most "
+            f"{LATTICE_MIC_MAX_DISPLACEMENT:g} in magnitude"
+        )
+
+
 def minimum_image_cartesian(delta, cell, pbc=None) -> np.ndarray:
     """Shortest Cartesian image of ``delta`` under the periodic lattice."""
     delta = np.asarray(delta, dtype=float).reshape(3)
+    _require_reducible(delta)
     cell = np.asarray(cell, dtype=float).reshape(3, 3)
     mask = periodic_mask(True if pbc is None else pbc)
     if not np.any(mask):
@@ -340,9 +351,11 @@ def _fast_fold_is_certified(cell: np.ndarray, mask: np.ndarray, folded: np.ndarr
 
     ``(r+t)^T G (r+t) - r^T G r >= sum_i (d_i - 2|q_i|) |t_i|``.
 
-    A strictly positive right-hand side, above the roundoff of those terms,
-    proves the fold is the only shortest image. Open-axis components of ``r``
-    stay in ``q`` and are not assumed to lie in ``[-1/2, 1/2]``.
+    A right-hand side above the roundoff of those terms and above the tie window
+    of the folded squared length proves that the scalar search, which treats a
+    gap inside :func:`_tie_window` as a tie, would also take the fold. Open-axis
+    components of ``r`` stay in ``q`` and are not assumed to lie in
+    ``[-1/2, 1/2]``.
     """
     gram = np.asarray(cell, dtype=float) @ np.asarray(cell, dtype=float).T
     periodic = np.asarray(mask, dtype=bool) & (
@@ -358,7 +371,9 @@ def _fast_fold_is_certified(cell: np.ndarray, mask: np.ndarray, folded: np.ndarr
     guard = 32.0 * np.finfo(float).eps * (
         np.abs(diagonal) + bias + 2.0 * np.abs(query) + 1.0
     )
-    safe = slack > guard
+    length2 = np.einsum("ij,ij->i", query, folded)
+    window = 2.0 * _tie_window_array(length2, length2)
+    safe = slack > guard + window[:, None]
     required = np.broadcast_to(periodic, safe.shape)
     return np.all(safe | ~required, axis=1)
 
@@ -558,6 +573,7 @@ def _prepare_displacements(deltas, cell, pbc):
     values = np.asarray(deltas, dtype=float)
     if values.shape[-1] != 3:
         raise ValueError("displacements must have shape (..., 3)")
+    _require_reducible(values)
     matrix = np.asarray(cell, dtype=float).reshape(3, 3)
     single = values.ndim == 1
     flat = values.reshape(-1, 3)

@@ -58,6 +58,9 @@ LATTICE_MIC_LENGTH_EPS = 1e-18
 LATTICE_MIC_SHELL_PADDING_A = PERIODIC_NEIGHBOR_TOLERANCE_A
 LATTICE_MIC_ENUM_EPS = 1e-8
 LATTICE_MIC_ENUM_MARGIN = 1e-9
+# Largest displacement component (Angstrom or fractional) the image search takes.
+# Above it float64 cannot resolve a step of one, and integer shifts overflow.
+LATTICE_MIC_MAX_DISPLACEMENT = 2.0**52
 
 # Distances within this tolerance, in Angstrom, belong to one polyhedron
 # shell tier. Boundary checks also refuse a tier that sits closer than this
