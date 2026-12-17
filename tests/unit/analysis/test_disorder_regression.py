@@ -808,7 +808,7 @@ def test_synthetic_crowded_oxonium_topology(cif_data_dir: str):
     """Identify an anchored H-H overlap even when distance perception bonds it."""
     from ase import Atoms
     from ase.io import read
-    from molcrys_kit.analysis import check_bond_distances
+    from molcrys_kit.analysis import check_covalent_degree, check_intramolecular_overlap
     from molcrys_kit.structures import MolecularCrystal
 
     path = os.path.join(cif_data_dir, "synthetic_crowded_oxonium.cif")
@@ -828,13 +828,14 @@ def test_synthetic_crowded_oxonium_topology(cif_data_dir: str):
     }
     assert frozenset(("HC1", "HO1")) in graph_edges
     assert frozenset(("HA", "HB")) in graph_edges
-    result = check_bond_distances(crystal)
-    assert not result.passed
-    clashes = result.details["intramolecular_nonbonded_contacts"]
+    overlap = check_intramolecular_overlap(crystal)
+    degree = check_covalent_degree(crystal)
+    assert not overlap.passed
+    clashes = overlap.details["contacts"]
     assert len(clashes) == 1
     assert {labels[i] for i in clashes[0]["pair"]} == {"HC1", "HO1"}
     assert clashes[0]["distance_A"] == pytest.approx(0.8977, abs=0.0002)
-    assert {labels[h["atom"]] for h in result.details["hydrogen_degree_violations"]} == {"HC1", "HO1"}
+    assert {labels[h["atom"]] for h in degree.details["violations"]} == {"HC1", "HO1"}
 
 
 def test_synthetic_sf4_seesaw_topology(cif_data_dir: str):

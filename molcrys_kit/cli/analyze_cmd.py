@@ -433,6 +433,8 @@ def polyhedron_network(
             "hydrogen_presence",
             "formula_consistency",
             "bond_distances",
+            "intramolecular_overlap",
+            "covalent_degree",
         ]
     ),
     multiple=True,
