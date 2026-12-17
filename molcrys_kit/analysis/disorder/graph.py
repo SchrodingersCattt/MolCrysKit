@@ -25,6 +25,7 @@ from ...utils.geometry import (
     angle_between_vectors,
     frac_to_cart,
 )
+from ...utils.lattice_mic import fractional_minimum_image
 
 logger = logging.getLogger(__name__)
 
@@ -149,6 +150,10 @@ class DisorderGraphBuilder:
 
         self._precompute_metrics()
 
+    def _mic_fractional(self, delta: np.ndarray) -> np.ndarray:
+        """Shortest fractional image. Non-periodic axes stay unwrapped."""
+        return fractional_minimum_image(delta, self.lattice, self._pbc)
+
     def _precompute_metrics(self):
         coords = self.info.frac_coords
         n = len(coords)
@@ -162,17 +167,9 @@ class DisorderGraphBuilder:
             )
         # Precompute distance matrix with PBC (respecting actual periodicity)
         coord_diffs = coords[:, None, :] - coords[None, :, :]
-        # Apply minimum-image convention only along periodic axes.
-        # For non-periodic axes (e.g. vacuum direction of a slab with
-        # pbc=(True,True,False)), raw fractional differences are used so
-        # that atoms separated by the vacuum gap are not folded on top of
-        # each other.
-        pbc_mask = np.array(self._pbc, dtype=bool)
-        if pbc_mask.all():
-            # Fast path — fully periodic (common case)
-            coord_diffs = coord_diffs - np.round(coord_diffs)
-        else:
-            coord_diffs[..., pbc_mask] -= np.round(coord_diffs[..., pbc_mask])
+        # Minimum image only along periodic axes. A slab vacuum direction
+        # stays unwrapped so atoms across the gap are not folded together.
+        coord_diffs = self._mic_fractional(coord_diffs)
         cart_diffs = np.einsum("nij,jk->nik", coord_diffs, self.lattice)
         self.dist_matrix = np.linalg.norm(cart_diffs, axis=2)
 
@@ -305,16 +302,16 @@ class DisorderGraphBuilder:
 
         # Unwrap coordinates relative to the first atom
         ref = coords[0]
-        diffs = coords - ref
-        # Minimum image for diffs
-        diffs = diffs - np.round(diffs)
+        diffs = self._mic_fractional(coords - ref)
         unwrapped_coords = ref + diffs
 
         # Calculate mean
         mean_coord = np.mean(unwrapped_coords, axis=0)
 
-        # Wrap back to unit cell
-        result = mean_coord - np.floor(mean_coord)
+        # Representative in the periodic unit cell. Open axes stay put.
+        result = np.array(mean_coord, dtype=float, copy=True)
+        periodic = np.asarray(self._pbc, dtype=bool)
+        result[periodic] -= np.floor(result[periodic])
         self._centroid_cache[cache_key] = result
         return result
 
@@ -390,7 +387,7 @@ class DisorderGraphBuilder:
                 centroid_a = self._get_robust_centroid(atoms_a)
                 centroid_b = self._get_robust_centroid(atoms_b)
                 diff_vec = centroid_a - centroid_b
-                diff_vec = diff_vec - np.round(diff_vec)
+                diff_vec = self._mic_fractional(diff_vec)
                 centroid_dist = np.linalg.norm(np.dot(diff_vec, self.lattice))
                 if centroid_dist >= DISORDER_CONFIG["SP_COMPLETION_SITE_RADIUS"]:
                     continue
@@ -456,7 +453,7 @@ class DisorderGraphBuilder:
                 centroid_b = self._get_robust_centroid(atoms_b)
 
                 diff_vec = centroid_a - centroid_b
-                diff_vec = diff_vec - np.round(diff_vec)
+                diff_vec = self._mic_fractional(diff_vec)
                 cart_dist_vec = np.dot(diff_vec, self.lattice)
                 centroid_dist = np.linalg.norm(cart_dist_vec)
 
@@ -1174,8 +1171,7 @@ class DisorderGraphBuilder:
         relative_positions = []
         for idx in atom_indices:
             atom_frac = self.info.frac_coords[idx]
-            delta = atom_frac - center_frac
-            delta = delta - np.round(delta)
+            delta = self._mic_fractional(atom_frac - center_frac)
             relative_positions.append(delta)
 
         cart_positions = [frac_to_cart(rel, self.lattice) for rel in relative_positions]
@@ -1342,7 +1338,7 @@ class DisorderGraphBuilder:
             atoms = asym_id_to_cluster[ai]
             # Compute relative Cartesian positions via MIC
             delta_fracs = self.info.frac_coords[atoms] - center_frac
-            delta_fracs = delta_fracs - np.round(delta_fracs)  # MIC
+            delta_fracs = self._mic_fractional(delta_fracs)
             rel_carts = delta_fracs @ self.lattice  # (n_k, 3)
             norms = np.linalg.norm(rel_carts, axis=1, keepdims=True)
             norms = np.where(norms < 1e-8, 1.0, norms)  # avoid /0

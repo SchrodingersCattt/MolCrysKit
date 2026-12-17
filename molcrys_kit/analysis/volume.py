@@ -30,6 +30,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from ..constants import get_atomic_radius, get_vdw_radius, has_vdw_radius, has_atomic_radius
+from ..utils.lattice_mic import fractional_minimum_image
 
 
 # ---------------------------------------------------------------------------
@@ -354,13 +355,9 @@ def min_distance_to_boundary(
         end = min(start + chunk_size, n_boundary)
         frac_chunk = frac_boundary[start:end]  # (C, 3)
 
-        # Compute all pairwise fractional deltas: (K, C, 3)
+        # Pairwise fractional deltas, then the general-lattice minimum image.
         delta = frac_new[:, None, :] - frac_chunk[None, :, :]
-
-        # Apply minimum image convention per PBC axis
-        for d in range(3):
-            if pbc[d]:
-                delta[:, :, d] -= np.round(delta[:, :, d])
+        delta = fractional_minimum_image(delta, lattice, pbc)
 
         # Convert to Cartesian
         # delta shape: (K, C, 3); lattice shape: (3, 3)

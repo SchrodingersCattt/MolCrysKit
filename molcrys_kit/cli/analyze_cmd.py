@@ -483,6 +483,7 @@ def _partial_occupancy_warning(input: Path, frames: list[dict]) -> list[str]:
         [
             "hard_clash",
             "intermolecular_clash",
+            "nonbonded_contacts",
             "isolated_atoms",
             "hydrogen_presence",
             "formula_consistency",

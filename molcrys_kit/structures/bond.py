@@ -13,6 +13,7 @@ from ..constants import (
     has_atomic_radius,
 )
 from ..constants.config import BONDING_CONFIG, PERIODIC_NEIGHBOR_TOLERANCE_A
+from ..utils.lattice_mic import minimum_image_cartesian_many
 
 _DEFAULT_ATOMIC_RADIUS = float(BONDING_CONFIG["DEFAULT_ATOMIC_RADIUS"])
 
@@ -255,14 +256,11 @@ def _minimum_image_vectors(
     positions: np.ndarray,
     pairs: np.ndarray,
     cell: np.ndarray,
-    inverse_cell: np.ndarray,
     pbc: np.ndarray,
 ) -> np.ndarray:
     vectors = positions[pairs[:, 1]] - positions[pairs[:, 0]]
     if len(vectors) and np.any(pbc):
-        fractional = vectors @ inverse_cell
-        fractional[:, pbc] -= np.rint(fractional[:, pbc])
-        vectors = fractional @ cell
+        vectors = minimum_image_cartesian_many(vectors, cell, pbc)
     return vectors
 
 
@@ -290,7 +288,6 @@ def evaluate_bond_candidates(
         positions,
         pairs,
         matrix,
-        candidates.inverse_cell,
         periodic,
     )
     distances = np.linalg.norm(vectors, axis=1)
@@ -316,8 +313,13 @@ def candidate_list_needs_rebuild(
     matrix = candidates.cell if cell is None else np.asarray(cell, dtype=np.float64)
     periodic = candidates.pbc if pbc is None else np.asarray(pbc, dtype=bool)
     return needs_rebuild(
-        candidates.reference_positions, positions, matrix, periodic,
-        candidates.cell, candidates.pbc, skin=candidates.skin,
+        candidates.reference_positions,
+        positions,
+        matrix,
+        periodic,
+        candidates.cell,
+        candidates.pbc,
+        skin=candidates.skin,
     )
 
 

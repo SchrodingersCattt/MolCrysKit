@@ -97,6 +97,7 @@ from ..constants.config import BOND_LENGTHS
 from ..structures.cluster import CrystalCluster
 from ..structures.crystal import MolecularCrystal
 from ..utils.geometry import minimum_image_distance
+from ..utils.lattice_mic import minimum_image_shifts
 
 
 # Default seed-merge radius (Angstrom).  ``0.0`` means "do not auto-group
@@ -403,7 +404,7 @@ def _seed_group_offsets(
         return {}
     wrapped = atoms.get_positions()
     cell = np.asarray(lattice, dtype=float)
-    inv = np.linalg.inv(cell)
+    periodic = np.asarray(getattr(atoms, "pbc", (True, True, True)), dtype=bool)
     anchor = int(seed_group[0])
     offsets: Dict[int, Tuple[int, int, int]] = {anchor: (0, 0, 0)}
     anchor_pos = wrapped[anchor]
@@ -412,9 +413,8 @@ def _seed_group_offsets(
         if s_int == anchor:
             continue
         disp = wrapped[s_int] - anchor_pos
-        frac = disp @ inv
-        S = -np.round(frac).astype(int)
-        offsets[s_int] = (int(S[0]), int(S[1]), int(S[2]))
+        shift = minimum_image_shifts(disp, cell, periodic)
+        offsets[s_int] = (int(shift[0]), int(shift[1]), int(shift[2]))
     return offsets
 
 

@@ -279,7 +279,7 @@ def test_analytic_reference_runs_full_sanity_suite_with_explicit_hydrogens(label
     report = sanity_check(
         molecule, profile="complete-crystal", reference_formula=reference
     )
-    assert len(report.results) == 6
+    assert len(report.results) == 7
     assert report.passed, report.summary()
     ring = build_ring_model(
         molecule, RingPolicy(range(6), unsaturated_torsion_policy="free")
@@ -290,6 +290,6 @@ def test_analytic_reference_runs_full_sanity_suite_with_explicit_hydrogens(label
     chair_report = sanity_check(
         chair, profile="complete-crystal", reference_formula=reference
     )
-    assert len(chair_report.results) == 6
+    assert len(chair_report.results) == 7
     assert chair_report.passed, chair_report.summary()
     assert check_topology_preservation(molecule, chair).passed
