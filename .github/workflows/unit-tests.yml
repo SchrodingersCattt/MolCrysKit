@@ -89,6 +89,12 @@ jobs:
     # Allow the remaining replica audits to finish and pytest to report any
     # failures. Each individual test retains its 180-second timeout.
     timeout-minutes: 30
+    # Eight workers can run several expensive replica audits at once and
+    # starve each other on hosted runners. Parallelize across tests only.
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
     strategy:
       fail-fast: false
       matrix:
@@ -118,11 +124,11 @@ jobs:
         if: matrix.python-version == '3.12'
         env:
           COVERAGE_CORE: sysmon
-        run: pytest tests/unit -m "not performance" --cov=molcrys_kit --cov-report=term-missing -n 8 --dist worksteal --timeout=180 --durations=10
+        run: pytest tests/unit -m "not performance" --cov=molcrys_kit --cov-report=term-missing -n 4 --dist worksteal --timeout=180 --durations=10
 
       - name: Run unit tests
         if: matrix.python-version != '3.12'
-        run: pytest tests/unit -m "not performance" -n 8 --dist worksteal --timeout=180 --durations=10
+        run: pytest tests/unit -m "not performance" -n 4 --dist worksteal --timeout=180 --durations=10
 
   # Lightweight scenarios whose result is not unique (feasibility searches,
   # ties): they must hold on every operating system and BLAS, with an

@@ -12,8 +12,10 @@ from molcrys_kit.analysis.sanity_check import (
     check_bond_distances,
     check_hard_clash,
     check_hydrogen_presence,
+    check_formula_consistency,
     check_intermolecular_clash,
     check_isolated_atoms,
+    check_nonbonded_contacts,
     check_topology_preservation,
     sanity_check,
 )
@@ -205,6 +207,332 @@ class TestCheckHardClash:
         assert result.details["scale_used"] == 0.4
 
 
+def _water_atoms(origin, forward, oh=0.96, angle_deg=104.5):
+    """Oxygen plus two hydrogens. ``forward`` is the first O–H direction."""
+    forward = np.asarray(forward, dtype=float)
+    forward = forward / np.linalg.norm(forward)
+    auxiliary = (
+        np.array([0.0, 0.0, 1.0])
+        if abs(forward[2]) < 0.9
+        else np.array([0.0, 1.0, 0.0])
+    )
+    side = np.cross(forward, auxiliary)
+    side = side / np.linalg.norm(side)
+    bend = np.deg2rad(angle_deg)
+    second = np.cos(bend) * forward + np.sin(bend) * side
+    origin = np.asarray(origin, dtype=float)
+    return origin, origin + oh * forward, origin + oh * second
+
+
+def _waters_crystal(positions):
+    symbols = ["O", "H", "H", "O", "H", "H"]
+    atoms = Atoms(
+        symbols=symbols,
+        positions=np.asarray(positions, dtype=float) + 10.0,
+        cell=[20.0, 20.0, 20.0],
+        pbc=True,
+    )
+    return MolecularCrystal.from_ase_atoms(atoms)
+
+
+def _waters_hh(distance):
+    """Two waters with one hydrogen of each pointing at the other."""
+    oxygen_a, hydrogen_a, hydrogen_a_other = _water_atoms(np.zeros(3), [1, 0, 0])
+    oxygen_b, hydrogen_b, hydrogen_b_other = _water_atoms(
+        hydrogen_a + np.array([distance + 0.96, 0.0, 0.0]), [-1, 0, 0]
+    )
+    return _waters_crystal(
+        [oxygen_a, hydrogen_a, hydrogen_a_other, oxygen_b, hydrogen_b, hydrogen_b_other]
+    )
+
+
+def _waters_oo(distance):
+    """Two waters with the hydrogens pointing away from the O···O contact."""
+    first = _water_atoms(np.zeros(3), [-1, 0, 0])
+    second = _water_atoms(np.array([distance, 0.0, 0.0]), [1, 0, 0])
+    return _waters_crystal([*first, *second])
+
+
+def _linear_hydrogen_bond(oxygen_oxygen):
+    """O–H···O on a line, with the acceptor hydrogens pointing away."""
+    donor = _water_atoms(np.zeros(3), [1, 0, 0])
+    acceptor = _water_atoms(np.array([oxygen_oxygen, 0.0, 0.0]), [1, 0, 0])
+    return _waters_crystal([*donor, *acceptor])
+
+
+class TestCheckNonbondedContacts:
+    @pytest.mark.parametrize("distance", [0.95, 1.10])
+    def test_intermolecular_hydrogen_contact_fails(self, distance):
+        result = check_nonbonded_contacts(_waters_hh(distance))
+        assert result.status == "failed"
+        hydrogen_pairs = [
+            row for row in result.details["contacts"] if row["symbols"] == ["H", "H"]
+        ]
+        assert hydrogen_pairs
+        assert hydrogen_pairs[0]["distance_A"] == pytest.approx(distance)
+        assert hydrogen_pairs[0]["floor_rule"] == "light_vdw"
+        assert (
+            hydrogen_pairs[0]["component_ids"][0]
+            != hydrogen_pairs[0]["component_ids"][1]
+        )
+        assert hydrogen_pairs[0]["image_shift"] == [0, 0, 0]
+        assert all(hydrogen_pairs[0]["labels"])
+
+    @pytest.mark.parametrize("distance", [1.60, 2.07])
+    def test_intermolecular_oxygen_contact_fails(self, distance):
+        result = check_nonbonded_contacts(_waters_oo(distance))
+        assert result.status == "failed"
+        oxygen_pairs = [
+            row for row in result.details["contacts"] if row["symbols"] == ["O", "O"]
+        ]
+        assert oxygen_pairs
+        assert oxygen_pairs[0]["distance_A"] == pytest.approx(distance)
+        assert oxygen_pairs[0]["floor_rule"] == "heavy_vdw"
+        assert len(oxygen_pairs[0]["component_ids"]) == 2
+        if distance > 1.65:
+            # 1.60 Å is still perceived as a bond, so the two waters share a
+            # component. The contact is reported anyway. 2.07 Å stays two molecules.
+            assert (
+                oxygen_pairs[0]["component_ids"][0]
+                != oxygen_pairs[0]["component_ids"][1]
+            )
+
+    @pytest.mark.parametrize("distance", [2.40, 2.75])
+    def test_linear_hydrogen_bond_passes(self, distance):
+        result = check_nonbonded_contacts(_linear_hydrogen_bond(distance))
+        assert result.status == "passed"
+        assert result.details["contacts"] == []
+
+    def test_short_hydrogen_bond_uses_the_relaxed_floor(self):
+        # Raise the light scale so the 1.44 Å H···O contact is under the van
+        # der Waals floor, and confirm the hydrogen-bond rule lets it pass.
+        crystal = _linear_hydrogen_bond(2.40)
+        relaxed = check_nonbonded_contacts(crystal, light_vdw_scale=0.62)
+        assert relaxed.status == "passed", relaxed.message
+        strict = check_nonbonded_contacts(
+            crystal, light_vdw_scale=0.62, hbond_min_h_acceptor_A=3.0
+        )
+        assert strict.status == "failed"
+        assert any(
+            row["floor_rule"] == "light_vdw" for row in strict.details["contacts"]
+        )
+
+    def test_short_donor_acceptor_uses_the_relaxed_floor(self):
+        crystal = _linear_hydrogen_bond(2.40)
+        relaxed = check_nonbonded_contacts(crystal, heavy_vdw_scale=0.90)
+        assert relaxed.status == "passed"
+        strict = check_nonbonded_contacts(
+            crystal, heavy_vdw_scale=0.90, hbond_min_donor_acceptor_A=3.0
+        )
+        assert strict.status == "failed"
+        assert any(row["symbols"] == ["O", "O"] for row in strict.details["contacts"])
+
+    def test_short_perceived_hydrogen_contact_is_not_hidden_by_the_bond(self):
+        result = check_nonbonded_contacts(_waters_hh(0.83))
+        assert result.status == "failed"
+        hydrogen_pairs = [
+            row for row in result.details["contacts"] if row["symbols"] == ["H", "H"]
+        ]
+        assert hydrogen_pairs
+        assert hydrogen_pairs[0]["distance_A"] == pytest.approx(0.83)
+
+    def test_isolated_hydrogen_and_a_bridging_hydride_pass(self):
+        hydrogen = Atoms(
+            "H2",
+            positions=[[0.0, 0.0, 0.0], [0.74, 0.0, 0.0]],
+            cell=[12.0, 12.0, 12.0],
+            pbc=True,
+        )
+        assert check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(hydrogen)).passed
+        bridge = Atoms(
+            "OHO",
+            positions=[[0.0, 5.0, 5.0], [0.96, 5.0, 5.0], [1.92, 5.0, 5.0]],
+            cell=[12.0, 12.0, 12.0],
+            pbc=True,
+        )
+        assert check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(bridge)).passed
+
+    def test_explicit_terminal_bond_stays_a_path(self):
+        # Opt-in only. Construction drops the flag, so this does not claim
+        # that a CIF or ASE round trip preserves explicit bonds.
+        crystal = _waters_hh(0.83)
+        for molecule in crystal.molecules:
+            molecule.graph.graph["_molcrys_geometry_inferred"] = False
+        assert check_nonbonded_contacts(crystal).passed
+
+    def test_hydrogen_repeat_matches_between_one_site_and_two_sites(self):
+        primitive = Atoms("H", positions=[[0.0, 5.0, 5.0]], cell=[0.74, 10.0, 10.0], pbc=True)
+        doubled = Atoms(
+            "HH",
+            positions=[[0.0, 5.0, 5.0], [0.74, 5.0, 5.0]],
+            cell=[1.48, 10.0, 10.0],
+            pbc=True,
+        )
+        primitive_result = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(primitive))
+        doubled_result = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(doubled))
+        assert primitive_result.status == "failed"
+        assert doubled_result.status == "failed"
+        assert primitive_result.details["contacts"][0]["symbols"] == ["H", "H"]
+        assert primitive_result.details["contacts"][0]["distance_A"] == pytest.approx(0.74)
+        assert any(
+            row["symbols"] == ["H", "H"] and row["distance_A"] == pytest.approx(0.74)
+            for row in doubled_result.details["contacts"]
+        )
+
+    def test_periodic_self_image_matches_its_supercell(self):
+        single = Atoms("O", positions=[[1.0, 1.0, 1.0]], cell=[2.0, 8.0, 8.0], pbc=True)
+        single_result = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(single))
+        assert single_result.status == "failed"
+        assert single_result.details["contacts"][0]["pair"][0] == single_result.details["contacts"][0]["pair"][1]
+        assert single_result.details["contacts"][0]["distance_A"] == pytest.approx(2.0)
+        assert any(component != 0 for component in single_result.details["contacts"][0]["image_shift"])
+
+        replica = Atoms(
+            "O2",
+            positions=[[1.0, 1.0, 1.0], [3.0, 1.0, 1.0]],
+            cell=[4.0, 8.0, 8.0],
+            pbc=True,
+        )
+        replica_result = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(replica))
+        assert replica_result.status == "failed"
+        assert any(
+            row["distance_A"] == pytest.approx(2.0) and row["symbols"] == ["O", "O"]
+            for row in replica_result.details["contacts"]
+        )
+
+        bonded = Atoms("C", positions=[[1.0, 1.0, 1.0]], cell=[1.54, 8.0, 8.0], pbc=True)
+        assert check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(bonded)).passed
+
+    def test_nonperiodic_singleton_passes(self):
+        atoms = Atoms("O", positions=[[0.0, 0.0, 0.0]], cell=[2.0, 2.0, 2.0], pbc=False)
+        assert check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(atoms)).passed
+
+    def test_triclinic_and_partial_periodicity(self):
+        triclinic = Atoms(
+            "O2",
+            positions=[[2.0, 2.0, 2.0], [4.0, 2.0, 2.0]],
+            cell=[[12.0, 0.0, 0.0], [1.5, 10.0, 0.0], [0.4, 0.8, 11.0]],
+            pbc=True,
+        )
+        triclinic_result = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(triclinic))
+        assert triclinic_result.status == "failed"
+        assert triclinic_result.details["contacts"][0]["distance_A"] == pytest.approx(2.0)
+
+        partial = Atoms(
+            "O2",
+            positions=[[0.2, 5.0, 5.0], [8.2, 5.0, 5.0]],
+            cell=[10.0, 10.0, 10.0],
+            pbc=[True, False, False],
+        )
+        partial_result = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(partial))
+        assert partial_result.status == "failed"
+        shift = partial_result.details["contacts"][0]["image_shift"]
+        assert abs(shift[0]) == 1
+        assert shift[1:] == [0, 0]
+        assert partial_result.details["contacts"][0]["distance_A"] == pytest.approx(2.0)
+
+    def test_two_hop_exemption_is_specific_to_the_bonded_image(self):
+        # O–C–O with the second C–O bond in the neighbouring cell. That image
+        # of the O···O pair is a bond angle. The other image, at the same
+        # distance, is not on that path.
+        crystal = MolecularCrystal.from_ase_atoms(
+            Atoms(
+                "OCO",
+                positions=[
+                    [1.16, 0.95, 5.0],
+                    [0.0, 0.0, 5.0],
+                    [1.16, 2.85, 5.0],
+                ],
+                cell=[10.0, 3.8, 10.0],
+                pbc=True,
+            )
+        )
+        result = check_nonbonded_contacts(crystal)
+        assert result.status == "failed"
+        oxygen_pairs = [row for row in result.details["contacts"] if row["symbols"] == ["O", "O"]]
+        assert len(oxygen_pairs) == 1
+        # The image joined by O–C–O is the bond angle and is exempt. The
+        # other image of the same pair, at the same distance, is reported.
+        assert oxygen_pairs[0]["image_shift"] == [0, 1, 0]
+        assert oxygen_pairs[0]["distance_A"] == pytest.approx(1.9, abs=0.05)
+
+    def test_invalid_floor_is_rejected_and_missing_radii_are_skipped(self):
+        crystal = _waters_oo(2.07)
+        with pytest.raises(ValueError, match="heavy_vdw_scale"):
+            check_nonbonded_contacts(crystal, heavy_vdw_scale=float("nan"))
+        with pytest.raises(ValueError, match="light_vdw_scale"):
+            check_nonbonded_contacts(crystal, light_vdw_scale=-0.1)
+        unknown = Atoms("X2", positions=[[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]], cell=[8, 8, 8], pbc=True)
+        missing = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(unknown))
+        assert missing.status == "skipped"
+        assert missing.details["reason"] in {"no_vdw_radii", "missing_vdw_radius"}
+        assert missing.details["missing_vdw_symbols"] == ["X"]
+        distant = Atoms(
+            "OX",
+            positions=[[0.0, 0.0, 0.0], [8.0, 0.0, 0.0]],
+            cell=[20.0, 20.0, 20.0],
+            pbc=True,
+        )
+        covered = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(distant))
+        assert covered.details["missing_vdw_symbols"] == ["X"]
+
+    def test_aggregate_accepts_a_floor_override(self):
+        report = sanity_check(_waters_oo(2.07), nonbonded_heavy_vdw_scale=0.2)
+        assert report["nonbonded_contacts"].passed
+
+    @pytest.mark.parametrize(
+        "name",
+        [
+            "298K-MPEP.cif",
+            "Acetaminophen_HXACAN.cif",
+            "BRCRIM10.cif",
+            "Cu.cif",
+            "DACMOR.cif",
+            "Diamond.cif",
+            "ISATIN.cif",
+            "MAP.cif",
+            "MAP_H.cif",
+            "NaCl.cif",
+            "OCHTET12.cif",
+            "P1_molecule.cif",
+            "PETN_PERYTN10.cif",
+            "PUBMUU03.cif",
+            "ZIF4-opted.cif",
+        ],
+    )
+    def test_ordered_examples_have_no_false_positive(self, name):
+        from pathlib import Path
+
+        from molcrys_kit.io.cif import read_mol_crystal
+
+        path = Path(__file__).resolve().parents[3] / "examples" / name
+        crystal = read_mol_crystal(str(path), attach_chemistry=False)
+        result = check_nonbonded_contacts(crystal)
+        assert result.status == "passed", result.message
+
+
+class TestCheckFormulaConsistencyStatus:
+    def test_missing_reference_is_skipped(self, simple_crystal):
+        result = check_formula_consistency(simple_crystal)
+        assert result.status == "skipped"
+        assert result.passed is True
+        assert result.details["mismatch_reason"] == "no_reference"
+
+    def test_unparsable_reference_is_skipped(self, simple_crystal):
+        result = check_formula_consistency(simple_crystal, reference_formula="@@@")
+        assert result.status == "skipped"
+        assert result.details["mismatch_reason"] == "parse_error"
+
+    def test_no_molecules_is_skipped(self):
+        atoms = Atoms(
+            symbols=[], positions=np.zeros((0, 3)), cell=[10.0, 10.0, 10.0], pbc=True
+        )
+        crystal = MolecularCrystal.from_ase_atoms(atoms)
+        result = check_formula_consistency(crystal)
+        assert result.status == "skipped"
+        assert result.details["mismatch_reason"] == "no_molecules"
+
+
 class TestCheckIntermolecularClash:
     def test_no_clash(self, simple_crystal):
         result = check_intermolecular_clash(simple_crystal)
@@ -309,7 +637,7 @@ class TestCheckTopologyPreservation:
 class TestSanityCheck:
     def test_default_all_checks(self, simple_crystal):
         report = sanity_check(simple_crystal)
-        assert len(report) == 6  # All single-crystal checks
+        assert len(report) == 7  # All single-crystal checks
         assert report.passed is True
 
     def test_select_checks(self, simple_crystal):
@@ -403,7 +731,7 @@ class TestRealStructureSmoke:
         report = sanity_check(cif_crystal)
         # We don't assert pass/fail — just that it doesn't crash and returns valid report
         assert isinstance(report, SanityReport)
-        assert len(report) == 6
+        assert len(report) == 7
         for r in report:
             assert isinstance(r, CheckResult)
             assert isinstance(r.passed, bool)
@@ -421,3 +749,35 @@ class TestRealStructureSmoke:
         assert isinstance(result, CheckResult)
         result = check_bond_distances(cif_crystal)
         assert isinstance(result, CheckResult)
+
+
+def _centred_hydrogen(heavy, half_bond, angle_deg=180.0):
+    """One hydrogen at ``half_bond`` from two ``heavy`` atoms, alone in a box."""
+    half = np.radians(angle_deg) / 2.0
+    arm = half_bond * np.array([np.sin(half), np.cos(half), 0.0])
+    mirrored = arm * [-1.0, 1.0, 1.0]
+    atoms = Atoms(
+        [heavy, "H", heavy],
+        positions=np.array([mirrored, np.zeros(3), arm]) + 6.0,
+        cell=[12.0, 12.0, 12.0],
+        pbc=True,
+    )
+    return MolecularCrystal.from_ase_atoms(atoms)
+
+
+@pytest.mark.parametrize(
+    "heavy, half_bond", [("O", 1.20), ("F", 1.13)], ids=["H5O2-core", "bifluoride"]
+)
+def test_a_centred_hydrogen_bond_is_not_a_nonbonded_contact(heavy, half_bond):
+    result = check_nonbonded_contacts(_centred_hydrogen(heavy, half_bond))
+    assert result.status == "passed", result.details["contacts"]
+
+
+@pytest.mark.parametrize(
+    "heavy, half_bond, angle",
+    [("O", 1.20, 130.0), ("C", 1.30, 180.0)],
+    ids=["heavy-atoms-too-close", "not-hydrogen-bond-elements"],
+)
+def test_other_hydrogens_between_two_atoms_are_still_screened(heavy, half_bond, angle):
+    result = check_nonbonded_contacts(_centred_hydrogen(heavy, half_bond, angle))
+    assert result.status == "failed"
