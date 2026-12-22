@@ -4,6 +4,9 @@
 
 ### Added
 
+- `identify_molecules` accepts `bond_filter(i, j)`, which vetoes individual
+  bonds, for callers that stored the grouping identifiers per atom. The default
+  is unchanged.
 - `group_disorder` (experimental, `molcrys_kit.analysis.disorder`) returns
   which partially occupied sites form which alternative of which assembly, the
   bonds that remain with their periodic images, and the conflicts found. CIF

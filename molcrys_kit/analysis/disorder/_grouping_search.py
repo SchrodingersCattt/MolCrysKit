@@ -28,9 +28,10 @@ _INCONSISTENT = (_NARROW, _UNSEPARATED)
 def assign(sites, geometry, members, assembly_id, budget):
     """Split one assembly into alternatives.
 
-    Returns ``(records, reasons, broken)``: the record of every site that has
-    alternatives, why the split is a compromise (empty when it is not), and
-    whether it is inconsistent rather than merely uncertain. Records are empty
+    Returns ``(records, reasons, broken, shared_site)``: the record of every
+    site that has alternatives, why the split is a compromise (empty when it is
+    not), whether it is inconsistent rather than merely uncertain, and whether
+    the alternatives are only species sharing one position. Records are empty
     when nothing competes.
     """
     classes: list[list[int]] = []
@@ -67,18 +68,19 @@ def assign(sites, geometry, members, assembly_id, budget):
     sets = list(images.values())
     by_symmetry = len(sets) > 1 and not set.intersection(*sets)
     # Species sharing one position have nothing to group, so nothing to report.
-    if all(
+    shared_site = all(
         geometry.near[i][j][1] < CONFIG["SAME_PLACE_A"]
         for i in members
         for j in geometry.clash[i]
-    ):
+    )
+    if shared_site:
         reasons, broken = [], False
     provenance = "symmetry" if by_symmetry else "inferred"
     records = {
         i: Record(assembly_id, alternative, provenance)
         for i, alternative in chosen.items()
     }
-    return records, reasons, broken
+    return records, reasons, broken, shared_site
 
 
 def _implausibility(geometry, classes, chosen) -> str | None:

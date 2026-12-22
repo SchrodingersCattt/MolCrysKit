@@ -123,12 +123,16 @@ class Assembly:
     ``assembly_id`` is the CIF assembly (``""`` when blank), ``site<n>`` for an
     inferred one, or a ``"+"`` join of merged ones. ``reason`` explains an
     ambiguity or a merge; it can be set while ``ambiguous`` is false.
+    ``shared_site`` marks an inferred assembly whose alternatives are only
+    different species on one position (a solid solution): there is no grouping
+    a user could have written differently.
     """
 
     assembly_id: str
     source: str
     ambiguous: bool = False
     reason: Optional[str] = None
+    shared_site: bool = False
 
 
 @dataclass(frozen=True)
@@ -257,6 +261,7 @@ def group_disorder(
 
     excluded: dict[tuple[int, int], str] = {}
     doubts: dict[str, list[str]] = {}
+    shared_names: set[str] = set()
     notes: dict[str, tuple[str, bool]] = {}
     periodic = bool(atoms.get_pbc().any())
     # Only inference and clashes between assemblies need the neighbour search.
@@ -267,7 +272,7 @@ def group_disorder(
             sites, _complete_cell(cell) if periodic else np.eye(3), atoms.get_pbc()
         )
         if periodic:
-            excluded, doubts = _infer(shared, sites, records)
+            excluded, doubts, shared_names = _infer(shared, sites, records)
         merged, overlaps, crowded, notes = reconcile(shared, records)
         excluded.update(dict.fromkeys(overlaps, "overlap"))
         excluded.update(dict.fromkeys(crowded, "crowded"))
@@ -296,7 +301,7 @@ def group_disorder(
     conflicts.update(excluded)
     return DisorderGrouping(
         sites=assignments,
-        assemblies=_assemblies(records, doubts, notes),
+        assemblies=_assemblies(records, doubts, notes, shared_names),
         bonds=bonds,
         conflicts=tuple(
             Conflict(left, right, conflicts[(left, right)])
@@ -395,7 +400,7 @@ def _tag_record(site: _Site) -> Optional[Record]:
 
 
 def _infer(shared, sites, records):
-    """Add the records geometry implies; return exclusions and doubts."""
+    """Add the records geometry implies; return exclusions, doubts, shared sites."""
     split_overlapping_images(shared, sites, records)
     pool = [
         index
@@ -404,7 +409,8 @@ def _infer(shared, sites, records):
     ]
     doubts: dict[str, list[str]] = {}
     if len(pool) < 2:
-        return {}, doubts
+        return {}, doubts, set()
+    shared_names: set[str] = set()
     geometry = Geometry(shared, pool)
     geometry.find_exclusions()
     taken = {record.assembly for record in records.values()}
@@ -415,7 +421,9 @@ def _infer(shared, sites, records):
         name = f"site{number}"
         while name in taken:
             name += "'"
-        found, reasons, broken = assign(sites, geometry, members, name, budget)
+        found, reasons, broken, same = assign(sites, geometry, members, name, budget)
+        if same:
+            shared_names.add(name)
         if broken and geometry.centres:
             if relaxed is None:
                 relaxed = Geometry(shared, pool, CONFIG["IMPOSSIBLE_ANGLE_CENTRE_DEG"])
@@ -431,10 +439,10 @@ def _infer(shared, sites, records):
         records.update(found)
         if found and reasons:
             doubts[name] = reasons
-    return excluded, doubts
+    return excluded, doubts, shared_names
 
 
-def _assemblies(records, doubts, notes) -> tuple[Assembly, ...]:
+def _assemblies(records, doubts, notes, shared_names) -> tuple[Assembly, ...]:
     provenances: dict[str, set[str]] = {}
     for index in sorted(records):
         record = records[index]
@@ -455,7 +463,13 @@ def _assemblies(records, doubts, notes) -> tuple[Assembly, ...]:
             reasons.append(note)
             ambiguous |= doubtful
         result.append(
-            Assembly(name, source, ambiguous, "; ".join(reasons) if reasons else None)
+            Assembly(
+                name,
+                source,
+                ambiguous,
+                "; ".join(reasons) if reasons else None,
+                name in shared_names,
+            )
         )
     return tuple(result)
 

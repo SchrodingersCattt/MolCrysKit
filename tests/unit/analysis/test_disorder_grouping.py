@@ -295,6 +295,7 @@ def test_solid_solution_is_not_reported_as_ambiguous():
     assert iron.alternative_id != nickel.alternative_id
     assert oxygen.alternative_id is None
     assert [a.ambiguous for a in grouping.assemblies] == [False]
+    assert all(a.shared_site for a in grouping.assemblies)
 
 
 def test_without_a_lattice_only_written_groups_apply():
@@ -516,3 +517,20 @@ def test_tetrahedron_written_as_one_assembly_per_hydrogen():
     assert set(around.values()) == {4}
     assert len(around) == 8 * 24
     _ids_decide(grouping)
+
+
+def test_bond_filter_applies_identifiers_in_one_pass():
+    """A consumer that stored the identifiers needs no second bond search."""
+    info = scan_cif_disorder(str(_COD / "cod_7005249.cif"))
+    grouping = group_disorder(info)
+    crystal = read_mol_crystal(str(_COD / "cod_7005249.cif")).to_ase()
+    del crystal.arrays["disorder_group"]
+    molecules = identify_molecules(crystal, bond_filter=grouping.may_bond)
+    expected = grouping.identify_molecules(crystal)
+    assert sorted(m.info["atom_indices"] for m in molecules) == sorted(
+        m.info["atom_indices"] for m in expected
+    )
+    assert len(identify_molecules(crystal)) < len(molecules)
+    assert not identify_molecules(crystal, bond_filter=lambda i, j: False)[0].info[
+        "bond_records"
+    ]
