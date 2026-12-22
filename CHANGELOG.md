@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Slab builders return a right-handed cell. For some planes the cell was
+  left-handed, and because a CIF stores no handedness the written slab was read
+  back as its mirror image, with chiral molecules turned into their enantiomers.
+
 ## 0.10.0 - 2026-12-17
 
 ### Added
