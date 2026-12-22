@@ -424,3 +424,95 @@ def test_membership_oracle_rejects_a_swapped_atom():
     copy[a], copy[b] = copy[b], copy[a]
     with pytest.raises(AssertionError):
         _assert_membership(grouping, atoms, copy)
+
+
+# ---------------------------------------------------------------------------
+# Disorder groups of different assemblies
+# ---------------------------------------------------------------------------
+
+
+def _neighbours(grouping, labels):
+    """Label of each atom -> labels it is bonded to, over all copies."""
+    found: dict[str, set] = {}
+    for bond in grouping.bonds:
+        found.setdefault(labels[bond.left], set()).add(labels[bond.right])
+        found.setdefault(labels[bond.right], set()).add(labels[bond.left])
+    return found
+
+
+def _cod(entry):
+    info = scan_cif_disorder(str(_COD / f"cod_{entry}.cif"))
+    return list(info.labels), group_disorder(info)
+
+
+def _ids_decide(grouping):
+    for bond in grouping.bonds:
+        left, right = grouping.sites[bond.left], grouping.sites[bond.right]
+        assert (
+            left.alternative_id is None
+            or right.alternative_id is None
+            or left.assembly_id != right.assembly_id
+            or left.alternative_id == right.alternative_id
+        )
+        assert grouping.may_bond(bond.left, bond.right)
+
+
+@pytest.mark.parametrize(
+    "entry, copies",
+    [
+        # Two BF4 orientations written as assembly A part 1 and B part 2.
+        ("7128430", {"B47A": "F48A F49A F50A F51A", "B47B": "F48B F49B F50B F51B"}),
+        # BF4 and ClO4 sharing one site: boron and chlorine coincide.
+        ("7005249", {"B34": "F35 F36 F37 F38", "Cl34": "O35 O36 O37 O38"}),
+    ],
+)
+def test_superimposed_assemblies_exclude_each_other(entry, copies):
+    labels, grouping = _cod(entry)
+    found = _neighbours(grouping, labels)
+    for centre, ligands in copies.items():
+        assert found[centre] == set(ligands.split())
+    _ids_decide(grouping)
+    merged = [a for a in grouping.assemblies if a.assembly_id == "A+B"]
+    assert [(a.source, a.ambiguous) for a in merged] == [("part", False)]
+    assert "too close to coexist" in merged[0].reason
+    assert {c.kind for c in grouping.conflicts} >= {"overlap"}
+
+
+def test_full_occupancy_centre_in_a_group_keeps_both_orientations():
+    labels, grouping = _cod("2204055")
+    # B2 is written in part 1 although it is fully occupied.
+    assert _neighbours(grouping, labels)["B2"] == {
+        f"F2{i}{s}" for i in (1, 2, 3, 4) for s in ("", "A")
+    }
+    for label, site in zip(labels, grouping.sites):
+        if label == "B2":
+            assert site.alternative_id is None
+    _ids_decide(grouping)
+
+
+def test_nested_assemblies_that_never_overlap_still_bond():
+    labels, grouping = _cod("2224887")
+    assert {a.assembly_id for a in grouping.assemblies} == {"A", "B", "C"}
+    assert _neighbours(grouping, labels)["B1"] >= {"F1A", "F1B", "F2A", "F2B"}
+    assert all(a.reason is None for a in grouping.assemblies)
+
+
+def test_tetrahedron_written_as_one_assembly_per_hydrogen():
+    """DAP-O4: assemblies B to E are the four H of one ammonium orientation."""
+    info = scan_cif_disorder(str(_COD.parent / "DAP-O4.cif"))
+    grouping = group_disorder(info)
+    symbols = info.symbols
+    around: dict[tuple, int] = {}
+    for bond in grouping.bonds:
+        for n, h in ((bond.left, bond.right), (bond.right, bond.left)):
+            site = grouping.sites[h]
+            if (
+                symbols[n] == "N"
+                and symbols[h] == "H"
+                and site.assembly_id == "B+C+D+E"
+            ):
+                key = (n, site.alternative_id)
+                around[key] = around.get(key, 0) + 1
+    assert set(around.values()) == {4}
+    assert len(around) == 8 * 24
+    _ids_decide(grouping)

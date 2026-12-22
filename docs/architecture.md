@@ -409,12 +409,18 @@ future input of the decision model. It does not feed the solver.
 - Within an assembly, two alternatives never bond. Different assemblies may
   bond, and every alternative bonds to ordered atoms. A negative group does not
   bond to its symmetry images.
+- Alternatives of different assemblies that hold atoms too close to coexist
+  exclude each other entirely. Their assemblies are merged (`A+B`), so the
+  identifiers still decide every bond, and the assembly's `reason` records it.
+  Alternatives of different assemblies without such a clash may bond.
 - A compromise or a near tie marks the assembly `ambiguous`. The flag is a
   heuristic in both directions.
 - Known limits: sites of different occupancy that belong to one alternative
-  (nested disorder) are separated; a file that gives the two parts of one
-  disorder different assembly labels lets them bond to each other; without a
-  periodic axis nothing is inferred.
+  (nested disorder) are separated; two groups of different assemblies that are
+  near but not within the clash distance still bond (for example F to F at
+  0.8 to 1.1 A); a metal site disordered inside one ligand orientation, and
+  some negative-group symmetry copies, cannot be written as merged
+  identifiers and lose bonds; without a periodic axis nothing is inferred.
 
 ## Periodic quotient graph
 

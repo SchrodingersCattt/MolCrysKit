@@ -13,6 +13,15 @@ Rules
 * A CIF disorder group (PART) is used as written and is never inferred. A
   positive group may bond to its symmetry images, unless the images lie on top
   of each other; a negative group does not bond to them.
+* Alternatives of *different* assemblies that hold atoms too close to
+  coexist (the overlap distance below, or two neighbours of a fully occupied
+  centre closer in angle than ``IMPOSSIBLE_ANGLE_CENTRE_DEG``) exclude each
+  other with all their atoms. Their assemblies are merged (``"A+B"``), so that
+  the identifiers alone still say who may bond; alternatives that bond and may
+  coexist share one (``"A/1+B/1"``). A fully occupied site that this would cut
+  off from a neighbour becomes ordered. The assembly's ``reason`` says so;
+  ``ambiguous`` is set only if two groups that could bond ended up apart.
+  Symmetry copies cannot always be listed this way; such bonds are lost.
 * Only partially occupied sites without a group are inferred, from geometry:
   sites that cannot both be occupied go to different alternatives, and the
   split that keeps the most plausible bonds and angles wins. Element names
@@ -69,6 +78,7 @@ from ...io.cif import (
 )
 from ...structures.crystal import MolecularCrystal
 from ._grouping_geometry import Geometry, SiteImages, split_overlapping_images
+from ._grouping_reconcile import reconcile
 from ._grouping_search import Record, assign
 
 try:
@@ -110,8 +120,9 @@ class Assembly:
     them, ``"symmetry"`` when they are symmetry images of each other (negative
     or self-overlapping groups, or an inferred split that follows the
     operations), and ``"inferred"`` when geometry alone separates them.
-    ``assembly_id`` is the CIF assembly (``""`` when blank) or, for an
-    inferred one, ``site<n>``. ``reason`` is set when ``ambiguous`` is true.
+    ``assembly_id`` is the CIF assembly (``""`` when blank), ``site<n>`` for an
+    inferred one, or a ``"+"`` join of merged ones. ``reason`` explains an
+    ambiguity or a merge; it can be set while ``ambiguous`` is false.
     """
 
     assembly_id: str
@@ -139,7 +150,8 @@ class Conflict:
 
     ``kind`` is ``"overlap"`` (too close to both be there), ``"crowded"``
     (both near a common centre, or two light atoms in contact, at a geometry
-    no molecule has), both found while inferring, or ``"dropped_bond"`` (within
+    no molecule has), found while inferring or between assemblies, or
+    ``"dropped_bond"`` (within
     bonding distance but in different alternatives of one assembly).
     """
 
@@ -245,8 +257,28 @@ def group_disorder(
 
     excluded: dict[tuple[int, int], str] = {}
     doubts: dict[str, list[str]] = {}
-    if sites and atoms.get_pbc().any():
-        excluded, doubts = _infer(atoms, sites, records)
+    notes: dict[str, tuple[str, bool]] = {}
+    periodic = bool(atoms.get_pbc().any())
+    # Only inference and clashes between assemblies need the neighbour search.
+    if sites and (periodic or len({r.assembly for r in records.values()}) > 1):
+        # Without a periodic axis the site coordinates are already Cartesian.
+        cell = np.asarray(atoms.get_cell(), dtype=float)
+        shared = SiteImages(
+            sites, _complete_cell(cell) if periodic else np.eye(3), atoms.get_pbc()
+        )
+        if periodic:
+            excluded, doubts = _infer(shared, sites, records)
+        merged, overlaps, crowded, notes = reconcile(shared, records)
+        excluded.update(dict.fromkeys(overlaps, "overlap"))
+        excluded.update(dict.fromkeys(crowded, "crowded"))
+        for index, record in records.items():
+            if index not in merged:
+                continue
+            found = doubts.pop(record.assembly, None)
+            if found is not None:
+                kept = doubts.setdefault(merged[index].assembly, [])
+                kept.extend(r for r in found if r not in kept)
+        records = merged
 
     assignments = tuple(
         SiteAssignment(
@@ -264,7 +296,7 @@ def group_disorder(
     conflicts.update(excluded)
     return DisorderGrouping(
         sites=assignments,
-        assemblies=_assemblies(records, doubts),
+        assemblies=_assemblies(records, doubts, notes),
         bonds=bonds,
         conflicts=tuple(
             Conflict(left, right, conflicts[(left, right)])
@@ -362,10 +394,8 @@ def _tag_record(site: _Site) -> Optional[Record]:
     return Record(assembly, site.group, "cif_part")
 
 
-def _infer(atoms, sites, records):
+def _infer(shared, sites, records):
     """Add the records geometry implies; return exclusions and doubts."""
-    cell = _complete_cell(np.asarray(atoms.get_cell(), dtype=float))
-    shared = SiteImages(sites, cell, atoms.get_pbc())
     split_overlapping_images(shared, sites, records)
     pool = [
         index
@@ -404,7 +434,7 @@ def _infer(atoms, sites, records):
     return excluded, doubts
 
 
-def _assemblies(records, doubts) -> tuple[Assembly, ...]:
+def _assemblies(records, doubts, notes) -> tuple[Assembly, ...]:
     provenances: dict[str, set[str]] = {}
     for index in sorted(records):
         record = records[index]
@@ -418,11 +448,14 @@ def _assemblies(records, doubts) -> tuple[Assembly, ...]:
             if "symmetry" in found
             else "inferred"
         )
-        reasons = doubts.get(name)
+        reasons = list(doubts.get(name, ()))
+        ambiguous = bool(reasons)
+        if name in notes:
+            note, doubtful = notes[name]
+            reasons.append(note)
+            ambiguous |= doubtful
         result.append(
-            Assembly(
-                name, source, bool(reasons), "; ".join(reasons) if reasons else None
-            )
+            Assembly(name, source, ambiguous, "; ".join(reasons) if reasons else None)
         )
     return tuple(result)
 
