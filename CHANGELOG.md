@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The `vacuum` of the slab builders is the minimum gap between the outermost
+  atoms of the slab and of its periodic image. It was added to the number of
+  layers times the interplanar spacing, so tall molecules on closely spaced
+  planes left less vacuum than requested, or overlapped their own image. Cells
+  that already had the requested gap are unchanged.
+
 ## 0.10.0 - 2026-12-17
 
 ### Added

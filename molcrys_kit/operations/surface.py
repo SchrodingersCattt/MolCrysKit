@@ -485,7 +485,8 @@ class TopologicalSlabGenerator:
         min_thickness : float, optional
             Minimum slab thickness in Angstroms.  Used when *layers* is None.
         vacuum : float
-            Vacuum thickness in Angstroms.
+            Minimum gap in Angstroms between the outermost atoms of the slab
+            and of its periodic image.
         center_slab : bool
             If True, vertically center the slab in the vacuum cell
             instead of anchoring the bottom at 0.05 Angstrom.
@@ -531,9 +532,14 @@ class TopologicalSlabGenerator:
         # Compute slab thickness
         slab_thickness = layers * d_spacing
 
-        # Define final orthogonal lattice: a, b as before, c = [0,0,slab_thickness+vacuum]
+        # Whole molecules can reach far beyond the layers their centroids sit in.
+        heights = np.concatenate([mol.get_positions()[:, 2] for mol in all_mols])
+        slab_extent = np.ptp(heights) if len(heights) else 0.0
+
+        # Define final orthogonal lattice: a, b as before, c along z, long enough
+        # for the requested vacuum between the outermost atoms.
         output_lattice = frame.rotated_lattice.copy()
-        output_lattice[2] = np.array([0, 0, slab_thickness + vacuum])
+        output_lattice[2] = np.array([0, 0, max(slab_thickness, slab_extent) + vacuum])
 
         # Center slab in XY: move geometric center to (0.5, 0.5) fractional
         all_positions = np.vstack([mol.get_positions() for mol in all_mols])
@@ -643,7 +649,8 @@ class TopologicalSlabGenerator:
         min_thickness : float, optional
             Minimum thickness of the slab in Angstroms. Used to calculate layers if layers is None.
         vacuum : float
-            Thickness of vacuum region to add above the slab (in Angstroms).
+            Minimum gap in Angstroms between the outermost atoms of the slab
+            and of its periodic image.
 
         Returns
         -------
@@ -1360,7 +1367,8 @@ def generate_topological_slab(
         Minimum thickness of the slab in Angstroms. If provided along with layers, layers will be used.
         If neither is provided, defaults to 3 layers.
     vacuum : float, optional
-        Thickness of vacuum region to add above the slab (in Angstroms, default: 10.0).
+        Minimum gap in Angstroms between the outermost atoms of the slab and of
+        its periodic image (default: 10.0).
 
     Returns
     -------

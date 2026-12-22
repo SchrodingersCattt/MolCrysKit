@@ -5,14 +5,17 @@ import json
 import numpy as np
 import pytest
 import warnings
+from ase import Atoms
 
 from molcrys_kit.io.cif import read_mol_crystal
 from molcrys_kit.operations.surface import (
     enumerate_terminations,
+    generate_topological_slab,
     generate_slabs_with_terminations,
     TerminationInfo,
 )
 from molcrys_kit.io.output import write_cif
+from molcrys_kit.structures.crystal import MolecularCrystal
 
 
 def example_cif_path():
@@ -148,9 +151,8 @@ def test_slab_topology_preserved():
 def test_slab_has_vacuum():
     """Generated slabs must have approximately the requested vacuum layer.
 
-    The cell height = d_spacing * layers + min_vacuum_size.  Atoms within
-    a layer can protrude up to ~2 Å beyond the crystallographic d_spacing
-    boundary, so actual_vacuum = cell_c - atom_extent >= min_vacuum - 2.
+    The cell height is at least the atom extent plus min_vacuum_size, so
+    actual_vacuum = cell_c - atom_extent >= min_vacuum up to round-off.
     """
     crystal = load_example_crystal()
     vacuum = 15.0
@@ -166,9 +168,25 @@ def test_slab_has_vacuum():
         all_z = np.vstack([m.get_positions() for m in slab.molecules])[:, 2]
         slab_thick = np.max(all_z) - np.min(all_z)
         actual_vacuum = c - slab_thick
-        assert actual_vacuum >= vacuum - 2.0, (
-            f"Vacuum too small: {actual_vacuum:.2f} < {vacuum - 2.0:.2f}"
+        assert actual_vacuum >= vacuum - 1e-9, (
+            f"Vacuum too small: {actual_vacuum:.2f} < {vacuum:.2f}"
         )
+
+
+@pytest.mark.parametrize("layers", [1, 2, 3])
+def test_vacuum_is_kept_when_molecules_are_taller_than_the_layers(layers):
+    """A 12 Å rod along z in a cell sheared so that (001) layers are 4 Å apart.
+
+    Oracle: analytic. The slab spans 12 + 4 * (layers - 1) Å, far more than the
+    4 * layers Å of its layers, and the requested gap must remain on top of it.
+    """
+    lattice = np.array([[9.0, 0.0, 0.0], [0.0, 9.0, 0.0], [4.0, 4.0, 4.0]])
+    rod = Atoms("C11", positions=[[2.0, 2.0, 1.2 * i] for i in range(11)])
+    crystal = MolecularCrystal(lattice, [rod])
+    slab = generate_topological_slab(crystal, (0, 0, 1), layers=layers, vacuum=15.0)
+    z = np.vstack([m.get_positions() for m in slab.molecules])[:, 2]
+    assert np.ptp(z) == pytest.approx(12.0 + 4.0 * (layers - 1), abs=1e-9)
+    assert slab.lattice[2, 2] - np.ptp(z) == pytest.approx(15.0, abs=1e-9)
 
 
 # ---------------------------------------------------------------------------
