@@ -16,6 +16,8 @@ from ..constants.config import (
     KEY_IMAGE_SHIFT,
     PERIODIC_COMPONENT_MAX_RING_SIZE,
     PERIODIC_NEIGHBOR_TOLERANCE_A,
+    TERMINAL_PLANE_MAX_PYRAMIDALITY,
+    TERMINAL_PLANE_MIN_SINE,
 )
 from ..structures.connectivity import classify_bond_role
 from ..structures.crystal import MolecularCrystal
@@ -190,6 +192,39 @@ def _with_image_atoms(symbols, positions, contacts, lattice):
         [positions[atom] + np.dot(shift, lattice) for atom, shift in keys]
     )
     return graph, image_positions
+
+
+def _substituent_plane_normal(graph, positions, atom_idx):
+    """Normal of the plane set by the substituents of a terminal atom's neighbor.
+
+    The two H on a terminal sp2 atom (=CH2, amide or aniline NH2) lie in the
+    plane of the atom it is bonded to. Return ``None`` when ``atom_idx`` has not
+    exactly one neighbor, or when that neighbor fixes no plane: no further
+    substituent, a collinear one, or a pyramidal or higher coordination.
+    """
+    neighbors = list(graph.neighbors(atom_idx))
+    if len(neighbors) != 1:
+        return None
+    pivot = neighbors[0]
+    others = [n for n in graph.neighbors(pivot) if n != atom_idx]
+    if len(others) not in (1, 2):
+        return None
+    directions = [
+        normalize_vector(positions[n] - positions[pivot]) for n in (atom_idx, *others)
+    ]
+    if len(others) == 1:
+        normal = np.cross(directions[0], directions[1])
+    else:
+        # The plane through the three unit bond vectors, and how far the pivot
+        # lies from it: 0 when planar, 1/3 for ideal tetrahedral angles.
+        normal = np.cross(directions[1] - directions[0], directions[2] - directions[0])
+    length = np.linalg.norm(normal)
+    if length < TERMINAL_PLANE_MIN_SINE:
+        return None
+    normal = normal / length
+    if len(others) == 2 and abs(normal @ directions[0]) > TERMINAL_PLANE_MAX_PYRAMIDALITY:
+        return None
+    return normal
 
 
 class HydrogenCompleter:
@@ -553,7 +588,15 @@ class HydrogenCompleter:
 
                 # Calculate positions for new hydrogen atoms
                 missing_vectors = get_missing_vectors(
-                    center_pos, neighbor_positions, geometry_type, bond_length=bond_len
+                    center_pos,
+                    neighbor_positions,
+                    geometry_type,
+                    bond_length=bond_len,
+                    plane_normal=(
+                        _substituent_plane_normal(graph, view_positions, atom_idx)
+                        if geometry_type == "trigonal_planar"
+                        else None
+                    ),
                 )
 
                 if len(missing_vectors) < num_h and matched_fragment is not None:
