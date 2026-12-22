@@ -665,6 +665,12 @@ DISORDER_GROUPING_CONFIG = {
     # interpenetrating tetrahedra can reach, below the 90 degrees of an
     # octahedron or a four-membered ring.
     "MIN_ANGLE_CENTRE_DEG": 78.0,
+    # Strongly distorted octahedra reach a little below that. When no
+    # consistent split exists with the limit above, only angles under this one
+    # are still ruled out. It stays above the 70.5 degrees of two
+    # interpenetrating tetrahedra and at the 72 degrees of a pentagonal
+    # bipyramid (IF7).
+    "IMPOSSIBLE_ANGLE_CENTRE_DEG": 72.0,
     # A three-membered ring is a real bond at the far end of a 60 degree angle.
     "RING_BOND_RATIOS": (0.92, 1.04),
     "RING_ANGLES_DEG": (55.0, 66.0),

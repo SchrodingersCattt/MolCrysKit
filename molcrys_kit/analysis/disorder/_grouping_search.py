@@ -20,12 +20,18 @@ class Record:
     provenance: str  # "cif_part", "symmetry" or "inferred"
 
 
+_NARROW = "the best split keeps an implausibly narrow bond angle"
+_UNSEPARATED = "no split separates every pair that cannot coexist"
+_INCONSISTENT = (_NARROW, _UNSEPARATED)
+
+
 def assign(sites, geometry, members, assembly_id, budget):
     """Split one assembly into alternatives.
 
-    Returns ``(records, reasons)``: the record of every site that has
-    alternatives, and why the split is a compromise (empty when it is not).
-    Records are empty when nothing competes.
+    Returns ``(records, reasons, broken)``: the record of every site that has
+    alternatives, why the split is a compromise (empty when it is not), and
+    whether it is inconsistent rather than merely uncertain. Records are empty
+    when nothing competes.
     """
     classes: list[list[int]] = []
     for i in sorted(members, key=lambda i: (-geometry.occ[i], i)):
@@ -39,8 +45,10 @@ def assign(sites, geometry, members, assembly_id, budget):
             classes.append([i])
     chosen: dict[int, str] = {}
     reasons: list[str] = []
+    broken = False
     for rank, group in enumerate(classes):
         colours, reason = _partition(sites, geometry, sorted(group), budget)
+        broken |= reason in _INCONSISTENT
         if reason and reason not in reasons:
             reasons.append(reason)
         for i, colour in colours.items():
@@ -48,6 +56,7 @@ def assign(sites, geometry, members, assembly_id, budget):
     implausible = _implausibility(geometry, classes, chosen)
     if implausible:
         reasons.append(implausible)
+        broken = True
     for i in list(chosen):
         # A site on a symmetry element is shared by the images it touches.
         if sites[i].site_symmetry_order > 1 and not geometry.clash[i]:
@@ -63,13 +72,13 @@ def assign(sites, geometry, members, assembly_id, budget):
         for i in members
         for j in geometry.clash[i]
     ):
-        reasons = []
+        reasons, broken = [], False
     provenance = "symmetry" if by_symmetry else "inferred"
     records = {
         i: Record(assembly_id, alternative, provenance)
         for i, alternative in chosen.items()
     }
-    return records, reasons
+    return records, reasons, broken
 
 
 def _implausibility(geometry, classes, chosen) -> str | None:
@@ -122,10 +131,10 @@ def _partition(sites, geometry, group, budget) -> tuple[dict[int, int], str | No
             return colours, reason
         fallback = fallback or colours
     if fallback is not None:
-        return fallback, "the best split keeps an implausibly narrow bond angle"
+        return fallback, _NARROW
     return (
         _least_conflicting(geometry, group, inside, limit),
-        "no split separates every pair that cannot coexist",
+        _UNSEPARATED,
     )
 
 

@@ -46,9 +46,11 @@ class SiteImages:
 class Geometry:
     """Neighbours and exclusions of the sites in ``pool``."""
 
-    def __init__(self, shared: SiteImages, pool) -> None:
+    def __init__(self, shared: SiteImages, pool, centre_angle=None) -> None:
         self.shared = shared
         self.pool = pool
+        #: narrowest angle two neighbours of a fully present centre may make
+        self.centre_angle = centre_angle or CONFIG["MIN_ANGLE_CENTRE_DEG"]
         self.elem, self.occ = shared.elem, shared.occ
         self.radius, self.metal = shared.radius, shared.metal
         #: atom -> {neighbour: (vector, distance)}, nearest image
@@ -165,7 +167,7 @@ class Geometry:
             ]
             excluded = False
             for i, j, angle in pairs:
-                if angle >= CONFIG["MIN_ANGLE_CENTRE_DEG"]:
+                if angle >= self.centre_angle:
                     continue
                 if self._ring_like(k, i, j, angle):
                     self.acute = [t for t in self.acute if t != (i, j, k)]

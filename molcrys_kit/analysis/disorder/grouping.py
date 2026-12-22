@@ -18,6 +18,11 @@ Rules
   split that keeps the most plausible bonds and angles wins. Element names
   enter only through covalent radii and the metal flag. Different species
   sharing one position (a solid solution) are alternatives of each other.
+* Around an atom that is certainly there, two neighbours closer in angle than
+  ``MIN_ANGLE_CENTRE_DEG`` are taken to exclude each other. If that leaves no
+  consistent split, the limit drops to ``IMPOSSIBLE_ANGLE_CENTRE_DEG``, the
+  usual angle terms choose among the splits, and the assembly is marked
+  ``ambiguous``.
 * The search is bounded and deterministic. When the answer is a compromise,
   or another one scores nearly as well, the assembly is marked ``ambiguous``.
   The flag is a heuristic: it can be raised for a correct split, and a wrong
@@ -76,6 +81,10 @@ __all__ = [
 ]
 
 _BLANK = ("", ".", "?")
+_DISTORTED = (
+    "a consistent split exists only if a strongly distorted angle around a "
+    "shared centre is accepted"
+)
 
 
 @dataclass(frozen=True)
@@ -364,15 +373,29 @@ def _infer(atoms, sites, records):
     geometry.find_exclusions()
     taken = {record.assembly for record in records.values()}
     budget = [CONFIG["TOTAL_NODE_LIMIT"]]
+    excluded = dict(geometry.excluded)
+    relaxed = None
     for number, members in enumerate(geometry.assemblies()):
         name = f"site{number}"
         while name in taken:
             name += "'"
-        found, reasons = assign(sites, geometry, members, name, budget)
+        found, reasons, broken = assign(sites, geometry, members, name, budget)
+        if broken and geometry.centres:
+            if relaxed is None:
+                relaxed = Geometry(shared, pool, CONFIG["IMPOSSIBLE_ANGLE_CENTRE_DEG"])
+                relaxed.find_exclusions()
+            retried = assign(sites, relaxed, members, name, budget)
+            # One alternative alone would mean that nothing competes after all.
+            if not retried[2] and len({r.alternative for r in retried[0].values()}) > 1:
+                found, reasons = retried[0], [_DISTORTED, *retried[1]]
+                inside = set(members)
+                for pair in [p for p in excluded if inside.issuperset(p)]:
+                    if pair not in relaxed.excluded:
+                        del excluded[pair]
         records.update(found)
         if found and reasons:
             doubts[name] = reasons
-    return dict(geometry.excluded), doubts
+    return excluded, doubts
 
 
 def _assemblies(records, doubts) -> tuple[Assembly, ...]:
