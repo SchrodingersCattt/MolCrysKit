@@ -8,7 +8,6 @@ from __future__ import annotations
 from dataclasses import replace
 
 import numpy as np
-from scipy.spatial import cKDTree
 
 from ...constants import get_atomic_radius, has_atomic_radius, is_metal_element
 from ...constants.config import DISORDER_GROUPING_CONFIG as CONFIG
@@ -22,6 +21,9 @@ class SiteImages:
     """
 
     def __init__(self, sites, lattice, pbc) -> None:
+        # SciPy is a desktop dependency; importing the package must not need it.
+        from scipy.spatial import cKDTree
+
         self.elem = [site.element for site in sites]
         self.occ = [site.occupancy for site in sites]
         radius = {

@@ -32,6 +32,7 @@ request with a linked issue, responsible owner, rationale and exit gate.
 | Molecule-wise path initialization (CoFrame, VC-CoFrame) | `operations/coframe.py` (`interpolate_coframe`) over `operations/interpolation.py` (`interpolate_crystal`, `interpolate_crystal_vc`, molecule matching) | `coframe.py` owns no matching, quaternion, lattice or minimum-image code. It validates inputs, selects a residual policy and records provenance; the rigid mode delegates to `interpolation.py` without changing its geometry, and the mode is never switched implicitly. A geometric initializer, separate from `kinematics/` and `operations/kinematic_*.py`. Naming, entry-point and baseline consolidation is open work in #290 |
 | Structure construction, editing and packing | `operations/` | Forward ASU and space-group construction, chemical editing, periodic chain construction, supercells and constrained packing are sibling workflows over the shared geometry; packing does not carry its own contact engine |
 | Disorder resolution and inference | `analysis/disorder/` | Occupancy and model inference stay distinct from coordinate packing |
+| Which sites form which alternative, and which contacts are bonds | `analysis/disorder/grouping.py` (experimental) | Distance bonds come from the molecule graph of `io/cif.py`. It chooses no realisation. The solver graph and `policy.py` still hold their own exclusivity rules, unchanged; making the decision model consume this grouping is tracked in #157 and #98, and those rules may be retired only after their regression structures pass through it |
 | Coordination-shell and polyhedron analysis | `analysis/packing_shell.py`, `analysis/polyhedron_network.py` | Local scientific policies and provenance; periodic connectivity mathematics comes from `periodic/` |
 | Crystallographic model building and refinement | `model_building/`, `refinement/` | Consume existing chemistry, symmetry, disorder and kinematic contracts (#261) |
 | User entry points and formats | `cli/`, `io/`, public exports and skills | Adapt domain models; do not implement new scientific kernels |
@@ -395,6 +396,25 @@ neither orientation. A ligand-shell query for the physical formula then
 returns no centre. Selecting the major component restores a drawable shell
 around that orientation. Ordered crystals take the same path and are
 unchanged, because they contain no exclusive family.
+
+### Site grouping (experimental)
+
+`group_disorder` in `analysis/disorder/grouping.py` answers, once per
+structure, which sites are ordered, which belong to the alternatives of which
+assembly, and which contacts are bonds. It serves viewers and is meant as the
+future input of the decision model. It does not feed the solver.
+
+- CIF disorder groups are used as written. Partial sites without one are
+  grouped from geometry by a bounded, deterministic search.
+- Within an assembly, two alternatives never bond. Different assemblies may
+  bond, and every alternative bonds to ordered atoms. A negative group does not
+  bond to its symmetry images.
+- A compromise or a near tie marks the assembly `ambiguous`. The flag is a
+  heuristic in both directions.
+- Known limits: sites of different occupancy that belong to one alternative
+  (nested disorder) are separated; a file that gives the two parts of one
+  disorder different assembly labels lets them bond to each other; without a
+  periodic axis nothing is inferred.
 
 ## Periodic quotient graph
 

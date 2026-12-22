@@ -50,8 +50,8 @@ from dataclasses import dataclass
 from typing import List, Optional
 
 import numpy as np
-from ase import Atoms
 
+from ...compat.atoms import _complete_cell
 from ...constants.config import (
     DISORDER_GROUPING_CONFIG as CONFIG,
     KEY_ASSEMBLY,
@@ -70,6 +70,11 @@ from ...io.cif import (
 from ...structures.crystal import MolecularCrystal
 from ._grouping_geometry import Geometry, SiteImages, split_overlapping_images
 from ._grouping_search import Record, assign
+
+try:
+    from ase import Atoms
+except ImportError:  # phone / minimal install
+    from ...compat.atoms import Atoms
 
 __all__ = [
     "Assembly",
@@ -240,7 +245,7 @@ def group_disorder(
 
     excluded: dict[tuple[int, int], str] = {}
     doubts: dict[str, list[str]] = {}
-    if sites and atoms.pbc.any():
+    if sites and atoms.get_pbc().any():
         excluded, doubts = _infer(atoms, sites, records)
 
     assignments = tuple(
@@ -327,8 +332,8 @@ def _read_sites(atoms: Atoms) -> list[_Site]:
     labels = arrays[KEY_LABEL] if KEY_LABEL in arrays else symbols
     sym_ops = column(KEY_SYM_OP_INDEX, 0)
     orders = column(KEY_SITE_SYMMETRY_ORDER, 1)
-    if atoms.pbc.any():
-        frac = np.linalg.solve(atoms.cell.complete().array.T, atoms.get_positions().T).T
+    if atoms.get_pbc().any():
+        frac = atoms.get_scaled_positions(wrap=False)
     else:
         frac = atoms.get_positions()
     return [
@@ -359,7 +364,8 @@ def _tag_record(site: _Site) -> Optional[Record]:
 
 def _infer(atoms, sites, records):
     """Add the records geometry implies; return exclusions and doubts."""
-    shared = SiteImages(sites, atoms.cell.complete().array, atoms.pbc)
+    cell = _complete_cell(np.asarray(atoms.get_cell(), dtype=float))
+    shared = SiteImages(sites, cell, atoms.get_pbc())
     split_overlapping_images(shared, sites, records)
     pool = [
         index
