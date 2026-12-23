@@ -12,4 +12,5 @@ formula, X-H distances, clashes, and component charge before accepting.
 `--no-formula-moiety` disables the CIF formula-moiety H-count correction.
 
 ---
-→ Return to [verification](./verification.md) after completing the edit.
+→ Add `--check` to verify the result. Use [verification](./verification.md) only
+for ensembles or when you cannot use it.

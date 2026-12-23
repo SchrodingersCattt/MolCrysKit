@@ -140,10 +140,3 @@ def test_analyze_edit_exits_one_and_prints_json(tmp_path):
 def test_unknown_edit_is_rejected(bulk):
     with pytest.raises(ValueError, match="Unknown edit"):
         check_edit(bulk, bulk, "polish")
-
-
-def test_quick_reference_is_one_page():
-    result = run("skills", "show", "operate-molecular-crystal", "--file", "references/quick-reference.md")
-    assert result.exit_code == 0
-    assert "--check" in result.output
-    assert len(result.output.split()) < 600

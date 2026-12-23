@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import textwrap
@@ -386,3 +387,19 @@ def test_skill_show_ignores_code_links_and_allows_directories(
         row["path"] == "references" and row["kind"] == "directory" for row in rows
     )
     assert all(row["path"] != "references/missing.md" for row in rows)
+
+
+def test_entry_points_name_existing_skills() -> None:
+    """The two places a newcomer looks first lead to real skills."""
+    import molcrys_kit
+
+    names = {skill.name for skill in skill_viewer.list_skills()}
+    help_text = CliRunner().invoke(main, ["--help"]).output
+    for text in (help_text, molcrys_kit.__doc__):
+        assert set(re.findall(r"mck skills show ([\w-]+)", text)) == names
+
+
+def test_common_edits_are_on_the_first_page() -> None:
+    page = CliRunner().invoke(main, ["skills", "show", "operate-molecular-crystal"]).output
+    for command in ("disorder", "add-h", "desolvate", "slab"):
+        assert re.search(rf"mck operate {command} .*--check", page)

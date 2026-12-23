@@ -4,8 +4,9 @@
 
 ### Added
 
-- The `operate-molecular-crystal` skill has a quick-reference page with the
-  common tasks, their commands and the Python calls they need.
+- The `operate-molecular-crystal` skill gives the common edits on its first
+  page, and a new page lists the Python calls for custom edits. `mck --help` and
+  the `molcrys_kit` docstring name the skills to start from.
 - `--check` on `mck operate disorder`, `add-h`, `desolvate` and `slab`, and
   `mck analyze edit BEFORE AFTER`, compare a written structure with its source
   and exit 1 when a check fails. The same report is available in Python as

@@ -11,46 +11,46 @@ or crystallographic metadata matters.
 For explicit install or source-change requests, read
 [installation](./references/installation.md); PyPI is the default.
 
-## Direct path
+## Common edits
 
-1. Start from the caller's structure. Do not install packages, read repository
-   docs, or run help commands as a preflight.
-2. For disorder, hydrogen, solvent removal or a slab, the
-   [quick reference](./references/quick-reference.md) is enough.
-   Read exactly one operation page for anything else:
-   - inspect, load flags, or `mck io info`: [inspect](./references/inspect.md)
-   - convert, extract, Mercury `.mryx`, or pymatgen:
-     [convert](./references/convert.md)
-   - translate, rotate, replace, `translate_atom`, or bond rotation:
-     [molecule edits](./references/molecule-edits.md)
-   - disorder replicas: [disorder](./references/disorder.md)
-   - disorder supercell assembly:
-     [disorder supercell](./references/disorder-supercell.md)
-   - add hydrogen: [add hydrogen](./references/add-h.md)
-   - remove solvent or guests: [desolvate](./references/desolvate.md)
-   - vacancy: [vacancy](./references/vacancy.md)
-   - slab: [slab](./references/slab.md)
-   - QM cluster: [cluster](./references/cluster.md)
-   - supercell: [supercell](./references/supercell.md)
-   - finite particle or periodic void:
-     [nanocluster and void](./references/nanocluster-and-void.md)
-   - reorientation: [reorient](./references/reorient.md)
-   - interpolation or path refinement:
-     [interpolate](./references/interpolate.md)
-   - transform cell: [transform cell](./references/transform-cell.md)
-   - periodic chains or bundle validation:
-     [periodic chains](./references/periodic-chains.md)
-   - forward construction, packing transfer, or typed chemical edits:
-     [forward construction](./references/forward-construction.md)
-3. Run the documented `mck operate ...`, `mck io ...`, `mck build ...`, or
-   public API directly. Use `--help` once only if that exact command rejects
-   an option.
-4. Pass `--check` where the command has it. Otherwise read
-   [verification](./references/verification.md) and validate the written
-   structure. Then report the output path and actual composition.
+```bash
+mck io molecules input.cif --json      # components, species_id, atom indices
+mck operate disorder input.cif -o ordered.cif --check
+mck operate add-h ordered.cif -o hydrogenated.cif --check
+mck operate desolvate input.cif -o dry.cif --targets H2O_1 --check
+mck operate slab bulk.cif -o slab.cif --miller 1 0 0 --min-thickness 15 --vacuum 15 --check
+```
 
-Read [runtime recovery](./references/runtime.md) only when `mck` is missing or
-the installed command reports a version/capability error.
+These need no further page. `--check` reads the written file back, compares it
+with the input and exits 1 on failure. When it passes, do not repeat it in a
+script; check only what the task asks beyond it, such as its `not checked` line.
+Open [disorder](./references/disorder.md), [add hydrogen](./references/add-h.md),
+[desolvate](./references/desolvate.md) or [slab](./references/slab.md) only for
+other options or when a check fails.
+
+## Other edits
+
+Read exactly one operation page, run the documented command, then validate the
+written file as [verification](./references/verification.md) says:
+
+- load flags or `mck io info`: [inspect](./references/inspect.md)
+- convert, extract, `.mryx`, pymatgen: [convert](./references/convert.md)
+- move, rotate or replace molecules, `translate_atom`, bond rotation:
+  [molecule edits](./references/molecule-edits.md)
+- disorder replicas in a supercell: [disorder supercell](./references/disorder-supercell.md)
+- [vacancy](./references/vacancy.md), [supercell](./references/supercell.md),
+  [reorient](./references/reorient.md), [transform cell](./references/transform-cell.md)
+- QM cluster: [cluster](./references/cluster.md)
+- finite particle or void: [nanocluster and void](./references/nanocluster-and-void.md)
+- interpolation or path refinement: [interpolate](./references/interpolate.md)
+- [periodic chains](./references/periodic-chains.md) and bundle validation
+- packing transfer or typed chemical edits:
+  [forward construction](./references/forward-construction.md)
+- anything no command covers: [Python API](./references/python.md)
+
+Do not install packages, read package source or run help commands as a
+preflight. Use `--help` once if a command rejects an option, and
+[runtime recovery](./references/runtime.md) if `mck` is missing or too old.
 
 ## Boundaries
 

@@ -50,8 +50,6 @@ _REPO_SCRIPT_RE = re.compile(
 
 # Support pages may mention several commands; workflow leaves stay thin.
 _SUPPORT_PAGES = {
-    # Deliberately spans the common edits on one page.
-    "references/quick-reference.md",
     "SKILL.md",
     "references/installation.md",
     "references/runtime.md",

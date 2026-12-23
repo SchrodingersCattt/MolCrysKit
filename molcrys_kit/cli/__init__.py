@@ -124,7 +124,11 @@ class _RootCommandGroup(_StructureCommandGroup):
 def main(verbose: bool = False, quiet: bool = False) -> None:
     """MolCrysKit command line tools.
 
-    New here? Start with `mck skills list`.
+    \b
+    Start here:
+      mck skills show operate-molecular-crystal   # edit or build a structure
+      mck skills show analyze-molecular-crystal   # measure or check a structure
+      mck skills show query-csd-structures        # search and export from the CSD
     """
     if verbose and quiet:
         raise click.UsageError("Use at most one of --verbose and --quiet.")

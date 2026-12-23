@@ -57,7 +57,7 @@ using the library; `docs/api.md` remains the deep API fallback.
 ```bash
 mck skills list --json
 mck skills show operate-molecular-crystal
-mck skills show operate-molecular-crystal --file references/quick-reference.md
+mck skills show operate-molecular-crystal --file references/python.md
 mck skills tree query-csd-structures
 mck skills tree --all
 mck skills show analyze-molecular-crystal --all
