@@ -2,8 +2,28 @@
 
 ## Unreleased
 
+### Added
+
+- `identify_molecules` accepts `bond_filter(i, j)`, which vetoes individual
+  bonds, for callers that stored the grouping identifiers per atom. The default
+  is unchanged.
+- `group_disorder` (experimental, `molcrys_kit.analysis.disorder`) returns
+  which partially occupied sites form which alternative of which assembly, the
+  bonds that remain with their periodic images, and the conflicts found. CIF
+  disorder groups are used as written; groups of different assemblies that
+  hold atoms too close to coexist exclude each other and are merged; only
+  partial sites without a group are inferred from geometry, with uncertain
+  assemblies marked `ambiguous`.
+  `DisorderGrouping.identify_molecules` builds molecules from those bonds. No
+  existing function or default changes: the solver, replicas, policies and
+  `identify_molecules` behave as before.
+
 ### Fixed
 
+- `add_hydrogens` places the two H on a terminal sp2 atom (`=CH2`, amide or
+  aniline `NH2`) in the plane of the atom it is bonded to. The plane was taken
+  from the Cartesian z axis, so the H could be twisted out of the double-bond
+  plane by an angle that depended on the orientation of the molecule.
 - Slab builders return a right-handed cell. For some planes the cell was
   left-handed, and because a CIF stores no handedness the written slab was read
   back as its mirror image, with chiral molecules turned into their enantiomers.

@@ -493,6 +493,7 @@ MolCrysKit provides functionality to add hydrogen atoms to molecular crystals ba
 ### Key Features:
 - Automatic determination of hydrogen atom positions based on coordination geometry
 - Support for common coordination geometries (tetrahedral, trigonal pyramidal, bent, etc.)
+- The two H on a terminal sp2 atom (`=CH2`, amide or aniline `NH2`) are placed in the plane of the atom it is bonded to, whatever the orientation of the molecule in the cell. If that atom fixes no plane, for example because it is pyramidal, the plane is arbitrary
 - Customizable rules for specific atom types
 - Configurable bond lengths for different atom pairs
 - Preservation of molecular topology during hydrogen completion

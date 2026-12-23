@@ -5,7 +5,7 @@ This module provides functionality to parse CIF files into MolecularCrystal obje
 It includes tools for handling disorder information and identifying molecular units.
 """
 
-from typing import Dict, Iterable, Iterator, List, Optional, Tuple
+from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 import base64
 import copy
 import json
@@ -451,6 +451,7 @@ def _build_molecule_graph(
     bond_scale: float = 1.0,
     explicit_bonds: Optional[List[Tuple[int, int]]] = None,
     explicit_bonds_only: bool = False,
+    bond_filter: Optional[Callable[[int, int], bool]] = None,
 ) -> nx.Graph:
     """Build molecule membership and periodic-image bond provenance.
 
@@ -576,6 +577,12 @@ def _build_molecule_graph(
         count=len(d_list),
     )
     accepted = d_list < thresholds * bond_scale
+    if bond_filter is not None:
+        accepted &= np.fromiter(
+            (bool(bond_filter(int(i), int(j))) for i, j in zip(i_list, j_list)),
+            dtype=bool,
+            count=len(d_list),
+        )
 
     canonical_records = {}
     for i, j, D_vec, shift in zip(
@@ -653,6 +660,7 @@ def _build_molecule_graph(
                 and right not in excluded
                 # An atom bonds itself only through another image.
                 and (left != right or np.any(edge_attributes.get("image_shift", 0)))
+                and (bond_filter is None or bond_filter(left, right))
             ):
                 continue
             if left > right:
@@ -815,6 +823,7 @@ def identify_molecules(
     *,
     disorder_policy: str = "as_refined",
     explicit_bonds_only: bool = False,
+    bond_filter: Optional[Callable[[int, int], bool]] = None,
 ) -> List[CrystalMolecule]:
     """
     Identify discrete molecular units using robust vector-based unwrapping.
@@ -844,6 +853,10 @@ def identify_molecules(
 
     ``explicit_bonds_only=True`` skips distance-based perception, so only
     ``explicit_bonds`` connect atoms.
+
+    ``bond_filter(i, j)`` may veto the bond between two atom indices, whether
+    it was perceived or given in ``explicit_bonds``. It only removes bonds: the
+    disorder-group rule above still applies.
     """
     from ..constants.config import (
         KEY_ASSEMBLY,
@@ -861,6 +874,7 @@ def identify_molecules(
         bond_scale=bond_scale,
         explicit_bonds=explicit_bonds,
         explicit_bonds_only=explicit_bonds_only,
+        bond_filter=bond_filter,
     )
     components = _component_atom_indices(
         crystal_graph,
