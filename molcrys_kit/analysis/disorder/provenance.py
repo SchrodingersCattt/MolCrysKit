@@ -2,15 +2,51 @@
 
 from __future__ import annotations
 
+import operator
+import secrets
 from dataclasses import dataclass, field
 from typing import Any, List, Optional
 
 from .symmetry_audit import ParentSymmetryAudit
 
 
+def resolve_random_seed(random_seed: Any) -> Any:
+    """Return the seed a ``method='random'`` call uses.
+
+    ``None`` becomes a 32-bit integer from the operating system's entropy
+    source, so that the run can be recorded and repeated; the global
+    ``random`` state is not read or changed.  Integer-like seeds are returned
+    as ``int``; any other seed accepted by ``random.Random`` is kept as is.
+    """
+    if random_seed is None:
+        return secrets.randbits(32)
+    try:
+        return operator.index(random_seed)
+    except TypeError:
+        return random_seed
+
+
+def _package_version() -> str:
+    from ... import __version__
+
+    return __version__
+
+
 @dataclass(frozen=True)
 class DisorderProvenance:
-    """Source-site audit trail for one ordered disorder replica."""
+    """Source-site audit trail for one ordered disorder replica.
+
+    ``kept_indices`` identifies the structure exactly: they are the source
+    sites of this replica.  ``random_seed`` only reproduces the draw, and only
+    with the same input, the same options and the same molcrys_kit version.
+
+    ``random_seed``, ``replica_index`` and ``requested_count`` are set for
+    ``method='random'`` and are ``None`` otherwise.  Calling the generator
+    again with ``generate_count=requested_count`` and
+    ``random_seed=random_seed`` returns this structure at position
+    ``replica_index`` (0-based position in the returned list, counted after
+    all filtering).
+    """
 
     kept_indices: List[int]
     dropped_indices: List[int]
@@ -36,6 +72,10 @@ class DisorderProvenance:
     realized_assignment: Optional[dict[str, Optional[str]]] = None
     constraint_status: Optional[str] = None
     violated_constraints: tuple[dict[str, Any], ...] = ()
+    random_seed: Optional[int] = None
+    replica_index: Optional[int] = None
+    requested_count: Optional[int] = None
+    molcrys_kit_version: Optional[str] = None
 
     def to_dict(self) -> dict[str, Any]:
         payload = {
@@ -53,6 +93,10 @@ class DisorderProvenance:
             "symmetry_audit": (
                 None if self.symmetry_audit is None else self.symmetry_audit.to_dict()
             ),
+            "random_seed": self.random_seed,
+            "replica_index": self.replica_index,
+            "requested_count": self.requested_count,
+            "molcrys_kit_version": self.molcrys_kit_version,
         }
         if self.realized_assignment is not None:
             payload["requested_assignment"] = (

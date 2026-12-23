@@ -36,8 +36,8 @@ MOIETY_LINE = "_chemical_formula_moiety 'H2 O'\n"
 Z_LINE = "_cell_formula_units_Z 1\n"
 
 # Reference output of the fixture (identical on desktop and lightweight installs).
-RANDOM_KEPT = [(0, 1, 2), (0, 1, 2), (0, 3, 4), (0, 1, 2), (0, 1, 2)]
-RANDOM_KEPT_INDEPENDENT = [(0, 1, 2), (0, 1, 2), (0, 1, 4), (0, 2, 3), (0, 2, 3)]
+RANDOM_KEPT = [(0, 3, 4), (0, 1, 2)]
+RANDOM_KEPT_INDEPENDENT = [(0, 1, 4), (0, 1, 2), (0, 2, 3), (0, 3, 4)]
 ENUMERATE_KEPT = [(0, 1, 2), (0, 3, 4)]
 ENUMERATE_KEPT_INDEPENDENT = [(0, 1, 2), (0, 2, 3), (0, 1, 4), (0, 3, 4)]
 
@@ -91,11 +91,10 @@ def test_fixture_metadata_on_both_readers(reader):
     assert info.z_value == 1
 
 
-def test_fixture_random_candidates_keep_duplicates(reader):
+def test_fixture_random_candidates_are_distinct(reader):
     kept = _run(str(FIXTURE), method="random", generate_count=5, random_seed=42)
-    # Random sampling may legitimately repeat a candidate; do not de-duplicate.
+    # Only two candidates exist, so five requested give two, not repeats.
     assert kept == RANDOM_KEPT
-    assert len(set(kept)) < len(kept)
 
 
 def test_fixture_independent_assemblies_option(reader):
@@ -154,31 +153,31 @@ def test_strict_formula_requires_metadata(reader, tmp_path):
 # --------------------------------------------------------------------------
 
 VARIANTS = {
-    "normal": (MOIETY_LINE, Z_LINE, "H2 O", 1, 5),
-    "double_quoted": ('_chemical_formula_moiety "H2 O"\n', Z_LINE, "H2 O", 1, 5),
+    "normal": (MOIETY_LINE, Z_LINE, "H2 O", 1, 2),
+    "double_quoted": ('_chemical_formula_moiety "H2 O"\n', Z_LINE, "H2 O", 1, 2),
     "multiline_text": (
         "_chemical_formula_moiety\n;\nH2\nO\n;\n",
         Z_LINE,
         "H2 O",
         1,
-        5,
+        2,
     ),
     "multiline_blank_indented": (
         "_chemical_formula_moiety\n;\n  H2\n\n    O\n;\n",
         Z_LINE,
         "H2 O",
         1,
-        5,
+        2,
     ),
     "case_variants": (
         "_CHEMICAL_Formula_Moiety 'H2 O'\n",
         "_Cell_Formula_Units_z 1\n",
         "H2 O",
         1,
-        5,
+        2,
     ),
-    "z_with_su": (MOIETY_LINE, "_cell_formula_units_Z 1(1)\n", "H2 O", 1, 5),
-    "z_integral_float": (MOIETY_LINE, "_cell_formula_units_Z 1.0\n", "H2 O", 1, 5),
+    "z_with_su": (MOIETY_LINE, "_cell_formula_units_Z 1(1)\n", "H2 O", 1, 2),
+    "z_integral_float": (MOIETY_LINE, "_cell_formula_units_Z 1.0\n", "H2 O", 1, 2),
     "missing": ("", "", None, None, 2),
     "unknown_question": (
         "_chemical_formula_moiety ?\n",

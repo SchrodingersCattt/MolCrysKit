@@ -280,7 +280,7 @@ The [DisorderSolver](../molcrys_kit/analysis/disorder/solver.py) implements the 
 
 - Groups atoms into rigid bodies based on disorder group and assembly information
 - Implements a greedy algorithm to select groups with high occupancy weights and low conflict degrees
-- Samples PART/SP alternatives by occupancy with `method="random"` to generate reproducible ensembles when a seed is provided
+- Draws distinct PART/SP combinations by occupancy with `method="random"` and records the seed in `DisorderProvenance` ([random replicas and seeds](disorder-integrity.md#random-replicas-and-seeds))
 - Enumerates Cartesian products of independent PART/SP alternatives with `method="enumerate"`
 - Reconstructs complete molecular crystals from the selected atom sets
 

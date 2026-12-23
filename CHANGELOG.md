@@ -12,6 +12,21 @@
   and exit 1 when a check fails. The same report is available in Python as
   `molcrys_kit.analysis.check_edit`. Without `--check` the commands
   behave as before.
+- `DisorderProvenance` records `random_seed`, `replica_index`,
+  `requested_count` and `molcrys_kit_version` (in `to_dict()`, the
+  `--report` JSON and extxyz). `random` with no seed draws one and records
+  it, and `mck operate disorder --method random` prints it.
+
+### Fixed
+
+- **Results for a given `random` seed change.** `method="random"` returned the
+  `optimal` structure as its first replica, so a call for one structure (the
+  default) always returned `optimal`, whatever the seed. Every replica is now
+  an occupancy-weighted draw.
+- `random` no longer returns the same structure twice (formula filtering
+  sampled with replacement, and unsound draws were replaced by the first
+  replica). It can now return fewer than `generate_count`, with a warning.
+  Unsound NH4 draws are counted as NH4 molecules.
 
 ## 0.10.1 - 2026-12-23
 

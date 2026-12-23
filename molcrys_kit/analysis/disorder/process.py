@@ -9,6 +9,7 @@ from typing import List, Optional, Tuple, Union
 from ...structures.crystal import MolecularCrystal
 from .graph import DisorderGraphBuilder
 from .solver import DisorderSolver
+from .provenance import resolve_random_seed
 from .ice_rules import order_hydrogen_bond_networks
 from ...io.cif import _pymatgen_cif_parser, scan_cif_disorder, DisorderInfo
 
@@ -49,17 +50,33 @@ def generate_ordered_replicas_from_disordered_sites(
     filepath : str, optional
         Path to the CIF file.  Used when ``crystal`` is *None*.
     generate_count : int
-        Number of structures to generate for 'random', and a top-N cap for
-        'enumerate' when positive.
+        For 'random', the maximum number of distinct structures to draw (1 if
+        not positive); for 'enumerate', a top-N cap when positive.  Ignored by
+        'optimal'.
     method : str
         'optimal' for single best structure, 'random' for occupancy-weighted
         sampling, or 'enumerate' for deterministic PART/SP alternative
-        enumeration.  ``optimal`` may return a packing whose space group is a
+        enumeration.  Every 'random' replica is a draw, including the first:
+        the ``optimal`` structure appears only if it is drawn.  The replicas of
+        one call are distinct but are NOT a uniform sample of configurations,
+        and fewer than ``generate_count`` are returned (with a warning) when
+        no more are found.  A draw is rejected when it does not match a
+        parseable declared formula, has a contact below 0.65 A or has fewer
+        NH4 molecules than ``optimal``; if every candidate fails, the
+        best ones are returned with a warning.  Where the file declares no
+        usable formula nothing else checks composition, so verify drawn
+        replicas.  ``optimal`` may return a packing whose space group is a
         subgroup of the parent group when exclusive components are related by
         a mirror or other parent operation; see each replica's
         ``disorder_provenance``.
     random_seed : int, optional
-        Seed forwarded to 'random' mode for reproducible ensembles.
+        Seed for 'random' mode; ignored otherwise.  When None, a new 32-bit
+        seed is drawn from system entropy.  The seed used is recorded in each
+        replica's ``disorder_provenance`` with ``replica_index``,
+        ``requested_count`` and ``molcrys_kit_version``; passing it back with
+        the same input, options and version returns the same list, and a
+        smaller ``generate_count`` returns its first items.  A seed does not
+        identify a structure across versions; ``kept_indices`` does.
     return_kept_indices : bool, optional
         When True, return ``(crystal, kept_indices)`` tuples.
     coupled : bool, optional
@@ -127,6 +144,10 @@ def generate_ordered_replicas_from_disordered_sites(
             "Either 'filepath' (CIF path) or 'crystal' (MolecularCrystal) "
             "must be provided."
         )
+
+    if method == "random":
+        # Resolve once so that both solver paths record the same seed.
+        random_seed = resolve_random_seed(random_seed)
 
     # Proton-disordered hydrogen-bond networks (ice rules) have their own
     # exact solver; None means there is none and nothing below changes.

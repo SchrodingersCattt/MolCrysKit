@@ -52,6 +52,7 @@ from ...geometry.neighbors import iter_neighbor_images
 from .diagnostics import UnresolvedDisorderWarning, check_valence_completeness
 from .graph import DisorderGraphBuilder
 from .info import DisorderInfo
+from .provenance import resolve_random_seed
 from .solver import DisorderSolver, _symmetry_consistent_failure
 from .symmetry_audit import audit_parent_symmetry
 
@@ -645,6 +646,11 @@ def order_hydrogen_bond_networks(
             stacklevel=3,
         )
 
+    seed = None
+    if method == "random":
+        seed = random_seed = resolve_random_seed(random_seed)
+    has_formula = bool(info.formula_moiety and info.z_value)
+
     fillings = solve_networks(networks, method, num_structures, random_seed)
 
     graph = nx.Graph()
@@ -660,8 +666,15 @@ def order_hydrogen_bond_networks(
         )
         reduced_graph = builder.build()
         general = DisorderSolver(reduced, reduced_graph, lattice, coupled=coupled)
+        rest_count = num_structures
+        if method == "random" and has_formula:
+            # The formula is only checked on the full cell below; keep spare
+            # choices for the other sites.  The first ones do not change.
+            rest_count = max(
+                num_structures or 1, DISORDER_CONFIG["FORMULA_FILTER_ENUM_CAP"]
+            )
         results = general.solve(
-            num_structures=num_structures,
+            num_structures=rest_count,
             method=method,
             random_seed=random_seed,
             return_kept_indices=True,
@@ -694,16 +707,17 @@ def order_hydrogen_bond_networks(
                 itertools.product(range(len(fillings)), range(len(others))),
             )
         )
-    candidates = [
-        sorted(set(others[j]).union(fillings[i]))
-        for i, j in itertools.islice(pairs, target)
-    ]
+    ordered_pairs = (sorted(set(others[j]).union(fillings[i])) for i, j in pairs)
+    candidates = list(itertools.islice(ordered_pairs, target))
 
     solver = DisorderSolver(info, graph, lattice, coupled=coupled)
     solver._resolved_to_one = frozenset(sites)
 
-    if info.formula_moiety and info.z_value and solver._parse_expected_element_totals():
+    if has_formula and solver._parse_expected_element_totals():
         valid = [c for c in candidates if solver._is_formula_valid(c)]
+        if method == "random" and disordered and len(valid) < target:
+            more = (c for c in ordered_pairs if solver._is_formula_valid(c))
+            valid += list(itertools.islice(more, target - len(valid)))
         if valid:
             candidates = valid
         else:
@@ -736,7 +750,7 @@ def order_hydrogen_bond_networks(
         candidates, audits = map(list, zip(*kept_pairs))
 
     replicas = []
-    for kept, audit in zip(candidates, audits):
+    for index, (kept, audit) in enumerate(zip(candidates, audits)):
         provenance = solver._build_provenance(
             kept, method, symmetry_audit=symmetry_audit, prepared_audit=audit
         )
@@ -748,6 +762,13 @@ def order_hydrogen_bond_networks(
                 "cell dipole not constrained",
             ),
         )
+        if method == "random":
+            provenance = replace(
+                provenance,
+                random_seed=seed,
+                replica_index=index,
+                requested_count=max(1, num_structures or 1),
+            )
         crystal = solver._reconstruct_crystal(kept, disorder_provenance=provenance)
         for issue in check_valence_completeness(crystal, info):
             warnings.warn(

@@ -81,8 +81,8 @@ def _parse_cap_bond_lengths(entries: tuple[str, ...]) -> dict[str, float]:
 @click.argument("input", type=click.Path(exists=True, dir_okay=False, path_type=Path))
 @click.option("-o", "--output", required=True, type=click.Path(dir_okay=False, path_type=Path), help="Output file or file stem.")
 @click.option("--method", type=click.Choice(["optimal", "random", "enumerate"]), default="optimal", show_default=True)
-@click.option("--count", type=int, default=1, show_default=True, help="Number of structures for random/enumerate modes.")
-@click.option("--seed", type=int, default=None, help="Random seed for random mode.")
+@click.option("--count", type=int, default=1, show_default=True, help="Number of structures for random/enumerate modes (random: at most this many distinct ones).")
+@click.option("--seed", type=int, default=None, help="Random seed for random mode; drawn and printed when omitted.")
 @click.option(
     "--coupled",
     is_flag=True,
@@ -154,6 +154,8 @@ def disorder(
     except ValueError as exc:
         raise click.ClickException(str(exc)) from exc
     crystals = [item[0] if isinstance(item, tuple) else item for item in replicas]
+    if method == "random" and seed is None:
+        _echo_random_seed(crystals)
     from molcrys_kit.io.cif import DisorderInfo
 
     partial_counts = [
@@ -182,7 +184,9 @@ def disorder(
                 payload = dict(provenance)
             else:
                 payload = {"repr": str(provenance)}
-            rows.append({"replica_index": index, **payload, "remaining_partial_occupancy_sites": partial_count})
+            # The row index applies to every method; provenance records
+            # replica_index for random draws only.
+            rows.append({**payload, "replica_index": index, "remaining_partial_occupancy_sites": partial_count})
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(json.dumps(rows, indent=2), encoding="utf-8")
         click.echo(f"Wrote {report_path}")
@@ -190,6 +194,13 @@ def disorder(
     echo_paths(written)
     if check:
         check_written_edit(input, written, "disorder")
+
+
+def _echo_random_seed(crystals) -> None:
+    """Print the seed of an unseeded ``--method random`` run."""
+    if crystals:
+        seed = crystals[0].disorder_provenance.random_seed
+        click.echo(f"Random seed: {seed} (pass --seed {seed} to repeat this run)")
 
 
 def _parse_rule(rule_str: str) -> Dict:
@@ -946,6 +957,8 @@ def disorder_supercell(
             raise click.ClickException(str(exc)) from exc
         raise
     crystals = [item[0] if isinstance(item, tuple) else item for item in replicas]
+    if method == "random" and seed is None:
+        _echo_random_seed(crystals)
     try:
         from molcrys_kit.operations import assemble_replica_supercell
 
