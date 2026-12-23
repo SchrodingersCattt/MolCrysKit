@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `mck quickref` prints the common tasks and their commands on one page.
+- `--check` on `mck operate disorder`, `add-h`, `desolvate` and `slab`, and
+  `mck analyze edit BEFORE AFTER`, compare a written structure with its source
+  and exit 1 when a check fails. The same report is available in Python as
+  `molcrys_kit.analysis.check_edit`. Without `--check` the commands
+  behave as before.
+
 ## 0.10.1 - 2026-12-23
 
 ### Added

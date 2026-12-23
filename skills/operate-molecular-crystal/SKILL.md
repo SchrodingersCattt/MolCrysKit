@@ -15,7 +15,10 @@ For explicit install or source-change requests, read
 
 1. Start from the caller's structure. Do not install packages, read repository
    docs, or run help commands as a preflight.
-2. Read exactly one operation page:
+2. For disorder, hydrogen, solvent removal or a slab, the
+   [quick reference](./references/quick-reference.md) is enough; it is also
+   what `mck quickref` prints.
+   Read exactly one operation page for anything else:
    - inspect, load flags, or `mck io info`: [inspect](./references/inspect.md)
    - convert, extract, Mercury `.mryx`, or pymatgen:
      [convert](./references/convert.md)
@@ -43,8 +46,9 @@ For explicit install or source-change requests, read
 3. Run the documented `mck operate ...`, `mck io ...`, `mck build ...`, or
    public API directly. Use `--help` once only if that exact command rejects
    an option.
-4. Read [verification](./references/verification.md), validate the written
-   structure, then report the output path and actual composition.
+4. Pass `--check` where the command has it. Otherwise read
+   [verification](./references/verification.md) and validate the written
+   structure. Then report the output path and actual composition.
 
 Read [runtime recovery](./references/runtime.md) only when `mck` is missing or
 the installed command reports a version/capability error.

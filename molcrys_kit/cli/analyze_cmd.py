@@ -7,6 +7,7 @@ from pathlib import Path
 import click
 
 from ._common import (
+    check_written_edit,
     INDEPENDENT_ASSEMBLIES,
     STRICT_FORMULA,
     collect_occupancies,
@@ -988,7 +989,36 @@ def net_topology(
             )
 
 
+@click.command("edit")
+@click.argument("before", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.argument("after", type=click.Path(exists=True, dir_okay=False, path_type=Path))
+@click.option("--edit", type=click.Choice(["disorder", "add-h", "desolvate", "slab"]), required=True, help="What was done to BEFORE.")
+@click.option("--miller", nargs=3, type=int, default=None, metavar="H K L", help="Requested slab plane, in the axes of BEFORE.")
+@click.option("--vacuum", type=float, default=None, help="Requested minimum slab vacuum in Angstrom.")
+@click.option("--min-thickness", type=float, default=None, help="Requested minimum slab thickness in Angstrom.")
+@click.option("--json", "as_json", is_flag=True, help="Print JSON instead of text.")
+def edit_cmd(
+    before: Path,
+    after: Path,
+    edit: str,
+    miller: tuple[int, int, int] | None,
+    vacuum: float | None,
+    min_thickness: float | None,
+    as_json: bool,
+) -> None:
+    """Check an edited structure AFTER against its source BEFORE.
+
+    Exits 1 when a check fails.
+    """
+    if edit != "slab" and (miller or vacuum is not None or min_thickness is not None):
+        raise click.UsageError("--miller, --vacuum and --min-thickness apply only to --edit slab.")
+    check_written_edit(
+        before, [after], edit, as_json=as_json, miller=miller, vacuum=vacuum, min_thickness=min_thickness
+    )
+
+
 def register_analyze_commands(group: click.Group) -> None:
+    group.add_command(edit_cmd)
     group.add_command(summary)
     group.add_command(bfdh)
     group.add_command(interactions)

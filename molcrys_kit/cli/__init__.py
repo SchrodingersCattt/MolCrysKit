@@ -32,6 +32,8 @@ except Exception:  # pragma: no cover - setuptools_scm fallback edge case
 # uses the command Click resolved, not the host process ``sys.argv``: a wrapper
 # whose own first argument is ``skills`` must still expose the structure CLI
 # when it invokes ``main(["io", ...])`` or reads a structure group's commands.
+# Commands that must work without importing chemistry modules.
+_LIGHTWEIGHT = frozenset({"skills", "quickref"})
 _structure_commands_loaded = False
 _structure_commands_loading = False
 
@@ -95,7 +97,7 @@ class _StructureCommandGroup(click.Group):
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
-        lightweight = frozenset({"skills"}) if self.defer_skills else frozenset()
+        lightweight = _LIGHTWEIGHT if self.defer_skills else frozenset()
         self.commands = _LoadingCommandMap(lightweight)
 
     def list_commands(self, ctx: click.Context) -> list[str]:
@@ -103,7 +105,7 @@ class _StructureCommandGroup(click.Group):
         return super().list_commands(ctx)
 
     def get_command(self, ctx: click.Context, cmd_name: str) -> click.Command | None:
-        if not (self.defer_skills and cmd_name == "skills"):
+        if not (self.defer_skills and cmd_name in _LIGHTWEIGHT):
             _ensure_structure_commands()
         return super().get_command(ctx, cmd_name)
 
@@ -122,7 +124,10 @@ class _RootCommandGroup(_StructureCommandGroup):
 @click.option("--verbose", is_flag=True, help="Show debug logging.")
 @click.option("--quiet", is_flag=True, help="Only show warnings and errors.")
 def main(verbose: bool = False, quiet: bool = False) -> None:
-    """MolCrysKit command line tools."""
+    """MolCrysKit command line tools.
+
+    New here? `mck quickref` prints the common tasks on one page.
+    """
     if verbose and quiet:
         raise click.UsageError("Use at most one of --verbose and --quiet.")
     level = logging.DEBUG if verbose else logging.WARNING if quiet else logging.INFO
@@ -249,6 +254,20 @@ def skills_tree(name: str | None, all_trees: bool, as_json: bool) -> None:
         emit_tree(get_skill(name), as_json=as_json)
     except SkillError as exc:
         _skill_error(exc, as_json=as_json)
+
+
+@main.command(name="quickref")
+def quickref() -> None:
+    """Print the common tasks and their commands on one page."""
+    try:
+        emit_show(
+            get_skill("operate-molecular-crystal"),
+            "references/quick-reference.md",
+            all_files=False,
+            as_json=False,
+        )
+    except SkillError as exc:
+        _skill_error(exc, as_json=False)
 
 
 def _ensure_structure_commands() -> None:
