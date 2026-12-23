@@ -24,6 +24,9 @@
   aniline `NH2`) in the plane of the atom it is bonded to. The plane was taken
   from the Cartesian z axis, so the H could be twisted out of the double-bond
   plane by an angle that depended on the orientation of the molecule.
+- Slab builders return a right-handed cell. For some planes the cell was
+  left-handed, and because a CIF stores no handedness the written slab was read
+  back as its mirror image, with chiral molecules turned into their enantiomers.
 
 ## 0.10.0 - 2026-12-17
 
