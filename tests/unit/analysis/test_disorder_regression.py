@@ -340,8 +340,6 @@ CASES: list[CifCase] = [
         "DAP-O4", "DAP-O4.cif", 344,
         expected_element_totals={"C": 48, "Cl": 24, "H": 144, "N": 24, "O": 104},
         expected_nh4_count=8,
-        # coupled=True leaves one sound ordering; see CifCase.
-        minimum_random_replicas=1,
     ),
     # PAP-4: highly-disordered NH4+ at a special position (24 orientations).
     # Fixed by the chemistry-aware motif merge that ignores soft (geometric /
