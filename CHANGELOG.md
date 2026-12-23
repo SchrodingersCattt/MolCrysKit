@@ -18,6 +18,14 @@
   existing function or default changes: the solver, replicas, policies and
   `identify_molecules` behave as before.
 
+### Changed
+
+- The `vacuum` of the slab builders is the minimum gap between the outermost
+  atoms of the slab and of its periodic image. It was added to the number of
+  layers times the interplanar spacing, so tall molecules on closely spaced
+  planes left less vacuum than requested, or overlapped their own image. Cells
+  that already had the requested gap are unchanged.
+
 ### Fixed
 
 - `add_hydrogens` places the two H on a terminal sp2 atom (`=CH2`, amide or

@@ -564,7 +564,7 @@ MolCrysKit provides functionality for generating surface slabs from molecular cr
 ### Key Features:
 - Miller index specification for surface orientation (h, k, l)
 - Preservation of molecular topology during cutting
-- Adjustable number of layers and vacuum spacing
+- Adjustable number of layers and vacuum spacing. The vacuum is the minimum gap between the outermost atoms of the slab and of its periodic image, also when molecules reach beyond the layers their centroids sit in
 - Automatic molecular centroid-based layer assignment
 
 ### Best Practices:
