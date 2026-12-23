@@ -15,9 +15,11 @@ from molcrys_kit.constants.config import (
 )
 
 from ._common import (
+    CHECK_EDIT,
     ALLOW_LOSSY_OCCUPANCY,
     INDEPENDENT_ASSEMBLIES,
     STRICT_FORMULA,
+    check_written_edit,
     echo_paths,
     format_remaining_partial_occupancy_warning,
     load_crystal,
@@ -112,6 +114,7 @@ def _parse_cap_bond_lengths(entries: tuple[str, ...]) -> dict[str, float]:
 )
 @STRICT_FORMULA
 @INDEPENDENT_ASSEMBLIES
+@CHECK_EDIT
 @ALLOW_LOSSY_OCCUPANCY
 def disorder(
     input: Path,
@@ -126,8 +129,12 @@ def disorder(
     strict_formula: bool,
     independent_assemblies: bool,
     allow_lossy_occupancy: bool,
+    check: bool,
 ) -> None:
-    """Resolve CIF disorder into ordered replica structures."""
+    """Resolve CIF disorder into ordered replica structures.
+
+    Example: mck operate disorder in.cif -o out.cif --check
+    """
     import json
 
     from molcrys_kit.analysis.disorder import generate_ordered_replicas_from_disordered_sites
@@ -179,7 +186,10 @@ def disorder(
         report_path.parent.mkdir(parents=True, exist_ok=True)
         report_path.write_text(json.dumps(rows, indent=2), encoding="utf-8")
         click.echo(f"Wrote {report_path}")
-    echo_paths(write_crystal_sequence(crystals, output, allow_lossy_occupancy=allow_lossy_occupancy))
+    written = write_crystal_sequence(crystals, output, allow_lossy_occupancy=allow_lossy_occupancy)
+    echo_paths(written)
+    if check:
+        check_written_edit(input, written, "disorder")
 
 
 def _parse_rule(rule_str: str) -> Dict:
@@ -239,6 +249,7 @@ def _parse_rule(rule_str: str) -> Dict:
                    "Keys: target_coordination (int), geometry (str), neighbors (elem+elem).")
 @click.option("--optimize-torsion", is_flag=True, help="Enable torsion optimization during placement.")
 @click.option("--no-formula-moiety", is_flag=True, help="Disable CIF formula-moiety H-count correction.")
+@CHECK_EDIT
 @ALLOW_LOSSY_OCCUPANCY
 def add_h(
     input: Path,
@@ -249,8 +260,12 @@ def add_h(
     optimize_torsion: bool,
     no_formula_moiety: bool,
     allow_lossy_occupancy: bool,
+    check: bool,
 ) -> None:
-    """Add missing hydrogen atoms."""
+    """Add missing hydrogen atoms.
+
+    Example: mck operate add-h in.cif -o out.cif --check
+    """
     from molcrys_kit.operations import add_hydrogens
 
     crystal = load_crystal(input, bond_scale=bond_scale)
@@ -264,6 +279,8 @@ def add_h(
     )
     write_structure(result, output, allow_lossy_occupancy=allow_lossy_occupancy)
     click.echo(f"Wrote {output}")
+    if check:
+        check_written_edit(input, [output], "add-h", bond_scale=bond_scale)
 
 
 @click.command()
@@ -274,9 +291,16 @@ def add_h(
 @click.option("--min-thickness", type=float, default=None, help="Minimum slab thickness in Angstrom.")
 @click.option("--vacuum", type=float, default=10.0, show_default=True, help="Vacuum thickness in Angstrom.")
 @click.option("--terminations", default="single", show_default=True, help="single, tasker_preferred, all, or a termination index.")
+@CHECK_EDIT
 @ALLOW_LOSSY_OCCUPANCY
-def slab(input: Path, output: Path, miller: tuple[int, int, int], layers: int | None, min_thickness: float | None, vacuum: float, terminations: str, allow_lossy_occupancy: bool) -> None:
-    """Generate a topology-preserving surface slab."""
+def slab(input: Path, output: Path, miller: tuple[int, int, int], layers: int | None, min_thickness: float | None, vacuum: float, terminations: str, allow_lossy_occupancy: bool, check: bool) -> None:
+    """Generate a topology-preserving surface slab.
+
+    \b
+    Example:
+      mck operate slab in.cif -o out.cif --miller 1 0 0 --min-thickness 15 \\
+          --vacuum 15 --check
+    """
     if layers is None and min_thickness is None:
         raise click.UsageError("Specify --layers N or --min-thickness T (at least one is required).")
     if all(m == 0 for m in miller):
@@ -296,6 +320,8 @@ def slab(input: Path, output: Path, miller: tuple[int, int, int], layers: int | 
         result = generate_topological_slab(crystal, miller, layers=layers, min_thickness=min_thickness, vacuum=vacuum)
         write_structure(result, output, allow_lossy_occupancy=allow_lossy_occupancy)
         click.echo(f"Wrote {output}")
+        if check:
+            check_written_edit(input, [output], "slab", miller=miller, vacuum=vacuum, min_thickness=min_thickness)
         return
 
     term_selection = terminations
@@ -322,6 +348,8 @@ def slab(input: Path, output: Path, miller: tuple[int, int, int], layers: int | 
         write_structure(slab_crystal, path, allow_lossy_occupancy=allow_lossy_occupancy)
         written.append(path)
     echo_paths(written)
+    if check:
+        check_written_edit(input, written, "slab", miller=miller, vacuum=vacuum, min_thickness=min_thickness)
 
 
 @click.command()
@@ -976,9 +1004,15 @@ def vacancy(input: Path, output: Path, species: tuple[tuple[str, str], ...], see
 @click.option("-o", "--output", required=True, type=click.Path(dir_okay=False, path_type=Path))
 @click.option("--targets", multiple=True, required=True, help="Exact species ID, solvent name or formula; repeatable. Species IDs are local to the current structure and traversal order.")
 @click.option("--allow-unmatched", is_flag=True, default=False, help="Continue if some --targets selectors match nothing. Default: reject unmatched selectors before deletion.")
+@CHECK_EDIT
 @ALLOW_LOSSY_OCCUPANCY
-def desolvate(input: Path, output: Path, targets: tuple[str, ...], allow_unmatched: bool, allow_lossy_occupancy: bool) -> None:
+def desolvate(input: Path, output: Path, targets: tuple[str, ...], allow_unmatched: bool, allow_lossy_occupancy: bool, check: bool) -> None:
     """Remove solvent species from a crystal.
+
+    \b
+    Example:
+      mck io molecules in.cif --json              # find the species_id
+      mck operate desolvate in.cif -o out.cif --targets H2O_1 --check
 
     Species IDs must be taken from `mck io molecules` on the same loaded
     structure. They are local to that structure and molecule traversal
@@ -1011,6 +1045,8 @@ def desolvate(input: Path, output: Path, targets: tuple[str, ...], allow_unmatch
     removed = len(crystal.molecules) - len(result.molecules)
     click.echo(f"Removed {removed} molecule(s).")
     click.echo(f"Wrote {output}")
+    if check:
+        check_written_edit(input, [output], "desolvate")
 
 
 @click.command()

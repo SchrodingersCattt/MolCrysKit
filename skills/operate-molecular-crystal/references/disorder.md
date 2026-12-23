@@ -33,4 +33,5 @@ To assemble selected replicas into translated cells, use the disorder
 supercell page rather than treating this command as a supercell builder.
 
 ---
-→ Return to [verification](./verification.md) after completing the edit.
+→ Add `--check` to verify the result. Use [verification](./verification.md) only
+for ensembles or when you cannot use it.

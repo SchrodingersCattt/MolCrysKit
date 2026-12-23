@@ -126,6 +126,8 @@ _EXPORTS = {
     "describe_trajectory": (".path_diagnostics", "describe_trajectory"),
     "nearest_image_report": (".path_diagnostics", "nearest_image_report"),
     "validate_kinematic_path": (".path_diagnostics", "validate_kinematic_path"),
+    "check_edit": (".edit_check", "check_edit"),
+    "EditReport": (".edit_check", "EditReport"),
 }
 
 __all__ = list(_EXPORTS)

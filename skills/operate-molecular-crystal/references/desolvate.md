@@ -35,4 +35,5 @@ that it removed the selected complete components, and reassess composition,
 charge, coordination, and the need for relaxation.
 
 ---
-→ Return to [verification](./verification.md) after completing the edit.
+→ Add `--check` to verify the result. Use [verification](./verification.md) only
+for ensembles or when you cannot use it.

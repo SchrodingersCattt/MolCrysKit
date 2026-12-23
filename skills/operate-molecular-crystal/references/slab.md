@@ -28,4 +28,5 @@ from the written coordinates when the caller gives numerical minima.
 Reuse a completed geometry check while the structure file has the same content.
 
 ---
-→ Return to [verification](./verification.md) after completing the edit.
+→ Add `--check` to verify the result. Use [verification](./verification.md) only
+for ensembles or when you cannot use it.

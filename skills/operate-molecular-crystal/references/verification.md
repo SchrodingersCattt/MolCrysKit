@@ -5,6 +5,11 @@ that matches the product. Do not invent an output file for a read-only
 inspection, and do not treat a last-frame check as evidence that a whole
 path or ensemble passed.
 
+`mck operate disorder`, `add-h`, `desolvate` and `slab` accept `--check`, which
+covers the single-structure steps below for that edit. For a file made another
+way, use `mck analyze edit input.cif output.cif --edit slab --json`. Do not
+repeat a check that already passed on the same file.
+
 ## Which commands see every frame
 
 Shared `load_crystal()` returns only the last frame of a multi-frame ExtXYZ

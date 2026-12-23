@@ -57,6 +57,7 @@ using the library; `docs/api.md` remains the deep API fallback.
 ```bash
 mck skills list --json
 mck skills show operate-molecular-crystal
+mck skills show operate-molecular-crystal --file references/python.md
 mck skills tree query-csd-structures
 mck skills tree --all
 mck skills show analyze-molecular-crystal --all
@@ -84,16 +85,16 @@ see [Mercury import limitations](mryx.md). `--resolve-disorder` is rejected for 
 
 | Command | Description | Key Options |
 |---------|-------------|-------------|
-| `mck operate disorder INPUT` | Resolve CIF disorder into ordered replicas | `-o/--output OUTPUT`, `--method {optimal,random,enumerate}`, `--count INT`, `--seed INT`, `--coupled`, `--report PATH`, `--symmetry-consistent`, `--no-symmetry-audit`, `--strict-formula`, `--independent-assemblies`, `--allow-lossy-occupancy` |
-| `mck operate add-h INPUT` | Add missing hydrogen atoms | `-o/--output OUTPUT`, `--bond-scale FLOAT`, `--target-elements STR` (repeatable), `--rule STR` (repeatable), `--optimize-torsion`, `--no-formula-moiety` |
-| `mck operate slab INPUT` | Generate surface slab models | `-o/--output OUTPUT`, `--miller H K L`, `--layers INT`, `--min-thickness FLOAT`, `--vacuum FLOAT`, `--terminations {single,tasker_preferred,all,INDEX}` |
+| `mck operate disorder INPUT` | Resolve CIF disorder into ordered replicas | `-o/--output OUTPUT`, `--method {optimal,random,enumerate}`, `--count INT`, `--seed INT`, `--coupled`, `--report PATH`, `--symmetry-consistent`, `--no-symmetry-audit`, `--strict-formula`, `--independent-assemblies`, `--allow-lossy-occupancy`, `--check` |
+| `mck operate add-h INPUT` | Add missing hydrogen atoms | `-o/--output OUTPUT`, `--bond-scale FLOAT`, `--target-elements STR` (repeatable), `--rule STR` (repeatable), `--optimize-torsion`, `--no-formula-moiety`, `--check` |
+| `mck operate slab INPUT` | Generate surface slab models | `-o/--output OUTPUT`, `--miller H K L`, `--layers INT`, `--min-thickness FLOAT`, `--vacuum FLOAT`, `--terminations {single,tasker_preferred,all,INDEX}`, `--check` |
 | `mck operate cluster INPUT` | Carve molecular clusters | `-o/--output OUTPUT`, `--mode {bond_shells,rcut}`, `--seed-element STR`, `--seed-index INT` (repeatable), `--max-atoms INT`, `--cut-cc-bonds I,J;K,L`, `--rcut FLOAT`, `--freeze-shell {0,1,2}`, `--cap-distance FLOAT`, `--cap-bond-length ELEM=DIST` (repeatable), `--seed-merge-radius FLOAT`, `--convention-reference STR`, `--no-stop-at-non-seed-metals` |
 | `mck operate nanocluster INPUT` | Carve a finite nanocluster without cutting molecules | `-o/--output OUTPUT`, `--shape {sphere,box,ellipsoid,cylinder,bfdh}`, `--size X Y Z`, `--radius FLOAT`, `--semi-axes A B C`, `--height FLOAT`, `--axis {x,y,z}`, `--axis-vector X Y Z`, `--max-dimension FLOAT`, `--max-index INT`, `--miller H K L` (repeatable), `--extinction-filter/--no-extinction-filter`, `--topology-unit {molecule,unit_cell}`, `--target-units INT`, `--center X Y Z`, `--center-frac U V W`, `--center-kind {centroid,com}`, `--vacuum FLOAT`, `--batch-size INT`, `--resolve-disorder`, `--strict-formula`, `--independent-assemblies`, `--json-sidecar PATH` |
 | `mck operate void INPUT` | Remove complete molecular/ionic units to form a shaped void | `-o/--output OUTPUT`, `--shape {sphere,box,ellipsoid,cylinder,through-cylinder}`, `--size X Y Z`, `--radius FLOAT`, `--semi-axes A B C`, `--height FLOAT`, `--axis {x,y,z}`, `--axis-vector X Y Z`, `--direction-hkl H K L`, `--center X Y Z`, `--center-frac U V W`, `--hit-mode {centroid,any_atom,all_atoms}`, `--boundary-policy {inside,cover}`, `--target-units INT`, `--species SPECIES_ID COUNT`, `--species-charge SPECIES_ID CHARGE`, `--periodic-images/--no-periodic-images`, `--batch-size INT`, `--resolve-disorder`, `--strict-formula`, `--independent-assemblies`, `--json-sidecar PATH` |
 | `mck operate supercell INPUT` | Create supercells | `-o/--output OUTPUT`, `--scale A B C`, `--resolve-disorder`, `--strict-formula`, `--independent-assemblies` |
 | `mck operate disorder-supercell INPUT` | Assemble selected disorder replicas into translated cells | `-o/--output OUTPUT`, `--scale A B C`, `--replica-index INT` (repeat once per cell), `--method {optimal,random,enumerate}`, `--seed INT`, `--coupled`, `--symmetry-consistent`, `--strict-formula`, `--independent-assemblies`, `--allow-lossy-occupancy` |
 | `mck operate vacancy INPUT` | Generate vacancy defects | `-o/--output OUTPUT`, `--species SPECIES_ID COUNT` (repeatable), `--seed-index INT`, `--method STR`, `--random-seed INT` |
-| `mck operate desolvate INPUT` | Remove solvent molecules | `-o/--output OUTPUT`, `--targets STR` (repeatable, required), `--allow-unmatched`, `--allow-lossy-occupancy` |
+| `mck operate desolvate INPUT` | Remove solvent molecules | `-o/--output OUTPUT`, `--targets STR` (repeatable, required), `--allow-unmatched`, `--allow-lossy-occupancy`, `--check` |
 | `mck operate interpolate START END` | Interpolate between structures (rigid [CoFrame](coframe.md), fixed cell) | `-o/--output OUTPUT`, `--method {se3_screw,com_so3,slerp}`, `--n-images INT`, `--n-output-images INT`, `--sampling uniform-index`, `--include-endpoints/--exclude-endpoints` |
 | `mck operate pack SPEC` | Build a geometry-only molecular packing from a validated JSON spec | `-o/--output OUTPUT`, `--json` |
 | `mck operate transform-cell INPUT` | Change the periodic cell while keeping molecules intact | `-o/--output OUTPUT`, `--lattice` (9 values) or `--matrix` (9 values), `--position-mode {rigid_molecule,affine,rigid_fractional_com}`, `--wrap-mode {centroid,atom,none}`, `--json` ([position modes](tutorials.md#cell-deformation-with-rigid-molecules)) |
@@ -116,6 +117,14 @@ ExtXYZ keeps the `path_sampling` metadata on each sampled frame, including the
 generation and export counts, original zero-based index, progress, and
 interpolation method. Numbered output files use the export order in their names.
 
+`--check` (`disorder`, `add-h`, `desolvate`, `slab`) reads the written file back
+and compares it with the input: full occupancy, atoms that must not move, whole
+components, the default sanity checks and, for a slab, the plane, the minimum
+thickness and the vacuum. It exits 1 when a check fails and keeps the file. A
+sanity complaint that an ordered input already had is a warning. The last line
+names what the check does not decide. `mck analyze edit` gives the same report
+for a file made another way.
+
 ### `mck analyze` — Analyze crystals and print reports
 
 | Command | Description | Key Options |
@@ -127,6 +136,7 @@ interpolation method. Numbered output files use the export order in their names.
 | `mck analyze cell-integrity INPUT` | Audit lattice, molecule images, and transform provenance | `--json` |
 | `mck analyze polyhedra INPUT` | Enumerate coordination polyhedra | `--central STR` (required), `--ligand STR` (required), `--level {atom,molecule}`, `--cutoff FLOAT`, `--json` |
 | `mck analyze polyhedron-network INPUT` | Periodic coordination-polyhedron network for one centre type | `--central STR` (required), `--ligand STR` (required), `--center-kind {centroid,com,heavy_centroid}`, `--cutoff FLOAT`, `--hard-cutoff FLOAT`, `--central-species STR`, `--ligand-species STR`, `--central-index INT` (repeatable), `--ligand-index INT` (repeatable), `--disorder-policy {major,exclusive,as_refined}`, `--json` |
+| `mck analyze edit BEFORE AFTER` | Check an edited structure against its source | `--edit {disorder,add-h,desolvate,slab}` (required), `--miller H K L`, `--vacuum FLOAT`, `--min-thickness FLOAT`, `--json` |
 | `mck analyze sanity-check INPUT` | Run structural sanity checks | `--resolve-disorder`, `--strict-formula`, `--independent-assemblies`, `--checks STR`, `--profile {complete-crystal,fragment}`, `--skip-check NAME` (repeatable; includes `nonbonded_contacts`), `--hard-clash-scale FLOAT`, `--hard-clash-tolerance FLOAT`, `--intermolecular-clash-scale FLOAT`, `--intermolecular-clash-tolerance FLOAT`, `--ignore-hh/--no-ignore-hh`, `--max-clashes INT`, `--bond-min-factor FLOAT`, `--bond-max-factor FLOAT`, `--isolated-elements STR`, `-o/--output OUTPUT`, `--json` |
 | `mck analyze net-topology [INPUT]` | Report periodic rank, topology proof, point and vertex symbols, linking, and duality | `--graph PATH`, `--policy PATH`, `--nodes {atom_sites,molecular_units,coordination_centres,explicit_nodes}`, `--edges {supplied,coordination_shell,contacts,hydrogen_bonds,user_edges}`, `--cutoff FLOAT`, `--disorder {major,as_refined,explicit}`, `--independent-assemblies`, `--ring-length INT`, `--coordination-depth INT`, `--json` |
 

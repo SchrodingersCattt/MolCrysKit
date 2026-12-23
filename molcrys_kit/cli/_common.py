@@ -43,6 +43,16 @@ ALLOW_LOSSY_OCCUPANCY = click.option(
 )
 
 
+CHECK_EDIT = click.option(
+    "--check",
+    is_flag=True,
+    help=(
+        "Read the written file back, compare it with the input and print a "
+        "report. Exits 1 when a check fails; the file is kept."
+    ),
+)
+
+
 def require_ase(operation: str) -> None:
     """Fail explicitly only when the selected operation needs unavailable ASE."""
     try:
@@ -382,3 +392,39 @@ def rows_to_json(rows: Any) -> str:
 def echo_paths(paths: Iterable[Path]) -> None:
     for path in paths:
         click.echo(f"Wrote {path}")
+
+
+def check_written_edit(
+    source: str | Path,
+    written: Iterable[Path],
+    edit: str,
+    *,
+    bond_scale: float = 1.0,
+    as_json: bool = False,
+    **requested: Any,
+) -> None:
+    """Report whether written files are sound edits of ``source``; exit 1 if not."""
+    from molcrys_kit.analysis.edit_check import check_edit
+
+    before = load_crystal(source, bond_scale=bond_scale, attach_chemistry=False)
+    reports = []
+    for path in written:
+        if Path(path).suffix.lower() == ".extxyz":
+            from molcrys_kit.io import read_extxyz
+
+            frames = read_extxyz(str(path), index=":", bond_scale=bond_scale)
+            frames = frames if isinstance(frames, list) else [frames]
+        elif Path(path).suffix.lower() == ".xyz":
+            raise click.ClickException("--check needs a format that stores the cell; write CIF, POSCAR or ExtXYZ.")
+        else:
+            frames = [load_crystal(path, bond_scale=bond_scale, attach_chemistry=False)]
+        for number, frame in enumerate(frames):
+            label = str(path) if len(frames) == 1 else f"{path} frame {number}"
+            reports.append((label, check_edit(before, frame, edit, **requested)))
+    if as_json:
+        click.echo(rows_to_json([{"file": label, **report.to_dict()} for label, report in reports]))
+    else:
+        for label, report in reports:
+            click.echo(f"{label}\n{report.summary()}")
+    if not all(report.passed for _, report in reports):
+        raise SystemExit(1)
