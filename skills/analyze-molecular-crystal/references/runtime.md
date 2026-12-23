@@ -14,7 +14,7 @@ some unrelated reason.
 ```bash
 python -c "import molcrys_kit; print(molcrys_kit.__version__)"
 # Only if missing or older than the bound:
-python -m pip install "molcrys-kit[desktop]>=0.10.0"
+python -m pip install "molcrys-kit[desktop]>=0.10.1"
 mck --version
 ```
 
@@ -24,7 +24,7 @@ provides ASE, pymatgen, and related libraries), install only that missing
 extra. Use the same lower bound and do not pass `--upgrade`:
 
 ```bash
-python -m pip install "molcrys-kit[desktop]>=0.10.0"
+python -m pip install "molcrys-kit[desktop]>=0.10.1"
 ```
 
 Do not run this targeted extra install when the error is unrelated to a
