@@ -18,6 +18,13 @@
   existing function or default changes: the solver, replicas, policies and
   `identify_molecules` behave as before.
 
+### Fixed
+
+- `add_hydrogens` places the two H on a terminal sp2 atom (`=CH2`, amide or
+  aniline `NH2`) in the plane of the atom it is bonded to. The plane was taken
+  from the Cartesian z axis, so the H could be twisted out of the double-bond
+  plane by an angle that depended on the orientation of the molecule.
+
 ## 0.10.0 - 2026-12-17
 
 ### Added

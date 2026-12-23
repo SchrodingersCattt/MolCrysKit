@@ -46,6 +46,14 @@ PERIODIC_NEIGHBOR_TOLERANCE_A = 1e-8
 # periodic images far enough to close a ring of this size.
 PERIODIC_COMPONENT_MAX_RING_SIZE = 8
 
+# Plane of the two H on a terminal sp2 atom, read from the atom it is bonded to
+# (hydrogen completion). Pyramidality is the distance of that atom from the
+# plane through its three unit bond vectors: 0 when planar, 1/3 at ideal
+# tetrahedral angles; the limit lies about halfway. Below the minimum sine the
+# substituents are too close to collinear to fix a plane.
+TERMINAL_PLANE_MAX_PYRAMIDALITY = 0.15
+TERMINAL_PLANE_MIN_SINE = 0.1
+
 # Cartesian tolerance, in Angstrom, for rigid-molecule cell transforms: bond
 # records versus coordinates, intramolecular vectors, and centre-of-mass drift.
 CELL_TRANSFORM_RIGID_TOLERANCE_A = 1e-8

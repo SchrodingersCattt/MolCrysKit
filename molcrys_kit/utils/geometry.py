@@ -803,6 +803,7 @@ def get_missing_vectors(
     existing_neighbors: List[np.ndarray],
     geometry_type: str,
     bond_length: float = 1.0,
+    plane_normal: Optional[np.ndarray] = None,
 ) -> List[np.ndarray]:
     """
     Calculate vectors for missing atoms based on coordination geometry.
@@ -818,6 +819,10 @@ def get_missing_vectors(
         'trigonal_bipyramidal', 'octahedral', 'bent', 'trigonal_pyramidal', 'planar_bisector').
     bond_length : float
         Distance from center to new atoms.
+    plane_normal : Optional[np.ndarray]
+        Normal of the plane that holds the new atoms, used by 'trigonal_planar'
+        with one existing neighbor. One bond does not fix that plane; without a
+        normal the choice is arbitrary and depends on the Cartesian frame.
 
     Returns
     -------
@@ -854,8 +859,10 @@ def get_missing_vectors(
         elif len(neighbor_vectors) == 1:
             # If one neighbor, define a plane containing the neighbor
             n = neighbor_vectors[0]
-            # Find a perpendicular vector to n to define the plane
-            if abs(n[2]) < 0.9:
+            # Use the caller's plane, else an arbitrary perpendicular to n
+            if plane_normal is not None:
+                perp = plane_normal - np.dot(plane_normal, n) * n
+            elif abs(n[2]) < 0.9:
                 perp = np.cross(n, np.array([0, 0, 1]))
             else:
                 perp = np.cross(n, np.array([1, 0, 0]))
