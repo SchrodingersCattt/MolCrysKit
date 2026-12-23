@@ -284,6 +284,15 @@ The [DisorderSolver](../molcrys_kit/analysis/disorder/solver.py) implements the 
 - Enumerates Cartesian products of independent PART/SP alternatives with `method="enumerate"`
 - Reconstructs complete molecular crystals from the selected atom sets
 
+### Ice-rule networks
+
+Proton-disordered hydrogen-bond networks are constraints on H counts per donor
+and per bond, which an independent-set model does not state.
+[ice_rules.py](../molcrys_kit/analysis/disorder/ice_rules.py) detects and solves
+them before Phase 2; only the remaining sites enter the exclusion graph. Without
+such a network the pipeline is unchanged. See
+[ice rules](disorder-integrity.md#proton-disordered-hydrogen-bond-networks-ice-rules).
+
 ### Symmetry-Copy Decoupling
 `generate_ordered_replicas_from_disordered_sites(..., coupled=False)` is the
 default enumeration contract.  Explicit PART/assembly conflicts are scoped to

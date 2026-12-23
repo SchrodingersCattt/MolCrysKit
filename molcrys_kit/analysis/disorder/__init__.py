@@ -2,6 +2,7 @@ from .info import DisorderInfo
 from .solver import DisorderSolver
 from .process import generate_ordered_replicas_from_disordered_sites
 from .predicates import is_minor_site
+from .ice_rules import IceRuleError
 from .provenance import DisorderProvenance
 from .diagnostics import UnresolvedDisorderWarning
 from .decisions import (
@@ -52,6 +53,7 @@ from .symmetry_audit import (
 __all__ = [
     "DEFAULT_DISORDER_POLICY",
     "DISORDER_POLICIES",
+    "IceRuleError",
     "DisorderInfo",
     "DisorderRealization",
     "DisorderSolver",
