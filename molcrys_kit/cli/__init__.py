@@ -125,7 +125,16 @@ def main(verbose: bool = False, quiet: bool = False) -> None:
     """MolCrysKit command line tools.
 
     \b
-    Start here:
+    Common tasks (--check compares the result with the input):
+      mck io molecules in.cif --json
+      mck operate disorder in.cif -o out.cif --check
+      mck operate add-h in.cif -o out.cif --check
+      mck operate desolvate in.cif -o out.cif --targets SPECIES_ID --check
+      mck operate slab in.cif -o out.cif --miller 1 0 0 --min-thickness 15 \\
+          --vacuum 15 --check
+
+    \b
+    Anything else, one page per task:
       mck skills show operate-molecular-crystal   # edit or build a structure
       mck skills show analyze-molecular-crystal   # measure or check a structure
       mck skills show query-csd-structures        # search and export from the CSD

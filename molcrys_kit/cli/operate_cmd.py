@@ -131,7 +131,10 @@ def disorder(
     allow_lossy_occupancy: bool,
     check: bool,
 ) -> None:
-    """Resolve CIF disorder into ordered replica structures."""
+    """Resolve CIF disorder into ordered replica structures.
+
+    Example: mck operate disorder in.cif -o out.cif --check
+    """
     import json
 
     from molcrys_kit.analysis.disorder import generate_ordered_replicas_from_disordered_sites
@@ -259,7 +262,10 @@ def add_h(
     allow_lossy_occupancy: bool,
     check: bool,
 ) -> None:
-    """Add missing hydrogen atoms."""
+    """Add missing hydrogen atoms.
+
+    Example: mck operate add-h in.cif -o out.cif --check
+    """
     from molcrys_kit.operations import add_hydrogens
 
     crystal = load_crystal(input, bond_scale=bond_scale)
@@ -288,7 +294,13 @@ def add_h(
 @CHECK_EDIT
 @ALLOW_LOSSY_OCCUPANCY
 def slab(input: Path, output: Path, miller: tuple[int, int, int], layers: int | None, min_thickness: float | None, vacuum: float, terminations: str, allow_lossy_occupancy: bool, check: bool) -> None:
-    """Generate a topology-preserving surface slab."""
+    """Generate a topology-preserving surface slab.
+
+    \b
+    Example:
+      mck operate slab in.cif -o out.cif --miller 1 0 0 --min-thickness 15 \\
+          --vacuum 15 --check
+    """
     if layers is None and min_thickness is None:
         raise click.UsageError("Specify --layers N or --min-thickness T (at least one is required).")
     if all(m == 0 for m in miller):
@@ -996,6 +1008,11 @@ def vacancy(input: Path, output: Path, species: tuple[tuple[str, str], ...], see
 @ALLOW_LOSSY_OCCUPANCY
 def desolvate(input: Path, output: Path, targets: tuple[str, ...], allow_unmatched: bool, allow_lossy_occupancy: bool, check: bool) -> None:
     """Remove solvent species from a crystal.
+
+    \b
+    Example:
+      mck io molecules in.cif --json              # find the species_id
+      mck operate desolvate in.cif -o out.cif --targets H2O_1 --check
 
     Species IDs must be taken from `mck io molecules` on the same loaded
     structure. They are local to that structure and molecule traversal

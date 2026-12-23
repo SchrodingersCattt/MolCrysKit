@@ -399,7 +399,10 @@ def test_entry_points_name_existing_skills() -> None:
         assert set(re.findall(r"mck skills show ([\w-]+)", text)) == names
 
 
-def test_common_edits_are_on_the_first_page() -> None:
+def test_common_edits_are_taught_in_help_and_on_the_first_page() -> None:
     page = CliRunner().invoke(main, ["skills", "show", "operate-molecular-crystal"]).output
+    top = CliRunner().invoke(main, ["-h"]).output.replace("\\\n", " ")
     for command in ("disorder", "add-h", "desolvate", "slab"):
-        assert re.search(rf"mck operate {command} .*--check", page)
+        own = CliRunner().invoke(main, ["operate", command, "-h"]).output.replace("\\\n", " ")
+        for text in (page, top, own):
+            assert re.search(rf"mck operate {command} .*--check", text)
