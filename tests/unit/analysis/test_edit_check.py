@@ -142,8 +142,8 @@ def test_unknown_edit_is_rejected(bulk):
         check_edit(bulk, bulk, "polish")
 
 
-def test_quickref_is_one_page():
-    result = run("quickref")
+def test_quick_reference_is_one_page():
+    result = run("skills", "show", "operate-molecular-crystal", "--file", "references/quick-reference.md")
     assert result.exit_code == 0
     assert "--check" in result.output
     assert len(result.output.split()) < 600

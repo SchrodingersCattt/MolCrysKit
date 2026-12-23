@@ -4,7 +4,8 @@
 
 ### Added
 
-- `mck quickref` prints the common tasks and their commands on one page.
+- The `operate-molecular-crystal` skill has a quick-reference page with the
+  common tasks, their commands and the Python calls they need.
 - `--check` on `mck operate disorder`, `add-h`, `desolvate` and `slab`, and
   `mck analyze edit BEFORE AFTER`, compare a written structure with its source
   and exit 1 when a check fails. The same report is available in Python as

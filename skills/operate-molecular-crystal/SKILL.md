@@ -16,8 +16,7 @@ For explicit install or source-change requests, read
 1. Start from the caller's structure. Do not install packages, read repository
    docs, or run help commands as a preflight.
 2. For disorder, hydrogen, solvent removal or a slab, the
-   [quick reference](./references/quick-reference.md) is enough; it is also
-   what `mck quickref` prints.
+   [quick reference](./references/quick-reference.md) is enough.
    Read exactly one operation page for anything else:
    - inspect, load flags, or `mck io info`: [inspect](./references/inspect.md)
    - convert, extract, Mercury `.mryx`, or pymatgen:

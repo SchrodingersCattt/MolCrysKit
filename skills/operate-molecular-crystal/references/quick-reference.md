@@ -1,7 +1,6 @@
 # Quick Reference
 
-The common tasks on one page. Print it with `mck quickref`. It replaces reading
-the package source for these tasks.
+The common tasks on one page. It replaces reading the package source for them.
 
 ## Look
 

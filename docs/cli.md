@@ -39,11 +39,6 @@ mck validate-periodic-bundle structure.cif --json
 - `--version` — Print version and exit
 - `-h`, `--help` — Show help message
 
-## `mck quickref`
-
-Prints the common tasks and their commands on one page. It does not import
-chemistry modules.
-
 ## `mck skills` — bundled Agent Skills
 
 The read-only `skills` viewer exposes the installed Agent Skills without
@@ -62,6 +57,7 @@ using the library; `docs/api.md` remains the deep API fallback.
 ```bash
 mck skills list --json
 mck skills show operate-molecular-crystal
+mck skills show operate-molecular-crystal --file references/quick-reference.md
 mck skills tree query-csd-structures
 mck skills tree --all
 mck skills show analyze-molecular-crystal --all
