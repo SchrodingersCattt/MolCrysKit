@@ -406,6 +406,10 @@ class TopologicalSlabGenerator:
         raw_surface_lattice = (
             transformation_matrix.T @ old_lattice
         )  # shape (3,3), row vectors
+        # A CIF stores no handedness: a left-handed cell would be read back as
+        # the mirror image. Negating one in-plane vector spans the same lattice.
+        if np.linalg.det(raw_surface_lattice) < 0:
+            raw_surface_lattice[0] *= -1
 
         # 2. Rotate to standard orientation (normal along Z)
         rotated_lattice, M = orient_lattice(raw_surface_lattice, target_axis=2)

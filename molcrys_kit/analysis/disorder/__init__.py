@@ -32,6 +32,14 @@ from .policy import (
     disorder_realizations,
     normalize_disorder_policy,
 )
+from .grouping import (
+    Assembly,
+    Bond,
+    Conflict,
+    DisorderGrouping,
+    SiteAssignment,
+    group_disorder,
+)
 from .symmetry_audit import (
     OccupancyClosureAudit,
     ParentSymmetryAudit,
@@ -79,4 +87,11 @@ __all__ = [
     "RejectedAssignment",
     "UnknownDisorderIdError",
     "build_disorder_model",
+    # Experimental site grouping (see grouping.py)
+    "Assembly",
+    "Bond",
+    "Conflict",
+    "DisorderGrouping",
+    "SiteAssignment",
+    "group_disorder",
 ]
