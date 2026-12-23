@@ -125,6 +125,15 @@ class CifCase:
 
 
 CASES: list[CifCase] = [
+    # COD 1538173 / 1567346: proton-disordered ice without PART labels.
+    CifCase(
+        "cod-ice-ih", "cod_1538173_ice_ih.cif", 12,
+        expected_element_totals={"H": 8, "O": 4},
+    ),
+    CifCase(
+        "cod-ice-vi", "cod_1567346_ice_vi.cif", 30,
+        expected_element_totals={"H": 20, "O": 10},
+    ),
     CifCase(
         "synthetic-crowded-oxonium", "synthetic_crowded_oxonium.cif", 7,
         expected_element_totals={"C": 1, "O": 1, "H": 5},
@@ -836,6 +845,21 @@ def test_synthetic_crowded_oxonium_topology(cif_data_dir: str):
     assert {labels[i] for i in clashes[0]["pair"]} == {"HC1", "HO1"}
     assert clashes[0]["distance_A"] == pytest.approx(0.8977, abs=0.0002)
     assert {labels[h["atom"]] for h in degree.details["violations"]} == {"HC1", "HO1"}
+
+
+@pytest.mark.parametrize(
+    "cif,n_water",
+    [("cod_1538173_ice_ih.cif", 4), ("cod_1567346_ice_vi.cif", 10)],
+    ids=["ice-ih", "ice-vi"],
+)
+def test_cod_ice_topology(cif: str, n_water: int, cif_data_dir: str):
+    """Every molecule of the ordered ice is one whole water."""
+    crystal = generate_ordered_replicas_from_disordered_sites(
+        os.path.join(cif_data_dir, cif), method="optimal"
+    )[0]
+    assert Counter(m.get_chemical_formula() for m in crystal.molecules) == {
+        "H2O": n_water
+    }
 
 
 def test_synthetic_sf4_seesaw_topology(cif_data_dir: str):

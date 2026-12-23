@@ -28,6 +28,13 @@
 
 ### Fixed
 
+- Disorder resolution orders proton-disordered hydrogen-bond networks (ice,
+  hydrates, hydroxyl rings: half-occupied H near both ends of O-H...O contacts,
+  no disorder groups) under the ice rules. Before, the replicas could hold HO
+  instead of H2O or drop O atoms. `random` and `enumerate` return distinct
+  orderings, `IceRuleError` reports an infeasible network or an exhausted
+  search, and the cell dipole is not constrained. Structures without such a
+  network are processed as before.
 - `add_hydrogens` places the two H on a terminal sp2 atom (`=CH2`, amide or
   aniline `NH2`) in the plane of the atom it is bonded to. The plane was taken
   from the Cartesian z axis, so the H could be twisted out of the double-bond

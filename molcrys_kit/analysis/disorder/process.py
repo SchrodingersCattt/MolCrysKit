@@ -9,6 +9,7 @@ from typing import List, Optional, Tuple, Union
 from ...structures.crystal import MolecularCrystal
 from .graph import DisorderGraphBuilder
 from .solver import DisorderSolver
+from .ice_rules import order_hydrogen_bond_networks
 from ...io.cif import _pymatgen_cif_parser, scan_cif_disorder, DisorderInfo
 
 
@@ -28,6 +29,15 @@ def generate_ordered_replicas_from_disordered_sites(
 ) -> Union[List[MolecularCrystal], List[Tuple[MolecularCrystal, List[int]]]]:
     """
     Process a disordered structure through the full disorder handling pipeline.
+
+    Proton-disordered hydrogen-bond networks (ice, hydrates, hydroxyl rings:
+    partially occupied H without disorder groups near both ends of O-H...O
+    contacts) are ordered under the ice rules, see
+    :mod:`molcrys_kit.analysis.disorder.ice_rules`.  For them ``random`` and
+    ``enumerate`` return distinct orderings, ``coupled`` does not apply to the
+    network, the cell dipole is unconstrained, and
+    :class:`~molcrys_kit.analysis.disorder.ice_rules.IceRuleError` is raised
+    when no valid ordering is found.
 
     The disorder metadata can come from either a CIF file (``filepath``) or
     a ``MolecularCrystal`` that already carries the necessary per-atom arrays
@@ -117,6 +127,24 @@ def generate_ordered_replicas_from_disordered_sites(
             "Either 'filepath' (CIF path) or 'crystal' (MolecularCrystal) "
             "must be provided."
         )
+
+    # Proton-disordered hydrogen-bond networks (ice rules) have their own
+    # exact solver; None means there is none and nothing below changes.
+    ordered = order_hydrogen_bond_networks(
+        info,
+        lattice_matrix,
+        num_structures=generate_count,
+        method=method,
+        random_seed=random_seed,
+        return_kept_indices=return_kept_indices,
+        coupled=coupled,
+        independent_assemblies=independent_assemblies,
+        strict_formula=strict_formula,
+        symmetry_audit=symmetry_audit,
+        symmetry_consistent=symmetry_consistent,
+    )
+    if ordered is not None:
+        return ordered
 
     # Phase 2: Build exclusion graph
     builder = DisorderGraphBuilder(

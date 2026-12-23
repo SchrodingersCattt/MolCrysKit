@@ -1,0 +1,52 @@
+# Trimmed from Crystallography Open Database entry 1567346 (public domain),
+# https://www.crystallography.net/cod/1567346.html : cell, symmetry and atom sites only.
+data_1567346
+_chemical_formula_sum 'H2 O'
+_space_group_IT_number 137
+_cell_length_a 6.1732(3)
+_cell_length_b 6.1732(3)
+_cell_length_c 5.6881(5)
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_cell_formula_units_Z 10
+_space_group_name_Hall '-P 4ac 2a'
+_space_group_name_H-M_alt 'P 42/n m c :2'
+loop_
+_space_group_symop_id
+_space_group_symop_operation_xyz
+1 x,y,z
+2 -y+1/2,x,z+1/2
+3 y,-x+1/2,z+1/2
+4 x+1/2,-y,-z
+5 -x,y+1/2,-z
+6 -x+1/2,-y+1/2,z
+7 y+1/2,x+1/2,-z+1/2
+8 -y,-x,-z+1/2
+9 -x,-y,-z
+10 y-1/2,-x,-z-1/2
+11 -y,x-1/2,-z-1/2
+12 -x-1/2,y,z
+13 x,-y-1/2,z
+14 x-1/2,y-1/2,-z
+15 -y-1/2,-x-1/2,z-1/2
+16 y,x,z-1/2
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_U_iso_or_equiv
+_atom_site_adp_type
+_atom_site_occupancy
+_atom_site_site_symmetry_order
+_atom_site_refinement_flags_posn
+_atom_site_refinement_flags_adp
+_atom_site_refinement_flags_occupancy
+O1 O 0.52944(4) 0.75 0.12894(5) 0.03827(11) Uani 1.000000 2 S T P
+O2 O 0.25 0.75 -0.25 0.04005(14) Uani 1.000000 8 S T P
+D1A H 0.4686(19) 0.630(2) 0.210(2) 0.049(3) Uani 0.500000 1 . . .
+D1B H 0.690(2) 0.75 0.128(2) 0.037(4) Uani 0.500000 2 S T P
+D2 H 0.137(4) 0.75 -0.137(3) 0.044(4) Uani 0.500000 2 S T P
+D1C H 0.462(3) 0.75 -0.023(3) 0.039(4) Uani 0.500000 2 S T P

@@ -122,6 +122,9 @@ class DisorderSolver:
         self.lattice = lattice
         self._coupled = coupled
         self.atom_groups = []  # Will store groups of atoms by (disorder_group, assembly)
+        # Sites whose choice was made outside the graph (ice-rule ordering);
+        # they are written with occupancy 1.
+        self._resolved_to_one: frozenset[int] = frozenset()
 
     def _periodic_axes(self) -> np.ndarray:
         raw = getattr(self.info, "pbc", None)
@@ -2584,6 +2587,8 @@ class DisorderSolver:
         copies of the same asymmetric-unit site).
         """
         refined = float(self.info.occupancies[source_index])
+        if source_index in self._resolved_to_one:
+            return 1.0
         if not dropped_indices:
             return refined
         for other in dropped_indices:

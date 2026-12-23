@@ -33,6 +33,42 @@ To see which independent choices the solver inferred for an input, and which
 alternatives each choice has, build the experimental
 [disorder decision model](disorder-decisions.md).
 
+## Proton-disordered hydrogen-bond networks (ice rules)
+
+Ice, clathrate hydrates and water or hydroxyl networks are often refined with a
+half-occupied H near both ends of every O-H...O contact and no disorder groups.
+An ordered model must put at most one H on each hydrogen bond and leave every
+donor with its own number of H, the rounded sum of the occupancies of its H
+sites. `generate_ordered_replicas_from_disordered_sites` detects such networks
+from element, occupancy and periodic geometry and orders them with an exact
+search (`molcrys_kit/analysis/disorder/ice_rules.py`; thresholds in
+`ICE_RULE_CONFIG`). No flag is needed, and `read_mol_crystal(...,
+resolve_disorder=True)` and `mck operate disorder` use the same path.
+
+A network is treated when two partial H sites without a disorder group, on
+different fully occupied O, N or F donors 2.3-3.2 Å apart, are less than 1.5 Å
+from each other, and every donor of the connected network has a whole number
+of H (within 0.12). Chosen H are written with occupancy 1.
+
+- `optimal` returns one deterministic ordering; `random` returns distinct
+  seeded orderings (not a uniform sample of configurations); `enumerate`
+  lists them, all of them for `generate_count=0` up to 4096. Fewer replicas
+  than requested are returned when no more orderings exist.
+- The cell dipole moment is **not** required to vanish and orderings are not
+  ranked by it, nor by any energy. Screen polar orderings separately if the
+  application needs a non-polar cell. Parent symmetry is not imposed, and
+  `coupled` does not apply to the network.
+- `IceRuleError` (a `ValueError`) is raised when no ordering satisfies the
+  rules, or when the search budget ends first; the message says which.
+- Other disorder in the same crystal (PART groups, guests) goes to the general
+  solver. The two are chosen independently: an `UnresolvedDisorderWarning` is
+  issued when another disordered site lies within 1.5 Å of the network.
+- A network with disorder groups on some of its H, or with a donor whose
+  occupancies do not add up to a whole number, is left to the general solver
+  with an `UnresolvedDisorderWarning`. That solver does not enforce H counts.
+- The experimental decision model (`build_disorder_model`) does not apply ice
+  rules.
+
 ## Validate output
 
 `--strict-formula` (or `strict_formula=True`) requires a parseable and

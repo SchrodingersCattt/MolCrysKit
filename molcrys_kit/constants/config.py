@@ -275,6 +275,24 @@ ELECTRONEGATIVE_ELEMENTS = ["N", "O", "F"]
 SP3_ELEMENTS = ["C", "N", "O", "S", "P"]
 
 # Configuration for disorder handling
+# Proton-disordered hydrogen-bond networks ordered under the ice rules
+# (analysis/disorder/ice_rules.py). Distances in Angstrom.
+ICE_RULE_CONFIG = {
+    "DONOR_ELEMENTS": ("O", "N", "F"),
+    "MIN_DONOR_H": 0.6,  # covers X-ray (short) and neutron X-H lengths
+    "MAX_DONOR_H": 1.25,
+    "MIN_DONOR_DONOR": 2.3,  # donor-acceptor distance of a hydrogen bond
+    "MAX_DONOR_DONOR": 3.2,
+    # The two H sites of one bond are about 0.7-1.1 apart. Two H of one donor
+    # can be this close too, but never count as a bond (donor-donor test).
+    "SHARED_BOND_H_H": 1.5,
+    "CLASH_H_H": 1.2,  # sites of different donors this close never coexist
+    "OCCUPANCY_SUM_TOLERANCE": 0.12,  # per-donor sum vs whole number of H
+    "MAX_SEARCH_STEPS": 1_000_000,  # decisions per solution before giving up
+    "MAX_REPEATS": 50,  # repeated random draws before enumerating the rest
+}
+
+
 DISORDER_CONFIG = {
     "SYMMETRY_SITE_RADIUS": 3.75,  # Maximum distance (in Angstroms) to consider symmetry-generated
     # atoms as competing for the same physical site
