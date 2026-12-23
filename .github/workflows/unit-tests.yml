@@ -2,6 +2,11 @@ name: unit-tests
 
 on:
   push:
+    # Pull requests have their own run; a second one for the same commit only waits for runners.
+    branches:
+      - main
+    tags:
+      - "v*"
   pull_request:
     branches:
       - main
