@@ -644,3 +644,54 @@ KINEMATICS_CELL_PROJECTION_MAX_ITERATIONS = 500
 KINEMATICS_CELL_PROJECTION_TOL = 1e-12
 # Orthonormality tolerance of a declared reference-axes frame.
 KINEMATICS_CELL_AXES_TOL = 1e-10
+
+# Grouping of partially occupied sites into alternative orientations
+# (molcrys_kit.analysis.disorder.grouping). Lengths are in angstrom, angles in
+# degrees; "radius sum" is the sum of the two covalent radii.
+DISORDER_GROUPING_CONFIG = {
+    "FULL_OCCUPANCY": 0.999,  # a site at or above this is in every alternative
+    "OCCUPANCY_TOLERANCE": 0.02,  # refined occupancies that count as equal
+    # Below this fraction of the radius sum two sites are one site.
+    "CLASH_FRACTION": 0.7,
+    "NEIGHBOR_CUTOFF_A": 3.2,  # search radius for neighbours of a site
+    # Sites this small (by covalent radius) make wide angles, and two of them
+    # with no common bonded neighbour cannot be closer than the contact distance.
+    "LIGHT_RADIUS_A": 0.5,
+    "LIGHT_CONTACT_A": 1.6,
+    # Narrowest angle two simultaneous neighbours of a non-metal centre make.
+    "MIN_ANGLE_LIGHT_DEG": 80.0,
+    "MIN_ANGLE_DEG": 70.0,
+    # Same, for a centre that is certainly there. Above the 70.5 degrees two
+    # interpenetrating tetrahedra can reach, below the 90 degrees of an
+    # octahedron or a four-membered ring.
+    "MIN_ANGLE_CENTRE_DEG": 78.0,
+    # Strongly distorted octahedra reach a little below that. When no
+    # consistent split exists with the limit above, only angles under this one
+    # are still ruled out. It stays above the 70.5 degrees of two
+    # interpenetrating tetrahedra and at the 72 degrees of a pentagonal
+    # bipyramid (IF7).
+    "IMPOSSIBLE_ANGLE_CENTRE_DEG": 72.0,
+    # A three-membered ring is a real bond at the far end of a 60 degree angle.
+    "RING_BOND_RATIOS": (0.92, 1.04),
+    "RING_ANGLES_DEG": (55.0, 66.0),
+    # Search bounds: exact nodes per class and per structure, local-search
+    # trials, largest class searched exactly, most alternatives per site.
+    "EXACT_LIMIT": 64,
+    "NODE_LIMIT": 60_000,
+    "TOTAL_NODE_LIMIT": 600_000,
+    "TRIAL_LIMIT": 1_500,
+    "MAX_ALTERNATIVES": 6,
+    "SAME_PLACE_A": 0.1,
+    # Two groupings that draw different bonds and score closer than this (in
+    # units of one ideal bond) are reported as ambiguous.
+    "TIE_MARGIN": 1.0,
+    # Bonds within this fraction of the radius sum are equally credible; inside
+    # that band a gentle preference for the ideal length settles ties.
+    "BOND_TOLERANCE": 0.15,
+    "BOND_SLOPE": 0.5,
+    "BOND_PENALTY": 4.0,  # weight lost per unit of ratio beyond the tolerance
+    # Angular strain per unit of repulsion above the ideal arrangement, and cost
+    # per square angstrom of scatter between bonds of one kind.
+    "ANGLE_WEIGHT": 1.0,
+    "LENGTH_WEIGHT": 50.0,
+}

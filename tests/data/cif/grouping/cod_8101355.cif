@@ -1,0 +1,56 @@
+# Crystallography Open Database entry 8101355 (public domain),
+# https://www.crystallography.net/cod/8101355.html
+# Reduced to cell, symmetry and atom sites; standard uncertainties removed.
+data_cod_8101355
+_cell_length_a 9.867
+_cell_length_b 9.246
+_cell_length_c 12.2
+_cell_angle_alpha 90.0
+_cell_angle_beta 110.93
+_cell_angle_gamma 90.0
+loop_
+_symmetry_equiv_pos_as_xyz
+'x, y, z'
+'-x, y+1/2, -z+1/2'
+'-x, -y, -z'
+'x, -y-1/2, z-1/2'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+_atom_site_symmetry_multiplicity
+C1 C 0.8289 0.2831 0.4508 1 4
+H1A H 0.9045 0.2765 0.4188 1 4
+H1B H 0.7864 0.1894 0.4494 1 4
+H1C H 0.8689 0.3172 0.5303 1 4
+C2 C 0.7816 0.5325 0.3865 1 4
+H2A H 0.7096 0.6003 0.3414 1 4
+H2B H 0.8589 0.528 0.3562 1 4
+H2C H 0.8197 0.563 0.467 1 4
+C3 C 0.5966 0.3912 0.4286 1 4
+H3A H 0.6371 0.4159 0.5104 1 4
+H3B H 0.551 0.298 0.4199 1 4
+H3C H 0.5259 0.4624 0.3876 1 4
+C4 C 0.6587 0.3308 0.2562 1 4
+H4A H 0.6326 0.23 0.2581 1 4
+H4B H 0.7368 0.3348 0.2255 1 4
+C5 C 0.5293 0.41 0.1722 1 4
+N N 0.7145 0.3868 0.3789 1 4
+O1 O 0.4641 0.3259 0.0831 1 4
+H1 H 0.398 0.349 0.036 1 4
+O2 O 0.4929 0.5306 0.1832 1 4
+Cl Cl 0.12911 0.08913 0.73853 1 4
+O3A O 0.0597 0.0752 0.6185 0.521 4
+O4A O 0.1964 -0.04 0.7846 0.521 4
+O5A O 0.2322 0.1976 0.7617 0.521 4
+O6A O 0.0287 0.1237 0.7896 0.521 4
+O3B O 0.097 0.0687 0.6196 0.479 4
+O4B O 0.1151 -0.0406 0.7899 0.479 4
+O5B O 0.2699 0.1393 0.7895 0.479 4
+O6B O 0.0343 0.1896 0.7552 0.479 4
+O7 O 0.2281 0.4263 -0.0731 1 4
+H7A H 0.199 0.36 -0.121 1 4
+H7B H 0.167 0.404 -0.044 1 4

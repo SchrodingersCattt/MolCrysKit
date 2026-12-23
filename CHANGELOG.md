@@ -1,5 +1,23 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `identify_molecules` accepts `bond_filter(i, j)`, which vetoes individual
+  bonds, for callers that stored the grouping identifiers per atom. The default
+  is unchanged.
+- `group_disorder` (experimental, `molcrys_kit.analysis.disorder`) returns
+  which partially occupied sites form which alternative of which assembly, the
+  bonds that remain with their periodic images, and the conflicts found. CIF
+  disorder groups are used as written; groups of different assemblies that
+  hold atoms too close to coexist exclude each other and are merged; only
+  partial sites without a group are inferred from geometry, with uncertain
+  assemblies marked `ambiguous`.
+  `DisorderGrouping.identify_molecules` builds molecules from those bonds. No
+  existing function or default changes: the solver, replicas, policies and
+  `identify_molecules` behave as before.
+
 ## 0.10.0 - 2026-12-17
 
 ### Added
