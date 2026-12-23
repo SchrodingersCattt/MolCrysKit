@@ -1971,12 +1971,7 @@ class DisorderSolver:
         if not expected_molecules:
             return True
         try:
-            crystal = self._reconstruct_crystal(independent_set)
-            actual: dict[str, int] = {}
-            for mol in crystal.molecules:
-                formula = mol.get_chemical_formula()
-                actual[formula] = actual.get(formula, 0) + 1
-            return actual == expected_molecules
+            return self._molecule_formulas(independent_set) == expected_molecules
         except Exception:
             logger.debug("Formula validation reconstruction failed", exc_info=True)
             return False
@@ -2004,10 +1999,7 @@ class DisorderSolver:
 
     def _ammonium_count(self, independent_set: List[int]) -> int:
         """Return the number of NH4 molecules in the ordered structure."""
-        return sum(
-            sorted(molecule.get_chemical_symbols()) == ["H"] * 4 + ["N"]
-            for molecule in self._reconstruct_crystal(independent_set).molecules
-        )
+        return self._molecule_formulas(independent_set).get("H4N", 0)
 
     def _has_too_close_contact(
         self, independent_set: List[int], threshold: float = 0.65
@@ -2947,6 +2939,29 @@ class DisorderSolver:
             molecule.set_array(KEY_FRAC_Y, frac_coords[:, 1].copy())
             molecule.set_array(KEY_FRAC_Z, frac_coords[:, 2].copy())
 
+    def _periodicity(self):
+        pbc = getattr(self.info, "pbc", None)
+        return pbc if pbc is not None else (True, True, True)
+
+    def _ordered_atoms(self, independent_set: List[int]) -> Atoms:
+        """Return the selected sites as a periodic ASE ``Atoms`` object."""
+        return Atoms(
+            symbols=[self.info.symbols[i] for i in independent_set],
+            scaled_positions=self.info.frac_coords[independent_set],
+            cell=self.lattice,
+            pbc=self._periodicity(),
+        )
+
+    def _molecule_formulas(self, independent_set: List[int]) -> dict[str, int]:
+        """Count molecules per formula without building a ``MolecularCrystal``."""
+        counts: dict[str, int] = {}
+        for molecule in identify_molecules(
+            self._ordered_atoms(independent_set), disorder_policy="as_refined"
+        ):
+            formula = molecule.get_chemical_formula()
+            counts[formula] = counts.get(formula, 0) + 1
+        return counts
+
     def _reconstruct_crystal(
         self,
         independent_set: List[int],
@@ -2954,18 +2969,8 @@ class DisorderSolver:
         disorder_provenance: Optional[DisorderProvenance] = None,
     ) -> MolecularCrystal:
         """Reconstruct a MolecularCrystal from an independent set of atoms."""
-        selected_symbols = [self.info.symbols[i] for i in independent_set]
-        selected_frac_coords = self.info.frac_coords[independent_set]
-
-        _info_pbc = getattr(self.info, "pbc", None)
-        pbc = _info_pbc if _info_pbc is not None else (True, True, True)
-
-        atoms = Atoms(
-            symbols=selected_symbols,
-            scaled_positions=selected_frac_coords,
-            cell=self.lattice,
-            pbc=pbc,
-        )
+        atoms = self._ordered_atoms(independent_set)
+        pbc = self._periodicity()
         molecules = identify_molecules(atoms, disorder_policy="as_refined")
         self._attach_source_metadata_to_molecules(
             molecules,

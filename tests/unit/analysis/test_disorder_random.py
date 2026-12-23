@@ -19,7 +19,8 @@ TWO_WAY = DATA / "issue226_explicit_alternatives.cif"  # one site, 0.65 / 0.35
 TWO_ORBITS = DATA / "decision_model_two_orbits.cif"  # general solver, no formula
 ICE = DATA / "cod_1538173_ice_ih.cif"  # ice-rule solver
 TILPEN = ROOT / "examples" / "TILPEN.cif"  # formula matched by some draws only
-PAP_HM4 = ROOT / "examples" / "PAP-HM4.cif"  # formula no candidate matches
+DAP4 = ROOT / "examples" / "DAP-4.cif"  # NH4 perchlorate salt, no formula
+UNMATCHED = DATA / "NOKGIH01.cif"  # declared formula no candidate matches
 NEW_KEYS = ("random_seed", "replica_index", "requested_count", "molcrys_kit_version")
 
 
@@ -38,7 +39,7 @@ def _kept(replicas):
     return [tuple(sorted(int(i) for i in kept)) for _crystal, kept in replicas]
 
 
-@pytest.mark.parametrize("path", [TWO_ORBITS, ICE, PAP_HM4], ids=lambda p: p.stem)
+@pytest.mark.parametrize("path", [TWO_ORBITS, ICE, DAP4], ids=lambda p: p.stem)
 def test_single_replica_depends_on_the_seed(path):
     drawn = {_kept(_run(path, seed=seed))[0] for seed in range(8)}
     assert len(drawn) >= 4
@@ -57,7 +58,7 @@ def test_single_replica_frequency_follows_occupancy():
 
 
 @pytest.mark.parametrize(
-    "path", [TWO_ORBITS, ICE, TILPEN, PAP_HM4], ids=lambda p: p.stem
+    "path", [TWO_ORBITS, ICE, TILPEN, UNMATCHED], ids=lambda p: p.stem
 )
 def test_same_seed_same_list_and_smaller_count_is_a_prefix(path):
     five = _run(path, count=5, seed=7)
@@ -158,7 +159,7 @@ def test_strict_formula_random_replicas_match_the_formula():
 
 def test_random_replicas_do_not_lose_ammonium():
     # With coupled=True almost every draw of DAP-4 loses H from NH4 groups.
-    replicas = _run(ROOT / "examples" / "DAP-4.cif", count=3, seed=0, coupled=True)
+    replicas = _run(DAP4, count=3, seed=0, coupled=True)
     for crystal, _kept_indices in replicas:
         formulas = [m.get_chemical_formula() for m in crystal.molecules]
         assert formulas.count("H4N") == 8
