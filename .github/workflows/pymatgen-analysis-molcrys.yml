@@ -2,6 +2,11 @@ name: pymatgen-analysis-molcrys
 
 on:
   push:
+    # Pull requests have their own run; a second one for the same commit only waits for runners.
+    branches:
+      - main
+    tags:
+      - "v*"
     paths:
       - "addons/pymatgen-analysis-molcrys/**"
       - "molcrys_kit/io/pymatgen_io.py"
