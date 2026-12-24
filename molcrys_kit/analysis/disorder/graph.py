@@ -660,7 +660,16 @@ class DisorderGraphBuilder:
         asym_ids = self.info.asym_id if has_asym_info else None
         sym_ops = self.info.sym_op_indices if self.info.sym_op_indices else None
 
-        for idx in range(len(self._close_pairs)):
+        # Most close pairs are beyond every limit below: only two explicit
+        # groups use the clash distance, and only H pairs (< 1 A) and metals
+        # are too close to coexist at more than the hard-sphere one.
+        parts = np.asarray(dg)[self._close_pairs]
+        explicit = (parts > 0).all(axis=1) & (parts[:, 0] != parts[:, 1])
+        near = max(DISORDER_CONFIG["HARD_SPHERE_THRESHOLD"], 1.0)
+        limit = np.where(
+            explicit, max(DISORDER_CONFIG["DISORDER_CLASH_THRESHOLD"], near), near
+        )
+        for idx in np.flatnonzero(self._close_pair_dists < limit).tolist():
             i, j = int(self._close_pairs[idx, 0]), int(self._close_pairs[idx, 1])
             dist = self._close_pair_dists[idx]
             g_i = dg[i]

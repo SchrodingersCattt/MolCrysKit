@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass
+from functools import cached_property
 
 import numpy as np
 
@@ -34,7 +35,6 @@ class _Geometry:
         self.pbc = (True, True, True) if pbc is None else pbc
         self.symbols = list(info.symbols)
         self.frac = np.asarray(frac, dtype=float)
-        self._rows: dict[int, np.ndarray] = {}
         self.radius = np.array(
             [
                 get_atomic_radius(s) if has_atomic_radius(s) else 0.5
@@ -53,14 +53,40 @@ class _Geometry:
         )
         return np.atleast_2d(delta) @ self.lattice
 
-    def distances(self, i, others) -> np.ndarray:
-        # One minimum-image call per site: a skewed cell makes each one costly.
-        row = self._rows.get(i)
-        if row is None:
-            row = self._rows[i] = np.linalg.norm(
-                self.vectors(self.frac[i], self.frac), axis=1
-            )
-        return row[np.asarray(others, dtype=int)]
+    def distances(self, i, others, within=None) -> np.ndarray:
+        """From site ``i``; ``inf`` for some sites farther than ``within``."""
+        others = np.asarray(others, dtype=int)
+        if within is None:
+            return self.pairs([i], others)[0]
+        deltas, near = self.screen(i, others, within)
+        found = np.full(len(others), np.inf)
+        if len(near):
+            found[near] = np.linalg.norm(self.vectors(0.0, deltas[near]), axis=1)
+        return found
+
+    def screen(self, i, others, within):
+        """Fractional displacements, and which of them can be within ``within``."""
+        # A displacement is at least as long as its fractional component times
+        # the spacing of those lattice planes, whichever image is taken.
+        deltas = self.frac[others] - self.frac[i]
+        folded = deltas - np.rint(deltas) * np.asarray(self.pbc, dtype=bool)
+        bound = np.max(np.abs(folded) * self.plane_spacing, axis=1, initial=0.0)
+        return deltas, np.flatnonzero(bound <= within + 1e-6)
+
+    @cached_property
+    def plane_spacing(self) -> np.ndarray:
+        try:
+            return 1.0 / np.linalg.norm(np.linalg.inv(self.lattice), axis=0)
+        except np.linalg.LinAlgError:
+            return np.zeros(3)
+
+    def pairs(self, first, second) -> np.ndarray:
+        """``[n, m]``: from site ``first[n]`` to ``second[m]``, in one call."""
+        start = self.frac[np.asarray(first, dtype=int)]
+        end = self.frac[np.asarray(second, dtype=int)]
+        delta = (end[None, :, :] - start[:, None, :]).reshape(-1, 3)
+        vectors = self.vectors(0.0, delta)
+        return np.linalg.norm(vectors, axis=1).reshape(len(start), len(end))
 
     def overlap(self, i, j, distance) -> bool:
         return distance < CONFIG["CLASH_FRACTION"] * (self.radius[i] + self.radius[j])
@@ -288,8 +314,8 @@ def _orientations(geometry, listed, sites_of, fragment) -> list[frozenset]:
         if (other, row) not in tables:
             candidates = sites_of[row]
             rows = []
-            for i in sites_of[other]:
-                distances = geometry.distances(i, candidates)
+            apart = geometry.pairs(sites_of[other], candidates)
+            for i, distances in zip(sites_of[other], apart):
                 if (row, other) in listed.bonds:
                     fits = np.abs(distances - listed.bonds[row, other]) <= tolerance
                 elif (row, other) in listed.angles:
@@ -325,6 +351,28 @@ def _orientations(geometry, listed, sites_of, fragment) -> list[frozenset]:
     return sorted(found, key=sorted) if budget[0] >= 0 else []
 
 
+def _overlapping_sites(geometry, sites):
+    """Pairs of ``sites`` (with themselves too) closer than the clash limit."""
+    first, second, deltas = [], [], []
+    largest = geometry.radius[sites].max(initial=0.0)
+    for position, i in enumerate(sites.tolist()):
+        others = sites[position:]
+        reach = CONFIG["CLASH_FRACTION"] * (geometry.radius[i] + largest)
+        delta, near = geometry.screen(i, others, reach)
+        first.append(np.full(len(near), i))
+        second.append(others[near])
+        deltas.append(delta[near])
+    if not first:
+        return []
+    i, j = np.concatenate(first), np.concatenate(second)
+    # One minimum-image call for all of them.
+    lengths = np.linalg.norm(geometry.vectors(0.0, np.concatenate(deltas)), axis=1)
+    close = lengths < CONFIG["CLASH_FRACTION"] * (
+        geometry.radius[i] + geometry.radius[j]
+    )
+    return zip(i[close].tolist(), j[close].tolist())
+
+
 def _competing(geometry, orientations) -> list[list[frozenset]]:
     """Groups of orientations that share a site or hold overlapping atoms."""
     parent = list(range(len(orientations)))
@@ -339,16 +387,10 @@ def _competing(geometry, orientations) -> list[list[frozenset]]:
     for n, orientation in enumerate(orientations):
         for i in orientation:
             holders[i].append(n)
-    sites = sorted(holders)
-    for position, i in enumerate(sites):
-        others = sites[position:]
-        limit = CONFIG["CLASH_FRACTION"] * (
-            geometry.radius[i] + geometry.radius[others]
-        )
-        for at in np.flatnonzero(geometry.distances(i, others) < limit):
-            for n in holders[i]:
-                for m in holders[others[at]]:
-                    parent[find(n)] = find(m)
+    for i, j in _overlapping_sites(geometry, np.array(sorted(holders), dtype=int)):
+        for n in holders[i]:
+            for m in holders[j]:
+                parent[find(n)] = find(m)
     groups: dict[int, list[frozenset]] = defaultdict(list)
     for n, orientation in enumerate(orientations):
         groups[find(n)].append(orientation)
@@ -379,7 +421,9 @@ def _accounts_for(geometry, orientations, heavy) -> bool:
         reached: set[int] = set()
         for i in orientation:
             if i not in contacts:
-                distances = geometry.distances(i, others)
+                distances = geometry.distances(
+                    i, others, within=CONFIG["NEIGHBOR_CUTOFF_A"]
+                )
                 near = np.flatnonzero(distances < CONFIG["NEIGHBOR_CUTOFF_A"])
                 pairs = [(int(others[n]), float(distances[n])) for n in near]
                 contacts[i] = (
