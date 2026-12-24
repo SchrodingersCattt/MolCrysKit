@@ -272,6 +272,14 @@ class CompositionCheck:
         return found
 
 
+def finding_size(finding: dict) -> float:
+    """By how many atoms or molecules one finding is off."""
+    if finding["check"] == "molecule":
+        return finding["count"]
+    off = abs(finding["found"] - finding["expected"])
+    return finding["count"] * off if finding["check"] in ("centre", "fragment") else off
+
+
 def describe(finding: dict) -> str:
     """One finding as a sentence fragment."""
     if finding["check"] == "molecule":

@@ -161,7 +161,17 @@ def _sanitize_cif_text_for_pymatgen(text: str) -> Tuple[str, bool]:
         numeric_cols = {
             col for col, tag in enumerate(tags) if tag in _PYMATGEN_NUMERIC_MISSING_TAGS
         }
-        if not numeric_cols:
+        # A site flagged ``dum`` (a ring centroid, say) is not an atom and has
+        # no element; every reader goes through here, so it is dropped once.
+        calc_col = next(
+            (
+                col
+                for col, tag in enumerate(tags)
+                if tag.lower() == "_atom_site_calc_flag"
+            ),
+            None,
+        )
+        if not numeric_cols and calc_col is None:
             i = j
             continue
         k = j
@@ -178,6 +188,11 @@ def _sanitize_cif_text_for_pymatgen(text: str) -> Tuple[str, bool]:
                 break
             tokens = stripped.split()
             if len(tokens) == len(tags):
+                if calc_col is not None and tokens[calc_col].lower() == "dum":
+                    out[k] = ""
+                    changed = True
+                    k += 1
+                    continue
                 row_changed = False
                 for col in numeric_cols:
                     if tokens[col] == "?":

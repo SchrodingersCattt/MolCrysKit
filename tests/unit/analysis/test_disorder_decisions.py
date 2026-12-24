@@ -331,13 +331,13 @@ def test_existing_fixture_keeps_enumerate_order():
 
 
 def test_composition_changing_assignments_are_reported_not_substituted():
-    """``enumerate`` repeats its first replica for another composition."""
+    """``enumerate`` drops another composition; the model says which."""
     legacy = _legacy(SUBSTITUTION)
     model = build_disorder_model(SUBSTITUTION)
     result = model.enumerate()
 
     assert model.count().assignments == 4
-    assert len(legacy) == 4
+    assert len(legacy) == 1
     assert len(_without_repeats(kept for _crystal, kept in legacy)) == 1
     assert [record.kept_site_indices for record in result.records] == (
         _without_repeats(kept for _crystal, kept in legacy)

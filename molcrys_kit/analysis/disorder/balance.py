@@ -113,13 +113,20 @@ class _Targets:
         return total + sum(abs(len(m & selected) - n) for m, n in self.centres)
 
 
+def count_targets(solver, atoms):
+    """The counts one ``solve`` holds its draws to, computed once."""
+    return _Targets(solver, atoms)
+
+
 def holds_counts(solver, selected) -> bool:
     """Whether the selection already has every count the occupancies fix."""
     partial = [i for i, x in enumerate(solver.info.occupancies) if x < _FULL]
     return not _Targets(solver, partial).deviation(set(selected))
 
 
-def conserve_elements(solver, selected, component_alternatives) -> list[int]:
+def conserve_elements(
+    solver, selected, component_alternatives, *, rng=None, targets=None
+) -> list[int]:
     """Among equally occupied alternatives, take those the element sums ask for.
 
     Symmetry copies and assemblies that the exclusion graph leaves independent
@@ -127,11 +134,17 @@ def conserve_elements(solver, selected, component_alternatives) -> list[int]:
     comes out as two NO.  An alternative replaces the chosen one only when its
     non-H atoms have the same mean occupancy and the deviation from the cell
     and per-centre counts strictly falls.
+
+    With ``rng`` the decisions are visited in random order and the replacement
+    is drawn by occupancy among those that improve, so that random draws are
+    repaired without all ending in one state.  ``targets`` saves recomputing
+    the counts for every draw.
     """
     occupancy = solver.info.occupancies
     symbols = solver.info.symbols
     atoms = {a for alts in component_alternatives for atoms, _w in alts for a in atoms}
-    targets = _Targets(solver, atoms)
+    targets = targets or _Targets(solver, atoms)
+    order = list(range(len(component_alternatives)))
     chosen = set(selected)
     best = targets.deviation(chosen)
 
@@ -141,10 +154,14 @@ def conserve_elements(solver, selected, component_alternatives) -> list[int]:
 
     while best:
         improved = False
-        for alternatives in component_alternatives:
+        if rng:
+            rng.shuffle(order)
+        for index in order:
+            alternatives = component_alternatives[index]
             own = {a for members, _w in alternatives for a in members}
             current = chosen & own
-            for members, _weight in alternatives:
+            better = []
+            for members, weight in alternatives:
                 new = set(members)
                 old_occ, new_occ = mean(current - new), mean(new - current)
                 if old_occ is None or new_occ is None or abs(old_occ - new_occ) > _TIE:
@@ -152,7 +169,17 @@ def conserve_elements(solver, selected, component_alternatives) -> list[int]:
                 trial = (chosen - current) | new
                 score = targets.deviation(trial)
                 if score < best:
-                    chosen, best, improved = trial, score, True
+                    better.append((score, weight, trial))
+                    if not rng:
+                        break
+            if better:
+                pick = better[0]
+                if rng:
+                    lowest = min(score for score, _w, _t in better)
+                    better = [b for b in better if b[0] == lowest]
+                    pick = rng.choices(better, [max(b[1], 1e-9) for b in better])[0]
+                best, chosen, improved = pick[0], pick[2], True
+                if not rng:
                     break
         if not improved:
             break

@@ -43,15 +43,19 @@ only if drawn.
 - Replicas of one call are **distinct**, but not a uniform sample of
   configurations. Fewer than `generate_count` are returned, with a warning,
   when no more are found.
-- A draw is rejected if it does not match a parseable declared formula, has a
-  contact below 0.65 Å or has fewer NH4 molecules than `optimal`. When every
-  candidate fails, the best ones are returned with a warning
-  (`strict_formula=True` raises on a formula mismatch). If rejection sampling
+- Each draw is first repaired, among equally occupied alternatives, to the
+  element, molecule and neighbour counts the occupancies fix.
+- Candidates are ranked by the departures the replica check below finds, then
+  by a mismatch with a parseable declared formula, then by a contact below
+  0.65 Å or fewer NH4 molecules than `optimal`. Only the best rank found is
+  returned; a candidate that departs from the CIF's counts never ranks with one
+  that agrees. Departures the CIF itself causes count only beyond those of
+  `optimal`. `strict_formula=True` raises on a formula mismatch. If drawing
   finds too few, the highest-weight combinations and `optimal` are tried in a
-  weighted random order.
-- Nothing else checks chemistry. Without a usable declared formula a drawn
-  replica can differ from `optimal` in composition (lost or extra atoms in a
-  fragment). Inspect drawn replicas before use.
+  weighted random order, so a state among very many can be missed.
+- `enumerate` ranks candidates the same way, returns each structure once and
+  all with the element totals of the first. It drops other totals rather than
+  repeating a replica, and warns when fewer than `generate_count` remain.
 - Each replica's `disorder_provenance` records `random_seed`, `replica_index`,
   `requested_count` and `molcrys_kit_version`. With `random_seed=None` a new
   32-bit seed is drawn from system entropy and recorded. The same input,
@@ -123,16 +127,14 @@ whether the resolver failed (`resolver`), the CIF holds no complete set
 (`input_disagreement`). The formula times Z outranks the occupancy sums.
 `strict_formula=True` still raises.
 
-With `method="random"`, a sample that departs from the CIF's counts further
-than the best one is redrawn from the same seeded generator instead of being
-replaced by a copy of another replica. When no replacement turns up, fewer
-replicas come back and an `UnresolvedDisorderWarning` says so. Where the
-formula filter already samples its valid states with replacement, replicas can
-repeat; provenance records how many do.
+`random` and `enumerate` rank their candidates by this check, see
+[random replicas and seeds](#random-replicas-and-seeds).
 
-The check does not find everything. It does not compare non-integer counts
-(solid solutions, partial solvent) or the H of individual molecules, and it
-cannot tell two isomers of the same formulas apart.
+**No warning does not mean the result is right.** The check compares only what
+the CIF states as a whole number. It does not compare fractional counts (solid
+solutions, partial solvent) or the H of individual molecules, it cannot tell
+two isomers of the same formulas apart, and it says nothing about geometry,
+protonation or charge. Inspect replicas before relying on them.
 
 ## Validate output
 

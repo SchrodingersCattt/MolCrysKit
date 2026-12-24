@@ -298,28 +298,20 @@ class TestDisorderSolver:
         solver = DisorderSolver(info, graph, lattice)
         results = solver.solve(method="enumerate")
 
-        # enumerate now returns chemistry-equivalent replicas; alternatives
-        # whose element totals drift from the MWIS reference are stabilised
-        # back to replica #0.
-        assert [
-            _crystal_symbol_signature(crystal) for crystal in results
-        ] == [
-            ("C", "N"),
-            ("C", "N"),
-            ("C", "N"),
-            ("C", "N"),
+        # Alternatives whose element totals differ from the first are dropped,
+        # not replaced by copies of it.
+        assert [_crystal_symbol_signature(crystal) for crystal in results] == [
+            ("C", "N")
         ]
 
     def test_enumerate_caps_at_num_structures(self, multi_part_setup):
         info, graph, lattice = multi_part_setup
         solver = DisorderSolver(info, graph, lattice)
-        results = solver.solve(num_structures=2, method="enumerate")
+        with pytest.warns(UserWarning, match="1 of the 2 requested enumerate"):
+            results = solver.solve(num_structures=2, method="enumerate")
 
-        assert [
-            _crystal_symbol_signature(crystal) for crystal in results
-        ] == [
-            ("C", "N"),
-            ("C", "N"),
+        assert [_crystal_symbol_signature(crystal) for crystal in results] == [
+            ("C", "N")
         ]
 
     def test_enumerate_caps_at_one_structure(self, multi_part_setup):

@@ -163,6 +163,10 @@ CASES: list[CifCase] = [
     CifCase(
         "cod-part-bf4-mirror", "cod_2226089_disorder.cif", 132,
         expected_element_totals={"B": 4, "C": 32, "F": 16, "H": 64, "N": 12, "O": 4},
+        # Known limit: the mirror splits PART 2 into groups that exclude each
+        # other, so only the PART 1 ordering is whole.  Further random replicas
+        # would hold BF3 or BF2 and rank below it.
+        minimum_random_replicas=1,
     ),
     CifCase(
         "cod-blank-pf6-conservation", "cod_2205045_disorder.cif", 216,
@@ -1704,16 +1708,18 @@ def test_overlap_ag_n_no_ag_in_optimal(cif_data_dir: str):
 
 
 def test_multisite_na_nh4_enumerate_count(cif_data_dir: str):
-    """Na/NH4+ at 2 independent sites must produce 4 replicas (coupled)."""
+    """Na/NH4+ at 2 independent sites (coupled).
+
+    ``enumerate`` keeps the element totals of its first replica; the other three
+    Na/N choices have other totals.  It used to return ``optimal`` four times.
+    """
     cif = os.path.join(cif_data_dir, "multisite_na_nh4.cif")
     assert os.path.exists(cif), "multisite_na_nh4.cif fixture not found"
 
     replicas = generate_ordered_replicas_from_disordered_sites(
         cif, method="enumerate", generate_count=10, coupled=True,
     )
-    assert len(replicas) == 4, (
-        f"Expected 4 replicas (2 sites x 2 choices), got {len(replicas)}"
-    )
+    assert len(replicas) == 1
 
 
 def test_synthetic_water_orientation_topology():

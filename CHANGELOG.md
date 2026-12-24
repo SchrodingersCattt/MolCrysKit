@@ -11,9 +11,17 @@
   element the count the occupancies state, and completes partly occupied H
   shells. NH4+ on an inversion centre keeps four H, and a half NO, half CN
   ligand pair gives one of each with `coupled=False`.
-- `random` no longer fills the place of a rejected sample with a copy of
-  another replica. It is redrawn with the same seed; where no replacement turns
-  up, fewer replicas come back, with a warning and a provenance note.
+- `random` and `enumerate` rank candidates by the same check that reports
+  `composition_findings` and return only the best rank found, each structure
+  once. Every `random` draw is repaired to the counts the occupancies fix.
+  `enumerate` drops candidates of another composition instead of repeating its
+  first replica, and warns when fewer than requested remain.
+- `scan_cif_disorder` now assigns a site that is both a listed atom and a
+  symmetry image of another row to the row that lists it. This changes PART,
+  occupancy and label of such sites for every read, not only in the resolver.
+- With `coupled=False`, positive PARTs of two symmetry copies no longer exclude
+  each other where they share no contact and no bonded atom (half N, half CH at
+  both ends of a centrosymmetric molecule).
 
 ### Added
 
@@ -40,6 +48,8 @@
   `optimal` structure as its first replica, so a call for one structure (the
   default) always returned `optimal`, whatever the seed. Every replica is now
   an occupancy-weighted draw.
+- Sites flagged `_atom_site_calc_flag dum` (ring centroids) are not read as
+  atoms; such files failed with `KeyError: '.'`.
 - `random` no longer returns the same structure twice (formula filtering
   sampled with replacement, and unsound draws were replaced by the first
   replica). It can now return fewer than `generate_count`, with a warning.

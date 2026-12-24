@@ -486,6 +486,10 @@ class DisorderGraphBuilder:
                                 }
                                 if sop_a.isdisjoint(sop_b):
                                     continue
+                        elif not self._coupled and self._separate_places(
+                            atoms_a, atoms_b
+                        ):
+                            continue
                         self._add_conflict_edge(atoms_a, atoms_b, "logical_alternative")
                         continue
 
@@ -509,6 +513,46 @@ class DisorderGraphBuilder:
 
                         if has_clash:
                             self._add_conflict_edge(atoms_a, atoms_b, "symmetry_clash")
+
+    def _separate_places(self, atoms_a, atoms_b) -> bool:
+        """Whether two symmetry copies have nothing that makes them exclusive.
+
+        With ``coupled=False`` each copy chooses for itself, so PARTs of two
+        copies compete only where they meet: the same operation, a contact
+        between them, or an atom bonded to both.  Half an N and half a CH at
+        both ends of a centrosymmetric molecule are two such places, although
+        the ends are closer than the site radius.
+        """
+        sym_ops = self.info.sym_op_indices
+        if not sym_ops or {sym_ops[i] for i in atoms_a} & {
+            sym_ops[i] for i in atoms_b
+        }:
+            return False
+        if (
+            self.dist_matrix[np.ix_(atoms_a, atoms_b)].min()
+            < DISORDER_CONFIG["DISORDER_CLASH_THRESHOLD"]
+        ):
+            return False
+        symbols = self.info.symbols
+        parts = self.info.disorder_groups
+
+        def bonded_to(third, atoms):
+            return any(
+                self._are_bonded(
+                    symbols[third],
+                    symbols[i],
+                    self.dist_matrix[third, i],
+                    parts[third],
+                    parts[i],
+                )
+                for i in atoms
+            )
+
+        return not any(
+            bonded_to(third, atoms_a) and bonded_to(third, atoms_b)
+            for third in range(len(symbols))
+            if parts[third] == 0
+        )
 
     def _add_conflict_edge(self, atoms_a, atoms_b, type_str):
         for u in atoms_a:
