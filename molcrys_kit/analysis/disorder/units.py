@@ -315,11 +315,12 @@ class _View:
 
 
 def mixed_places(graph, info: DisorderInfo, kept) -> list[str]:
-    """Labels of places where ``kept`` is not exactly one alternative.
+    """Labels of places where ``kept`` holds part of an alternative.
 
-    Only non-hydrogen sites are compared.  Trusted places satisfy this unless
-    something else removed atoms; elsewhere it says that the replica holds a
-    part or a mixture of the alternatives the grouping found.
+    Only non-hydrogen sites are compared.  Trusted places hold exactly one
+    alternative unless something else removed atoms.  Elsewhere several whole
+    ones may be there together (the grouping's place was too wide); what is
+    reported is atoms that belong to no whole alternative present.
     """
     kept = {int(i) for i in kept}
     found = []
@@ -333,7 +334,8 @@ def mixed_places(graph, info: DisorderInfo, kept) -> list[str]:
         for pair in graph.graph.get("split_sites", ()):
             if present & pair:
                 present |= pair
-        if present not in heavy:
+        whole = set().union(*(u for u in heavy if u <= present))
+        if present not in heavy and (not present or present != whole):
             found.append(str(info.labels[min(set().union(*heavy))]))
     return found
 

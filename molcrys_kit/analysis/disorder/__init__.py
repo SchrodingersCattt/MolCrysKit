@@ -7,6 +7,7 @@ from .provenance import DisorderProvenance
 from .diagnostics import (
     ReplicaCompositionWarning,
     ReplicaGeometryWarning,
+    ReplicaInputWarning,
     UnresolvedDisorderWarning,
 )
 from .decisions import (
@@ -67,6 +68,7 @@ __all__ = [
     "UnresolvedDisorderWarning",
     "ReplicaCompositionWarning",
     "ReplicaGeometryWarning",
+    "ReplicaInputWarning",
     "audit_parent_symmetry",
     "disorder_realizations",
     "generate_ordered_replicas_from_disordered_sites",

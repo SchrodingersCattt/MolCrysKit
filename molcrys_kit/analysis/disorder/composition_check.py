@@ -70,6 +70,16 @@ def _cover(target: dict, pieces: list, used: set, budget: list):
     return None
 
 
+def _exchanged(pieces: list, unit: tuple) -> bool:
+    """Whether pieces for several units are copies that traded atoms.
+
+    Two different molecules that each hold every element of the unit stand for
+    one unit each (ClO2 and ClO6 are not two ClO4).
+    """
+    wanted = {element for element, _ in unit}
+    return len({p for p in pieces if wanted <= {element for element, _ in p}}) > 1
+
+
 def _heavy(composition) -> tuple:
     return tuple(
         sorted(
@@ -104,17 +114,32 @@ class CompositionCheck:
             if value >= _FULL and name in shared:
                 self.counts[symbol] = None
         self.partial = {s for s, x in zip(symbols, occupancy) if x < _FULL}
+        # Heavy elements on a mixed or partly vacant site: the count per cell
+        # is not a whole number, but a replica must still round it either way.
+        self.mixed = {
+            symbol
+            for symbol in self.sums
+            if symbol != "H" and self.counts[symbol] is None
+        }
         self._cap_hydrogens(symbols, occupancy)
         self._parts = None
         self.formula: dict[str, float] = {}
         # Non-H composition of each declared molecule.
         self.declared: set[tuple] = set()
+        # H counts of the declared molecules of one non-H composition.
+        self.declared_h: dict[tuple, set[float]] = {}
         per_unit: dict[str, float] = {}
         fragments = ()
         if info.formula_moiety:
             fragments = parse_moiety_string(info.formula_moiety) or ()
         for fragment in fragments:
             self.declared.add(_heavy(fragment.composition))
+            hydrogens = sum(
+                n for s, n in fragment.composition.items() if s in ("H", "D")
+            )
+            self.declared_h.setdefault(_heavy(fragment.composition), set()).add(
+                round(float(hydrogens), 2)
+            )
             for symbol, count in fragment.composition.items():
                 key = _element(symbol)
                 per_unit[key] = per_unit.get(key, 0.0) + fragment.multiplier * count
@@ -164,6 +189,10 @@ class CompositionCheck:
                 if min(values) < _FULL and (count := cell_count(values)) is not None:
                     self.fragments.append((symbol, frozenset(members), count))
         self._listed_low = self._short_of_formula(per_unit)
+
+    def _rounds(self, symbol: str, have: int) -> bool:
+        total, slack = self.sums[symbol], CONFIG["CONSERVATION_TOLERANCE"]
+        return np.floor(total + slack) <= have <= np.ceil(total - slack)
 
     def _cap_hydrogens(self, symbols, occupancy) -> None:
         """Do not count an H more often than the atom that carries it.
@@ -286,6 +315,72 @@ class CompositionCheck:
             )
         return found
 
+    def hydrogen_findings(self, crystal) -> list[dict]:
+        """H moved between molecules: all there, on the wrong ones.
+
+        Only when the replica holds exactly the formula's H, and by two or more
+        on one molecule: a moiety line may write one proton on either partner.
+        """
+        if not self.declared or "H" not in self.partial or "H" not in self.formula:
+            return []
+        total, wrong = 0, {}
+        for molecule in crystal.molecules:
+            symbols = [_element(s) for s in molecule.get_chemical_symbols()]
+            have = symbols.count("H")
+            total += have
+            if any(is_metal_element(s) for s in symbols):
+                continue
+            counts: dict[str, int] = {}
+            for symbol in symbols:
+                counts[symbol] = counts.get(symbol, 0) + 1
+            listed = self.declared_h.get(_heavy(counts))
+            if listed and min(abs(have - n) for n in listed) >= 2 - 0.5:
+                wrong.setdefault(molecule.get_chemical_formula(), []).append(molecule)
+        if total != _integer(self.formula["H"]):
+            return []
+        found = []
+        for formula, group in sorted(wrong.items()):
+            labels = group[0].arrays.get(KEY_LABEL)
+            found.append(
+                {
+                    "check": "hydrogen",
+                    "cause": RESOLVER,
+                    "molecule": formula,
+                    "atoms": [] if labels is None else [str(x) for x in labels[:_SHOWN]],
+                    "count": len(group),
+                }
+            )
+        return found
+
+    def mixed_findings(self, kept) -> list[dict]:
+        """Elements with a fractional count that the replica does not follow.
+
+        Partial species are rounded one by one, so only a difference of more
+        than one atom and a tenth of the count is reported.  Reported only: candidates are not ranked by it, since the sites of one
+        element are rounded place by place.
+        """
+        kept = list(kept)
+        found = []
+        for symbol in sorted(self.mixed):
+            have = sum(1 for i in kept if self.symbols[i] == symbol)
+            total = self.sums[symbol]
+            declared = self.formula.get(symbol)
+            if abs(have - total) <= max(1.0, 0.1 * total) or (
+                declared is not None and _integer(declared) is not None
+            ):
+                continue
+            found.append(
+                {
+                    "check": "element",
+                    "cause": RESOLVER,
+                    "element": symbol,
+                    "expected": int(np.floor(total) if have < total else np.ceil(total)),
+                    "found": have,
+                    "occupancy_sum": round(total, 3),
+                }
+            )
+        return found
+
     def _parts_of_units(self, molecules, heavy) -> set[int]:
         """Molecules that together make up units the moiety lists."""
         wanted = [[composition, number] for composition, number in self.units]
@@ -306,7 +401,9 @@ class CompositionCheck:
             while together <= min(unit[1], _UNITS_TOGETHER):
                 target = {element: n * together for element, n in unit[0]}
                 found = _cover(target, pieces, used, [20000])
-                if found is None:
+                if found is None or (
+                    together > 1 and _exchanged([pieces[i][0] for i in found], unit[0])
+                ):
                     together += 1
                     continue
                 explained.update(found)
@@ -475,7 +572,13 @@ class CompositionCheck:
                     and total - 1 + tolerance < have < total + 1 - tolerance
                 )
                 cause = DISAGREEMENT if follows else RESOLVER
-            elif occupancies is not None and have != occupancies:
+            elif (
+                occupancies is not None
+                and have != occupancies
+                and not (
+                    _integer(self.sums[symbol]) is None and self._rounds(symbol, have)
+                )
+            ):
                 expected, check, cause = occupancies, "element", RESOLVER
             else:
                 continue
@@ -495,10 +598,25 @@ class CompositionCheck:
 
 def finding_size(finding: dict) -> float:
     """By how many atoms or molecules one finding is off."""
-    if finding["check"] == "molecule":
+    if finding["check"] in ("molecule", "hydrogen"):
         return finding["count"]
     off = abs(finding["found"] - finding["expected"])
     return finding["count"] * off if finding["check"] in ("centre", "fragment") else off
+
+
+_JOINED = {
+    "unlisted_bond": "atoms are bonded that the CIF's bond table never joins",
+    "mixed_occupancy": (
+        "atoms of different occupancy are bonded although an alternative of the "
+        "same occupancy was left out"
+    ),
+}
+
+
+_IMPOSSIBLE = {
+    "overlap": "atoms are closer than any bond",
+    "narrow_angle": "two ligands of one atom are at an angle no two neighbours make",
+}
 
 
 def describe(finding: dict) -> str:
@@ -518,12 +636,40 @@ def describe(finding: dict) -> str:
             f"occupied atoms are not at the listed distance, e.g. {first}-{second} "
             f"at {finding['found']} A, listed {finding['expected']} A"
         )
+    if finding["check"] in _IMPOSSIBLE:
+        first, second = finding["atoms"]
+        return (
+            f"resolver failed: {_IMPOSSIBLE[finding['check']]}, e.g. "
+            f"{first}-{second} ({finding['count']} pair(s))"
+        )
+    if finding["check"] in _JOINED:
+        first, second = finding["atoms"]
+        return (
+            f"resolver mixed alternatives: {_JOINED[finding['check']]}, e.g. "
+            f"{first}-{second} ({finding['count']} pair(s))"
+        )
+    if finding["check"] == "molecule" and finding["cause"] != RESOLVER:
+        return (
+            f"{finding['count']} molecule(s) {finding['molecule']} are not listed by "
+            "the formula, as expected with atoms missing from the CIF"
+        )
+    if finding["check"] == "hydrogen" and finding["cause"] != RESOLVER:
+        return (
+            f"{finding['count']} molecule(s) {finding['molecule']} differ in H from "
+            "the formula, as expected with atoms missing from the CIF"
+        )
     if finding["check"] == "molecule":
         near = ", ".join(finding["atoms"])
         near = f" ({near}, ...)" if near else ""
         return (
             f"resolver failed: {finding['count']} molecule(s) {finding['molecule']}"
             f"{near} that the formula does not list"
+        )
+    if finding["check"] == "hydrogen":
+        return (
+            f"resolver failed: the H are all there but {finding['count']} molecule(s) "
+            f"are {finding['molecule']}, unlike the formula (near "
+            f"{', '.join(finding['atoms'])})"
         )
     if finding["check"] == "fragment":
         return (

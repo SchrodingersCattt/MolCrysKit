@@ -32,6 +32,7 @@ from .info import DisorderInfo
 from .diagnostics import (
     ReplicaCompositionWarning,
     ReplicaGeometryWarning,
+    ReplicaInputWarning,
     UnresolvedDisorderWarning,
 )
 from .provenance import DisorderProvenance, _package_version, resolve_random_seed
@@ -57,6 +58,7 @@ from .composition_check import (
     summarise,
 )
 from .orientations import geometry_findings, listed_geometry
+from .replica_checks import connectivity_findings
 from .units import mixed_places
 from ...io.cif import identify_molecules
 from ...constants import get_atomic_radius, has_atomic_radius, is_metal_element
@@ -2889,10 +2891,10 @@ class DisorderSolver:
     def _warn_unresolved(
         self, per_replica, notes, stacklevel: int = 4, geometry=()
     ) -> None:
-        """One warning per call for everything a user has to check.
+        """One warning per category for everything a user has to check.
 
-        Wrong geometry gets a warning of its own, so it can be told apart
-        from a wrong composition.
+        Wrong geometry, a wrong composition and a CIF that contradicts itself
+        are told apart by their classes.
         """
         if any(geometry):
             warnings.warn(
@@ -2900,9 +2902,18 @@ class DisorderSolver:
                 ReplicaGeometryWarning,
                 stacklevel=stacklevel,
             )
-        if any(per_replica):
+        ours = [[f for f in r if f["cause"] == "resolver"] for r in per_replica]
+        theirs = [[f for f in r if f["cause"] != "resolver"] for r in per_replica]
+        if any(theirs):
+            warnings.warn(
+                summarise(self.info, theirs)
+                + " The split cannot be verified against these; inspect the replica.",
+                ReplicaInputWarning,
+                stacklevel=stacklevel,
+            )
+        if any(ours):
             category = ReplicaCompositionWarning
-            notes = [summarise(self.info, per_replica), *notes]
+            notes = [summarise(self.info, ours), *notes]
         else:
             category = UnresolvedDisorderWarning
         if notes:
@@ -2923,6 +2934,7 @@ class DisorderSolver:
 
     def _composition_findings(self, check, independent_set, crystal) -> list[dict]:
         findings = check.findings(independent_set)
+        findings += check.mixed_findings(independent_set)
         # Where the formula and the occupancies already disagree, molecules
         # that follow the occupancies are not a second fault.
         if not any(
@@ -2930,8 +2942,13 @@ class DisorderSolver:
             for f in findings
         ):
             findings += check.molecule_findings(crystal)
+            findings += check.hydrogen_findings(crystal)
         short = self.graph.graph.get("incomplete_centres", ())
         if short:
+            # Molecules cannot be expected to match when atoms are missing.
+            for finding in findings:
+                if finding["check"] in ("molecule", "hydrogen"):
+                    finding["cause"] = INCOMPLETE
             site, total = short[0]
             findings.append(
                 {
@@ -2999,6 +3016,9 @@ class DisorderSolver:
                 findings = self._composition_findings(check, independent_set, crystal)
                 distorted = geometry_findings(
                     self.info, self.lattice, listed, base_coords, independent_set
+                )
+                distorted += connectivity_findings(
+                    self.info, self.lattice, self.info.frac_coords, independent_set
                 )
                 per_replica.append(findings)
                 geometry.append(distorted)

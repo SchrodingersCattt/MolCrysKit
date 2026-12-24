@@ -35,6 +35,11 @@
 
 ### Added
 
+- `ReplicaInputWarning`: differences that come from a CIF contradicting itself
+  or missing atoms no longer raise `ReplicaCompositionWarning`.
+- Replicas are also checked against the CIF's `_geom_bond` table, the
+  occupancies along each bond, the H of each moiety molecule and element totals
+  that are not whole numbers.
 - `ReplicaCompositionWarning` and
   `DisorderProvenance.composition_findings`: a replica that differs from the
   neighbour counts, element sums, formula or molecules of its CIF is reported

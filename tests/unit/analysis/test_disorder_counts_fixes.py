@@ -4,6 +4,7 @@ import warnings
 
 from molcrys_kit.analysis.disorder import (
     ReplicaCompositionWarning,
+    ReplicaInputWarning,
     generate_ordered_replicas_from_disordered_sites,
 )
 from molcrys_kit.analysis.formula_moiety import parse_moiety_string
@@ -51,9 +52,13 @@ def _run(tmp_path, atoms, *, z=1, moiety=None, total=None):
         crystal = generate_ordered_replicas_from_disordered_sites(str(path))[0]
     symbols = [s for m in crystal.molecules for s in m.get_chemical_symbols()]
     findings = crystal.disorder_provenance.composition_findings
-    assert bool(findings) == any(
-        issubclass(w.category, ReplicaCompositionWarning) for w in caught
-    )
+    # Each kind of finding warns with its own class.
+    ours = {f["cause"] == "resolver" for f in findings}
+    for category, resolver in (
+        (ReplicaCompositionWarning, True),
+        (ReplicaInputWarning, False),
+    ):
+        assert (resolver in ours) == any(w.category is category for w in caught)
     return crystal, symbols, findings
 
 

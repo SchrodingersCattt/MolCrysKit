@@ -46,6 +46,16 @@ class ReplicaCompositionWarning(UnresolvedDisorderWarning):
     """
 
 
+class ReplicaInputWarning(UnresolvedDisorderWarning):
+    """The CIF contradicts itself or is incomplete.
+
+    Its formula, occupancies and sites do not agree, so no replica can match
+    all of them.  This alone is not evidence that the sites were split wrongly,
+    nor that they were split rightly: the check cannot tell.  The findings are in ``disorder_provenance.composition_findings`` with a
+    ``cause`` other than ``"resolver"``.
+    """
+
+
 class ReplicaGeometryWarning(ReplicaCompositionWarning):
     """Partly occupied atoms of one molecule are not at the listed distances.
 

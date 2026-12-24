@@ -116,16 +116,34 @@ the occupancy sum of each element. Among alternatives of equal occupancy the
 resolver takes those that meet them (symmetry copies of a half NO, half CN
 ligand pair come out one each), and it completes partly occupied H shells.
 
-Every replica is checked against the input. Where it keeps a different number
-of neighbours, of atoms per element, or a molecule that
-`_chemical_formula_moiety` does not list, one `ReplicaCompositionWarning` (a
-subclass of `UnresolvedDisorderWarning`) is raised for the call, the findings
-are stored in `disorder_provenance.composition_findings`, `mck operate
-disorder` prints them on stderr and `--report` writes them. `cause` says
-whether the resolver failed (`resolver`), the CIF holds no complete set
-(`incomplete_input`), or its formula and occupancies disagree
-(`input_disagreement`). The formula times Z outranks the occupancy sums.
-`strict_formula=True` still raises.
+Every replica is checked against the input. The warning class says whose fault
+a difference is; all are subclasses of `UnresolvedDisorderWarning` and are
+raised at most once per call.
+
+| Warning | Meaning |
+| --- | --- |
+| `ReplicaCompositionWarning` | The split may be wrong: a replica keeps a different number of neighbours, of atoms per element or a molecule that the moiety does not list, although the CIF allows the right one. |
+| `ReplicaGeometryWarning` (a subclass of the above) | The split may be wrong: atoms are all there but joined or placed unlike anything the CIF states. |
+| `ReplicaInputWarning` | The CIF contradicts itself or is incomplete (formula against occupancies, a partner site that is missing); the replica follows the occupancies, but the split cannot be verified against such a file and may also be wrong. Filtering `ReplicaCompositionWarning` does not catch it. |
+
+The findings are stored in `disorder_provenance.composition_findings` and
+`geometry_findings`, `mck operate disorder` prints them on stderr and
+`--report` writes them. `cause` is `resolver` for the first two classes, and
+`incomplete_input` or `input_disagreement` for the third. The formula times Z
+outranks the occupancy sums. `strict_formula=True` still raises.
+
+Composition is compared as follows: neighbour counts of ordered centres,
+element totals (a total that is not a whole number is reported when the replica is off by more than
+one atom and a tenth of it),
+molecules against the moiety, and, where the replica holds exactly the H of the
+formula, molecules whose H differ by two or more. Geometry is compared with the
+listed coordinates (distances within one orientation), with the CIF's
+`_geom_bond` table (two atoms bonded in the replica that the table never joins;
+a table that names atoms the file lacks is ignored), and with the occupancies
+(a bond between very different occupancies where a matching alternative was
+left out). Whatever the CIF says, a replica is also reported when two atoms are
+closer than any bond or two terminal ligands of one atom are at an impossible
+angle, unless only fully occupied sites are involved.
 
 `random` and `enumerate` rank their candidates by this check, see
 [random replicas and seeds](#random-replicas-and-seeds).
@@ -139,11 +157,12 @@ Without a usable moiety the check compares element totals with
 a molecule it does not list is reported only if it cannot be one of the parts
 of a listed unit that the input's alternatives never join.
 
-**No warning does not mean the result is right.** The check compares only what
-the CIF states as a whole number. It does not compare fractional counts (solid
-solutions, partial solvent) or the H of individual molecules, it cannot tell
-two isomers of the same formulas apart, and it says nothing about geometry,
-protonation or charge. Inspect replicas before relying on them.
+**No warning does not mean the result is right.** The check can only compare
+with what the CIF states. It cannot see a wrong choice that keeps the counts
+and uses only listed distances and bonds (for example swapped disorder group
+labels, or two isomers of the same formulas), it judges no geometry that the CIF
+itself lists, and it says nothing about protonation or charge. Inspect replicas
+before relying on them.
 
 ## Validate output
 

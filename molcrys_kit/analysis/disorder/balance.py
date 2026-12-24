@@ -358,6 +358,32 @@ def _least_repulsive(contacts, centre, members, fixed, need) -> list[list[int]]:
     return tied
 
 
+def _filled_positions(solver, partial) -> list[list[int]]:
+    """Places that two elements fill between them, at the current positions."""
+    # Kept per set of coordinates where the solver has such a store.
+    rows = getattr(solver, "_contact_rows", dict)()
+    found = rows.get("filled")
+    if found is None:
+        symbols = solver.info.symbols
+        occupancy = solver.info.occupancies
+        among = np.asarray(partial)
+        found = rows["filled"] = []
+        seen: set[int] = set()
+        for i in partial:
+            if i in seen:
+                continue
+            distances = solver._minimum_image_distances(i, among)
+            sites = among[distances < CONFIG["SAME_PLACE_A"]].tolist()
+            seen.update(sites)
+            if (
+                len({symbols[j] for j in sites}) > 1
+                and abs(sum(occupancy[j] for j in sites) - 1.0)
+                <= CONFIG["CONSERVATION_TOLERANCE"]
+            ):
+                found.append(sites)
+    return found
+
+
 def fill_shared_positions(solver, selected) -> list[int]:
     """One atom on every position that two elements fill between them.
 
@@ -372,21 +398,10 @@ def fill_shared_positions(solver, selected) -> list[int]:
     heavy = [i for i, s in enumerate(symbols) if s not in ("H", "D")]
     partial = [i for i in heavy if occupancy[i] < _FULL]
     chosen = set(selected)
-    positions: list[list[int]] = []
-    seen: set[int] = set()
-    for i in partial:
-        if i in seen:
-            continue
-        distances = solver._minimum_image_distances(i, partial)
-        sites = [j for j, d in zip(partial, distances) if d < CONFIG["SAME_PLACE_A"]]
-        seen.update(sites)
-        if (
-            len({symbols[j] for j in sites}) > 1
-            and not chosen.intersection(sites)
-            and abs(sum(occupancy[j] for j in sites) - 1.0)
-            <= CONFIG["CONSERVATION_TOLERANCE"]
-        ):
-            positions.append(sites)
+    positions = [
+        sites for sites in _filled_positions(solver, partial)
+        if not chosen.intersection(sites)
+    ]
     if not positions:
         return list(selected)
 
@@ -789,22 +804,9 @@ def surplus_hydrogens(solver, selected) -> tuple[list[int], list[int]]:
     heavy = [i for i, s in enumerate(symbols) if s not in ("H", "D")]
     if not heavy:
         return unchanged
-    sites: dict[int, list[int]] = {}
-    for h in hydrogens:
-        distances = solver._minimum_image_distances(h, heavy)
-        carrier = heavy[int(np.argmin(distances))]
-        if distances.min() < solver._bond_threshold(carrier, h):
-            sites.setdefault(carrier, []).append(h)
-    # A site occupied beyond its carriers counts something twice.
-    for h in hydrogens:
-        distances = solver._minimum_image_distances(h, heavy)
-        near = [
-            occupancy[j]
-            for j, d in zip(heavy, distances)
-            if d < solver._bond_threshold(j, h)
-        ]
-        if near and occupancy[h] > sum(near) + _TIE:
-            return unchanged
+    sites, doubled = _hydrogen_carriers(solver, hydrogens, heavy)
+    if doubled:
+        return unchanged
 
     molecule = _molecules(solver, [i for i in heavy if i in chosen])
     excess: dict[int, float] = {}
@@ -852,6 +854,32 @@ def surplus_hydrogens(solver, selected) -> tuple[list[int], list[int]]:
     return sorted(chosen), kept
 
 
+def _hydrogen_carriers(solver, hydrogens, heavy) -> tuple[dict, bool]:
+    """H sites of each carrier, and whether one is occupied beyond its carriers.
+
+    The same for every selection at the current positions.
+    """
+    rows = solver._contact_rows()
+    found = rows.get("carriers")
+    if found is None:
+        occupancy = solver.info.occupancies
+        among = np.asarray(heavy)
+        weights = np.asarray(occupancy, dtype=float)[among]
+        sites: dict[int, list[int]] = {}
+        doubled = False
+        for h in hydrogens:
+            distances = solver._minimum_image_distances(h, among)
+            near = distances < solver._bond_limits(h)[among]
+            nearest = int(np.argmin(distances))
+            if near[nearest]:
+                sites.setdefault(heavy[nearest], []).append(h)
+            # A site occupied beyond its carriers counts something twice.
+            if near.any() and occupancy[h] > sum(weights[near].tolist()) + _TIE:
+                doubled = True
+        found = rows["carriers"] = sites, doubled
+    return found
+
+
 def _molecules(solver, atoms) -> dict[int, int]:
     """Molecule number of each non-metal atom among ``atoms``."""
     symbols = solver.info.symbols
@@ -864,9 +892,16 @@ def _molecules(solver, atoms) -> dict[int, int]:
             i = parent[i]
         return i
 
-    for position, i in enumerate(members[:-1]):
-        others = members[position + 1 :]
-        for j, d in zip(others, solver._minimum_image_distances(i, others)):
-            if d < solver._bond_threshold(i, j):
-                parent[root(i)] = root(j)
+    partners = solver._contact_rows().setdefault("molecule_partners", {})
+    position = {i: n for n, i in enumerate(members)}
+    every = np.arange(len(symbols))
+    for n, i in enumerate(members):
+        near = partners.get(i)
+        if near is None:
+            distances = solver._minimum_image_distances(i, every)
+            near = partners[i] = np.flatnonzero(
+                distances < solver._bond_limits(i)
+            ).tolist()
+        for j in sorted((j for j in near if position.get(j, -1) > n)):
+            parent[root(i)] = root(j)
     return {i: root(i) for i in members}
