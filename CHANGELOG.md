@@ -2,10 +2,6 @@
 
 ## Unreleased
 
-### Fixed
-
-- CIF type symbols written all in lower case (`co`) are read as the element.
-
 ### Changed
 
 - **Occupancies of merged sites change, for every reader of a CIF** (the viewer
@@ -67,6 +63,7 @@
 
 ### Fixed
 
+- CIF type symbols written all in lower case (`co`) are read as the element.
 - Special-position completion of negative-PART molecules no longer moves atoms
   to the mean of a site and its image, which flattened groups tilted out of a
   mirror. Atoms keep a listed position or symmetry image, and a hydrogen off
