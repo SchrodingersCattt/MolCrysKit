@@ -19,6 +19,7 @@ import numpy as np
 
 from ...constants import get_atomic_radius, has_atomic_radius, is_metal_element
 from ...constants.config import DISORDER_GROUPING_CONFIG as CONFIG
+from ..formula_moiety import parse_moiety_string
 from .split_centres import split_faults
 
 # Two alternatives are equally occupied within this (occupancies are printed
@@ -403,7 +404,7 @@ def fill_shared_positions(solver, selected) -> list[int]:
         if not chosen.intersection(sites)
     ]
     if not positions:
-        return list(selected)
+        return _share_positions(solver, selected, partial)
 
     def bound(i):
         distances = solver._minimum_image_distances(i, heavy)
@@ -434,6 +435,73 @@ def fill_shared_positions(solver, selected) -> list[int]:
         pick = max(sites, key=lack)
         chosen.add(pick)
         held[symbols[pick]] += 1
+    return _share_positions(solver, sorted(chosen), partial)
+
+
+def _alone(solver, sites) -> bool:
+    """Whether a shared position changes its element without its neighbours.
+
+    Inside a disordered group (BF4 and ClO4 on one position) the species of
+    the positions go together, so one atom of it cannot be exchanged.
+    """
+    occupancy = solver.info.occupancies
+    contacts = solver._site_contacts()
+    return all(
+        occupancy[j] >= _FULL or j in sites or solver.info.symbols[j] in ("H", "D")
+        for i in sites
+        for j in contacts.bonded(i)
+    )
+
+
+def _share_positions(solver, selected, partial) -> list[int]:
+    """Divide positions that elements share so that each gets its sum.
+
+    Every image of a mixed position is resolved alike, so Al 0.75 / Fe 0.25 on
+    four positions comes out as four Al.  A position changes its element only
+    while the cell holds at least one atom too many of one and one too few of
+    the other.
+    """
+    # A composition the decision model was asked for is kept as asked.
+    if getattr(solver, "_keeps_assignment", False):
+        return list(selected)
+    info = solver.info
+    symbols = info.symbols
+    occupancy = info.occupancies
+    chosen = set(selected)
+    positions, seen = [], set()
+    for i in partial:
+        if i in seen:
+            continue
+        distances = solver._minimum_image_distances(i, partial)
+        sites = [j for j, d in zip(partial, distances) if d < CONFIG["SAME_PLACE_A"]]
+        seen.update(sites)
+        if (
+            len({symbols[j] for j in sites}) > 1
+            and len(chosen.intersection(sites)) == 1
+            and abs(sum(occupancy[j] for j in sites) - 1.0)
+            <= CONFIG["CONSERVATION_TOLERANCE"]
+            and _alone(solver, sites)
+        ):
+            positions.append(sites)
+    if not positions:
+        return list(selected)
+    names = {symbols[j] for p in positions for j in p}
+    excess = {
+        s: sum(symbols[j] == s for j in chosen)
+        - sum(o for name, o in zip(symbols, occupancy) if name == s)
+        for s in names
+    }
+    for sites in positions:
+        (held,) = chosen.intersection(sites)
+        lacking = min(sites, key=lambda j: (excess[symbols[j]], j))
+        give, take = symbols[held], symbols[lacking]
+        # A whole atom each way: a fraction leaves the majority in place.
+        whole = 1.0 - CONFIG["CONSERVATION_TOLERANCE"]
+        if excess[give] >= whole and excess[take] <= -whole:
+            chosen.remove(held)
+            chosen.add(lacking)
+            excess[give] -= 1
+            excess[take] += 1
     return sorted(chosen)
 
 
@@ -670,7 +738,12 @@ def thin_vacancies(solver, selected) -> list[int]:
     for symbol, sites in values.items():
         # Rounded up: never fewer than the occupancies occupy.
         target = ceil(float(sum(sites)) - CONFIG["CONSERVATION_TOLERANCE"])
-        target = max(target, stated.get(symbol, 0), _formula_sum(info, symbol))
+        said = stated.get(symbol, 0)
+        # ``stated`` rounds 0.61(CHCl3) up to one molecule; where the unrounded
+        # moiety is the occupancy sum, that sum is what the file states.
+        if said > target and _moiety_is(info, symbol, float(sum(sites))):
+            said = 0
+        target = max(target, said, _formula_sum(info, symbol))
         excess[symbol] = sum(symbols[i] == symbol for i in chosen) - target
     if not any(n > 0 for n in excess.values()):
         return list(selected)
@@ -748,6 +821,17 @@ def _formula_sum(info, symbol) -> int:
     found = re.findall(rf"(?<![A-Za-z]){symbol}(?![a-z])([0-9.]*)", text)
     total = sum(float(n or 1) for n in found) * info.z_value
     return round(total) if _integer(total) is not None else 0
+
+
+def _moiety_is(info, symbol, total: float) -> bool:
+    """Whether the unrounded moiety times Z gives ``total`` atoms of ``symbol``."""
+    fragments = parse_moiety_string(info.formula_moiety or "")
+    if not fragments or not info.z_value:
+        return False
+    exact = info.z_value * sum(
+        f.multiplier * f.composition.get(symbol, 0.0) for f in fragments
+    )
+    return abs(exact - total) <= max(CONFIG["CONSERVATION_TOLERANCE"], 0.005 * total)
 
 
 def _shares_a_position(solver, part) -> bool:

@@ -288,7 +288,42 @@ class DisorderGraphBuilder:
         self._resolve_valence_conflicts()
         self.graph.graph["sp_completion_pairs"] = self.sp_completion_pairs
         apply_units(self.graph, self.info, self.lattice, coupled=self._coupled)
+        self._release_coexisting()
         return self.graph
+
+    def _release_coexisting(self) -> None:
+        """Drop exclusions between two sites that some configuration must share.
+
+        Exclusive sites are never both present, so their occupancies add up to
+        one at most.  A rule that pairs sites adding up to more would leave
+        them short of their occupancy.  A short contact stays: no two atoms
+        are that close, whatever the occupancies say.  Two full sites keep
+        their edge, as their PARTs were written without occupancies.  An H
+        is there no more often than the atom that carries it, whatever its
+        own row says.
+        """
+        occupancy = np.array(self.info.occupancies, dtype=float)
+        symbols = self.info.symbols
+        heavy = [k for k, s in enumerate(symbols) if s not in ("H", "D")]
+        for h, symbol in enumerate(symbols):
+            if symbol in ("H", "D") and heavy:
+                carrier = heavy[int(np.argmin(self.dist_matrix[h, heavy]))]
+                if self.dist_matrix[h, carrier] <= 1.25:
+                    occupancy[h] = min(occupancy[h], occupancy[carrier])
+        rows = getattr(self.info, "asym_id", None) or range(len(symbols))
+        limit = 1.0 + DISORDER_CONFIG["OCCUPANCY_SUM_TOLERANCE"]
+        self.graph.remove_edges_from(
+            [
+                (u, v)
+                for u, v, kind in self.graph.edges(data="conflict_type")
+                if kind != "geometric"
+                and rows[u] != rows[v]
+                and occupancy[u] + occupancy[v] > limit
+                and min(occupancy[u], occupancy[v]) < 0.999
+                and min(occupancy[u], occupancy[v]) > 0.001
+                and self.dist_matrix[u, v] >= DISORDER_CONFIG["HARD_SPHERE_THRESHOLD"]
+            ]
+        )
 
     def _identify_conformers(self):
         """
@@ -779,7 +814,16 @@ class DisorderGraphBuilder:
             else:
                 threshold = DISORDER_CONFIG["HARD_SPHERE_THRESHOLD"]
 
-            ghost = self._too_close_to_coexist(i, j, dist)
+            ghost = self._too_close_to_coexist(i, j, dist) or (
+                # No real bond between non-H atoms is this short, so two
+                # positions whose occupancies leave room for one are one atom.
+                symbol_i not in ("H", "D")
+                and symbol_j not in ("H", "D")
+                and dist < DISORDER_CONFIG["SHORTEST_HEAVY_BOND_A"]
+                and occs[i] + occs[j] <= 1.0 + DISORDER_CONFIG["OCCUPANCY_SUM_TOLERANCE"]
+                # Within one negative PART are images that completion merges.
+                and (g_i != g_j or g_i == 0)
+            )
             if dist < threshold or ghost:
                 overlap = dist < DISORDER_CONFIG["OVERLAP_SITE_THRESHOLD"]
                 bond_group_j = g_i if independent_assemblies else g_j
@@ -1421,7 +1465,12 @@ class DisorderGraphBuilder:
             self._find_trigonal_groups(atom_indices, cart_positions)
 
         else:
-            # Fallback: mutually exclusive
+            # Fallback: mutually exclusive.  That leaves one of them, so
+            # neighbours whose occupancies ask for more than one are not all
+            # alternatives: only those sharing a position are.
+            crowd = sum(self.info.occupancies[k] for k in atom_indices) > (
+                1.0 + DISORDER_CONFIG["OCCUPANCY_SUM_TOLERANCE"]
+            )
             for i_idx in atom_indices:
                 for j_idx in atom_indices:
                     if i_idx < j_idx:
@@ -1430,6 +1479,10 @@ class DisorderGraphBuilder:
                         g_i = self.info.disorder_groups[i_idx]
                         g_j = self.info.disorder_groups[j_idx]
                         if g_i != 0 and g_j != 0 and g_i == g_j:
+                            continue
+                        if crowd and self.dist_matrix[i_idx, j_idx] >= (
+                            DISORDER_CONFIG["SHORTEST_HEAVY_BOND_A"]
+                        ):
                             continue
                         add_or_promote_edge(self.graph, i_idx, j_idx, "valence")
 

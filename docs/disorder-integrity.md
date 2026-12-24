@@ -164,6 +164,40 @@ labels, or two isomers of the same formulas), it judges no geometry that the CIF
 itself lists, and it says nothing about protonation or charge. Inspect replicas
 before relying on them.
 
+## Whole-cell integer program
+
+The resolver builds a structure step by step and then repairs it. Where that
+structure has a resolver fault, or a row left empty or doubled at a position that
+elements trade, all partly occupied sites are also chosen at once (`whole_cell.py`) from the conflict graph and the bonds the
+CIF lists. In order of weight:
+
+1. every asymmetric-unit row keeps the floor or ceiling of
+   `occupancy x images`;
+2. each element adds up to what the formula leaves for it, or, where the
+   formula and the occupancies differ by an atom or more, to the nearest
+   integer of the occupancy sum;
+3. among the roundings left, the one closest to the occupancies is taken.
+
+The solution goes through the same cleanup and checks. It is used only if it
+has strictly fewer resolver faults, or as few with every traded row right and the
+same composition, and no more distorted geometry, contacts or formula
+mismatches. A program that is too large, or not solved within its limits,
+changes nothing.
+
+This does not guarantee item 1 for every row. Elsewhere the images of a row are
+one choice of orientation, which the conflict graph, an assembly or a decision
+may take for all of them, so one alternative can hold every image and the other
+none.
+
+`random` draws the rounding of each row in proportion to its fraction. The
+element total is fixed first, so where it differs from the occupancy sum the
+expected row counts are not the occupancies: Na 0.21 and 0.36 on four images
+each give two Na per cell, not 2.28.
+
+SciPy is needed (`scipy.optimize.milp`). Without it this step is skipped and the
+replicas are those of the step-by-step path, which keeps element totals but not
+necessarily the count of each row.
+
 ## Validate output
 
 To see which alternatives of a CIF exclude each other, and why, run

@@ -14,7 +14,7 @@ only pairs that are bonded, or bonded to one common row, where listed.
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import cached_property
 
 import numpy as np
@@ -318,13 +318,24 @@ def orientation_places(info, lattice, listed) -> list[list[tuple[int, ...]]]:
                     pending.append(row)
         seen |= fragment
         orientations = _orientations(geometry, listed, sites_of, fragment)
+        nested = not orientations
+        if nested:
+            orientations = _nested(geometry, listed, sites_of, fragment)
         if not orientations:
             continue
         covered = set().union(*orientations)
         if covered != {i for row in fragment for i in sites_of[row]}:
             continue
+        if nested:
+            # A position the whole group gives up to one atom (Cl or NO2).
+            orientations += [
+                frozenset([j]) for j in _rivals(geometry, covered, heavy)
+            ]
         for group in _competing(geometry, orientations):
-            if _accounts_for(geometry, group, heavy):
+            # The ligand sets of one parent exclude each other by occupancy,
+            # even where two of their sites are a bond length apart.
+            together = frozenset().union(*group) if nested else frozenset()
+            if _accounts_for(geometry, group, heavy, together):
                 result.append(sorted(tuple(sorted(o)) for o in group))
     return result
 
@@ -382,6 +393,48 @@ def _orientations(geometry, listed, sites_of, fragment) -> list[frozenset]:
     return sorted(found, key=sorted) if budget[0] >= 0 else []
 
 
+def _nested(geometry, listed, sites_of, fragment) -> list[frozenset]:
+    """Orientations of a partial parent whose ligands divide its occupancy.
+
+    NO2 at 0.5 with its O listed at 0.35 and 0.15 is two orientations: the
+    parent rows with the child rows of one occupancy.  The child occupancies
+    add up to the parent's.
+    """
+    occupancy = geometry.info.occupancies
+    of_row = {row: round(float(occupancy[sites_of[row][0]]), 3) for row in fragment}
+    top = max(of_row.values())
+    parents = {row for row, value in of_row.items() if value == top}
+    classes = sorted(set(of_row.values()) - {top})
+    if len(classes) < 2 or abs(sum(classes) - top) > CONFIG["UNIT_OCCUPANCY_SLACK"]:
+        return []
+    found = []
+    for value in classes:
+        rows = parents | {row for row, v in of_row.items() if v == value}
+        if any(not listed.neighbours[row] & parents for row in rows - parents):
+            return []
+        within = {row: listed.neighbours[row] & rows for row in rows}
+        part = _orientations(
+            geometry, replace(listed, neighbours=within), sites_of, rows
+        )
+        if not part:
+            return []
+        found += part
+    return found
+
+
+def _rivals(geometry, covered, heavy) -> list[int]:
+    """Partly occupied sites outside ``covered`` that overlap one of its sites."""
+    found = set()
+    for i in covered:
+        distances = geometry.distances(i, heavy, within=CONFIG["NEIGHBOR_CUTOFF_A"])
+        found.update(
+            int(j)
+            for j, d in zip(heavy, distances)
+            if j not in covered and geometry.partial[j] and geometry.overlap(i, j, d)
+        )
+    return sorted(found)
+
+
 def _overlapping_sites(geometry, sites):
     """Pairs of ``sites`` (with themselves too) closer than the clash limit."""
     first, second, deltas = [], [], []
@@ -428,7 +481,7 @@ def _competing(geometry, orientations) -> list[list[frozenset]]:
     return list(groups.values())
 
 
-def _accounts_for(geometry, orientations, heavy) -> bool:
+def _accounts_for(geometry, orientations, heavy, apart=frozenset()) -> bool:
     if len(orientations) < 2:
         return False
     occupancy = geometry.info.occupancies
@@ -463,6 +516,6 @@ def _accounts_for(geometry, orientations, heavy) -> bool:
                 )
             overlapped |= contacts[i][0]
             reached |= contacts[i][1]
-        if reached - overlapped - orientation:
+        if reached - overlapped - orientation - apart:
             return False
     return True

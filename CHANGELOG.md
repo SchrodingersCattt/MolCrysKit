@@ -22,6 +22,10 @@
   once. Every `random` draw is repaired to the counts the occupancies fix.
   `enumerate` drops candidates of another composition instead of repeating its
   first replica, and warns when fewer than requested remain.
+- Where SciPy is available, the resolver also chooses all partly occupied
+  sites in one integer program, and takes that structure where the
+  step-by-step one has a resolver fault or a row or element count off that the
+  program gets right without doing worse in any check.
 - `scan_cif_disorder` now assigns a site that is both a listed atom and a
   symmetry image of another row to the row that lists it. This changes PART,
   occupancy and label of such sites for every read, not only in the resolver.

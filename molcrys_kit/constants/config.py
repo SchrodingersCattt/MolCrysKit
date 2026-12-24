@@ -366,6 +366,7 @@ DISORDER_CONFIG = {
     "SP_COMPLETION_RELOCATED_C_H_DISTANCE": 1.09,
     "SP_COMPLETION_UNDERCOORD_H_SEARCH": 1.7,
     # Orphan-H removal cutoffs (post-processing in _remove_orphan_hydrogens):
+    "SHORTEST_HEAVY_BOND_A": 1.0,  # Å — no two non-H atoms are closer
     "ORPHAN_H_BOND_CUTOFF": 1.4,  # Å — H must have a heavy atom within this to not be orphan
     "WATER_O_H_CUTOFF": 1.4,  # Å — O-H bond for water completeness check
     "WATER_O_H_SWEEP_CUTOFF": 2.0,  # Å — wider sweep: remove H near an incomplete water O

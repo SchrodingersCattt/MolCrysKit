@@ -429,10 +429,14 @@ CASES: list[CifCase] = [
     # independent sites sharing the same disorder_group.  The solver must
     # split the group by asym_id so each site is an independent decision
     # (4 combinations for 2 sites x 2 choices in coupled mode).
-    # 8 defects: bare N atoms without H (CIF has no riding H for NH4+).
+    # Formula sum Na0.28 N2.72 with Z=8, and Na occupancies 4x0.21 + 4x0.36 =
+    # 2.28: two Na in the cell, shared between the two sites, so 22 N. The 6
+    # defects are the bare N atoms without H (CIF has no riding H for NH4+).
     CifCase(
-        "multisite-na-nh4", "multisite_na_nh4.cif", 304, expected_defects=8,
-        expected_element_totals={"C": 48, "Cl": 24, "H": 112, "N": 24, "O": 96},
+        "multisite-na-nh4", "multisite_na_nh4.cif", 304, expected_defects=6,
+        expected_element_totals={
+            "C": 48, "Cl": 24, "H": 112, "N": 22, "Na": 2, "O": 96,
+        },
     ),
     # NOKGIH01: nitroprusside with linkage disorder (NO isomerism).
     # formula_moiety = 'C5 Fe N6 O, 2(C4 H10 N O)'  Z=2, so C26 O6 per cell:
