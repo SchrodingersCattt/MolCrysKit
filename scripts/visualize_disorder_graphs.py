@@ -756,7 +756,6 @@ def main(argv: list[str] | None = None) -> None:
     output = args.output or Path(f"{args.cif.stem}_disorder.png")
     if output.suffix.lower() not in (".png", ".pdf", ".svg"):
         parser.error("the output must be a .png, .pdf or .svg file")
-    logging.getLogger("molcrys_kit").setLevel(logging.ERROR)
 
     import matplotlib
 
@@ -773,4 +772,5 @@ def main(argv: list[str] | None = None) -> None:
 
 
 if __name__ == "__main__":
+    logging.getLogger("molcrys_kit").setLevel(logging.ERROR)
     main()
