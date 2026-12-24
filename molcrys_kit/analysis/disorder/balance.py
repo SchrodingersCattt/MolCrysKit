@@ -51,6 +51,59 @@ def cell_count(occupancies):
     return count if abs(total - count) <= tolerance else None
 
 
+class SiteContacts:
+    """Each site's neighbours at one set of positions, found when first asked.
+
+    Every cleanup step asks the same questions about the same sites, for every
+    draw.
+    """
+
+    def __init__(self, solver) -> None:
+        self.solver = solver
+        symbols = solver.info.symbols
+        self.everything = np.arange(len(symbols))
+        self.radius = np.array(
+            [
+                get_atomic_radius(s) if has_atomic_radius(s) else 0.5
+                for s in symbols
+            ]
+        )
+        self._bonded: dict[int, dict[int, float]] = {}
+        self._overlapping: dict[int, frozenset[int]] = {}
+        self._thresholds: dict[str, np.ndarray] = {}
+        #: see :func:`_least_repulsive`
+        self.shells: dict[tuple, list[list[int]]] = {}
+
+    def bonded(self, i: int) -> dict[int, float]:
+        """``{j: distance}`` of the sites bonded to ``i``, in input order."""
+        found = self._bonded.get(i)
+        if found is None:
+            solver = self.solver
+            symbol = solver.info.symbols[i]
+            limits = self._thresholds.get(symbol)
+            if limits is None:
+                limits = self._thresholds[symbol] = np.array(
+                    [solver._bond_threshold(i, j) for j in self.everything]
+                )
+            distances = solver._minimum_image_distances(i, self.everything)
+            near = np.flatnonzero((distances > 0.1) & (distances < limits))
+            found = self._bonded[i] = dict(
+                zip(near.tolist(), distances[near].tolist())
+            )
+        return found
+
+    def overlapping(self, i: int) -> frozenset[int]:
+        """The sites too close to ``i`` to be there with it (``i`` included)."""
+        found = self._overlapping.get(i)
+        if found is None:
+            distances = self.solver._minimum_image_distances(i, self.everything)
+            limits = CONFIG["CLASH_FRACTION"] * (self.radius[i] + self.radius)
+            found = self._overlapping[i] = frozenset(
+                np.flatnonzero(distances < limits).tolist()
+            )
+        return found
+
+
 class _Targets:
     """Integer counts the occupancies fix: per element, and per ordered centre."""
 
@@ -83,15 +136,12 @@ class _Targets:
         self.centres = []
         partial = [i for i in heavy if info.occupancies[i] < _FULL]
         asked = set(atoms)
+        contacts = solver._site_contacts()
+        among = set(partial)
         for centre in heavy:
             if info.occupancies[centre] < _FULL:
                 continue
-            distances = solver._minimum_image_distances(centre, partial)
-            near = [
-                j
-                for j, d in zip(partial, distances)
-                if 0.1 < d < solver._bond_threshold(centre, j)
-            ]
+            near = [j for j in contacts.bonded(centre) if j in among]
             if not asked.intersection(near):
                 continue
             expected: dict[str, float] = {}
@@ -219,23 +269,18 @@ def complete_hydrogens(solver, selected) -> list[int]:
     if not partial:
         return list(selected)
     heavy = [i for i in chosen if symbols[i] not in ("H", "D")]
+    contacts = solver._site_contacts()
     shells: dict[int, list[int]] = {}
     owners: dict[int, int] = {}
     for centre in heavy:
         if is_metal_element(symbols[centre]):
             continue
-        distances = solver._minimum_image_distances(centre, hydrogens)
-        near = [
-            j
-            for j, d in zip(hydrogens, distances)
-            if 0.1 < d < solver._bond_threshold(centre, j)
-        ]
+        near = [j for j in contacts.bonded(centre) if symbols[j] in ("H", "D")]
         if any(occupancy[j] < _FULL for j in near):
             shells[centre] = near
             for j in near:
                 owners[j] = owners.get(j, 0) + 1
     changed = False
-    limit = np.cos(np.radians(CONFIG["IMPOSSIBLE_ANGLE_CENTRE_DEG"]))
     for centre, shell in sorted(shells.items()):
         if any(owners[j] > 1 for j in shell) or occupancy[centre] <= 0:
             continue
@@ -253,25 +298,14 @@ def complete_hydrogens(solver, selected) -> list[int]:
         ]:
             continue
         members = fixed + free
-        vectors = solver._mic_fractional(
-            info.frac_coords[members] - info.frac_coords[centre]
-        ) @ solver.lattice
-        unit = vectors / np.linalg.norm(vectors, axis=1)[:, None]
-        cosine = unit @ unit.T
-        gap = np.linalg.norm(vectors[:, None] - vectors[None], axis=2)
-        best = None
-        for pick in combinations(range(len(fixed), len(members)), need):
-            rows = [*range(len(fixed)), *pick]
-            pairs = list(combinations(rows, 2))
-            if any(cosine[a, b] > limit for a, b in pairs):
-                continue
-            energy = sum(1.0 / gap[a, b] for a, b in pairs)
+        best = min(
+            _least_repulsive(contacts, centre, tuple(members), len(fixed), need),
             # Among equally spread sets, stay closest to the selection.
-            score = (round(energy, 3), -len(kept & {members[r] for r in rows}), rows)
-            if best is None or score < best:
-                best = score
+            key=lambda rows: (-len(kept & {members[r] for r in rows}), rows),
+            default=None,
+        )
         if best is not None:
-            chosen = (chosen - set(shell)) | {members[r] for r in best[2]}
+            chosen = (chosen - set(shell)) | {members[r] for r in best}
             changed = True
     if not changed:
         return list(selected)
@@ -281,6 +315,42 @@ def complete_hydrogens(solver, selected) -> list[int]:
     before = sum(1 for i in set(selected) if symbols[i] in ("H", "D"))
     after = sum(1 for i in chosen if symbols[i] in ("H", "D"))
     return sorted(chosen) if abs(after - stated) < abs(before - stated) else list(selected)
+
+
+def _least_repulsive(contacts, centre, members, fixed, need) -> list[list[int]]:
+    """Rows of ``members`` tied for the lowest sum of 1/r around ``centre``.
+
+    The first ``fixed`` members are in every set, with ``need`` of the others.
+    Sets with two sites closer in angle than atoms can be are not listed.  The
+    answer does not depend on the draw, so it is kept with the positions.
+    """
+    key = (centre, members, fixed, need)
+    tied = contacts.shells.get(key)
+    if tied is not None:
+        return tied
+    solver = contacts.solver
+    frac = solver.info.frac_coords
+    vectors = solver._mic_fractional(frac[list(members)] - frac[centre]) @ (
+        solver.lattice
+    )
+    unit = vectors / np.linalg.norm(vectors, axis=1)[:, None]
+    cosine = unit @ unit.T
+    gap = np.linalg.norm(vectors[:, None] - vectors[None], axis=2)
+    limit = np.cos(np.radians(CONFIG["IMPOSSIBLE_ANGLE_CENTRE_DEG"]))
+    lowest = None
+    tied = contacts.shells[key] = []
+    for pick in combinations(range(fixed, len(members)), need):
+        rows = [*range(fixed), *pick]
+        pairs = list(combinations(rows, 2))
+        if any(cosine[a, b] > limit for a, b in pairs):
+            continue
+        energy = round(sum(1.0 / gap[a, b] for a, b in pairs), 3)
+        if lowest is None or energy < lowest:
+            lowest = energy
+            tied.clear()
+        if energy == lowest:
+            tied.append(rows)
+    return tied
 
 
 def fill_shared_positions(solver, selected) -> list[int]:
@@ -366,27 +436,12 @@ def complete_ligands(solver, selected) -> list[int]:
     heavy = [i for i, s in enumerate(symbols) if s not in ("H", "D")]
     if all(occupancy[i] >= _FULL for i in heavy):
         return list(selected)
-    hydrogens = [i for i, s in enumerate(symbols) if s in ("H", "D")]
     chosen = set(selected)
-    cache: dict[int, dict[int, float]] = {}
-
-    def near(i):
-        if i not in cache:
-            others = heavy + hydrogens
-            distances = solver._minimum_image_distances(i, others)
-            cache[i] = {
-                j: float(d)
-                for j, d in zip(others, distances)
-                if 0.1 < d < solver._bond_threshold(i, j)
-            }
-        return cache[i]
-
-    def radius(i):
-        return get_atomic_radius(symbols[i]) if has_atomic_radius(symbols[i]) else 0.5
+    contacts = solver._site_contacts()
+    near = contacts.bonded
 
     def overlap(i, j):
-        limit = CONFIG["CLASH_FRACTION"] * (radius(i) + radius(j))
-        return float(solver._minimum_image_distances(i, [j])[0]) < limit
+        return j in contacts.overlapping(i)
 
     stated: dict[str, int] = {}
     for symbol in {symbols[i] for i in heavy}:
@@ -440,12 +495,11 @@ def complete_ligands(solver, selected) -> list[int]:
         for p in positions:
             if occupancy[p] >= _FULL:
                 continue
-            for j in heavy:
+            for j in sorted(contacts.overlapping(p)):
                 if (
                     j not in reached
                     and symbols[j] == symbols[centre]
                     and occupancy[j] < _FULL
-                    and overlap(p, j)
                 ):
                     reached.add(j)
                     positions.append(j)
@@ -501,11 +555,8 @@ def complete_ligands(solver, selected) -> list[int]:
         else:
             ligands_here = ligands
         others = [k for k in chosen if k not in inside and symbols[k] not in ("H", "D")]
-        sites = [
-            j
-            for j in ligands_here
-            if not any(overlap(j, k) for k in others)
-        ]
+        others = set(others)
+        sites = [j for j in ligands_here if contacts.overlapping(j).isdisjoint(others)]
         best = _pick_ligands(solver, centre, sites, count, wanted, kept)
         if best is None:
             continue
@@ -608,14 +659,11 @@ def thin_vacancies(solver, selected) -> list[int]:
     bonded = nx.Graph()
     bonded.add_nodes_from(order)
     for n, i in enumerate(order):
-        rest = order[n + 1 :]
-        if rest:
+        rest = np.asarray(order[n + 1 :], dtype=int)
+        if len(rest):
             distances = solver._minimum_image_distances(i, rest)
-            bonded.add_edges_from(
-                (i, j)
-                for j, d in zip(rest, distances)
-                if d < solver._bond_threshold(i, j)
-            )
+            near = rest[distances < solver._bond_limits(i)[rest]]
+            bonded.add_edges_from((i, j) for j in near.tolist())
     molecules = [
         sorted(part)
         for part in nx.connected_components(bonded)
@@ -627,6 +675,8 @@ def thin_vacancies(solver, selected) -> list[int]:
     surplus: dict = {}
     for i, name in enumerate(orbit):
         surplus[name] = surplus.get(name, 0.0) + (i in chosen) - occupancy[i]
+    among = np.asarray(order, dtype=int)
+    to_all: dict[int, np.ndarray] = {}  # distances to ``order``, per site
     while True:
         best = None
         for part in molecules:
@@ -636,14 +686,20 @@ def thin_vacancies(solver, selected) -> list[int]:
                     held[symbols[i]] = held.get(symbols[i], 0) + 1
             if not held or any(excess.get(s, 0) < n for s, n in held.items()):
                 continue
-            others = sorted(
-                i for i in chosen.difference(part) if symbols[i] not in ("H", "D")
+            others = chosen.difference(part)
+            among_others = np.fromiter(
+                (i in others and symbols[i] not in ("H", "D") for i in order),
+                dtype=bool,
+                count=len(order),
             )
-            crowding = sum(
-                float(np.sum(1.0 / solver._all_distances(i, others)))
-                for i in part
-                if others and symbols[i] not in ("H", "D")
-            )
+            crowding = 0
+            for i in part:
+                if symbols[i] in ("H", "D") or not among_others.any():
+                    continue
+                if i not in to_all:
+                    with np.errstate(divide="ignore"):
+                        to_all[i] = 1.0 / solver._all_distances(i, among)
+                crowding += float(np.sum(to_all[i][among_others]))
             key = (
                 -round(float(np.mean([surplus[orbit[i]] for i in part])), 3),
                 round(float(np.mean([occupancy[i] for i in part])), 3),
@@ -681,25 +737,15 @@ def _shares_a_position(solver, part) -> bool:
     are there is a choice between them.
     """
     symbols = solver.info.symbols
-
-    def radius(i):
-        return get_atomic_radius(symbols[i]) if has_atomic_radius(symbols[i]) else 0.5
-
     own = {symbols[i] for i in part} | {"H", "D"}
     # An element of the molecule itself overlapping is another orientation of it.
-    others = [j for j, s in enumerate(symbols) if s not in own]
-    for i in part:
-        if symbols[i] in ("H", "D"):
-            continue
-        if not others:
-            continue
-        distances = solver._minimum_image_distances(i, others)
-        if any(
-            d < CONFIG["CLASH_FRACTION"] * (radius(i) + radius(j))
-            for j, d in zip(others, distances)
-        ):
-            return True
-    return False
+    contacts = solver._site_contacts()
+    return any(
+        symbols[j] not in own
+        for i in part
+        if symbols[i] not in ("H", "D")
+        for j in contacts.overlapping(i)
+    )
 
 
 def surplus_hydrogens(solver, selected) -> tuple[list[int], list[int]]:

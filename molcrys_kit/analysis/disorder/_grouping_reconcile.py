@@ -203,16 +203,22 @@ def _around_centres(shared, unit_of) -> set[tuple[int, int]]:
     """Atoms of two assemblies that crowd a centre which is certainly there."""
     around: dict[int, list[tuple[int, np.ndarray]]] = {}
     reach = CONFIG["NEIGHBOR_CUTOFF_A"]
+    origin = np.asarray(shared.origin, dtype=int)
+    occupancy = np.asarray(shared.occ, dtype=float)
+    centre = ~np.asarray(shared.metal, dtype=bool) & (
+        np.asarray(shared.radius, dtype=float) >= CONFIG["LIGHT_RADIUS_A"]
+    )
     for i in unit_of:
-        for hit in shared.tree.query_ball_point(shared.home[i], reach):
-            k = int(shared.origin[hit])
-            if (
-                k == i
-                or shared.metal[k]
-                or shared.radius[k] < CONFIG["LIGHT_RADIUS_A"]
-                or shared.occ[k] + shared.occ[i] <= 1.0 + CONFIG["OCCUPANCY_TOLERANCE"]
-            ):
-                continue
+        hits = np.asarray(
+            shared.tree.query_ball_point(shared.home[i], reach), dtype=int
+        )
+        sites = origin[hits]
+        keep = (
+            (sites != i)
+            & centre[sites]
+            & (occupancy[sites] + occupancy[i] > 1.0 + CONFIG["OCCUPANCY_TOLERANCE"])
+        )
+        for hit, k in zip(hits[keep].tolist(), sites[keep].tolist()):
             vector = shared.home[i] - shared.images[hit]
             if float((vector @ vector) ** 0.5) < get_bonding_threshold(
                 shared.radius[i], shared.radius[k], shared.metal[i], False

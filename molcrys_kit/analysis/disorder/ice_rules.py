@@ -118,7 +118,12 @@ def find_hydrogen_bond_networks(
     pbc = getattr(info, "pbc", None)
     pbc = (True, True, True) if pbc is None else pbc
     positions = np.asarray(info.frac_coords, dtype=float) @ lattice
-    radius = np.nextafter(config["MAX_DONOR_DONOR"], np.inf)
+    # The longest contact read below; donor-donor distances are built from
+    # the vectors to the donors.
+    radius = np.nextafter(
+        max(config["MAX_DONOR_H"], config["SHARED_BOND_H_H"], config["CLASH_H_H"]),
+        np.inf,
+    )
     # Every pair used below has a partly occupied H.
     images = list(
         iter_neighbor_images(

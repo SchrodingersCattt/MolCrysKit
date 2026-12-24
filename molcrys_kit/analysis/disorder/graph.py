@@ -13,7 +13,7 @@ from collections import defaultdict
 from typing import List
 from itertools import combinations
 from .info import DisorderInfo
-from .edge_priority import add_or_promote_edge
+from .edge_priority import add_or_promote_edge, add_or_promote_edges
 from .units import apply_units
 from ...constants import is_metal_element
 from ...constants.config import (
@@ -188,12 +188,17 @@ class DisorderGraphBuilder:
                 n, n * n * 8 / 1e6
             )
         # Precompute distance matrix with PBC (respecting actual periodicity)
-        coord_diffs = coords[:, None, :] - coords[None, :, :]
-        # Minimum image only along periodic axes. A slab vacuum direction
-        # stays unwrapped so atoms across the gap are not folded together.
-        coord_diffs = self._mic_fractional(coord_diffs)
-        cart_diffs = np.einsum("nij,jk->nik", coord_diffs, self.lattice)
-        self.dist_matrix = np.linalg.norm(cart_diffs, axis=2)
+        # A few rows at a time: the images of all n x n differences at once take
+        # several GB for a few thousand sites.
+        self.dist_matrix = np.empty((n, n))
+        step = max(1, 40_000 // max(n, 1))
+        for start in range(0, n, step):
+            coord_diffs = coords[start : start + step, None, :] - coords[None, :, :]
+            # Minimum image only along periodic axes. A slab vacuum direction
+            # stays unwrapped so atoms across the gap are not folded together.
+            coord_diffs = self._mic_fractional(coord_diffs)
+            cart_diffs = np.einsum("nij,jk->nik", coord_diffs, self.lattice)
+            self.dist_matrix[start : start + step] = np.linalg.norm(cart_diffs, axis=2)
 
         # Precompute close pairs: all (i, j) with i < j and dist < cutoff.
         # This is the maximum distance at which ANY edge (bond or conflict)
@@ -580,9 +585,7 @@ class DisorderGraphBuilder:
         )
 
     def _add_conflict_edge(self, atoms_a, atoms_b, type_str):
-        for u in atoms_a:
-            for v in atoms_b:
-                add_or_promote_edge(self.graph, u, v, type_str)
+        add_or_promote_edges(self.graph, atoms_a, atoms_b, type_str)
 
     def _has_different_symmetry_provenance(
         self, atoms_a: List[int], atoms_b: List[int]
@@ -748,15 +751,25 @@ class DisorderGraphBuilder:
 
     def _ordered_carrier(self, hydrogen: int):
         """The nearest non-H atom of an H, if it is fully occupied and bonded."""
-        heavy = [
-            k for k, s in enumerate(self.info.symbols) if s not in ("H", "D")
-        ]
-        if not heavy:
-            return None
-        nearest = heavy[int(np.argmin(self.dist_matrix[hydrogen, heavy]))]
-        if self.dist_matrix[hydrogen, nearest] > 1.25:
-            return None
-        return nearest if self.info.occupancies[nearest] >= 0.999 else None
+        # Asked for every close pair of H: found once per H.
+        carriers = self.__dict__.setdefault("_carriers", {})
+        if hydrogen not in carriers:
+            if "_heavy_atoms" not in self.__dict__:
+                self._heavy_atoms = [
+                    k
+                    for k, s in enumerate(self.info.symbols)
+                    if s not in ("H", "D")
+                ]
+            carriers[hydrogen] = None
+            heavy = self._heavy_atoms
+            if heavy:
+                nearest = heavy[int(np.argmin(self.dist_matrix[hydrogen, heavy]))]
+                if (
+                    self.dist_matrix[hydrogen, nearest] <= 1.25
+                    and self.info.occupancies[nearest] >= 0.999
+                ):
+                    carriers[hydrogen] = nearest
+        return carriers[hydrogen]
 
     def _add_implicit_sp_conflicts(self):
         """

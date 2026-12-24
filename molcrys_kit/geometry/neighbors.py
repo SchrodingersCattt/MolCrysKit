@@ -171,6 +171,52 @@ def _candidate_batches(positions, cell, flags, radius):
         yield np.asarray(left), np.asarray(right)
 
 
+def _marked_pair_batches(positions, cell, flags, radius, inverse, marked):
+    """Batches of the pairs with a marked point that have an image in reach.
+
+    A superset in the order of :func:`_candidate_batches`, for the exact test to
+    decide; found with a KD tree over the periodic images, since few points are
+    marked in a large cell. ``None`` without SciPy.
+    """
+    try:
+        from scipy.spatial import cKDTree
+    except ImportError:
+        return None
+    fractional = positions @ inverse
+    home = fractional - np.where(flags, np.floor(fractional), 0)
+    margin = (radius + 1e-5) * np.linalg.norm(inverse, axis=0)
+    steps = [
+        range(-int(m) - 1, int(m) + 2) if periodic else (0,)
+        for periodic, m in zip(flags, margin)
+    ]
+    chosen = np.flatnonzero(marked)
+    if not len(chosen):
+        return iter(())
+    tree = cKDTree(home[chosen] @ cell)
+    low, high = home[chosen].min(axis=0) - margin, home[chosen].max(axis=0) + margin
+    size = len(positions)
+    found = []
+    for step in product(*steps):
+        image = home + step
+        near = np.flatnonzero(np.all((image >= low) & (image <= high), axis=1))
+        if not len(near):
+            continue
+        hits = tree.query_ball_point(image[near] @ cell, radius + 1e-5)
+        second = np.repeat(near, [len(row) for row in hits])
+        first = chosen[
+            np.fromiter((i for row in hits for i in row), dtype=int, count=len(second))
+        ]
+        found.append(
+            np.unique(np.minimum(first, second) * size + np.maximum(first, second))
+        )
+    keys = np.unique(np.concatenate(found)) if found else np.zeros(0, dtype=int)
+    step = KINEMATICS_CONTACT_PAIR_BATCH_SIZE
+    return (
+        np.divmod(keys[start : start + step], size)
+        for start in range(0, len(keys), step)
+    )
+
+
 def _batch_images(first, second, direct, cell, flags, radius, inverse, check_deadline, marked=None):
     """Use the reciprocal-axis bound when the exact image box stays small."""
     fractional = direct @ inverse
@@ -254,7 +300,12 @@ def iter_neighbor_images(
     inverse = None
     if flags.any() and np.linalg.cond(lattice) <= 1e6:
         inverse = np.linalg.inv(lattice)
-    for first, second in _candidate_batches(points, lattice, flags, radius):
+    batches = None
+    if marked is not None and inverse is not None and len(points) > 128:
+        batches = _marked_pair_batches(points, lattice, flags, radius, inverse, marked)
+    if batches is None:
+        batches = _candidate_batches(points, lattice, flags, radius)
+    for first, second in batches:
         if check_deadline is not None:
             check_deadline()
         direct = points[second] - points[first]

@@ -44,7 +44,7 @@ from ...constants import get_atomic_radius, has_atomic_radius, is_metal_element
 from ...constants.config import DISORDER_GROUPING_CONFIG as CONFIG
 from ...io.cif import DisorderInfo
 from ...utils.lattice_mic import fractional_minimum_image
-from .edge_priority import add_or_promote_edge
+from .edge_priority import add_or_promote_edges
 from .grouping import group_disorder
 
 _HYDROGEN = ("H", "D")
@@ -355,41 +355,48 @@ def apply_units(graph, info: DisorderInfo, lattice, *, coupled: bool) -> None:
         if whole.isdisjoint(pair[0]) and whole.isdisjoint(pair[1])
     ]
 
-    for u, v, kind in list(graph.edges(data="conflict_type")):
-        a, b = unit_of.get(u), unit_of.get(v)
-        if a is None and b is None:
-            continue
-        if a == b:
-            if u in whole:
-                graph.remove_edge(u, v)
-        elif (
-            (a is None) != (b is None)
-            and view.full(v if b is None else u)
-            and not view.overlap(u, v)
-        ):
-            # A fully occupied site is in every alternative.
-            graph.remove_edge(u, v)
-        elif (
-            v in view.bonded.get(u, ())
-            and (a is None or b is None or a[0] != b[0])
-            and all(i in unit_of or view.ordered(i) for i in (u, v))
-        ):
-            # What the grouping bonds can coexist.
-            graph.remove_edge(u, v)
-        elif (
-            kind in _SUPERSEDED
-            and (a is None or b is None or a[0] != b[0])
-            and all(i in unit_of or view.ordered(i) for i in (u, v))
-            and not view.overlap(u, v)
-        ):
-            graph.remove_edge(u, v)
+    # Every edge once, without a copy of the edge list: a million in a large cell.
+    superseded: list[tuple[int, int]] = []
+    seen: set[int] = set()
+    for u, row in graph.adjacency():
+        seen.add(u)
+        for v, data in row.items():
+            if v in seen and v != u:
+                continue
+            kind = data.get("conflict_type")
+            a, b = unit_of.get(u), unit_of.get(v)
+            if a is None and b is None:
+                continue
+            if a == b:
+                if u in whole:
+                    superseded.append((u, v))
+            elif (
+                (a is None) != (b is None)
+                and view.full(v if b is None else u)
+                and not view.overlap(u, v)
+            ):
+                # A fully occupied site is in every alternative.
+                superseded.append((u, v))
+            elif (
+                v in view.bonded.get(u, ())
+                and (a is None or b is None or a[0] != b[0])
+                and all(i in unit_of or view.ordered(i) for i in (u, v))
+            ):
+                # What the grouping bonds can coexist.
+                superseded.append((u, v))
+            elif (
+                kind in _SUPERSEDED
+                and (a is None or b is None or a[0] != b[0])
+                and all(i in unit_of or view.ordered(i) for i in (u, v))
+                and not view.overlap(u, v)
+            ):
+                superseded.append((u, v))
+    graph.remove_edges_from(superseded)
 
     for place in places:
         for n, left in enumerate(place.alternatives):
             for right in place.alternatives[n + 1 :]:
-                for u in left:
-                    for v in right:
-                        add_or_promote_edge(graph, u, v, "alternative")
+                add_or_promote_edges(graph, left, right, "alternative")
 
     units: dict[object, list[int]] = {}
     for number, place in enumerate(places):

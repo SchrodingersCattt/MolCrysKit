@@ -7,6 +7,7 @@ It includes tools for handling disorder information and identifying molecular un
 
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 import base64
+import itertools
 import copy
 import json
 import warnings
@@ -471,6 +472,56 @@ def _canonical_contacts(first, second, shifts) -> list:
     return [(row[0], row[1], (row[2], row[3], row[4])) for row in rows.tolist()]
 
 
+def _periodic_contacts(atoms, reach: float):
+    """``(i, j, d, S)`` of all directed contacts below ``reach``, or ``None``.
+
+    What ASE's ``neighbor_list`` returns, with the distance computed by the
+    same expression, but in memory proportional to the contacts found: its bins
+    are padded to the fullest one, which takes hundreds of MB where disorder
+    images pile up.  ``None`` without SciPy.
+    """
+    try:
+        from scipy.spatial import cKDTree
+    except ImportError:
+        return None
+    cell = np.asarray(atoms.get_cell(), dtype=float)
+    periodic = np.asarray(atoms.pbc, dtype=bool)
+    if not reach > 0 or abs(np.linalg.det(cell)) < 1e-8:
+        return None
+    positions = np.asarray(atoms.positions, dtype=float)
+    inverse = np.linalg.inv(cell)
+    fractional = positions @ inverse
+    wrap = np.where(periodic, np.floor(fractional), 0).astype(int)
+    home = fractional - wrap
+    margin = (reach + 1e-5) * np.linalg.norm(inverse, axis=0)
+    steps = [
+        range(-int(m) - 1, int(m) + 2) if p else (0,)
+        for p, m in zip(periodic, margin)
+    ]
+    tree = cKDTree(home @ cell)
+    low, high = home.min(axis=0) - margin, home.max(axis=0) + margin
+    parts = []
+    for step in itertools.product(*steps):
+        image = home + step
+        near = np.flatnonzero(np.all((image >= low) & (image <= high), axis=1))
+        if not len(near):
+            continue
+        hits = tree.query_ball_point(image[near] @ cell, reach + 1e-5)
+        second = np.repeat(near, [len(row) for row in hits])
+        first = np.fromiter(
+            (i for row in hits for i in row), dtype=int, count=len(second)
+        )
+        shift = np.asarray(step) - wrap[second] + wrap[first]
+        vector = positions[second] - positions[first] + shift.dot(cell)
+        distance = np.sqrt(np.sum(vector * vector, axis=1))
+        keep = (distance < reach) & ((first != second) | np.any(shift != 0, axis=1))
+        parts.append((first[keep], second[keep], distance[keep], shift[keep]))
+    if not parts:
+        empty = np.zeros(0, dtype=int)
+        return empty, empty, np.zeros(0), np.zeros((0, 3), dtype=int)
+    return tuple(np.concatenate(column) for column in zip(*parts))
+
+
 def _build_molecule_graph(
     atoms: Atoms,
     bond_thresholds: Optional[Dict[Tuple[str, str], float]] = None,
@@ -559,9 +610,16 @@ def _build_molecule_graph(
     # materialise an already perceived canonical edge on a particular
     # display image without re-running bond perception.
     # -------------------------------------------------------------------------
-    i_list, j_list, d_list, D_vectors, shifts = neighbor_list(
-        "ijdDS", atoms, cutoff=candidate_cutoffs
-    )
+    found = None
+    if contacts_only and not explicit_bonds_only:
+        found = _periodic_contacts(atoms, max(candidate_cutoffs.values()))
+    if found is not None:
+        i_list, j_list, d_list, shifts = found
+        D_vectors = np.empty((len(d_list), 0))  # no records to fill
+    else:
+        i_list, j_list, d_list, D_vectors, shifts = neighbor_list(
+            "ijdDS", atoms, cutoff=candidate_cutoffs
+        )
 
     # Periodic self-image contacts are real topology edges for one-site
     # primitive cells, although the simple membership graph cannot represent

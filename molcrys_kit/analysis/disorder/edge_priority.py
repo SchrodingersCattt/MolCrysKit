@@ -58,6 +58,18 @@ CONFLICT_PRIORITY: dict[str, int] = {
 }
 
 
+# Dense disorder holds millions of edges: those that carry only their type share
+# one attribute dict per type. Edge data is therefore replaced, never written to.
+_SHARED: dict[str, dict[str, str]] = {}
+
+
+def _data(conflict_type: str) -> dict:
+    data = _SHARED.get(conflict_type)
+    if data is None:
+        data = _SHARED[conflict_type] = {"conflict_type": conflict_type}
+    return data
+
+
 def add_or_promote_edge(
     graph: nx.Graph, u: int, v: int, new_type: str, **attrs: Any
 ) -> None:
@@ -78,14 +90,40 @@ def add_or_promote_edge(
     # sends a million pairs through here.
     data = graph._adj.get(u, {}).get(v)
     if data is None:
-        graph.add_edge(u, v, conflict_type=new_type, **attrs)
+        if u not in graph._adj:
+            graph.add_node(u)
+        if v not in graph._adj:
+            graph.add_node(v)
+    elif CONFLICT_PRIORITY.get(new_type, 0) <= CONFLICT_PRIORITY.get(
+        data.get("conflict_type", ""), 0
+    ):
         return
 
-    cur_type = data.get("conflict_type", "")
-    cur_pri = CONFLICT_PRIORITY.get(cur_type, 0)
-    new_pri = CONFLICT_PRIORITY.get(new_type, 0)
-    if new_pri <= cur_pri:
-        return
+    if attrs or (data is not None and len(data) > 1):
+        data = {**(data or {}), "conflict_type": new_type, **attrs}
+    else:
+        data = _data(new_type)
+    graph._adj[u][v] = graph._adj[v][u] = data
 
-    data["conflict_type"] = new_type
-    data.update(attrs)
+
+def add_or_promote_edges(graph: nx.Graph, left, right, new_type: str) -> None:
+    """:func:`add_or_promote_edge` for every pair of ``left`` x ``right``."""
+    adj = graph._adj
+    shared = _data(new_type)
+    priority = CONFLICT_PRIORITY.get(new_type, 0)
+    for u in left:
+        row = adj.get(u)
+        for v in right:
+            if row is None or v not in adj:
+                add_or_promote_edge(graph, u, v, new_type)
+                row = adj[u]
+                continue
+            data = row.get(v)
+            if data is shared:
+                continue
+            if data is None:
+                row[v] = adj[v][u] = shared
+            elif priority > CONFLICT_PRIORITY.get(data.get("conflict_type", ""), 0):
+                row[v] = adj[v][u] = (
+                    shared if len(data) == 1 else {**data, "conflict_type": new_type}
+                )

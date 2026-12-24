@@ -33,6 +33,7 @@ from .diagnostics import ReplicaCompositionWarning, UnresolvedDisorderWarning
 from .provenance import DisorderProvenance, _package_version, resolve_random_seed
 from .symmetry_audit import audit_parent_symmetry
 from .balance import (
+    SiteContacts,
     complete_hydrogens,
     complete_ligands,
     conserve_elements,
@@ -1800,6 +1801,17 @@ class DisorderSolver:
             )
         return found
 
+    def _bond_limits(self, atom: int) -> np.ndarray:
+        """:meth:`_bond_threshold` of ``atom`` with every site."""
+        rows = self.__dict__.setdefault("_limit_rows", {})
+        symbol = self.info.symbols[atom]
+        row = rows.get(symbol)
+        if row is None:
+            row = rows[symbol] = np.array(
+                [self._bond_threshold(atom, j) for j in range(len(self.info.symbols))]
+            )
+        return row
+
     def _bonded_neighbors(self, atom_idx: int, selected: set[int]) -> list[int]:
         others = [other for other in selected if other != atom_idx]
         distances = self._minimum_image_distances(atom_idx, others)
@@ -1815,10 +1827,41 @@ class DisorderSolver:
         For contact tests: ``inf`` stands for a distance that cannot be below
         any bond threshold of ``atom`` (or the too-close H distance).
         """
+        rows = self._contact_rows()
+        row = rows.get(atom)
+        if row is None:
+            coords = self.info.frac_coords
+            row = rows[atom] = self._distances_within(
+                coords[atom] - coords, self._contact_reach(atom)
+            )
+        return row[np.asarray(others, dtype=int)]
+
+    def _site_contacts(self) -> "SiteContacts":
+        """Bonded and overlapping sites of each site at the current positions."""
+        rows = self._contact_rows()
+        found = rows.get("contacts")
+        if found is None:
+            found = rows["contacts"] = SiteContacts(self)
+        return found
+
+    def _contact_rows(self) -> dict:
+        """Rows of distances already asked for at the current positions.
+
+        Cleanup steps and draws ask for the same ones over and over.  Passes
+        move sites, in place or by swapping the array, so the rows are kept per
+        set of coordinate values: the two used last, one of which is normally
+        the input.
+        """
         coords = self.info.frac_coords
-        return self._distances_within(
-            coords[atom] - coords[others], self._contact_reach(atom)
-        )
+        states = self.__dict__.setdefault("_contact_states", [])
+        for position, (seen, rows) in enumerate(states):
+            if np.array_equal(seen, coords):
+                if position:
+                    states.insert(0, states.pop(position))
+                return rows
+        states.insert(0, (np.array(coords), {}))
+        del states[2:]
+        return states[0][1]
 
     def _all_distances(self, atom: int, others: list[int]) -> np.ndarray:
         """Minimum-image distances however long, for sums over them."""
@@ -1910,6 +1953,8 @@ class DisorderSolver:
         best_frac = None
         best_score = -np.inf
         original_frac = self.info.frac_coords[h_atom].copy()
+        others = [other for other in selected if other not in (h_atom, anchor_atom)]
+        limits = self._bond_limits(h_atom)[np.asarray(others, dtype=int)]
 
         for direction in directions:
             new_cart = (
@@ -1919,13 +1964,15 @@ class DisorderSolver:
             new_frac = self._wrap_periodic(np.dot(new_cart, inv_lattice))
             self.info.frac_coords[h_atom] = new_frac
 
+            # Rows of distances find the closest contacts; only those are
+            # measured again one by one, which the choice between equally good
+            # directions depends on.
             min_margin = np.inf
-            for other in selected:
-                if other in (h_atom, anchor_atom):
-                    continue
-                dist = self._minimum_image_distance(h_atom, other)
-                threshold = self._bond_threshold(h_atom, other)
-                min_margin = min(min_margin, dist - threshold)
+            if others:
+                rough = self._all_distances(h_atom, others) - limits
+                for n in np.flatnonzero(rough <= rough.min() + 1e-8):
+                    dist = self._minimum_image_distance(h_atom, others[n])
+                    min_margin = min(min_margin, dist - limits[n])
 
             if min_margin > best_score:
                 best_score = min_margin
@@ -1949,14 +1996,13 @@ class DisorderSolver:
         )
 
     def _can_add_motif_group(self, motif_atoms: set[int], selected: set[int]) -> bool:
+        others = list(selected - motif_atoms)
         for atom in motif_atoms:
-            for other in selected - motif_atoms:
-                if self._minimum_image_distance(atom, other) < 0.65:
-                    return False
-                if not self.graph.has_edge(atom, other):
-                    continue
-                conflict_type = self.graph[atom][other].get("conflict_type", "")
-                if conflict_type in self._MOTIF_HARD_CONFLICTS:
+            if (self._minimum_image_distances(atom, others) < 0.65).any():
+                return False
+            adjacent = self.graph.adj[atom]
+            for other in adjacent.keys() & selected - motif_atoms:
+                if adjacent[other].get("conflict_type", "") in self._MOTIF_HARD_CONFLICTS:
                     return False
         return True
 

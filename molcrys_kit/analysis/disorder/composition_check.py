@@ -177,13 +177,17 @@ class CompositionCheck:
         if not carriers or all(occupancy[i] >= _FULL for i in carriers):
             return
         values = []
+        limits: dict[str, np.ndarray] = {}  # one row per H element
+        among = np.asarray(carriers)
         for h in hydrogens:
             distances = self.solver._minimum_image_distances(h, carriers)
-            total = sum(
-                occupancy[j]
-                for j, d in zip(carriers, distances)
-                if d < self.solver._bond_threshold(j, h)
-            )
+            symbol = self.info.symbols[h]
+            if symbol not in limits:
+                limits[symbol] = np.array(
+                    [self.solver._bond_threshold(j, h) for j in carriers]
+                )
+            near = among[distances < limits[symbol]]
+            total = sum(occupancy[j] for j in near.tolist())
             values.append(min(occupancy[h], total) if total else occupancy[h])
         if sum(values) < sum(occupancy[h] for h in hydrogens) - 0.5:
             self.sums["H"] = float(sum(values))
@@ -214,25 +218,23 @@ class CompositionCheck:
         covalent = [
             i for i, s in enumerate(info.symbols) if not is_metal_element(s)
         ]
-        partial = [i for i in covalent if occupancy[i] < _FULL]
+        partial = {i for i in covalent if occupancy[i] < _FULL}
         centres = []
         if not partial:
             return centres
 
-        def bonded(centre, others):
-            distances = solver._minimum_image_distances(centre, others)
-            return [
-                j
-                for j, d in zip(others, distances)
-                if 0.1 < d < solver._bond_threshold(centre, j)
-            ]
+        contacts = solver._site_contacts()
 
+        def bonded(centre, others):
+            return [j for j in contacts.bonded(centre) if j in others]
+
+        among = set(covalent)
         for centre in covalent:
             if occupancy[centre] < _FULL or self.symbols[centre] == "H":
                 continue
             if not bonded(centre, partial):
                 continue
-            neighbours = bonded(centre, covalent)
+            neighbours = bonded(centre, among)
             count = _integer(sum(occupancy[j] for j in neighbours))
             if count is not None:
                 centres.append((centre, frozenset(neighbours), count))
@@ -319,12 +321,12 @@ class CompositionCheck:
         pieces of one, never two ions written as one unit.
         """
         info = self.info
-        sites = [
-            i
-            for i, s in enumerate(self.symbols)
-            if s != "H" and not is_metal_element(s)
-        ]
         if self._parts is None:
+            sites = self._sites = [
+                i
+                for i, s in enumerate(self.symbols)
+                if s != "H" and not is_metal_element(s)
+            ]
             graph = nx.Graph()
             graph.add_nodes_from(sites)
             for position, i in enumerate(sites[:-1]):
@@ -340,17 +342,25 @@ class CompositionCheck:
                 for number, component in enumerate(nx.connected_components(graph))
                 for i in component
             }
+        sites = self._sites
         if not sites:
             return frozenset()
         fractional = molecule.get_positions() @ np.linalg.inv(self.solver.lattice)
         coords = np.asarray(info.frac_coords)[sites]
+        # Draws put molecules at the same positions over and over: the nearest
+        # site of each is looked up once while the input sites stay put.
+        nearest = self.solver._contact_rows().setdefault("nearest", {})
         found = set()
         for symbol, position in zip(molecule.get_chemical_symbols(), fractional):
             if _element(symbol) == "H" or is_metal_element(symbol):
                 continue
-            delta = self.solver._mic_fractional(coords - position)
-            distance = np.linalg.norm(delta @ self.solver.lattice, axis=1)
-            found.add(self._parts[sites[int(np.argmin(distance))]])
+            key = np.round(position, 8).tobytes()
+            site = nearest.get(key)
+            if site is None:
+                delta = self.solver._mic_fractional(coords - position)
+                distance = np.linalg.norm(delta @ self.solver.lattice, axis=1)
+                site = nearest[key] = sites[int(np.argmin(distance))]
+            found.add(self._parts[site])
         return frozenset(found)
 
     def _without_rival(self, findings, kept) -> None:
