@@ -26,6 +26,7 @@ import numpy as np
 
 from ...constants.config import DISORDER_GROUPING_CONFIG as CONFIG
 from .balance import _alone
+from .composition_check import RESOLVER, finding_size
 from .orientations import geometry_findings, listed_geometry
 from .replica_checks import connectivity_findings
 
@@ -103,14 +104,15 @@ def rows_off(info, kept, lone=frozenset()) -> int:
     )
 
 
-def element_aims(solver) -> dict[str, tuple[float, float]]:
+def element_aims(solver, lone=None) -> dict[str, tuple[float, float]]:
     """``(aim, sum)`` of the partly occupied sites of each element.
 
     The aim is what the formula leaves for them, where that is within an atom
     of their occupancy sum, else the nearest integer to that sum.
     """
     info = solver.info
-    lone = lone_sites(info, solver.graph)
+    if lone is None:
+        lone = lone_sites(info, solver.graph)
     stated = solver._parse_expected_element_totals() or {}
     totals: dict[str, float] = {}
     fixed: dict[str, int] = {}
@@ -199,7 +201,7 @@ def _counts_off(solver, kept) -> int:
     )
 
 
-def sampled_counts(solver, rng) -> dict[int, int]:
+def sampled_counts(solver, rng, lone=None) -> dict[int, int]:
     """A rounding of each partial row, drawn by its fraction.
 
     Every row gets the floor or the ceiling of ``occupancy x images``, and each
@@ -208,7 +210,8 @@ def sampled_counts(solver, rng) -> dict[int, int]:
     the expected counts cannot equal the occupancies; they stay in proportion.
     """
     info = solver.info
-    lone = lone_sites(info, solver.graph)
+    if lone is None:
+        lone = lone_sites(info, solver.graph)
     by_element: dict[str, list] = {}
     for row, sites in sorted(_image_rows(info).items()):
         partial = [
@@ -217,7 +220,7 @@ def sampled_counts(solver, rng) -> dict[int, int]:
         if partial:
             total = float(sum(info.occupancies[a] for a in partial))
             by_element.setdefault(info.symbols[partial[0]], []).append((row, total))
-    aims = element_aims(solver)
+    aims = element_aims(solver, lone)
     counts = {}
     for symbol in sorted(by_element):
         entries = by_element[symbol]
@@ -246,10 +249,75 @@ def sampled_counts(solver, rng) -> dict[int, int]:
     return counts
 
 
-class Program:
-    """The integer program of one solver's graph, at the given coordinates."""
+def graph_shortfall(solver) -> list[tuple[str, int, int]]:
+    """Rows that no selection the conflicts allow can fill.
 
-    def __init__(self, solver) -> None:
+    Every row of partly occupied sites should keep at least the floor of
+    ``occupancy x images``.  This finds, from the conflicts alone, the fewest
+    images by which the rows must miss that, as ``(label, images kept,
+    floor)``.  Empty when they can all be kept, or when that was not decided.
+    """
+    cached = getattr(solver, "_graph_shortfall", None)
+    if cached is not None:
+        return cached
+    solver._graph_shortfall = found = []
+    backend = _solver_backend()
+    info = solver.info
+    occupancy = info.occupancies
+    sites = [i for i, x in enumerate(occupancy) if 0 < x < _FULL]
+    if backend is None or not 0 < len(sites) <= _MAX_SITES:
+        return found
+    milp, constraint, bounds, csr_array = backend
+    column = {site: n for n, site in enumerate(sites)}
+    edges = [(u, v) for u, v in solver.graph.edges() if u in column and v in column]
+    rows: dict[int, list[int]] = {}
+    for site in sites:
+        rows.setdefault(_row_of(info, site), []).append(site)
+    floors = [
+        (members, int(sum(occupancy[a] for a in members) + _EXACT))
+        for members in rows.values()
+    ]
+    floors = [(members, floor) for members, floor in floors if floor > 0]
+    if not edges or len(edges) > _MAX_CONSTRAINTS:
+        return found
+    n, m = len(sites), len(floors)
+    data, row_of, col_of = [], [], []
+    low = [-np.inf] * len(edges) + [floor for _members, floor in floors]
+    high = [1.0] * len(edges) + [np.inf] * m
+    for q, (u, v) in enumerate(edges):
+        data += [1.0, 1.0]
+        row_of += [q, q]
+        col_of += [column[u], column[v]]
+    for k, (members, _floor) in enumerate(floors):
+        data += [1.0] * (len(members) + 1)
+        row_of += [len(edges) + k] * (len(members) + 1)
+        col_of += [*(column[a] for a in members), n + k]
+    matrix = csr_array((data, (row_of, col_of)), shape=(len(low), n + m))
+    result = milp(
+        np.r_[np.zeros(n), np.ones(m)],
+        constraints=[constraint(matrix, low, high)],
+        integrality=np.r_[np.ones(n), np.zeros(m)],
+        bounds=bounds(0, np.r_[np.ones(n), np.full(m, np.inf)]),
+        options=dict(node_limit=_NODE_LIMIT, time_limit=_TIME_LIMIT_S),
+    )
+    if result.status != 0:
+        return found
+    for k, (members, floor) in enumerate(floors):
+        missing = int(round(result.x[n + k]))
+        if missing > 0:
+            label = str(info.labels[members[0]]).rsplit("_", 1)[0]
+            found.append((label, floor - missing, floor))
+    return found
+
+
+class Program:
+    """The integer program of one solver's graph, at the given coordinates.
+
+    A partly occupied site of a row that excludes nothing is kept, unless
+    ``thin``: then it is chosen by its occupancy like any other.
+    """
+
+    def __init__(self, solver, thin: bool = False) -> None:
         info, graph = solver.info, solver.graph
         occupancy = info.occupancies
         self.sites = [i for i, x in enumerate(occupancy) if x < _FULL]
@@ -259,7 +327,7 @@ class Program:
             self.backend = None
             return
         # Sites without an alternative are kept like whole ones.
-        lone = lone_sites(info, graph)
+        lone = self.lone = frozenset() if thin else lone_sites(info, graph)
         self.sites = [a for a in self.sites if a not in lone]
         self.whole = sorted([*self.whole, *lone])
         if not self.sites:
@@ -323,7 +391,7 @@ class Program:
             off = [(excess + q, -1.0), (excess + m + q, 1.0)]
             constrain(terms + off, floor, ceiling)
         # Each element adds up to the formula, else to its occupancies.
-        aims = element_aims(solver)
+        aims = element_aims(solver, lone)
         for q, symbol in enumerate(sorted(elements)):
             aim = aims[symbol][0]
             terms = [(column[a], 1.0) for a in elements[symbol]]
@@ -369,7 +437,9 @@ class Program:
         upper = np.r_[
             np.ones(n),
             np.full(2 * m, np.inf),
-            np.ones(k),
+            # A listed bond is never broken: whole molecules come before the
+            # rounding of rows and element totals.
+            np.zeros(k),
             np.full(2 * m + 2 * e, np.inf),
         ]
         # A row of occupancy zero is in no configuration.
@@ -475,6 +545,12 @@ class _Judge:
         self.solver, self.check, self.base = solver, check, base_coords
         self.split = split
         self.listed = listed_geometry(solver.info, solver.lattice)
+        info = solver.info
+        rows: dict[int, list[int]] = {}
+        for site, x in enumerate(info.occupancies):
+            if x < _FULL:
+                rows.setdefault(_row_of(info, site), []).append(site)
+        self.bonds = Program._listed_bonds(solver, rows)
 
     def __call__(self, kept, coords) -> SimpleNamespace:
         solver = self.solver
@@ -486,7 +562,19 @@ class _Judge:
         distorted = geometry_findings(
             info, solver.lattice, self.listed, self.base, kept
         ) + connectivity_findings(info, solver.lattice, coords, kept)
+        had = set(kept)
+        partial = 0
+        if self.check.declared:
+            partial = sum(
+                finding["count"]
+                for finding in self.check.molecule_findings(
+                    SimpleNamespace(molecules=solver._ordered_molecules(kept))
+                )
+                if finding.get("missing")
+            )
         result = SimpleNamespace(
+            broken=sum((a in had) != (b in had) for a, b in self.bonds),
+            partial=partial,
             faults=faults,
             mixed=mixed,
             geometry=len(distorted),
@@ -495,6 +583,11 @@ class _Judge:
             overlaps=self._overlaps(kept, coords),
             counts=_counts_off(solver, kept),
             atoms=sorted(solver.info.symbols[i] for i in kept),
+            reported=sum(
+                finding_size(f)
+                for f in self.check.findings(kept) + self.check.mixed_findings(kept)
+                if f["cause"] == RESOLVER
+            ),
         )
         info.frac_coords = saved
         return result
@@ -531,19 +624,30 @@ def _better(new, old) -> bool:
         and new.formula <= old.formula
         and new.clash <= old.clash
         and new.overlaps <= old.overlaps
+        and new.broken <= old.broken
+        and new.partial <= old.partial
+    )
+
+
+def _as_good(new, best) -> bool:
+    """No worse than ``best`` in anything the checks count."""
+    return all(
+        getattr(new, name) <= getattr(best, name)
+        for name in ("faults", "mixed", "geometry", "formula", "clash", "reported")
     )
 
 
 class _Candidates:
     """Solutions of the program, cleaned, checked and compared with one old one."""
 
-    def __init__(self, solver, check, base_coords, split, old_entry, counts) -> None:
+    def __init__(self, solver, check, base_coords, split, old_entry, counts, thin=False) -> None:
         self.solver, self.base = solver, base_coords
         self.judge = _Judge(solver, check, base_coords, split)
         self.old = self.judge(*old_entry)
         self.old.counts = counts
-        self.program = Program(solver)
+        self.program = Program(solver, thin)
         self.seen: set = set()
+        self.faults = np.inf
 
     def take(self, **options):
         """``(raw, entry)`` of one solve; ``entry`` only if new and better."""
@@ -559,8 +663,9 @@ class _Candidates:
         entry = None
         if key not in self.seen:
             self.seen.add(key)
-            if _better(self.judge(kept, coords), self.old):
-                entry = (kept, coords)
+            judged = self.judge(kept, coords)
+            if _better(judged, self.old):
+                entry, self.faults = (kept, coords), judged.faults
         info.frac_coords = saved
         return raw, entry
 
@@ -586,7 +691,8 @@ def improve(
     * ``optimal``: the optimum of the program replaces the one structure.
     * ``random``: entry by entry, so that a shorter list stays a prefix of a
       longer one.  Each is replaced by a solution of its own, drawn with
-      ``rng`` (rounding of the rows and ties) close to ``prefer()``.
+      ``rng`` (rounding of the rows and ties) close to ``prefer()``.  Where
+      the program has fewer faults, one that cannot be replaced is dropped.
     * ``enumerate``: for fewer faults, the list is taken from the program with
       earlier solutions excluded; for counts, only the first entry changes and
       the others must keep its element totals.
@@ -604,6 +710,15 @@ def improve(
         return None
     found = _Candidates(solver, check, base_coords, split, current[0], max(off))
     raw, optimum = found.take()
+    # The graph says nothing of a lone partial site, so the program above keeps
+    # every image.  Where faults remain, let their occupancy decide as well.
+    if found.faults > 0 and lone_sites(info, solver.graph):
+        thinned = _Candidates(
+            solver, check, base_coords, split, current[0], max(off), thin=True
+        )
+        other = thinned.take()
+        if other[1] is not None and thinned.faults < found.faults:
+            found, (raw, optimum) = thinned, other
     # If the optimum itself does not do better, variations are not worth it.
     if optimum is None:
         return None
@@ -618,12 +733,16 @@ def improve(
     keys = {solver._state_key(kept) for n, (kept, _c) in enumerate(chosen) if n not in wanted}
     found.seen = set(keys)
     misses, spare = 0, optimum
+    best = found.judge(*optimum)
     for n in wanted:
         entry = None
         while entry is None and misses < _PATIENCE:
             drawn, entry = found.take(
-                prefer=prefer(), rng=rng, counts=sampled_counts(solver, rng)
+                prefer=prefer(), rng=rng, counts=sampled_counts(solver, rng, found.program.lone)
             )
+            # One list holds structures of one quality: none below the optimum.
+            if entry and fewer and not _as_good(found.judge(*entry), best):
+                entry = None
             misses = 0 if entry else misses + 1
             if drawn is None:
                 misses = _PATIENCE
@@ -634,6 +753,10 @@ def improve(
         if entry is not None:
             keys.add(solver._state_key(entry[0]))
             chosen[n] = entry
+        elif fewer:
+            # Never list a structure with more faults beside one with fewer.
+            chosen[n] = None
+    chosen = [entry for entry in chosen if entry is not None]
     return chosen if chosen != current else None
 
 

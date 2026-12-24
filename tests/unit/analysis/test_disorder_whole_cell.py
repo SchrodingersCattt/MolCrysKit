@@ -3,6 +3,7 @@
 import collections
 import glob
 import os
+import re
 import warnings
 
 import pytest
@@ -89,3 +90,87 @@ def test_rows_keep_their_occupancy(path):
     except ValueError as error:
         pytest.skip(f"not ordered: {error}")
     assert rows_off(info, kept) == 0
+
+
+_HALF_MOLECULE = """data_half
+_chemical_formula_moiety '0.25(C10), Na'
+_cell_formula_units_Z 2
+_cell_length_a 10
+_cell_length_b 10
+_cell_length_c 10
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+_symmetry_space_group_name_H-M 'P -1'
+loop_
+_symmetry_equiv_pos_as_xyz
+'x, y, z'
+'-x, -y, -z'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+_atom_site_disorder_group
+Na1 Na 0.10 0.10 0.10 1 .
+C1 C 0.757 0.500 0.500 0.25 -1
+C2 C 0.714 0.633 0.500 0.25 -1
+C3 C 0.600 0.716 0.500 0.25 -1
+C4 C 0.460 0.716 0.500 0.25 -1
+C5 C 0.346 0.633 0.500 0.25 -1
+C6 C 0.303 0.500 0.500 0.25 -1
+C7 C 0.346 0.367 0.500 0.25 -1
+C8 C 0.460 0.284 0.500 0.25 -1
+C9 C 0.600 0.284 0.500 0.25 -1
+C10 C 0.714 0.367 0.500 0.25 -1
+loop_
+_geom_bond_atom_site_label_1
+_geom_bond_atom_site_label_2
+_geom_bond_distance
+C1 C2 1.40
+C2 C3 1.40
+C3 C4 1.40
+C4 C5 1.40
+C5 C6 1.40
+C6 C7 1.40
+C7 C8 1.40
+C8 C9 1.40
+C9 C10 1.40
+C10 C1 1.40
+"""
+
+
+@pytest.mark.parametrize("method", ["optimal", "random", "enumerate"])
+def test_a_molecule_is_kept_whole_or_left_out(method, tmp_path):
+    """Ten C at 0.25 on two images: the formula counts half a molecule."""
+    path = tmp_path / "half.cif"
+    path.write_text(_HALF_MOLECULE)
+    options = {} if method == "optimal" else {"generate_count": 4, "random_seed": 1}
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        replicas = generate(str(path), method=method, **options)
+    for crystal in replicas:
+        carbons = [
+            m.get_chemical_formula()
+            for m in crystal.molecules
+            if "C" in m.get_chemical_symbols()
+        ]
+        assert carbons in ([], ["C10"])
+
+
+def test_lower_case_element_symbols_are_read(tmp_path):
+    source = os.path.join(CIF_DIR, "multisite_na_nh4.cif")
+    with open(source) as handle:
+        text = handle.read()
+    for symbol in ("Cl", "Na"):
+        text = re.sub(rf"^({symbol}\\d\\S*) {symbol} ", lambda m: m.group(0).lower(), text, flags=re.M)
+    path = tmp_path / "lower.cif"
+    path.write_text(text)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        (upper,), (lower,) = generate(source), generate(str(path))
+    assert sorted(m.get_chemical_formula() for m in lower.molecules) == sorted(
+        m.get_chemical_formula() for m in upper.molecules
+    )

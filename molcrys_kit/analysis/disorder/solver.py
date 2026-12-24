@@ -3046,6 +3046,22 @@ class DisorderSolver:
                     "expected": round(float(total), 2),
                 }
             )
+        # Say where the conflicts themselves rule a row out.  It explains
+        # another fault; on its own an occupancy may just round that way.
+        if any(f["cause"] == RESOLVER for f in findings):
+            rows = whole_cell.graph_shortfall(self)
+            if rows:
+                label, kept, floor = max(rows, key=lambda r: r[2] - r[1])
+                findings.append(
+                    {
+                        "check": "graph",
+                        "cause": RESOLVER,
+                        "atoms": [label],
+                        "count": len(rows),
+                        "found": kept,
+                        "expected": floor,
+                    }
+                )
         return findings
 
     def _unresolved_notes(self, independent_set: List[int]) -> list[str]:

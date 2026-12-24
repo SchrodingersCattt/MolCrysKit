@@ -311,9 +311,30 @@ class CompositionCheck:
                     "molecule": formula,
                     "atoms": [] if labels is None else [str(x) for x in labels[:_SHOWN]],
                     "count": len(group),
+                    "missing": self._missing(group[0]),
                 }
             )
         return found
+
+    def _missing(self, molecule) -> int:
+        """Non-H atoms by which a molecule is short of a listed one it is part of.
+
+        Zero when it is part of none, or the CIF is incomplete.
+        """
+        # Where the CIF itself lacks atoms, a short molecule is no measure.
+        if self.solver.graph.graph.get("incomplete_centres"):
+            return 0
+        composition: dict[str, int] = {}
+        for symbol in molecule.get_chemical_symbols():
+            key = _element(symbol)
+            composition[key] = composition.get(key, 0) + 1
+        heavy = _heavy(composition)
+        short = [
+            sum(n for _s, n in listed) - sum(n for _s, n in heavy)
+            for listed in self.declared
+            if all(n <= dict(listed).get(s, 0) for s, n in heavy)
+        ]
+        return int(min((x for x in short if x > 0), default=0))
 
     def hydrogen_findings(self, crystal) -> list[dict]:
         """H moved between molecules: all there, on the wrong ones.
@@ -598,7 +619,10 @@ class CompositionCheck:
 
 def finding_size(finding: dict) -> float:
     """By how many atoms or molecules one finding is off."""
-    if finding["check"] in ("molecule", "hydrogen"):
+    if finding["check"] == "molecule":
+        # A piece of a listed molecule weighs at least the atoms it lacks.
+        return finding["count"] * max(1, finding.get("missing", 0))
+    if finding["check"] == "hydrogen":
         return finding["count"]
     off = abs(finding["found"] - finding["expected"])
     return finding["count"] * off if finding["check"] in ("centre", "fragment") else off
@@ -676,6 +700,12 @@ def describe(finding: dict) -> str:
             f"resolver failed: {finding['count']} molecule(s) hold "
             f"{finding['found']} {finding['element']} where their occupancies add up "
             f"to {finding['expected']} (near {', '.join(finding['atoms'])})"
+        )
+    if finding["check"] == "graph":
+        return (
+            "resolver failed: its conflicts allow no selection that keeps enough "
+            f"of {finding['count']} row(s) ({finding['atoms'][0]}: at most "
+            f"{finding['found']} of {finding['expected']} images)"
         )
     if finding["check"] == "incomplete":
         return (

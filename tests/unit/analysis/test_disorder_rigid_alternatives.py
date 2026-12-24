@@ -80,10 +80,9 @@ def test_cod_anions_are_complete(name):
 def test_negative_control_without_units(name, monkeypatch):
     """Without the units and the ligand count the same files lose ligands."""
     monkeypatch.setattr(graph_module, "apply_units", lambda *a, **k: None)
-    # So does dropping exclusions between sites that must coexist.
-    monkeypatch.setattr(
-        graph_module.DisorderGraphBuilder, "_release_coexisting", lambda _self: None
-    )
+    # So does keeping the graph to what the occupancies allow: with a tolerance
+    # this wide no pair of sites is released and no centre counts as crowded.
+    monkeypatch.setitem(graph_module.DISORDER_CONFIG, "OCCUPANCY_SUM_TOLERANCE", 100.0)
     # The count of ligands per centre repairs these two files by itself.
     monkeypatch.setattr(solver_module, "complete_ligands", lambda _solver, kept: kept)
     number, formula, count = COD_CASES[name]

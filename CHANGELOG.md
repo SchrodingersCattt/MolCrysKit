@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- CIF type symbols written all in lower case (`co`) are read as the element.
+
 ### Changed
 
 - **Occupancies of merged sites change, for every reader of a CIF** (the viewer

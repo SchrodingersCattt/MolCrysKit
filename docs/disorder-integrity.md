@@ -169,7 +169,11 @@ before relying on them.
 The resolver builds a structure step by step and then repairs it. Where that
 structure has a resolver fault, or a row left empty or doubled at a position that
 elements trade, all partly occupied sites are also chosen at once (`whole_cell.py`) from the conflict graph and the bonds the
-CIF lists. In order of weight:
+CIF lists. A bond the CIF
+lists is never broken, so a listed molecule is taken whole or left out, even where
+that misses a row or an element total; a solution that breaks more listed bonds,
+or leaves more pieces of molecules, than the structure it would replace is not
+used.  In order of weight:
 
 1. every asymmetric-unit row keeps the floor or ceiling of
    `occupancy x images`;
@@ -177,6 +181,13 @@ CIF lists. In order of weight:
    formula and the occupancies differ by an atom or more, to the nearest
    integer of the occupancy sum;
 3. among the roundings left, the one closest to the occupancies is taken.
+
+A partly occupied row that excludes nothing is kept whole. Only where faults
+remain is it also chosen by its occupancy, and that solution is used if it has
+fewer of them. Where a structure has a fault and the conflicts alone allow no
+selection that fills every row, a finding names the row and the shortfall.
+`random` drops a replica it cannot replace rather than list it beside better
+ones, so it may return fewer than asked.
 
 The solution goes through the same cleanup and checks. It is used only if it
 has strictly fewer resolver faults, or as few with every traded row right and the

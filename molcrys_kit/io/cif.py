@@ -1793,6 +1793,8 @@ def _parse_atom_type_symbol(value) -> tuple[str, int, Optional[int]]:
     raises ``ValueError``.  The caller keeps the verbatim token separately.
     """
     raw = str(value).strip().strip("'\"").split(":", 1)[0]
+    # An all-lowercase file writes cobalt "co"; "CO" keeps its reading.
+    raw = raw[:1].upper() + raw[1:]
     match = re.match(r"^(?P<isotope>\d+)?(?P<element>[A-Z][a-z]?)(?P<tail>.*)$", raw)
     if match is None:
         token = _clean_species_string(raw)
