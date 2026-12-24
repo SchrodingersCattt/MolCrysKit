@@ -2107,6 +2107,67 @@ def _fractional_sites_equivalent(
     return bool(np.allclose(delta, np.rint(delta), atol=tolerance, rtol=0.0))
 
 
+def _keep_content_of_merged_images(
+    occupancies, images_on_atom, row_of_atom, declared_orders
+) -> None:
+    """Add up images that rounding merged on a site the file calls more general.
+
+    A refined coordinate just off a mirror or axis can print as lying on it
+    (Cl1 of DAC-4, x = -0.00012 printed 0.000), so that two images of the atom
+    are merged though ``_atom_site_site_symmetry_order`` says 1.  The content
+    is kept by ``occupancy * images merged / declared order``.  Only a declared
+    order, a partial site and a result of at most one qualify.
+    """
+    for atom, images in images_on_atom.items():
+        row = row_of_atom[atom]
+        if row >= len(declared_orders) or declared_orders[row] in (".", "?", None):
+            continue
+        try:
+            order = int(_extract_numeric_value(declared_orders[row]))
+        except (ValueError, TypeError):
+            continue
+        if 0 < order < images and occupancies[atom] < 1.0:
+            content = occupancies[atom] * images / order
+            if content <= 1.0 + 1e-3:
+                occupancies[atom] = min(content, 1.0)
+
+
+def _sum_coincident_rows(
+    symbols, occupancies, rows_on_atom, row_occupancies, formula_sum, z_value
+) -> None:
+    """Add up the rows that symmetry puts on one site, where the formula asks.
+
+    Some files list every image of a general position, each with a share of the
+    occupancy (O3, O4, O5 of a threefold orbit at 1/3).  Keeping one of them
+    loses the rest.  Others repeat equivalent rows with the full value of each,
+    so the shares are added only for an element whose cell content then equals
+    ``_chemical_formula_sum`` times Z and does not without.
+    """
+    if not rows_on_atom or not formula_sum or not z_value:
+        return
+    counts = {
+        element: float(number or 1)
+        for element, number in re.findall(
+            r"([A-Z][a-z]?)\s*([0-9]*\.?[0-9]*)", str(formula_sum)
+        )
+    }
+    for element in {symbols[atom] for atom in rows_on_atom}:
+        summed = {
+            atom: occupancies[atom] + sum(row_occupancies[row] for row in rows)
+            for atom, rows in rows_on_atom.items()
+            if symbols[atom] == element
+        }
+        if max(summed.values()) > 1.0 + 1e-3 or element not in counts:
+            continue
+        expected = counts[element] * float(z_value)
+        listed = sum(o for o, s in zip(occupancies, symbols) if s == element)
+        added = listed + sum(v - occupancies[a] for a, v in summed.items())
+        tolerance = 2e-3 * expected
+        if abs(added - expected) <= tolerance < abs(listed - expected):
+            for atom, value in summed.items():
+                occupancies[atom] = min(value, 1.0)
+
+
 def _images_listed_under_another_group(
     symbols, frac_coords, occupancies, groups, sym_ops, coincide
 ) -> set[tuple[int, int]]:
@@ -2529,6 +2590,11 @@ def scan_cif_disorder(
     # off a special-position plane.
     coords_by_symbol: dict[str, list[np.ndarray]] = {}
     sources_by_symbol: dict[str, list[int]] = {}
+    atoms_by_symbol: dict[str, list[int]] = {}
+    # Other rows whose images fell on an atom already placed.
+    rows_on_atom: dict[int, set[int]] = {}
+    # Images of an atom's own row that fell on it, the atom itself included.
+    images_on_atom: dict[int, int] = {}
     lattice_matrix = lattice.matrix
     if not is_true_asu_export:
         fractional_limit = _legacy_fractional_limit(lattice_matrix)
@@ -2576,6 +2642,7 @@ def scan_cif_disorder(
         sym_i = symbols[i]
         bucket = coords_by_symbol.setdefault(sym_i, [])
         bucket_sources = sources_by_symbol.setdefault(sym_i, [])
+        bucket_atoms = atoms_by_symbol.setdefault(sym_i, [])
 
         # Apply each symmetry operation with its index
         for op_idx, op in enumerate(sym_ops):
@@ -2610,6 +2677,11 @@ def scan_cif_disorder(
                 existing_sources = np.asarray(bucket_sources, dtype=int)
                 protected = protected_source_mask[i, existing_sources]
                 if np.any(coincident & ~protected):
+                    first = int(np.argmax(coincident & ~protected))
+                    if bucket_sources[first] != i:
+                        rows_on_atom.setdefault(bucket_atoms[first], set()).add(i)
+                    else:
+                        images_on_atom[bucket_atoms[first]] += 1
                     continue
 
             # Add the new atom with its expanded coordinates and metadata
@@ -2670,6 +2742,23 @@ def scan_cif_disorder(
 
             bucket.append(new_coord)
             bucket_sources.append(i)
+            bucket_atoms.append(len(all_labels) - 1)
+            images_on_atom[len(all_labels) - 1] = 1
+
+    _keep_content_of_merged_images(
+        all_occupancies,
+        images_on_atom,
+        all_source_asu_indices,
+        data_block.get("_atom_site_site_symmetry_order", []),
+    )
+    _sum_coincident_rows(
+        all_symbols,
+        all_occupancies,
+        rows_on_atom,
+        occupancies,
+        formula_sum,
+        z_value,
+    )
 
     # Convert lists to appropriate formats
     all_frac_coords = np.array(all_frac_coords)

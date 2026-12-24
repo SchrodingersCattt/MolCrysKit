@@ -173,3 +173,25 @@ def test_substitution_is_not_thinned_as_a_vacancy():
 
 if __name__ == "__main__":
     pytest.main([__file__])
+
+
+class _Bonds(_Line):
+    """Like ``_Line``, with the bonds written out instead of measured."""
+
+    def __init__(self, symbols, occupancies, bonds):
+        super().__init__(symbols, occupancies, range(len(symbols)))
+        self.bonds = {frozenset(pair) for pair in bonds}
+        self.info.formula_sum, self.info.z_value = None, None
+
+    def _minimum_image_distances(self, atom, others):
+        return np.array(
+            [1.0 if frozenset((atom, j)) in self.bonds else 3.0 for j in others]
+        )
+
+
+def test_a_position_two_elements_fill_between_them_is_not_left_empty():
+    from molcrys_kit.analysis.disorder.balance import fill_shared_positions
+
+    solver = _Line(["Co", "N", "O"], [1.0, 0.5, 0.5], [0.0, 1.7, 1.7])
+    assert len(fill_shared_positions(solver, [0])) == 2
+    assert fill_shared_positions(solver, [0, 2]) == [0, 2]

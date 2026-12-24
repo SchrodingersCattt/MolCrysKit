@@ -37,6 +37,7 @@ from .balance import (
     complete_ligands,
     conserve_elements,
     count_targets,
+    fill_shared_positions,
     holds_counts,
     surplus_hydrogens,
     thin_vacancies,
@@ -2215,7 +2216,8 @@ class DisorderSolver:
         completed_set = self._remove_too_close_sp_hydrogens(completed_set)
         cleaned_set = self._remove_orphan_hydrogens(completed_set)
         relocated_set = self._relocate_overcoord_sp_hydrogens(cleaned_set)
-        heavy_set = thin_vacancies(self, complete_ligands(self, relocated_set))
+        filled_set = fill_shared_positions(self, relocated_set)
+        heavy_set = thin_vacancies(self, complete_ligands(self, filled_set))
         completed, shared = surplus_hydrogens(
             self, complete_hydrogens(self, heavy_set)
         )

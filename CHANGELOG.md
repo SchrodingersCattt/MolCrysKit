@@ -4,6 +4,12 @@
 
 ### Changed
 
+- **Occupancies of merged sites change, for every reader of a CIF** (the viewer
+  included). Where symmetry expansion merges more images of a partial atom than
+  its declared `_atom_site_site_symmetry_order` (a coordinate printed on a
+  mirror it is just off), the merged atom takes `occupancy * images / order`.
+  Rows of one orbit that each list a share of a site are added up where
+  `_chemical_formula_sum` times Z confirms it.
 - **Default results of the disorder resolver change.** All methods choose an
   alternative of a disordered place as a whole, so anions, CF3 groups and
   solvents are no longer assembled from two orientations.

@@ -283,6 +283,70 @@ def complete_hydrogens(solver, selected) -> list[int]:
     return sorted(chosen) if abs(after - stated) < abs(before - stated) else list(selected)
 
 
+def fill_shared_positions(solver, selected) -> list[int]:
+    """One atom on every position that two elements fill between them.
+
+    Where the occupancies of different elements on one position add up to one,
+    every configuration has one of them there (N of an ammine or O of a water).
+    A position left empty gets the element that the atom it is bound to, then
+    the cell, still lacks.
+    """
+    info = solver.info
+    symbols = info.symbols
+    occupancy = info.occupancies
+    heavy = [i for i, s in enumerate(symbols) if s not in ("H", "D")]
+    partial = [i for i in heavy if occupancy[i] < _FULL]
+    chosen = set(selected)
+    positions: list[list[int]] = []
+    seen: set[int] = set()
+    for i in partial:
+        if i in seen:
+            continue
+        distances = solver._minimum_image_distances(i, partial)
+        sites = [j for j, d in zip(partial, distances) if d < CONFIG["SAME_PLACE_A"]]
+        seen.update(sites)
+        if (
+            len({symbols[j] for j in sites}) > 1
+            and not chosen.intersection(sites)
+            and abs(sum(occupancy[j] for j in sites) - 1.0)
+            <= CONFIG["CONSERVATION_TOLERANCE"]
+        ):
+            positions.append(sites)
+    if not positions:
+        return list(selected)
+
+    def bound(i):
+        distances = solver._minimum_image_distances(i, heavy)
+        return [
+            j
+            for j, d in zip(heavy, distances)
+            if 0.1 < d < solver._bond_threshold(i, j)
+        ]
+
+    cell = {
+        s: sum(occupancy[j] for j in heavy if symbols[j] == s)
+        for s in {symbols[j] for p in positions for j in p}
+    }
+    held = {s: sum(symbols[j] == s for j in chosen) for s in cell}
+    for sites in positions:
+        anchors = [k for k in bound(sites[0]) if occupancy[k] >= _FULL]
+        shells = [bound(k) for k in anchors]
+
+        def lack(j):
+            symbol = symbols[j]
+            local = sum(
+                sum(occupancy[n] for n in shell if symbols[n] == symbol)
+                - sum(symbols[n] == symbol for n in chosen.intersection(shell))
+                for shell in shells
+            )
+            return (round(local, 3), round(cell[symbol] - held[symbol], 3), occupancy[j], -j)
+
+        pick = max(sites, key=lack)
+        chosen.add(pick)
+        held[symbols[pick]] += 1
+    return sorted(chosen)
+
+
 def complete_ligands(solver, selected) -> list[int]:
     """Give each centre the number of terminal ligands its occupancies state.
 
@@ -359,10 +423,13 @@ def complete_ligands(solver, selected) -> list[int]:
             both = max(occupancy[p], occupancy[j]) < _FULL
             return both and overlap(p, j)
 
+        # A metal the group is bound to is not one of its ligands to choose.
         ligands = [
             j
             for j in near(centre)
-            if symbols[j] not in ("H", "D") and not another(centre, j)
+            if symbols[j] not in ("H", "D")
+            and not is_metal_element(symbols[j])
+            and not another(centre, j)
         ]
         if all(occupancy[j] >= _FULL for j in ligands):
             continue
@@ -388,7 +455,9 @@ def complete_ligands(solver, selected) -> list[int]:
                 j
                 for p in positions
                 for j in near(p)
-                if symbols[j] not in ("H", "D") and not another(p, j)
+                if symbols[j] not in ("H", "D")
+                and not is_metal_element(symbols[j])
+                and not another(p, j)
             }
         )
         if total <= 0 or total > 1 + CONFIG["CONSERVATION_TOLERANCE"]:
