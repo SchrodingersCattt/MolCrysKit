@@ -7,10 +7,12 @@ into valid, ordered MolecularCrystal objects by solving the Maximum Independent 
 
 import logging
 import heapq
+import math
 import numpy as np
 import networkx as nx
 import random as _random_module
 import re
+from dataclasses import replace
 from typing import List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -23,7 +25,7 @@ except ImportError:  # phone / minimal install
 
 from ...structures.crystal import MolecularCrystal
 from .info import DisorderInfo
-from .provenance import DisorderProvenance
+from .provenance import DisorderProvenance, _package_version, resolve_random_seed
 from .symmetry_audit import audit_parent_symmetry
 from ...io.cif import identify_molecules
 from ...constants import get_atomic_radius, has_atomic_radius, is_metal_element
@@ -1355,55 +1357,215 @@ class DisorderSolver:
 
     def _solve_random(
         self,
-        num_structures: int,
-        rng: _random_module.Random,
-    ) -> List[List[int]]:
-        component_alternatives = self._build_decision_alternatives()
-        if not component_alternatives:
+        count: int,
+        random_seed,
+        *,
+        strict_formula: bool = False,
+        symmetry_consistent: bool = False,
+    ) -> list:
+        """Draw up to ``count`` distinct ordered structures at random.
+
+        One alternative per decision component is drawn with probability
+        proportional to its summed occupancy; a draw is kept if the cleaned
+        structure is new and passes the filters.  The ``optimal`` structure
+        has no special position.  Filters, in order of preference: the
+        declared formula (when parseable), then no contact below 0.65 A and no
+        fewer complete NH4 groups than ``optimal``.  When no candidate passes
+        them, the best class that exists is returned with a warning.
+
+        The draws form one stream whose stopping rule does not depend on
+        ``count``, so a smaller ``count`` returns a prefix of a larger one.
+        When rejection sampling yields too few, the highest-weight
+        combinations (and ``optimal``) are tried in a weighted random order.
+
+        Returns a list of ``(kept_indices, frac_coords, symmetry_audit)``.
+        ``frac_coords`` belongs to that candidate alone, because the cleanup
+        passes move atoms.
+        """
+        from ...constants.config import DISORDER_CONFIG
+
+        has_formula = bool(
+            self.info.formula_moiety
+            and self.info.z_value
+            and self._parse_expected_element_totals()
+        )
+        if strict_formula and not has_formula:
+            raise ValueError(
+                "Strict formula validation requires a parseable formula moiety and Z; "
+                "verify the declared composition before ordering."
+            )
+
+        rng = _random_module.Random(random_seed)
+        space = None
+        try:
+            alternatives = self._build_decision_alternatives()
+            if alternatives:
+                space = math.prod(len(a) for a in alternatives)
+
+            def draw():
+                return self._combine_alternatives(
+                    [self._weighted_choice(a, rng) for a in alternatives]
+                )
+
+        except Exception:
+            logger.exception(
+                "PART-aware random solve failed; falling back to shuffled MIS"
+            )
+            alternatives = None
+
+            def draw():
+                return self._random_independent_set(rng=rng)
+
+        if alternatives == []:
+            if strict_formula:
+                raise ValueError(
+                    "No ordered candidates were generated for formula validation."
+                )
             return []
 
-        target = max(1, num_structures)
-        max_attempts = max(target * 20, 100)
-        independent_sets = []
-        seen_structures = set()
+        base_coords = self.info.frac_coords.copy()
+        reference = self._max_weight_independent_set_by_groups(
+            graph=self.graph, weight_attr="occupancy"
+        )
+        # NH4 groups are compared as molecules of the cleaned structure.
+        reference_nh4 = 0
+        if any(self._is_complete_motif_group(g, "N") for g in self.atom_groups):
+            reference_nh4 = self._ammonium_count(
+                self._postprocess_independent_set(reference)
+            )
 
-        reference = getattr(self, "_reference_independent_set", None)
-        if reference:
-            reference_tuple = tuple(sorted(reference))
-            seen_structures.add(reference_tuple)
-            independent_sets.append(list(reference_tuple))
-            if len(independent_sets) >= target:
-                return independent_sets
+        # 0: formula and geometry pass; 1: formula only; 2: geometry only.
+        tiers: list[list] = [[], [], [], []]
+        seen_raw: set[tuple[int, ...]] = set()
+        seen_cleaned: set[tuple[int, ...]] = set()
+        audits: list = []
 
-        for _attempt in range(max_attempts):
-            picked = [
-                self._weighted_choice(alternatives, rng)
-                for alternatives in component_alternatives
+        def best_tier() -> int:
+            return next((i for i, tier in enumerate(tiers) if tier), len(tiers) - 1)
+
+        def consider(raw) -> bool:
+            """Evaluate one draw; True if it extends the best class so far."""
+            raw_key = tuple(sorted(raw))
+            if raw_key in seen_raw:
+                return False
+            seen_raw.add(raw_key)
+            self.info.frac_coords = base_coords.copy()
+            cleaned = self._postprocess_independent_set(raw)
+            key = tuple(sorted(cleaned))
+            if key in seen_cleaned:
+                return False
+            seen_cleaned.add(key)
+            audit = None
+            if symmetry_consistent:
+                audit = audit_parent_symmetry(self.info, cleaned, self.lattice)
+                audits.append(audit)
+                if audit.respects_parent_group is not True:
+                    return False
+            formula_ok = not has_formula or self._is_formula_valid(cleaned)
+            sound = not self._has_too_close_contact(cleaned) and (
+                not reference_nh4 or self._ammonium_count(cleaned) >= reference_nh4
+            )
+            tier = (0 if formula_ok else 2) + (0 if sound else 1)
+            tiers[tier].append((cleaned, self.info.frac_coords.copy(), audit))
+            return tier == best_tier()
+
+        def try_pool() -> None:
+            """Weighted random order over the top combinations and ``optimal``."""
+            if alternatives is None:
+                return
+            cap = max(DISORDER_CONFIG.get("FORMULA_FILTER_ENUM_CAP", 64), count)
+            pool = [
+                (weight, self._combine_alternatives(picked))
+                for weight, picked in self._rank_weighted_picks(alternatives, limit=cap)
             ]
-            solution = self._combine_alternatives(picked)
-            solution_tuple = tuple(sorted(solution))
-            if solution_tuple in seen_structures:
-                continue
-            seen_structures.add(solution_tuple)
-            independent_sets.append(solution)
-            if len(independent_sets) >= target:
-                return independent_sets
+            reference_set = set(reference)
+            reference_weight = 1.0
+            for component in alternatives:
+                inside = [alt for alt in component if set(alt[0]) <= reference_set]
+                if inside:
+                    reference_weight *= max(inside, key=lambda alt: len(alt[0]))[1]
+            if not any(set(atoms) == reference_set for _weight, atoms in pool):
+                pool.append((reference_weight, list(reference)))
+            pool_rng = _random_module.Random(f"pool:{random_seed}")
+            keyed = []
+            for weight, atoms in pool:
+                if weight <= 0.0:
+                    continue
+                gumbel = -math.log(-math.log(pool_rng.random() or 1e-300))
+                keyed.append((math.log(weight) + gumbel, atoms))
+            keyed.sort(key=lambda item: item[0], reverse=True)
+            for _key, atoms in keyed:
+                if len(tiers[0]) >= count:
+                    return
+                seen_raw.discard(tuple(sorted(atoms)))
+                consider(atoms)
 
-        # If weighted sampling missed rare alternatives, fill deterministically
-        # so callers asking for an ensemble still get as much coverage as exists.
-        for solution in self._enumerate_weighted_products(
-            component_alternatives,
-            limit=target,
-        ):
-            solution_tuple = tuple(sorted(solution))
-            if solution_tuple in seen_structures:
+        patience = DISORDER_CONFIG["RANDOM_MAX_REPEATS"]
+        draws = misses = 0
+        pooled = False
+        while len(tiers[0]) < count:
+            exhausted = space is not None and len(seen_raw) >= space
+            if (
+                not pooled
+                and not tiers[0]
+                and (exhausted or draws >= patience or misses >= patience)
+            ):
+                try_pool()
+                pooled = True
                 continue
-            seen_structures.add(solution_tuple)
-            independent_sets.append(solution)
-            if len(independent_sets) >= target:
+            if not tiers[0] and pooled and len(tiers[best_tier()]) >= count:
                 break
+            if exhausted or misses >= patience:
+                break
+            draws += 1
+            misses = 0 if consider(draw()) else misses + 1
+        if len(tiers[0]) < count and not pooled:
+            try_pool()
+        self.info.frac_coords = base_coords
 
-        return independent_sets
+        tier = best_tier()
+        chosen = tiers[tier][:count]
+        if symmetry_consistent:
+            if not chosen:
+                notes = [
+                    note
+                    for audit in audits
+                    for note in audit.notes
+                    if "not assessed" in note
+                ]
+                raise ValueError(
+                    _symmetry_consistent_failure(
+                        [audit.respects_parent_group for audit in audits], notes
+                    )
+                )
+            n_unknown = sum(audit.respects_parent_group is None for audit in audits)
+            if n_unknown:
+                logger.warning(
+                    "symmetry_consistent dropped %s unassessed candidate(s). "
+                    "An unassessed metric was not treated as a proved failure.",
+                    n_unknown,
+                )
+        if tier >= 2 and chosen:
+            message = (
+                "No ordered candidate matches the declared formula moiety and Z; "
+                "the input formula or disorder metadata may be incomplete or incorrect."
+            )
+            if strict_formula:
+                raise ValueError(message)
+            logger.warning("%s Returning unvalidated candidates.", message)
+        if tier % 2 and chosen:
+            logger.warning(
+                "Every random candidate has a contact below 0.65 A or lacks a "
+                "complete NH4 group; verify the result."
+            )
+        if len(chosen) < count:
+            logger.warning(
+                "method='random' found %d distinct ordered structure(s), "
+                "fewer than the %d requested.",
+                len(chosen),
+                count,
+            )
+        return chosen
 
     def _solve_enumerate(self, num_structures: Optional[int]) -> List[List[int]]:
         component_alternatives = self._build_decision_alternatives()
@@ -1809,12 +1971,7 @@ class DisorderSolver:
         if not expected_molecules:
             return True
         try:
-            crystal = self._reconstruct_crystal(independent_set)
-            actual: dict[str, int] = {}
-            for mol in crystal.molecules:
-                formula = mol.get_chemical_formula()
-                actual[formula] = actual.get(formula, 0) + 1
-            return actual == expected_molecules
+            return self._molecule_formulas(independent_set) == expected_molecules
         except Exception:
             logger.debug("Formula validation reconstruction failed", exc_info=True)
             return False
@@ -1839,6 +1996,10 @@ class DisorderSolver:
             ):
                 count += 1
         return count
+
+    def _ammonium_count(self, independent_set: List[int]) -> int:
+        """Return the number of NH4 molecules in the ordered structure."""
+        return self._molecule_formulas(independent_set).get("H4N", 0)
 
     def _has_too_close_contact(
         self, independent_set: List[int], threshold: float = 0.65
@@ -2024,8 +2185,9 @@ class DisorderSolver:
             the detected space group below the parent group when a mirror or
             other operation relates exclusive disorder components.
         random_seed : int, optional
-            Seed for reproducible 'random' ensembles. Has no effect for
-            'optimal' or 'enumerate'.
+            Seed for 'random' mode; None draws one from system entropy.  It is
+            recorded in ``DisorderProvenance``.  Has no effect for 'optimal'
+            or 'enumerate'.
         return_kept_indices : bool, optional
             When True, return ``(crystal, kept_indices)`` tuples where
             ``kept_indices`` are indices into ``DisorderInfo`` arrays after
@@ -2060,9 +2222,8 @@ class DisorderSolver:
         When ``formula_moiety`` and ``z_value`` are available in the CIF
         metadata, a post-processing stoichiometry filter rejects candidate
         solutions whose element totals or per-molecule formulas do not match
-        the declared composition.  For 'random' mode, if reject-sampling
-        yields too few valid structures, a capped enumeration fallback is
-        used (controlled by DISORDER_CONFIG["FORMULA_FILTER_ENUM_CAP"]).
+        the declared composition.  'random' mode applies it while drawing, see
+        :meth:`_solve_random`.
 
         ``coupled=True`` locks symmetry-expanded copies of one labelled
         assembly (and legacy motif merge) to the same PART/orientation
@@ -2095,14 +2256,32 @@ class DisorderSolver:
             ]
 
         elif method == "random":
-            rng = _random_module.Random(random_seed)
-            try:
-                independent_sets = self._solve_random(num_structures or 1, rng)
-            except Exception:
-                logger.exception(
-                    "PART-aware random solve failed; falling back to shuffled MIS"
+            count = max(1, num_structures or 1)
+            seed = resolve_random_seed(random_seed)
+            chosen = self._solve_random(
+                count,
+                seed,
+                strict_formula=strict_formula,
+                symmetry_consistent=symmetry_consistent,
+            )
+            base_coords = self.info.frac_coords
+            replicas = []
+            for index, (kept, coords, audit) in enumerate(chosen):
+                self.info.frac_coords = coords
+                replicas.extend(
+                    self._emit_replica(
+                        kept,
+                        method,
+                        symmetry_audit=symmetry_audit,
+                        prepared_audit=audit,
+                        return_kept_indices=return_kept_indices,
+                        random_seed=seed,
+                        replica_index=index,
+                        requested_count=count,
+                    )
                 )
-                independent_sets = [self._random_independent_set(rng=rng)]
+            self.info.frac_coords = base_coords
+            return replicas
 
         elif method == "enumerate":
             if _decision_enumerator is not None:
@@ -2145,22 +2324,6 @@ class DisorderSolver:
             expected = self._parse_expected_element_totals()
             if expected:
                 valid = [s for s in cleaned_sets if self._is_formula_valid(s)]
-                if method == "random" and len(valid) < (num_structures or 1):
-                    # Reject sampling has low hit rate for linkage disorder;
-                    # fall back to capped enumeration and sample from valid set.
-                    from ...constants.config import DISORDER_CONFIG
-
-                    enum_cap = DISORDER_CONFIG.get("FORMULA_FILTER_ENUM_CAP", 64)
-                    all_enum = self._solve_enumerate(enum_cap)
-                    all_cleaned = [
-                        self._postprocess_independent_set(s) for s in all_enum
-                    ]
-                    all_valid = [s for s in all_cleaned if self._is_formula_valid(s)]
-                    if all_valid:
-                        rng_sample = _random_module.Random(random_seed)
-                        target = num_structures or 1
-                        sampled = [rng_sample.choice(all_valid) for _ in range(target)]
-                        valid = sampled
                 if valid:
                     cleaned_sets = valid
                 else:
@@ -2214,57 +2377,65 @@ class DisorderSolver:
         if decision_trace is not None:
             decision_trace["symmetry_filtered"] = list(cleaned_sets)
 
-        if cleaned_sets and method in {"random", "enumerate"}:
+        if cleaned_sets and method == "enumerate":
             reference_set = cleaned_sets[0]
             reference_totals = self._selected_element_totals(reference_set)
-            reference_nh4 = self._selected_complete_motif_count(reference_set, "N")
             stabilised_sets = [reference_set]
             for cleaned_set in cleaned_sets[1:]:
-                use_reference = False
-                if method == "enumerate":
-                    use_reference = (
-                        self._selected_element_totals(cleaned_set) != reference_totals
-                    )
-                else:
-                    use_reference = self._has_too_close_contact(cleaned_set)
-                    if reference_nh4:
-                        use_reference = use_reference or (
-                            self._selected_complete_motif_count(cleaned_set, "N")
-                            < reference_nh4
-                        )
-                stabilised_sets.append(reference_set if use_reference else cleaned_set)
+                drifted = (
+                    self._selected_element_totals(cleaned_set) != reference_totals
+                )
+                stabilised_sets.append(reference_set if drifted else cleaned_set)
             cleaned_sets = stabilised_sets
 
         if decision_trace is not None:
             decision_trace["final"] = list(cleaned_sets)
             self._decision_trace = decision_trace
 
-        # Reconstruct crystals and run valence-completeness diagnostics
-        from .diagnostics import check_valence_completeness
-
         crystals = []
         for independent_set in cleaned_sets:
-            provenance = self._build_provenance(
-                independent_set,
-                method,
-                symmetry_audit=symmetry_audit,
-                prepared_audit=audits_by_candidate.get(
-                    tuple(int(index) for index in independent_set)
-                ),
+            crystals.extend(
+                self._emit_replica(
+                    independent_set,
+                    method,
+                    symmetry_audit=symmetry_audit,
+                    prepared_audit=audits_by_candidate.get(
+                        tuple(int(index) for index in independent_set)
+                    ),
+                    return_kept_indices=return_kept_indices,
+                )
             )
-            crystal = self._reconstruct_crystal(
-                independent_set, disorder_provenance=provenance
-            )
-            issues = check_valence_completeness(crystal, self.info)
-            if issues:
-                for issue in issues:
-                    logger.warning("Valence-completeness check: %s", issue)
-            if return_kept_indices:
-                crystals.append((crystal, list(independent_set)))
-            else:
-                crystals.append(crystal)
 
         return crystals
+
+    def _emit_replica(
+        self,
+        independent_set: List[int],
+        method: str,
+        *,
+        symmetry_audit: bool,
+        prepared_audit,
+        return_kept_indices: bool,
+        **random_record,
+    ) -> list:
+        """Reconstruct one replica and run valence-completeness diagnostics."""
+        from .diagnostics import check_valence_completeness
+
+        provenance = self._build_provenance(
+            independent_set,
+            method,
+            symmetry_audit=symmetry_audit,
+            prepared_audit=prepared_audit,
+        )
+        provenance = replace(provenance, **random_record)
+        crystal = self._reconstruct_crystal(
+            independent_set, disorder_provenance=provenance
+        )
+        for issue in check_valence_completeness(crystal, self.info):
+            logger.warning("Valence-completeness check: %s", issue)
+        if return_kept_indices:
+            return [(crystal, list(independent_set))]
+        return [crystal]
 
     def _random_independent_set(
         self, rng: Optional[_random_module.Random] = None
@@ -2529,6 +2700,7 @@ class DisorderSolver:
                 parent_space_group_symbol=audit.parent_space_group_symbol,
                 respects_parent_group=audit.respects_parent_group,
                 notes=tuple(dict.fromkeys(notes)),
+                molcrys_kit_version=_package_version(),
             )
 
         parent = getattr(self.info, "crystal_symmetry", None) or getattr(
@@ -2547,6 +2719,7 @@ class DisorderSolver:
                 None if parent is None else parent.space_group_symbol
             ),
             notes=tuple(dict.fromkeys(notes)),
+            molcrys_kit_version=_package_version(),
         )
 
     def _pair_resolves_occupancy_to_one(self, kept: int, dropped: int) -> bool:
@@ -2766,6 +2939,29 @@ class DisorderSolver:
             molecule.set_array(KEY_FRAC_Y, frac_coords[:, 1].copy())
             molecule.set_array(KEY_FRAC_Z, frac_coords[:, 2].copy())
 
+    def _periodicity(self):
+        pbc = getattr(self.info, "pbc", None)
+        return pbc if pbc is not None else (True, True, True)
+
+    def _ordered_atoms(self, independent_set: List[int]) -> Atoms:
+        """Return the selected sites as a periodic ASE ``Atoms`` object."""
+        return Atoms(
+            symbols=[self.info.symbols[i] for i in independent_set],
+            scaled_positions=self.info.frac_coords[independent_set],
+            cell=self.lattice,
+            pbc=self._periodicity(),
+        )
+
+    def _molecule_formulas(self, independent_set: List[int]) -> dict[str, int]:
+        """Count molecules per formula without building a ``MolecularCrystal``."""
+        counts: dict[str, int] = {}
+        for molecule in identify_molecules(
+            self._ordered_atoms(independent_set), disorder_policy="as_refined"
+        ):
+            formula = molecule.get_chemical_formula()
+            counts[formula] = counts.get(formula, 0) + 1
+        return counts
+
     def _reconstruct_crystal(
         self,
         independent_set: List[int],
@@ -2773,18 +2969,8 @@ class DisorderSolver:
         disorder_provenance: Optional[DisorderProvenance] = None,
     ) -> MolecularCrystal:
         """Reconstruct a MolecularCrystal from an independent set of atoms."""
-        selected_symbols = [self.info.symbols[i] for i in independent_set]
-        selected_frac_coords = self.info.frac_coords[independent_set]
-
-        _info_pbc = getattr(self.info, "pbc", None)
-        pbc = _info_pbc if _info_pbc is not None else (True, True, True)
-
-        atoms = Atoms(
-            symbols=selected_symbols,
-            scaled_positions=selected_frac_coords,
-            cell=self.lattice,
-            pbc=pbc,
-        )
+        atoms = self._ordered_atoms(independent_set)
+        pbc = self._periodicity()
         molecules = identify_molecules(atoms, disorder_policy="as_refined")
         self._attach_source_metadata_to_molecules(
             molecules,

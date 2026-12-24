@@ -281,21 +281,17 @@ class TestDisorderSolver:
 
         for seed in range(draws):
             solver = DisorderSolver(info, graph, lattice)
-            # random replica #0 is the deterministic MWIS reference; replica #1
-            # is the first occupancy-weighted sample.
             result = solver.solve(
-                num_structures=2,
+                num_structures=1,
                 method="random",
                 random_seed=seed,
-            )[1]
+            )[0]
             if "C" in _crystal_symbol_signature(result):
                 c_count += 1
 
-        # Because replica #0 is always the C/N reference and duplicate samples
-        # are skipped, replica #1 follows the conditional distribution over
-        # non-reference structures.  For this setup:
-        #   P(C,F) / (1 - P(C,N)) = (0.7 * 0.4) / (1 - 0.7 * 0.6)
-        assert abs((c_count / draws) - (0.28 / 0.58)) < 0.08
+        # The first replica is a plain draw, so it contains C with the C/O
+        # occupancy 0.7.  0.08 is 3.9 binomial standard deviations.
+        assert abs((c_count / draws) - 0.7) < 0.08
 
     def test_enumerate_yields_all_combinations(self, multi_part_setup):
         info, graph, lattice = multi_part_setup

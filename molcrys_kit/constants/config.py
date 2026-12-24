@@ -300,6 +300,10 @@ DISORDER_CONFIG = {
     "HARD_SPHERE_THRESHOLD": 0.85,  # Small threshold. Applied to compatible atoms to allow normal packing
     "OVERLAP_SITE_THRESHOLD": 0.4,  # Below this distance, two atoms are at the same site (not a real bond)
     "DISORDER_CLASH_THRESHOLD": 2.2,  # Large threshold. Applied to COMPETING disorder parts to ensure split sites are exclusive
+    # method="random" stops after this many consecutive occupancy-weighted
+    # draws that add no new usable structure.  It does not depend on the
+    # requested count, so a smaller count returns a prefix of a larger one.
+    "RANDOM_MAX_REPEATS": 100,
     # Decimal places used to treat two partial occupancies as one orientation.
     # CIF occupancies are commonly reported to three or four places; five
     # places keeps 1/3-style values distinct without splitting float noise.

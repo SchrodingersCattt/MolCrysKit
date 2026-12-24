@@ -33,6 +33,33 @@ To see which independent choices the solver inferred for an input, and which
 alternatives each choice has, build the experimental
 [disorder decision model](disorder-decisions.md).
 
+## Random replicas and seeds
+
+Every `method="random"` replica is a draw, including the first: one
+alternative per disorder decision, with probability proportional to its
+summed occupancy. The `optimal` ordering has no special position and appears
+only if drawn.
+
+- Replicas of one call are **distinct**, but not a uniform sample of
+  configurations. Fewer than `generate_count` are returned, with a warning,
+  when no more are found.
+- A draw is rejected if it does not match a parseable declared formula, has a
+  contact below 0.65 Å or has fewer NH4 molecules than `optimal`. When every
+  candidate fails, the best ones are returned with a warning
+  (`strict_formula=True` raises on a formula mismatch). If rejection sampling
+  finds too few, the highest-weight combinations and `optimal` are tried in a
+  weighted random order.
+- Nothing else checks chemistry. Without a usable declared formula a drawn
+  replica can differ from `optimal` in composition (lost or extra atoms in a
+  fragment). Inspect drawn replicas before use.
+- Each replica's `disorder_provenance` records `random_seed`, `replica_index`,
+  `requested_count` and `molcrys_kit_version`. With `random_seed=None` a new
+  32-bit seed is drawn from system entropy and recorded. The same input,
+  options, seed and version return the same list, and a smaller
+  `generate_count` returns its first items.
+- `kept_indices` identifies a structure exactly. A seed only reproduces a
+  draw with the same molcrys_kit version.
+
 ## Proton-disordered hydrogen-bond networks (ice rules)
 
 Ice, clathrate hydrates and water or hydroxyl networks are often refined with a

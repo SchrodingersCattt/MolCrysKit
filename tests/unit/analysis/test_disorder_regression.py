@@ -22,10 +22,10 @@ parametrised entry below.  Per case the suite enforces:
    indicate that two disorder alternatives were kept simultaneously.
 
 The cross-mode tests enforce the current three-mode contract:
-``random`` and ``enumerate`` replica #0 must match optimal exactly;
-every ``enumerate`` replica must remain optimal-equivalent; later
-``random`` replicas are allowed to sample lower-occupancy populations
-but must remain chemically valid (no close contacts, no broken NH4
+``enumerate`` replica #0 must match optimal exactly; every ``enumerate``
+replica must remain optimal-equivalent; every ``random`` replica is a draw,
+allowed to sample lower-occupancy populations, but must remain chemically
+valid (no close contacts, no broken NH4
 motifs, and no severe atom-count collapse).
 
 Cases that the *current* implementation cannot satisfy at all are
@@ -121,6 +121,8 @@ class CifCase:
     expected_element_totals: Mapping[str, int] | None = None
     expected_nh4_count: int = 0
     min_interatomic_distance: float = 0.65
+    # Floor on distinct random replicas with coupled=True.  It is 1 where the
+    # other coupled choices are unsound (wrong formula or lost NH4 groups).
     minimum_random_replicas: int = 2
 
 
@@ -157,10 +159,14 @@ CASES: list[CifCase] = [
     CifCase(
         "synthetic-two-assemblies", "synthetic_two_assemblies.cif", 3,
         expected_element_totals={"H": 2, "O": 1},
+        # coupled=True leaves one sound ordering; see CifCase.
+        minimum_random_replicas=1,
     ),
     CifCase(
         "synthetic-water-orientation", "synthetic_water_orientation.cif", 3,
         expected_element_totals={"H": 2, "O": 1},
+        # coupled=True leaves one sound ordering; see CifCase.
+        minimum_random_replicas=1,
     ),
     CifCase(
         "forward-methane-i43m", "forward_methane_i43m.cif", 10,
@@ -261,6 +267,8 @@ CASES: list[CifCase] = [
         "DAP-4", "DAP-4.cif", 336,
         expected_element_totals={"C": 48, "Cl": 24, "H": 144, "N": 24, "O": 96},
         expected_nh4_count=8,
+        # coupled=True leaves one sound ordering; see CifCase.
+        minimum_random_replicas=1,
     ),
     CifCase(
         "DAC-4", "DAC-4.cif", 39,
@@ -350,6 +358,8 @@ CASES: list[CifCase] = [
         "DAI-4", "DAI-4.cif", 336,
         expected_element_totals={"C": 48, "H": 144, "I": 24, "N": 24, "O": 96},
         expected_nh4_count=8,
+        # coupled=True leaves one sound ordering; see CifCase.
+        minimum_random_replicas=1,
     ),
     # DAP-7: hydrazinium/diaminopropane salt with 2 N per cation.  Checks
     # that the motif merge still handles multi-N cations correctly.  The
@@ -671,7 +681,6 @@ def test_disorder_regression(case: CifCase, cif_data_dir: str):
 
 
 _MODE_PARAMS = [
-    pytest.param("random", 3, id="random"),
     pytest.param("enumerate", 4, id="enumerate"),
 ]
 
@@ -681,7 +690,7 @@ _MODE_PARAMS = [
 def test_disorder_replica_zero_matches_optimal(
     case: CifCase, method: str, n_replicas: int, cif_data_dir: str
 ):
-    """The first random/enumerate replica is the deterministic MWIS reference."""
+    """The first enumerate replica is the deterministic MWIS reference."""
     if case.xfail_reason:
         pytest.xfail(case.xfail_reason)
 
@@ -721,7 +730,7 @@ def test_disorder_enumerate_all_replicas_match_optimal(
 def test_disorder_random_replica_chemistry_validity(
     case: CifCase, cif_data_dir: str
 ):
-    """Random replicas after #0 may sample lower-occupancy populations, but
+    """Random replicas may sample lower-occupancy populations, but
     must remain chemically valid: no broken NH4 motifs, no close contacts, and
     no severe atom-count collapse."""
     if case.xfail_reason:
@@ -737,7 +746,7 @@ def test_disorder_random_replica_chemistry_validity(
         f"{case.name}: random returned too few replicas"
     )
 
-    for idx, crystal in enumerate(crystals[1:], start=1):
+    for idx, crystal in enumerate(crystals):
         n_atoms = crystal.get_total_nodes()
         if case.expected_atoms is not None:
             min_atoms = int(case.expected_atoms * 0.85)

@@ -206,6 +206,10 @@ mck operate disorder structure.cif -o ordered.cif
 # Generate 10 random configurations
 mck operate disorder structure.cif -o replicas.cif --method random --count 10
 
+# Every random replica is a draw, so it need not equal the optimal one. Without
+# --seed the command prints the seed it used (also in --report).
+mck operate disorder structure.cif -o replicas.cif --method random --seed 42
+
 # Write a parent-symmetry audit JSON beside the replicas
 mck operate disorder structure.cif -o replicas.cif --method enumerate --count 8 \
   --report disorder_audit.json

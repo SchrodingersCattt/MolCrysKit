@@ -52,7 +52,8 @@ def test_equivalent_group_renumbering_across_assemblies_preserves_molecules(tmp_
         assert {tuple(indices) for _, indices in enumerated} == {
             (0, 1, 2), (0, 1, 4), (0, 2, 3), (0, 3, 4)
         }
-    assert outputs[0] == outputs[1] == [["H2O"]] * 5
+    # Four distinct H2O orderings exist, so five requested give four.
+    assert outputs[0] == outputs[1] == [["H2O"]] * 4
 
 
 def test_legacy_mode_warns_for_different_local_group_numbers(tmp_path, caplog):
