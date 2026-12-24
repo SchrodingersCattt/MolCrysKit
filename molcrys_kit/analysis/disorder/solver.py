@@ -278,9 +278,6 @@ class DisorderSolver:
                     cart_coords = np.dot(group_coords, self.lattice)
                     _pbc = getattr(self.info, "pbc", None)
                     _pbc = _pbc if _pbc is not None else (True, True, True)
-                    dist_matrix = get_distances(
-                        cart_coords, cart_coords, cell=self.lattice, pbc=_pbc
-                    )[1]
                     temp_graph = nx.Graph()
                     temp_graph.add_nodes_from(range(len(group_atoms)))
                     # Connect same-asym_id atoms (symop copies of same site)
@@ -294,13 +291,9 @@ class DisorderSolver:
                         for k in range(len(bucket) - 1):
                             temp_graph.add_edge(bucket[k], bucket[k + 1])
                     # Connect bonded atoms
-                    for i in range(len(group_atoms)):
-                        for j in range(i + 1, len(group_atoms)):
-                            threshold = self._bond_threshold(
-                                group_atoms[i], group_atoms[j]
-                            )
-                            if dist_matrix[i, j] < threshold:
-                                temp_graph.add_edge(i, j)
+                    temp_graph.add_edges_from(
+                        self._bonded_pairs(group_atoms, cart_coords)
+                    )
                     # Each connected component becomes a rigid body
                     for comp in nx.connected_components(temp_graph):
                         self.atom_groups.append([group_atoms[i] for i in sorted(comp)])
@@ -308,17 +301,9 @@ class DisorderSolver:
 
                 # There are internal conflicts: use spatial clustering to split into
                 # sub-groups (connected components), then check each sub-group.
-                # Build a temporary distance graph using ASE's get_distances
+                # Build a temporary distance graph
                 group_coords = self.info.frac_coords[group_atoms]
                 cart_coords = np.dot(group_coords, self.lattice)
-
-                # Calculate pairwise distances between atoms in the group
-                # Using ASE's get_distances which handles PBC
-                _pbc = getattr(self.info, "pbc", None)
-                _pbc = _pbc if _pbc is not None else (True, True, True)
-                dist_matrix = get_distances(
-                    cart_coords, cart_coords, cell=self.lattice, pbc=_pbc
-                )[1]
 
                 # Create a temporary graph for clustering
                 temp_graph = nx.Graph()
@@ -326,13 +311,7 @@ class DisorderSolver:
 
                 # Connect atoms based on bonding thresholds calculated from atomic radii
                 # This keeps molecules (like ClO4 or Methylammonium) together as rigid bodies
-                for i in range(len(group_atoms)):
-                    for j in range(i + 1, len(group_atoms)):
-                        distance = dist_matrix[i, j]
-                        threshold = self._bond_threshold(group_atoms[i], group_atoms[j])
-
-                        if distance < threshold:
-                            temp_graph.add_edge(i, j)
+                temp_graph.add_edges_from(self._bonded_pairs(group_atoms, cart_coords))
 
                 # Find connected components (potential "Rigid Bodies")
                 components = list(nx.connected_components(temp_graph))
@@ -380,6 +359,29 @@ class DisorderSolver:
 
         # Step 3: the alternatives of the site grouping are chosen whole.
         self._keep_units_whole()
+
+    def _bonded_pairs(self, atoms: list, cart_coords: np.ndarray):
+        """``(i, j)``, ``i < j``, of the ``atoms`` within bonding distance.
+
+        A few rows of distances at a time: ASE holds 28 images of every pair
+        of a skewed cell at once, several GB for a group of 2000 sites.
+        """
+        pbc = getattr(self.info, "pbc", None)
+        pbc = pbc if pbc is not None else (True, True, True)
+        members = np.asarray(atoms, dtype=int)
+        step = max(1, 20_000 // len(atoms))
+        for start in range(0, len(atoms) - 1, step):
+            rows = get_distances(
+                cart_coords[start : start + step],
+                cart_coords[start:],
+                cell=self.lattice,
+                pbc=pbc,
+            )[1]
+            for k, row in enumerate(rows):
+                i = start + k
+                limits = self._bond_limits(atoms[i])[members[i + 1 :]]
+                for j in np.flatnonzero(row[k + 1 :] < limits).tolist():
+                    yield i, i + 1 + j
 
     def _add_body(self, atoms: list) -> None:
         """Add bonded atoms as one rigid body.
@@ -3294,9 +3296,9 @@ class DisorderSolver:
             return 1.0
         if not dropped_indices:
             return refined
-        for other in dropped_indices:
-            if other == source_index:
-                continue
+        # Only a conflict partner can resolve the site.
+        neighbours = self.graph._adj.get(source_index, {})
+        for other in neighbours.keys() & dropped_indices:
             if self._pair_resolves_occupancy_to_one(source_index, other):
                 return 1.0
         return refined

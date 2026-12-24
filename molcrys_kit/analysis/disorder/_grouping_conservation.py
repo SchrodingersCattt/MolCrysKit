@@ -173,9 +173,9 @@ def _within_bonding(shared, i):
     vectors = shared.images[hits] - shared.home[i]
     limit = get_bonding_thresholds(
         shared.radius[i],
-        np.asarray(shared.radius)[other],
+        shared.radius_array[other],
         shared.metal[i],
-        np.asarray(shared.metal)[other],
+        shared.metal_array[other],
     )
     # The margin keeps the exact test, made by the caller, in charge.
     return hits[np.einsum("ij,ij->i", vectors, vectors) < (limit + 1e-6) ** 2].tolist()

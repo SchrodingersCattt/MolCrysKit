@@ -400,17 +400,17 @@ def apply_units(graph, info: DisorderInfo, lattice, *, coupled: bool) -> None:
     seen: set[int] = set()
     for u, row in graph.adjacency():
         seen.add(u)
+        a, inside = unit_of.get(u), u in whole
         for v, data in row.items():
             if v in seen and v != u:
                 continue
-            kind = data.get("conflict_type")
-            a, b = unit_of.get(u), unit_of.get(v)
-            if a is None and b is None:
-                continue
+            b = unit_of.get(v)
             if a == b:
-                if u in whole:
+                if a is not None and inside:
                     superseded.append((u, v))
-            elif (
+                continue
+            kind = data.get("conflict_type")
+            if (
                 (a is None) != (b is None)
                 and view.full(v if b is None else u)
                 and not view.overlap(u, v)

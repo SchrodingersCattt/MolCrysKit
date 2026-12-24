@@ -81,6 +81,12 @@ def _complete_linkage_maxclust(dist: np.ndarray, n_clusters: int) -> np.ndarray:
     return labels
 
 
+# Distances up to here are exact in every cell; no limit reaches this far.
+_EXACT_REACH = 3.5
+# Cells with at most this many sites get every distance.
+_DENSE_SITES = 500
+
+
 class DisorderGraphBuilder:
     """
     Builds an exclusion graph from DisorderInfo data.
@@ -176,6 +182,35 @@ class DisorderGraphBuilder:
         """Shortest fractional image. Non-periodic axes stay unwrapped."""
         return fractional_minimum_image(delta, self.lattice, self._pbc)
 
+    def _screen_spacing(self, n: int):
+        """Spacings of the lattice planes, to skip the images of far pairs.
+
+        ``None`` for a small cell, whose distances are all computed, and for a
+        singular lattice.
+        """
+        if n <= _DENSE_SITES:
+            return None
+        try:
+            return 1.0 / np.linalg.norm(np.linalg.inv(self.lattice), axis=0)
+        except np.linalg.LinAlgError:
+            return None
+
+    def _lengths(self, coord_diffs: np.ndarray) -> np.ndarray:
+        """Minimum-image lengths of ``(rows, columns, 3)`` differences."""
+        # Minimum image only along periodic axes. A slab vacuum direction
+        # stays unwrapped so atoms across the gap are not folded together.
+        coord_diffs = self._mic_fractional(coord_diffs)
+        cart_diffs = np.einsum("nij,jk->nik", coord_diffs, self.lattice)
+        return np.linalg.norm(cart_diffs, axis=2)
+
+    def _distance(self, i: int, j: int) -> float:
+        """``dist_matrix[i, j]``, also where the pair is beyond its reach."""
+        found = self.dist_matrix[i, j]
+        if found == np.inf:
+            coords = self.info.frac_coords
+            found = self._lengths((coords[i] - coords[j])[None, None])[0, 0]
+        return found
+
     def _precompute_metrics(self):
         coords = self.info.frac_coords
         n = len(coords)
@@ -187,18 +222,33 @@ class DisorderGraphBuilder:
                 "Distance matrix will be %.0f MB. This may be slow.",
                 n, n * n * 8 / 1e6
             )
-        # Precompute distance matrix with PBC (respecting actual periodicity)
+        # Precompute distance matrix with PBC (respecting actual periodicity).
+        # In a large cell, pairs that are certainly beyond _EXACT_REACH (more
+        # than any limit they are compared with) hold inf; _distance() gives
+        # their length to the two callers that rank far pairs.
         # A few rows at a time: the images of all n x n differences at once take
         # several GB for a few thousand sites.
         self.dist_matrix = np.empty((n, n))
+        spacing = self._screen_spacing(n)
         step = max(1, 40_000 // max(n, 1))
         for start in range(0, n, step):
-            coord_diffs = coords[start : start + step, None, :] - coords[None, :, :]
-            # Minimum image only along periodic axes. A slab vacuum direction
-            # stays unwrapped so atoms across the gap are not folded together.
-            coord_diffs = self._mic_fractional(coord_diffs)
-            cart_diffs = np.einsum("nij,jk->nik", coord_diffs, self.lattice)
-            self.dist_matrix[start : start + step] = np.linalg.norm(cart_diffs, axis=2)
+            stop = start + step
+            if spacing is None:
+                coord_diffs = coords[start:stop, None, :] - coords[None, :, :]
+                self.dist_matrix[start:stop] = self._lengths(coord_diffs)
+                continue
+            near = True
+            for axis in range(3):
+                delta = coords[start:stop, None, axis] - coords[None, :, axis]
+                if self._pbc is None or self._pbc[axis]:
+                    delta -= np.rint(delta)
+                near &= np.abs(delta) * spacing[axis] <= _EXACT_REACH
+            rows, columns = np.nonzero(near)
+            block = np.full(near.shape, np.inf)
+            block[rows, columns] = self._lengths(
+                (coords[start + rows] - coords[columns])[None]
+            )[0]
+            self.dist_matrix[start:stop] = block
 
         # Precompute close pairs: all (i, j) with i < j and dist < cutoff.
         # This is the maximum distance at which ANY edge (bond or conflict)
@@ -446,11 +496,14 @@ class DisorderGraphBuilder:
         )
         for i, conf_a in enumerate(self.conformers):
             # One minimum-image call per row: one per pair costs O(n^2) calls.
-            diff_vecs = None
-            for j, conf_b in enumerate(self.conformers):
-                if i >= j:
-                    continue
-
+            diff_vecs = self._mic_fractional(centroids[i] - centroids[i + 1 :])
+            # Every conflict below needs centroids within the site radius, so
+            # only those partners are looked at (with a margin for rounding).
+            near = np.linalg.norm(diff_vecs @ self.lattice, axis=1) < (
+                DISORDER_CONFIG["SP_COMPLETION_SITE_RADIUS"] + 1e-6
+            )
+            for j in (np.flatnonzero(near) + i + 1).tolist():
+                conf_b = self.conformers[j]
                 atoms_a = list(conf_a)
                 atoms_b = list(conf_b)
 
@@ -483,8 +536,6 @@ class DisorderGraphBuilder:
                 
                 if is_bonded_framework_interaction:
                     continue 
-                if diff_vecs is None:
-                    diff_vecs = self._mic_fractional(centroids[i] - centroids[i + 1 :])
                 diff_vec = diff_vecs[j - i - 1]
                 cart_dist_vec = np.dot(diff_vec, self.lattice)
                 centroid_dist = np.linalg.norm(cart_dist_vec)
@@ -620,24 +671,26 @@ class DisorderGraphBuilder:
             else:
                 no_assembly_disordered.append(i)
 
+        groups = np.asarray(dg)
+        # An atom without a symmetry operation is never guarded.
+        operations = np.asarray(sym_ops[:n_atoms]) if sym_ops else None
         for _assembly_label, members in assembly_groups.items():
-            for mi in range(len(members)):
-                i = members[mi]
+            member_array = np.asarray(members)
+            for mi, i in enumerate(members):
                 g_i = dg[i]
-                for mj in range(mi + 1, len(members)):
-                    j = members[mj]
-                    g_j = dg[j]
-                    if g_i == g_j:
-                        continue
-                    # Sym-op guard: in decoupled mode (or negative PARTs),
-                    # only atoms from the same symmetry provenance compete.
-                    if sym_ops and (not self._coupled or (g_i < 0 and g_j < 0)):
-                        sop_i = sym_ops[i] if i < len(sym_ops) else None
-                        sop_j = sym_ops[j] if j < len(sym_ops) else None
-                        if (sop_i is not None and sop_j is not None
-                                and sop_i != sop_j):
-                            continue
-                    add_or_promote_edge(self.graph, i, j, "explicit")
+                rest = member_array[mi + 1 :]
+                conflicting = groups[rest] != g_i
+                # Sym-op guard: in decoupled mode (or negative PARTs),
+                # only atoms from the same symmetry provenance compete.
+                if operations is not None and i < len(operations):
+                    guarded = rest < len(operations)
+                    if self._coupled:
+                        guarded &= (groups[rest] < 0) & (g_i < 0)
+                    guarded[guarded] = operations[rest[guarded]] != operations[i]
+                    conflicting &= ~guarded
+                add_or_promote_edges(
+                    self.graph, (i,), rest[conflicting].tolist(), "explicit"
+                )
 
         # --- Path 2: No-assembly conflicts (distance-dependent, use close_pairs) ---
         if no_assembly_disordered:
@@ -1011,7 +1064,7 @@ class DisorderGraphBuilder:
         sub_dists = np.zeros((n_copies, n_copies))
         for ii in range(n_copies):
             for jj in range(ii + 1, n_copies):
-                d = self.dist_matrix[indices[ii], indices[jj]]
+                d = self._distance(indices[ii], indices[jj])
                 sub_dists[ii, jj] = d
                 sub_dists[jj, ii] = d
 
@@ -1030,7 +1083,7 @@ class DisorderGraphBuilder:
                         u,
                         v,
                         "implicit_sp",
-                        distance=self.dist_matrix[u, v],
+                        distance=self._distance(u, v),
                     )
 
     def _are_bonded(self, s1, s2, dist, group1=0, group2=0):
@@ -1231,7 +1284,7 @@ class DisorderGraphBuilder:
         representatives = []
         for ai, cluster in asym_id_to_cluster.items():
             # Pick the atom nearest to the center
-            nearest = min(cluster, key=lambda n: self.dist_matrix[center_idx, n])
+            nearest = min(cluster, key=lambda n: self._distance(center_idx, n))
             representatives.append(nearest)
 
         logger.debug(

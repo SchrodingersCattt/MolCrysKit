@@ -658,14 +658,13 @@ def _build_molecule_graph(
     D_vectors = D_vectors[compatible]
     shifts = shifts[compatible]
 
-    thresholds = np.fromiter(
-        (
-            threshold_by_pair[(symbols[int(i)], symbols[int(j)])]
-            for i, j in zip(i_list, j_list)
-        ),
+    code = {symbol: index for index, symbol in enumerate(unique_symbols)}
+    codes = np.array([code[symbol] for symbol in symbols], dtype=int)
+    table = np.array(
+        [[threshold_by_pair[(a, b)] for b in unique_symbols] for a in unique_symbols],
         dtype=float,
-        count=len(d_list),
     )
+    thresholds = table[codes[i_list], codes[j_list]]
     accepted = d_list < thresholds * bond_scale
     if bond_filter is not None:
         accepted &= np.fromiter(
@@ -2646,8 +2645,9 @@ def scan_cif_disorder(
     # must both survive, including in P1.  Equivalence is tested in fractional
     # space below; a Cartesian distance cutoff would collapse valid sites just
     # off a special-position plane.
-    coords_by_symbol: dict[str, list[np.ndarray]] = {}
-    sources_by_symbol: dict[str, list[int]] = {}
+    # Coordinates and source rows of the atoms placed so far, one growing
+    # (coords, sources, count) array pair per element.
+    placed_by_symbol: dict[str, list] = {}
     atoms_by_symbol: dict[str, list[int]] = {}
     # Other rows whose images fell on an atom already placed.
     rows_on_atom: dict[int, set[int]] = {}
@@ -2698,8 +2698,15 @@ def scan_cif_disorder(
 
         original_coord = frac_coords[i]
         sym_i = symbols[i]
-        bucket = coords_by_symbol.setdefault(sym_i, [])
-        bucket_sources = sources_by_symbol.setdefault(sym_i, [])
+        placed = placed_by_symbol.get(sym_i)
+        if placed is None:
+            capacity = max(1, symbols.count(sym_i) * len(sym_ops))
+            placed = placed_by_symbol[sym_i] = [
+                np.empty((capacity, 3)),
+                np.empty(capacity, dtype=int),
+                0,
+            ]
+        bucket, bucket_sources, _ = placed
         bucket_atoms = atoms_by_symbol.setdefault(sym_i, [])
 
         # Apply each symmetry operation with its index
@@ -2715,9 +2722,9 @@ def scan_cif_disorder(
             # Vectorised dedup against every existing image of this element.
             # Only fractional-coordinate equivalence is a crystallographic
             # coincidence; nearby Cartesian positions remain distinct sites.
-            if bucket:
-                existing = np.asarray(bucket)
-                deltas = existing - new_coord
+            n_placed = placed[2]
+            if n_placed:
+                deltas = bucket[:n_placed] - new_coord
                 if is_true_asu_export:
                     coincident = np.all(
                         np.isclose(
@@ -2732,8 +2739,7 @@ def scan_cif_disorder(
                     coincident = _legacy_coincidence_mask(
                         deltas, lattice_matrix, fractional_limit
                     )
-                existing_sources = np.asarray(bucket_sources, dtype=int)
-                protected = protected_source_mask[i, existing_sources]
+                protected = protected_source_mask[i, bucket_sources[:n_placed]]
                 if np.any(coincident & ~protected):
                     first = int(np.argmax(coincident & ~protected))
                     if bucket_sources[first] != i:
@@ -2798,8 +2804,9 @@ def scan_cif_disorder(
             else:
                 all_site_sym_orders.append(site_sym_orders[i])
 
-            bucket.append(new_coord)
-            bucket_sources.append(i)
+            bucket[placed[2]] = new_coord
+            bucket_sources[placed[2]] = i
+            placed[2] += 1
             bucket_atoms.append(len(all_labels) - 1)
             images_on_atom[len(all_labels) - 1] = 1
 

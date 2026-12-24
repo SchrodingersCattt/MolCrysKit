@@ -35,6 +35,7 @@ not imposed on an ordered network.
 from __future__ import annotations
 
 import itertools
+import math
 import random
 import warnings
 from dataclasses import dataclass, replace
@@ -141,14 +142,17 @@ def find_hydrogen_bond_networks(
 
     # Donor of each partial H: its nearest non-H atom, if that can donate.
     nearest: dict[int, tuple[float, int, np.ndarray]] = {}
+    # Plain lists: a dense cell has many images and NumPy scalars are slow.
+    hydrogen, partial = hydrogen.tolist(), partial.tolist()
+    low, high = config["MIN_DONOR_H"], config["MAX_DONOR_H"]
     for image in images:
+        if not low <= image.distance <= high:
+            continue
         for h, other, sign in (
             (image.first, image.second, 1.0),
             (image.second, image.first, -1.0),
         ):
             if not (hydrogen[h] and partial[h]) or hydrogen[other]:
-                continue
-            if not config["MIN_DONOR_H"] <= image.distance <= config["MAX_DONOR_H"]:
                 continue
             if h not in nearest or image.distance < nearest[h][0]:
                 nearest[h] = (image.distance, other, sign * vector(image))
@@ -164,17 +168,20 @@ def find_hydrogen_bond_networks(
         by_donor.setdefault(donor_of[h], []).append(h)
 
     bonds, exclusions = set(), set()
+    shared_h, clash_h = config["SHARED_BOND_H_H"], config["CLASH_H_H"]
+    closest, farthest = config["MIN_DONOR_DONOR"], config["MAX_DONOR_DONOR"]
     for image in images:
         a, b = image.first, image.second
         if a == b or a not in donor_of or b not in donor_of:
             continue
         pair = (min(a, b), max(a, b))
-        if image.distance < config["SHARED_BOND_H_H"]:
-            donor_distance = np.linalg.norm(vector(image) + to_donor[b] - to_donor[a])
-            if config["MIN_DONOR_DONOR"] <= donor_distance <= config["MAX_DONOR_DONOR"]:
+        if image.distance < shared_h:
+            between = vector(image) + to_donor[b] - to_donor[a]
+            # np.linalg.norm of one vector, without its overhead
+            if closest <= math.sqrt(between.dot(between)) <= farthest:
                 bonds.add(pair)
                 exclusions.add(pair)
-        if image.distance < config["CLASH_H_H"] and donor_of[a] != donor_of[b]:
+        if image.distance < clash_h and donor_of[a] != donor_of[b]:
             exclusions.add(pair)
     # Two positions on one donor at an acute angle are alternatives.
     cos_limit = np.cos(

@@ -362,6 +362,34 @@ def _gram_off_diagonal_is_numerical_zero(cell: np.ndarray) -> bool:
     return bool(np.max(off) <= 8.0 * np.finfo(float).eps * scale)
 
 
+_CELL_CACHE: dict[tuple, tuple] = {}
+
+
+def _cell_terms(cell: np.ndarray, mask: np.ndarray) -> tuple:
+    """What a batch of displacements needs that only the cell sets.
+
+    Kept per cell, since small batches would otherwise spend their time here.
+    """
+    matrix = np.asarray(cell, dtype=float)
+    mask = np.asarray(mask, dtype=bool)
+    key = (matrix.tobytes(), mask.tobytes())
+    terms = _CELL_CACHE.get(key)
+    if terms is None:
+        gram = matrix @ matrix.T
+        periodic = mask & (np.linalg.norm(matrix, axis=1) > LATTICE_MIC_ROW_NORM_EPS)
+        diagonal = np.diag(gram).copy()
+        off = np.abs(gram)
+        np.fill_diagonal(off, 0.0)
+        bias = off @ periodic.astype(float)
+        singular = abs(float(np.linalg.det(matrix))) <= LATTICE_MIC_CELL_DET_EPS
+        orthogonal = _metric_is_orthogonal(matrix)
+        terms = (gram, periodic, diagonal, bias, diagonal - bias, singular, orthogonal)
+        if len(_CELL_CACHE) >= _GENERAL_CACHE_MAX:
+            _CELL_CACHE.clear()
+        _CELL_CACHE[key] = terms
+    return terms
+
+
 def _fast_fold_is_certified(cell: np.ndarray, mask: np.ndarray, folded: np.ndarray) -> np.ndarray:
     """Whether each folded row is the unique shortest image.
 
@@ -380,16 +408,8 @@ def _fast_fold_is_certified(cell: np.ndarray, mask: np.ndarray, folded: np.ndarr
     components of ``r`` stay in ``q`` and are not assumed to lie in
     ``[-1/2, 1/2]``.
     """
-    gram = np.asarray(cell, dtype=float) @ np.asarray(cell, dtype=float).T
-    periodic = np.asarray(mask, dtype=bool) & (
-        np.linalg.norm(cell, axis=1) > LATTICE_MIC_ROW_NORM_EPS
-    )
+    gram, periodic, diagonal, bias, dominance = _cell_terms(cell, mask)[:5]
     query = folded @ gram
-    diagonal = np.diag(gram)
-    off = np.abs(gram)
-    np.fill_diagonal(off, 0.0)
-    bias = off @ periodic.astype(float)
-    dominance = diagonal - bias
     slack = dominance - 2.0 * np.abs(query)
     guard = 32.0 * np.finfo(float).eps * (
         np.abs(diagonal) + bias + 2.0 * np.abs(query) + 1.0
@@ -473,8 +493,7 @@ def _orthogonal_shifts(frac: np.ndarray, cell: np.ndarray, mask: np.ndarray) -> 
     is the lexicographically smaller tied shift.
     """
     shifts = np.zeros(frac.shape, dtype=int)
-    lengths = np.linalg.norm(cell, axis=1)
-    active = np.flatnonzero(mask & (lengths > LATTICE_MIC_ROW_NORM_EPS))
+    active = np.flatnonzero(_cell_terms(cell, mask)[1])
     if active.size:
         shifts[:, active] = -np.floor(frac[:, active] + 0.5).astype(int)
     return shifts
@@ -608,9 +627,10 @@ def _fractional_shifts(frac, cell, mask) -> np.ndarray:
     count = len(frac)
     if count == 0 or not np.any(mask):
         return np.zeros((count, 3), dtype=int)
-    if abs(float(np.linalg.det(cell))) <= LATTICE_MIC_CELL_DET_EPS:
+    singular, orthogonal = _cell_terms(cell, mask)[5:]
+    if singular:
         return _shifts_via_scalar(frac @ cell, cell, mask)
-    if _metric_is_orthogonal(cell):
+    if orthogonal:
         shifts = _orthogonal_shifts(frac, cell, mask)
         certified = _fast_fold_is_certified(cell, mask, frac + shifts)
         if np.all(certified):

@@ -69,6 +69,9 @@ class SiteImages:
         }
         self.radius = [radius[e] for e in self.elem]
         self.metal = [bool(is_metal_element(e)) for e in self.elem]
+        # Converted once for the callers that index them for every site.
+        self.radius_array = np.asarray(self.radius)
+        self.metal_array = np.asarray(self.metal)
         periodic = np.asarray(pbc, dtype=bool)
         frac = np.asarray([site.frac for site in sites], dtype=float)
         frac = frac - np.floor(frac) * periodic
