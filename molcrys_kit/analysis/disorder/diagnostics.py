@@ -45,6 +45,15 @@ class ReplicaCompositionWarning(UnresolvedDisorderWarning):
     ``disorder_provenance.composition_findings``.
     """
 
+
+class ReplicaGeometryWarning(ReplicaCompositionWarning):
+    """Partly occupied atoms of one molecule are not at the listed distances.
+
+    Orientations were mixed, or a clean-up distorted the molecule.  Stored as
+    ``disorder_provenance.geometry_findings``, with ``check == "geometry"``.
+    """
+
+
 # Expected number of *bonded H atoms* for isolated (non-framework) heavy
 # atoms under standard protonation.  Only elements that frequently appear
 # as NH4+/NH3/H2O/etc. in organic/hybrid perovskite CIFs are listed;

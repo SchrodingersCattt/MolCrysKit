@@ -503,6 +503,13 @@ def finding_size(finding: dict) -> float:
 
 def describe(finding: dict) -> str:
     """One finding as a sentence fragment."""
+    if finding["check"] == "geometry":
+        first, second = finding["atoms"]
+        return (
+            f"resolver mixed or distorted orientations: {finding['count']} pair(s) of partly "
+            f"occupied atoms are not at the listed distance, e.g. {first}-{second} "
+            f"at {finding['found']} A, listed {finding['expected']} A"
+        )
     if finding["check"] == "molecule":
         near = ", ".join(finding["atoms"])
         near = f" ({near}, ...)" if near else ""

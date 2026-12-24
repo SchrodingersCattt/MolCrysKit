@@ -593,10 +593,6 @@ def _assert_nh4_tetrahedral(mol, lattice, pbc, *, label: str) -> None:
 HEAVY_CONTACT_FRACTION = 0.6
 
 
-class HeavyAtomOverlap(AssertionError):
-    """Two non-hydrogen atoms closer than any bond can bring them."""
-
-
 def _assert_no_heavy_overlap(crystals, context: str) -> None:
     for index, crystal in enumerate(crystals):
         atoms = crystal.to_ase()
@@ -609,19 +605,11 @@ def _assert_no_heavy_overlap(crystals, context: str) -> None:
         )
         if len(distance):
             k = int(np.argmin(distance))
-            raise HeavyAtomOverlap(
+            raise AssertionError(
                 f"{context}#{index}: {symbols[first[k]]}-{symbols[second[k]]} "
                 f"{distance[k]:.3f} Å, under {HEAVY_CONTACT_FRACTION} of the "
                 f"covalent radii ({len(distance) // 2} such pairs)"
             )
-
-
-# Replicas known to break the floor, as (case, method). Strict: once the
-# resolver is fixed these fail as XPASS and the entry has to go.
-KNOWN_HEAVY_OVERLAPS = {
-    # A thiocyanate folds until S and N are about 1.0 Å apart.
-    ("NatComm-1", "random"),
-}
 
 
 def _iter_nh4_fragments(crystal):
@@ -794,7 +782,7 @@ def test_disorder_enumerate_all_replicas_match_optimal(
 @COUPLED
 @pytest.mark.parametrize("case", CASES, ids=_case_id)
 def test_disorder_random_replica_chemistry_validity(
-    case: CifCase, coupled: bool, cif_data_dir: str, request
+    case: CifCase, coupled: bool, cif_data_dir: str
 ):
     """Random replicas may sample lower-occupancy populations, but
     must remain chemically valid: no broken NH4 motifs, no close contacts, and
@@ -804,11 +792,6 @@ def test_disorder_random_replica_chemistry_validity(
 
     cif_path = os.path.join(cif_data_dir, case.cif)
     assert os.path.exists(cif_path), f"missing CIF fixture: {case.cif}"
-
-    if (case.name, "random") in KNOWN_HEAVY_OVERLAPS:
-        request.applymarker(
-            pytest.mark.xfail(strict=True, raises=HeavyAtomOverlap, reason="SCN folded")
-        )
 
     crystals = solve(cif_path, "random", coupled)
     minimum = case.minimum_random_replicas

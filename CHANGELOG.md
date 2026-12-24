@@ -25,6 +25,10 @@
 - `scan_cif_disorder` now assigns a site that is both a listed atom and a
   symmetry image of another row to the row that lists it. This changes PART,
   occupancy and label of such sites for every read, not only in the resolver.
+- An isolated disordered molecule with a part on a special position (a
+  thiocyanate with its carbon on a mirror) keeps one orientation as listed. A
+  replica whose partly occupied atoms are not at the listed distances raises
+  `ReplicaGeometryWarning` and records `geometry_findings` in its provenance.
 - With `coupled=False`, positive PARTs of two symmetry copies no longer exclude
   each other where they share no contact and no bonded atom (half N, half CH at
   both ends of a centrosymmetric molecule).

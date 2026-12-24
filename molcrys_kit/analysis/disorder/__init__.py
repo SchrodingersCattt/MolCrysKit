@@ -4,7 +4,11 @@ from .process import generate_ordered_replicas_from_disordered_sites
 from .predicates import is_minor_site
 from .ice_rules import IceRuleError
 from .provenance import DisorderProvenance
-from .diagnostics import ReplicaCompositionWarning, UnresolvedDisorderWarning
+from .diagnostics import (
+    ReplicaCompositionWarning,
+    ReplicaGeometryWarning,
+    UnresolvedDisorderWarning,
+)
 from .decisions import (
     AllowedAlternatives,
     CoupleDecisions,
@@ -62,6 +66,7 @@ __all__ = [
     "ParentSymmetryOperationAudit",
     "UnresolvedDisorderWarning",
     "ReplicaCompositionWarning",
+    "ReplicaGeometryWarning",
     "audit_parent_symmetry",
     "disorder_realizations",
     "generate_ordered_replicas_from_disordered_sites",

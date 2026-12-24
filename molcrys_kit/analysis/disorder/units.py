@@ -46,6 +46,7 @@ from ...io.cif import DisorderInfo
 from ...utils.lattice_mic import fractional_minimum_image
 from .edge_priority import add_or_promote_edge, add_or_promote_edges
 from .grouping import group_disorder
+from .orientations import listed_geometry, orientation_places
 
 _HYDROGEN = ("H", "D")
 
@@ -465,3 +466,50 @@ def apply_units(graph, info: DisorderInfo, lattice, *, coupled: bool) -> None:
                 key = (site.assembly_id, site.alternative_id)
             units.setdefault(key, []).extend(unit)
     graph.graph["rigid_units"] = [sorted(unit) for unit in units.values()]
+    trusted = {i for place in places for unit in place.alternatives for i in unit}
+    _apply_orientations(graph, info, lattice, trusted)
+
+
+def _apply_orientations(graph, info: DisorderInfo, lattice, trusted) -> None:
+    """Let whole disordered molecules choose one listed orientation each.
+
+    Two sites can coexist only if one orientation holds both.  Sites that
+    belong to the same orientations form a rigid unit; a site shared by two
+    orientations (on a mirror, say) is a unit of its own.
+    """
+    listed = listed_geometry(info, lattice)
+    for orientations in orientation_places(info, lattice, listed):
+        sites = sorted(set().union(*orientations))
+        if not trusted.isdisjoint(sites):
+            continue
+        member: dict[int, frozenset] = {
+            i: frozenset(n for n, o in enumerate(orientations) if i in o)
+            for i in sites
+        }
+        excluded = []
+        for position, i in enumerate(sites):
+            for j in sites[position + 1 :]:
+                if member[i] & member[j]:
+                    if graph.has_edge(i, j):
+                        graph.remove_edge(i, j)
+                else:
+                    excluded.append((i, j))
+        for i, j in excluded:
+            add_or_promote_edges(graph, (i,), (j,), "alternative")
+        same: dict[frozenset, list[int]] = defaultdict(list)
+        for i in sites:
+            same[member[i]].append(i)
+        inside = set(sites)
+        graph.graph["rigid_units"] = [
+            unit for unit in graph.graph["rigid_units"] if inside.isdisjoint(unit)
+        ] + list(same.values())
+        graph.graph["sp_completion_pairs"] = [
+            pair
+            for pair in graph.graph.get("sp_completion_pairs", ())
+            if inside.isdisjoint(pair[0]) and inside.isdisjoint(pair[1])
+        ]
+        graph.graph["grouping_places"] = [
+            (place, sound)
+            for place, sound in graph.graph["grouping_places"]
+            if all(inside.isdisjoint(unit) for unit in place.alternatives)
+        ] + [(Place(tuple(orientations)), True)]

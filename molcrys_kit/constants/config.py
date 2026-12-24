@@ -722,6 +722,8 @@ DISORDER_GROUPING_CONFIG = {
     # to one within this: less means a partner is missing from the set (or the
     # site is partly vacant), more means some of them coexist.
     "UNIT_OCCUPANCY_SLACK": 0.1,
+    # Symmetry images have the listed distances; this covers rounded coordinates.
+    "ORIENTATION_TOLERANCE_A": 0.05,
     # Two groupings that draw different bonds and score closer than this (in
     # units of one ideal bond) are reported as ambiguous.
     "TIE_MARGIN": 1.0,

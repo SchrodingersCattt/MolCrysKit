@@ -29,7 +29,11 @@ except ImportError:  # phone / minimal install
 
 from ...structures.crystal import MolecularCrystal
 from .info import DisorderInfo
-from .diagnostics import ReplicaCompositionWarning, UnresolvedDisorderWarning
+from .diagnostics import (
+    ReplicaCompositionWarning,
+    ReplicaGeometryWarning,
+    UnresolvedDisorderWarning,
+)
 from .provenance import DisorderProvenance, _package_version, resolve_random_seed
 from .symmetry_audit import audit_parent_symmetry
 from .split_centres import split_centres, split_faults
@@ -52,6 +56,7 @@ from .composition_check import (
     finding_size,
     summarise,
 )
+from .orientations import geometry_findings, listed_geometry
 from .units import mixed_places
 from ...io.cif import identify_molecules
 from ...constants import get_atomic_radius, has_atomic_radius, is_metal_element
@@ -2804,8 +2809,20 @@ class DisorderSolver:
             shortfall=shortfall,
         )
 
-    def _warn_unresolved(self, per_replica, notes, stacklevel: int = 4) -> None:
-        """One warning per call, for everything a user has to check."""
+    def _warn_unresolved(
+        self, per_replica, notes, stacklevel: int = 4, geometry=()
+    ) -> None:
+        """One warning per call for everything a user has to check.
+
+        Wrong geometry gets a warning of its own, so it can be told apart
+        from a wrong composition.
+        """
+        if any(geometry):
+            warnings.warn(
+                summarise(self.info, list(geometry)),
+                ReplicaGeometryWarning,
+                stacklevel=stacklevel,
+            )
         if any(per_replica):
             category = ReplicaCompositionWarning
             notes = [summarise(self.info, per_replica), *notes]
@@ -2815,15 +2832,16 @@ class DisorderSolver:
             # By default three frames up is the caller of the public entry point.
             warnings.warn(" ".join(notes), category, stacklevel=stacklevel)
 
-    def _record_findings(self, crystal, findings, notes=()) -> None:
+    def _record_findings(self, crystal, findings, notes=(), geometry=()) -> None:
         """Store what a check found on the replica's provenance."""
-        if findings:
-            notes = [summarise(self.info, [findings]), *notes]
+        if findings or geometry:
+            notes = [summarise(self.info, [[*findings, *geometry]]), *notes]
         provenance = crystal.disorder_provenance
         crystal.disorder_provenance = replace(
             provenance,
             notes=(*provenance.notes, *notes),
             composition_findings=tuple(findings),
+            geometry_findings=tuple(geometry),
         )
 
     def _composition_findings(self, check, independent_set, crystal) -> list[dict]:
@@ -2885,6 +2903,8 @@ class DisorderSolver:
         crystals = []
         unresolved: dict[str, None] = {}
         per_replica: list[list[dict]] = []
+        geometry: list[list[dict]] = []
+        listed = listed_geometry(self.info, self.lattice) if check else None
         for index, (independent_set, coords) in enumerate(candidates):
             self.info.frac_coords = base_coords if coords is None else coords
             provenance = self._build_provenance(
@@ -2900,10 +2920,14 @@ class DisorderSolver:
             )
             if report_unresolved:
                 findings = self._composition_findings(check, independent_set, crystal)
+                distorted = geometry_findings(
+                    self.info, self.lattice, listed, base_coords, independent_set
+                )
                 per_replica.append(findings)
+                geometry.append(distorted)
                 notes = [*self._unresolved_notes(independent_set), *shortfall]
                 unresolved.update(dict.fromkeys(notes))
-                self._record_findings(crystal, findings, notes)
+                self._record_findings(crystal, findings, notes, distorted)
             for issue in check_valence_completeness(crystal, self.info):
                 logger.warning("Valence-completeness check: %s", issue)
             if return_kept_indices:
@@ -2911,7 +2935,9 @@ class DisorderSolver:
             else:
                 crystals.append(crystal)
         self.info.frac_coords = base_coords
-        self._warn_unresolved(per_replica, list(unresolved), stacklevel=5)
+        self._warn_unresolved(
+            per_replica, list(unresolved), stacklevel=5, geometry=geometry
+        )
         return crystals
 
     def _random_independent_set(

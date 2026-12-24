@@ -175,7 +175,10 @@ def disorder(
             )
     for index, crystal in enumerate(crystals):
         provenance = crystal.disorder_provenance
-        for finding in getattr(provenance, "composition_findings", ()):
+        for finding in (
+            *getattr(provenance, "composition_findings", ()),
+            *getattr(provenance, "geometry_findings", ()),
+        ):
             click.echo(f"Replica {index}: {describe(finding)}", err=True)
     if report_path is not None:
         rows = []
