@@ -336,13 +336,14 @@ CASES: list[CifCase] = [
         "1-HTP", "1-HTP.cif", 102,
         expected_element_totals={"C": 30, "Fe": 2, "H": 48, "N": 16, "O": 6},
     ),
-    # MAF-4: porous Zn-imidazolate framework whose CIF formula_sum
-    # ``C8 H14 N4 O2 Zn`` * Z=12 omits the disordered water guests; the
-    # solver retains 31 H2O, giving 14 extra H + 7 extra O over the
-    # framework-only formula.
+    # MAF-4: porous Zn-imidazolate framework, Zn(C4H5N2)2 . 2 H2O.  Its
+    # ``C8 H14 N4 O2 Zn`` x Z=12 includes the water: 24 per cell, as do the O
+    # occupancies (23.76), F(000) = 1632 (1702 with 31 water), the density
+    # 1.067 and the formula weight 263.60.  The 369 atoms expected before were
+    # the output of a resolver that kept every water site excluding no other.
     CifCase(
-        "MAF-4", "MAF-4.cif", 369,
-        expected_element_totals={"C": 96, "H": 182, "N": 48, "O": 31, "Zn": 12},
+        "MAF-4", "MAF-4.cif", 348,
+        expected_element_totals={"C": 96, "H": 168, "N": 48, "O": 24, "Zn": 12},
     ),
     CifCase(
         "DAN-2", "DAN-2.cif", 35,

@@ -10,6 +10,7 @@ obeys the relation.
 from __future__ import annotations
 
 import re
+from collections import Counter
 from itertools import combinations
 from math import ceil, comb
 
@@ -323,15 +324,23 @@ def complete_ligands(solver, selected) -> list[int]:
         limit = CONFIG["CLASH_FRACTION"] * (radius(i) + radius(j))
         return float(solver._minimum_image_distances(i, [j])[0]) < limit
 
+    stated: dict[str, int] = {}
+    for symbol in {symbols[i] for i in heavy}:
+        values = [occupancy[i] for i in heavy if symbols[i] == symbol]
+        if (total := cell_count(values)) is not None:
+            stated[symbol] = total
+
+    def off(selection):
+        held = Counter(symbols[i] for i in selection)
+        return sum(abs(held[s] - n) for s, n in stated.items())
+
     # A partial site none of whose neighbours was chosen is left over from an
     # alternative that is not there.  It goes while the cell holds more of its
     # element than the occupancies add up to.
-    excess: dict[str, int] = {}
-    for symbol in {symbols[i] for i in heavy}:
-        values = [occupancy[i] for i in heavy if symbols[i] == symbol]
-        if (stated := cell_count(values)) is not None:
-            held = sum(symbols[i] == symbol for i in chosen)
-            excess[symbol] = held - stated
+    excess = {
+        symbol: sum(symbols[i] == symbol for i in chosen) - n
+        for symbol, n in stated.items()
+    }
     for i in sorted(chosen.intersection(heavy), key=lambda i: (occupancy[i], -i)):
         if occupancy[i] >= _FULL or excess.get(symbols[i], 0) <= 0:
             continue
@@ -357,16 +366,22 @@ def complete_ligands(solver, selected) -> list[int]:
         ]
         if all(occupancy[j] >= _FULL for j in ligands):
             continue
-        # Positions of a split centre hold the ligands between them.
-        positions = [centre] + [
-            j
-            for j in heavy
-            if j != centre
-            and symbols[j] == symbols[centre]
-            and occupancy[j] < _FULL
-            and occupancy[centre] < _FULL
-            and overlap(centre, j)
-        ]
+        # Positions of a split centre hold the ligands between them.  Overlap
+        # is not transitive, so follow it: a count over some of the positions
+        # would give them the ligands of the others too (ClO3 as ClO6).
+        positions, reached = [centre], {centre}
+        for p in positions:
+            if occupancy[p] >= _FULL:
+                continue
+            for j in heavy:
+                if (
+                    j not in reached
+                    and symbols[j] == symbols[centre]
+                    and occupancy[j] < _FULL
+                    and overlap(p, j)
+                ):
+                    reached.add(j)
+                    positions.append(j)
         total = float(sum(occupancy[j] for j in positions))
         pool = sorted(
             {
@@ -423,8 +438,13 @@ def complete_ligands(solver, selected) -> list[int]:
             if not any(overlap(j, k) for k in others)
         ]
         best = _pick_ligands(solver, centre, sites, count, wanted, kept)
-        if best is not None:
-            chosen = (chosen - set(ligands)) | set(best)
+        if best is None:
+            continue
+        trial = (chosen - set(ligands)) | set(best)
+        # A centre whose own occupancy is listed too low (DAC-4: half of the
+        # Cl its O belong to) asks for ligands the cell does not hold.
+        if off(trial) <= off(chosen):
+            chosen = trial
     if chosen == set(selected):
         return list(selected)
     return sorted(chosen)
@@ -492,8 +512,9 @@ def thin_vacancies(solver, selected) -> list[int]:
 
     Positions of an ion or solvent that exclude nothing are all chosen, so a
     cell can hold more of them than their occupancies add up to.  Whole
-    molecules made only of partial sites go, least occupied and then most
-    crowded first, while every non-H element in them is in excess of both the
+    molecules made only of partial sites go, first those whose images exceed the
+    occupancy of the listed atom most, then the least occupied and most crowded,
+    while every non-H element in them is in excess of both the
     occupancy sum and the declared formula.
     """
     info = solver.info
@@ -532,6 +553,11 @@ def thin_vacancies(solver, selected) -> list[int]:
         if all(occupancy[i] < _FULL for i in part)
         and not _shares_a_position(solver, part)
     ]
+    # The occupancy of a listed atom also says how many of its images are there.
+    orbit = info.asym_id if len(info.asym_id or ()) == len(symbols) else info.labels
+    surplus: dict = {}
+    for i, name in enumerate(orbit):
+        surplus[name] = surplus.get(name, 0.0) + (i in chosen) - occupancy[i]
     while True:
         best = None
         for part in molecules:
@@ -550,6 +576,7 @@ def thin_vacancies(solver, selected) -> list[int]:
                 if others and symbols[i] not in ("H", "D")
             )
             key = (
+                -round(float(np.mean([surplus[orbit[i]] for i in part])), 3),
                 round(float(np.mean([occupancy[i] for i in part])), 3),
                 -round(crowding, 6),
                 part,
@@ -563,6 +590,8 @@ def thin_vacancies(solver, selected) -> list[int]:
         chosen.difference_update(part)
         for s, n in held.items():
             excess[s] -= n
+        for i in part:
+            surplus[orbit[i]] -= 1
     return sorted(chosen) if chosen != set(selected) else list(selected)
 
 
