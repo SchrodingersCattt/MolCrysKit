@@ -505,18 +505,17 @@ def _without_groups(atoms: Atoms) -> Atoms:
 
 def _bonds(atoms, assignments, bond_thresholds, bond_scale, explicit_bonds):
     """MCK's distance bonds in one pass, split into kept and dropped."""
-    graph = _build_molecule_graph(
+    contacts = _build_molecule_graph(
         _without_groups(atoms),
         bond_thresholds=bond_thresholds,
         bond_scale=bond_scale,
         explicit_bonds=explicit_bonds,
+        contacts_only=True,
     )
     bonds: list[Bond] = []
     dropped: list[tuple[int, int]] = []
-    for record in graph.graph["bond_records"]:
-        left, right = record["left"], record["right"]
+    for left, right, shift in contacts:
         if _compatible(assignments[left], assignments[right]):
-            shift = tuple(int(v) for v in record["right_image_shift"])
             bonds.append(Bond(left, right, shift))
         else:
             dropped.append((left, right))

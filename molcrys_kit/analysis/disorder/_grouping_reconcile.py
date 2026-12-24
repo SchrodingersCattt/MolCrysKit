@@ -10,7 +10,7 @@ from dataclasses import replace
 import numpy as np
 
 from ...constants.config import DISORDER_GROUPING_CONFIG as CONFIG
-from ..interactions.bonding import get_bonding_threshold
+from ..interactions.bonding import get_bonding_threshold, get_bonding_thresholds
 
 
 def reconcile(shared, records):
@@ -170,7 +170,8 @@ def reconcile(shared, records):
 def _near(shared, atoms, reach):
     """``(i, j, vector)`` for every image of an atom ``j`` within ``reach``.
 
-    Both atoms are in ``atoms``.
+    Both atoms are in ``atoms``, a map from atom to unit.  Pairs of one unit,
+    and pairs too far apart to clash or bond, are left out: most are.
     """
     index = np.fromiter(atoms, dtype=int)
     found = shared.tree.query_ball_point(shared.home[index], reach)
@@ -179,9 +180,23 @@ def _near(shared, atoms, reach):
     second = shared.origin[hits]
     wanted = np.isin(second, index) & (second != first)
     first, hits, second = first[wanted], hits[wanted], second[wanted]
-    return zip(
-        first.tolist(), second.tolist(), shared.images[hits] - shared.home[first]
+    number: dict = {}
+    unit = np.full(len(shared.radius), -1)
+    for i, key in atoms.items():
+        unit[i] = number.setdefault(key, len(number))
+    vectors = shared.images[hits] - shared.home[first]
+    radius, metal = np.asarray(shared.radius), np.asarray(shared.metal)
+    limit = np.maximum(
+        CONFIG["CLASH_FRACTION"] * (radius[first] + radius[second]),
+        get_bonding_thresholds(
+            radius[first], radius[second], metal[first], metal[second]
+        ),
     )
+    # The margin keeps the exact test, made by the caller, in charge.
+    wanted = (unit[first] != unit[second]) & (
+        np.einsum("ij,ij->i", vectors, vectors) < (limit + 1e-6) ** 2
+    )
+    return zip(first[wanted].tolist(), second[wanted].tolist(), vectors[wanted])
 
 
 def _around_centres(shared, unit_of) -> set[tuple[int, int]]:

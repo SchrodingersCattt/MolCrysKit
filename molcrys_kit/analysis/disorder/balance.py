@@ -168,10 +168,10 @@ def conserve_elements(
                 old_occ, new_occ = mean(current - new), mean(new - current)
                 # The first selection is greedy: an alternative that also holds
                 # more occupancy than the chosen one is no worse by occupancy.
-                better = sum(occupancy[i] for i in new) > sum(
+                fuller = sum(occupancy[i] for i in new) > sum(
                     occupancy[i] for i in current
                 ) + _TIE
-                if not better and (
+                if not fuller and (
                     old_occ is None
                     or new_occ is None
                     or abs(old_occ - new_occ) > _TIE
@@ -545,7 +545,7 @@ def thin_vacancies(solver, selected) -> list[int]:
                 i for i in chosen.difference(part) if symbols[i] not in ("H", "D")
             )
             crowding = sum(
-                float(np.sum(1.0 / solver._minimum_image_distances(i, others)))
+                float(np.sum(1.0 / solver._all_distances(i, others)))
                 for i in part
                 if others and symbols[i] not in ("H", "D")
             )
@@ -689,7 +689,7 @@ def surplus_hydrogens(solver, selected) -> tuple[list[int], list[int]]:
             others = [j for j in shell if j != h]
             if not others:
                 return 0.0
-            return float(np.sum(1.0 / solver._minimum_image_distances(h, others)))
+            return float(np.sum(1.0 / solver._all_distances(h, others)))
 
         drop = max(
             (h for h in shell if occupancy[h] < _FULL),

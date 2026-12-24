@@ -436,7 +436,12 @@ class DisorderGraphBuilder:
         """
         Add conflicts using Dual-Track Logic with Bonded Immunity for Framework.
         """
+        centroids = np.array(
+            [self._get_robust_centroid(list(conf)) for conf in self.conformers]
+        )
         for i, conf_a in enumerate(self.conformers):
+            # One minimum-image call per row: one per pair costs O(n^2) calls.
+            diff_vecs = None
             for j, conf_b in enumerate(self.conformers):
                 if i >= j:
                     continue
@@ -473,11 +478,9 @@ class DisorderGraphBuilder:
                 
                 if is_bonded_framework_interaction:
                     continue 
-                centroid_a = self._get_robust_centroid(atoms_a)
-                centroid_b = self._get_robust_centroid(atoms_b)
-
-                diff_vec = centroid_a - centroid_b
-                diff_vec = self._mic_fractional(diff_vec)
+                if diff_vecs is None:
+                    diff_vecs = self._mic_fractional(centroids[i] - centroids[i + 1 :])
+                diff_vec = diff_vecs[j - i - 1]
                 cart_dist_vec = np.dot(diff_vec, self.lattice)
                 centroid_dist = np.linalg.norm(cart_dist_vec)
 
@@ -1786,46 +1789,35 @@ class DisorderGraphBuilder:
                     return
 
     def _find_tetrahedral_groups(self, atom_indices, cart_positions):
-        n = len(atom_indices)
-        candidates = []
-        for combo in combinations(range(n), 4):
-            combo_pos = [cart_positions[i] for i in combo]
-            angles = []
-            for i in range(4):
-                for j in range(i + 1, 4):
-                    v1 = combo_pos[i]
-                    v2 = combo_pos[j]
-                    if np.allclose(v1, 0) or np.allclose(v2, 0):
-                        continue
-                    angles.append(np.degrees(angle_between_vectors(v1, v2)))
-            if angles:
-                score = sum(abs(a - 109.5) for a in angles)
-                candidates.append((score, [atom_indices[i] for i in combo]))
-
-        candidates.sort(key=lambda x: x[0])
-        self._apply_disjoint_groups(candidates, atom_indices)
+        self._apply_disjoint_groups(
+            self._angle_ranked_groups(atom_indices, cart_positions, 4), atom_indices
+        )
 
     def _find_trigonal_groups(self, atom_indices, cart_positions):
         """Find 2 sets of 3 atoms (NH3 geometry)"""
-        n = len(atom_indices)
-        candidates = []
-        for combo in combinations(range(n), 3):
-            combo_pos = [cart_positions[i] for i in combo]
-            angles = []
-            for i in range(3):
-                for j in range(i + 1, 3):
-                    v1 = combo_pos[i]
-                    v2 = combo_pos[j]
-                    if np.allclose(v1, 0) or np.allclose(v2, 0):
-                        continue
-                    angles.append(np.degrees(angle_between_vectors(v1, v2)))
-            if angles:
-                # Target angle 107-109 for NH3
-                score = sum(abs(a - 109.5) for a in angles)
-                candidates.append((score, [atom_indices[i] for i in combo]))
+        self._apply_disjoint_groups(
+            self._angle_ranked_groups(atom_indices, cart_positions, 3), atom_indices
+        )
 
+    def _angle_ranked_groups(self, atom_indices, cart_positions, size):
+        """``(score, atoms)`` of every group of ``size``, closest to 109.5 first."""
+        # Each pair's angle once: groups share most of their pairs.
+        usable = [not np.allclose(v, 0) for v in cart_positions]
+        deviation = {
+            (i, j): abs(
+                np.degrees(angle_between_vectors(cart_positions[i], cart_positions[j]))
+                - 109.5
+            )
+            for i, j in combinations(range(len(atom_indices)), 2)
+            if usable[i] and usable[j]
+        }
+        candidates = []
+        for combo in combinations(range(len(atom_indices)), size):
+            found = [deviation[p] for p in combinations(combo, 2) if p in deviation]
+            if found:
+                candidates.append((sum(found), [atom_indices[i] for i in combo]))
         candidates.sort(key=lambda x: x[0])
-        self._apply_disjoint_groups(candidates, atom_indices)
+        return candidates
 
     def _apply_disjoint_groups(self, candidates, all_atoms):
         """Helper to apply exclusions based on best disjoint candidate groups."""

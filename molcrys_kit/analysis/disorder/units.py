@@ -244,8 +244,19 @@ class _View:
         """No two atoms overlap or sit impossibly around a shared centre."""
         unit = list(unit)
         radii = np.array([self.radius(i) for i in unit])
+        # All pairs in one minimum-image call.
+        first, second = np.triu_indices(len(unit), 1)
+        members = np.asarray(unit, dtype=int)
+        deltas = fractional_minimum_image(
+            self.frac[members[second]] - self.frac[members[first]],
+            self.lattice,
+            self.pbc,
+        )
+        start = 0
         for n, i in enumerate(unit[:-1]):
-            distances = np.linalg.norm(self.vectors(i, unit[n + 1 :]), axis=1)
+            stop = start + len(unit) - n - 1
+            distances = np.linalg.norm(deltas[start:stop] @ self.lattice, axis=1)
+            start = stop
             limit = CONFIG["CLASH_FRACTION"] * (radii[n] + radii[n + 1 :])
             if np.any(distances < limit):
                 return False

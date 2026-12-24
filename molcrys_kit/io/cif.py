@@ -459,6 +459,18 @@ def _pymatgen_cif_parser(
     return CifParser.from_str(text, **kwargs)
 
 
+def _canonical_contacts(first, second, shifts) -> list:
+    """Sorted, unique ``(left, right, shift)`` of directed periodic contacts."""
+    swap = first > second
+    left, right = np.where(swap, second, first), np.where(swap, first, second)
+    shifts = np.where(swap[:, None], -shifts, shifts)
+    # A self-image keeps the shift whose first non-zero component is negative.
+    leading = shifts[np.arange(len(shifts)), np.argmax(shifts != 0, axis=1)]
+    shifts = np.where(((left == right) & (leading > 0))[:, None], -shifts, shifts)
+    rows = np.unique(np.column_stack((left, right, shifts)), axis=0)
+    return [(row[0], row[1], (row[2], row[3], row[4])) for row in rows.tolist()]
+
+
 def _build_molecule_graph(
     atoms: Atoms,
     bond_thresholds: Optional[Dict[Tuple[str, str], float]] = None,
@@ -467,6 +479,7 @@ def _build_molecule_graph(
     explicit_bonds: Optional[List[Tuple[int, int]]] = None,
     explicit_bonds_only: bool = False,
     bond_filter: Optional[Callable[[int, int], bool]] = None,
+    contacts_only: bool = False,
 ) -> nx.Graph:
     """Build molecule membership and periodic-image bond provenance.
 
@@ -475,6 +488,10 @@ def _build_molecule_graph(
     periodic-image contact. Records use ``left < right``; self-image shifts
     are oriented with their first non-zero component negative. Each record
     carries a ``role`` of ``"covalent"`` or ``"coordination"``.
+
+    With ``contacts_only`` the sorted ``(left, right, shift)`` of the records
+    are returned instead: overlapping disorder images can make so many that
+    the records and the graph take hundreds of MB.
     """
     from ..constants.config import KEY_DISORDER_GROUP, KEY_SYM_OP_INDEX
 
@@ -490,7 +507,7 @@ def _build_molecule_graph(
         crystal_graph.add_node(i, symbol=symbols[i])
 
     if len(atoms) == 0 or bond_scale <= 0:
-        return crystal_graph
+        return [] if contacts_only else crystal_graph
 
     from ..analysis.interactions.bonding import get_bonding_threshold
     from ..structures.connectivity import classify_bond_role
@@ -600,6 +617,11 @@ def _build_molecule_graph(
         )
 
     canonical_records = {}
+    if contacts_only:
+        canonical_records = dict.fromkeys(
+            _canonical_contacts(i_list[accepted], j_list[accepted], shifts[accepted])
+        )
+        accepted = np.zeros_like(accepted)
     for i, j, D_vec, shift in zip(
         i_list[accepted],
         j_list[accepted],
@@ -625,20 +647,20 @@ def _build_molecule_graph(
                 vector = -vector
 
         key = (left, right, tuple(int(value) for value in image_shift))
-        canonical_records.setdefault(
-            key,
-            {
-                "left": left,
-                "right": right,
-                "right_image_shift": list(key[2]),
-                "vector": [float(value) for value in vector],
-                "role": classify_bond_role(
-                    symbols[left],
-                    symbols[right],
-                    float(np.linalg.norm(vector)),
-                ),
-            },
-        )
+        # The second orientation of a contact adds neither record nor edge.
+        if key in canonical_records:
+            continue
+        canonical_records[key] = {
+            "left": left,
+            "right": right,
+            "right_image_shift": list(key[2]),
+            "vector": [float(value) for value in vector],
+            "role": classify_bond_role(
+                symbols[left],
+                symbols[right],
+                float(np.linalg.norm(vector)),
+            ),
+        }
 
         # Keep the simple graph for molecule membership and unwrapping. The
         # renderer-ready record list preserves parallel periodic edges.
@@ -752,6 +774,9 @@ def _build_molecule_graph(
                     "order_known": bool(edge_attributes.get("order_known")),
                 },
             )
+
+    if contacts_only:
+        return sorted(canonical_records)
 
     crystal_graph.graph["bond_records"] = [
         canonical_records[key] for key in sorted(canonical_records)

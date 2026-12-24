@@ -14,6 +14,7 @@ import networkx as nx
 import random as _random_module
 import re
 from dataclasses import replace
+from functools import cached_property
 from itertools import combinations, product
 from types import SimpleNamespace
 from typing import List, Optional, Tuple
@@ -146,6 +147,8 @@ class DisorderSolver:
         self.lattice = lattice
         self._coupled = coupled
         self.atom_groups = []  # Will store groups of atoms by (disorder_group, assembly)
+        self._element_thresholds: dict[tuple[str, str], float] = {}
+        self._element_reach: dict[str, float] = {}
         # Sites whose choice was made outside the graph (ice-rule ordering);
         # they are written with occupancy 1.
         self._resolved_to_one: frozenset[int] = frozenset()
@@ -233,11 +236,9 @@ class DisorderSolver:
                 group_set = set(group_atoms)
                 whole_group_has_conflict = False
                 for idx1 in group_atoms:
-                    for idx2 in group_atoms:
-                        if idx1 != idx2 and self.graph.has_edge(idx1, idx2):
-                            whole_group_has_conflict = True
-                            break
-                    if whole_group_has_conflict:
+                    shared = self.graph.adj[idx1].keys() & group_set
+                    if shared - {idx1}:
+                        whole_group_has_conflict = True
                         break
 
                 if not whole_group_has_conflict:
@@ -287,22 +288,8 @@ class DisorderSolver:
                     # Connect bonded atoms
                     for i in range(len(group_atoms)):
                         for j in range(i + 1, len(group_atoms)):
-                            symbol_i = self.info.symbols[group_atoms[i]]
-                            symbol_j = self.info.symbols[group_atoms[j]]
-                            radius_i = (
-                                get_atomic_radius(symbol_i)
-                                if has_atomic_radius(symbol_i)
-                                else 0.5
-                            )
-                            radius_j = (
-                                get_atomic_radius(symbol_j)
-                                if has_atomic_radius(symbol_j)
-                                else 0.5
-                            )
-                            is_metal_i = is_metal_element(symbol_i)
-                            is_metal_j = is_metal_element(symbol_j)
-                            threshold = get_bonding_threshold(
-                                radius_i, radius_j, is_metal_i, is_metal_j
+                            threshold = self._bond_threshold(
+                                group_atoms[i], group_atoms[j]
                             )
                             if dist_matrix[i, j] < threshold:
                                 temp_graph.add_edge(i, j)
@@ -334,31 +321,7 @@ class DisorderSolver:
                 for i in range(len(group_atoms)):
                     for j in range(i + 1, len(group_atoms)):
                         distance = dist_matrix[i, j]
-
-                        # Get symbols for both atoms
-                        symbol_i = self.info.symbols[group_atoms[i]]
-                        symbol_j = self.info.symbols[group_atoms[j]]
-
-                        # Get atomic radii
-                        radius_i = (
-                            get_atomic_radius(symbol_i)
-                            if has_atomic_radius(symbol_i)
-                            else 0.5
-                        )
-                        radius_j = (
-                            get_atomic_radius(symbol_j)
-                            if has_atomic_radius(symbol_j)
-                            else 0.5
-                        )
-
-                        # Check if atoms are metals
-                        is_metal_i = is_metal_element(symbol_i)
-                        is_metal_j = is_metal_element(symbol_j)
-
-                        # Calculate bonding threshold
-                        threshold = get_bonding_threshold(
-                            radius_i, radius_j, is_metal_i, is_metal_j
-                        )
+                        threshold = self._bond_threshold(group_atoms[i], group_atoms[j])
 
                         if distance < threshold:
                             temp_graph.add_edge(i, j)
@@ -1049,8 +1012,13 @@ class DisorderSolver:
         List[int]
             List of node indices forming the independent set
         """
-        # Use provided graph or fallback to self.graph
-        working_graph = graph.copy() if graph is not None else self.graph.copy()
+        # Use provided graph or fallback to self.graph.  Atoms leave through
+        # ``removed``: copying a graph with 10^6 edges costs more than the pass.
+        working_graph = graph if graph is not None else self.graph
+        removed: set = set()
+
+        def available(node) -> bool:
+            return node not in removed and working_graph.has_node(node)
 
         # Calculate weight for each Group (sum of atom weights)
         # Also factor in degree (number of conflicts) to mimic main branch's heuristic:
@@ -1117,42 +1085,15 @@ class DisorderSolver:
             group = self.atom_groups[group_idx]
 
             # Check if ALL atoms in the Group are currently available in the graph
-            all_available = all(working_graph.has_node(node) for node in group)
-
-            if not all_available:
+            # Neighbours of every chosen atom are removed, so available atoms
+            # have no conflict with the set chosen so far.
+            if not all(available(node) for node in group):
                 continue
 
-            # Since we removed neighbors immediately upon selection,
-            # if the nodes are present, they are guaranteed to be valid candidates
-            # (unless internal conflicts exist, but we checked that).
-
-            # Double check for conflicts with already selected set (Defensive coding)
-            no_conflicts = True
+            independent_set.extend(group)
             for node in group:
-                for selected_node in independent_set:
-                    if working_graph.has_edge(node, selected_node):
-                        no_conflicts = False
-                        break
-                if not no_conflicts:
-                    break
-
-            # If the group is valid, add all its atoms to the independent set
-            if all_available and no_conflicts:
-                # Add all atoms in this group to the independent set
-                independent_set.extend(group)
-
-                # Remove all group members AND their neighbors from the graph
-                nodes_to_remove = []
-                for node in group:
-                    nodes_to_remove.append(node)
-                    # Add neighbors of this node
-                    nodes_to_remove.extend(list(working_graph.neighbors(node)))
-
-                # Remove duplicates
-                nodes_to_remove = list(set(nodes_to_remove))
-
-                # Remove from working graph
-                working_graph.remove_nodes_from(nodes_to_remove)
+                removed.add(node)
+                removed.update(working_graph.neighbors(node))
 
         return independent_set
 
@@ -1676,16 +1617,21 @@ class DisorderSolver:
             check.declared
             and check.partial
             and abs(np.linalg.det(self.lattice)) > 1e-8
-            and not any(f["cause"] == DISAGREEMENT for f in findings)
+            and not any(
+                f["cause"] != RESOLVER and f.get("element") != "H" for f in findings
+            )
         ):
             findings += check.molecule_findings(
                 SimpleNamespace(molecules=self._ordered_molecules(kept))
             )
-        faults = {RESOLVER: 0.0, DISAGREEMENT: 0.0}
+        own = from_cif = 0.0
         for finding in findings:
-            faults[finding["cause"]] += finding_size(finding)
+            if finding["cause"] == RESOLVER:
+                own += finding_size(finding)
+            else:
+                from_cif += finding_size(finding)
         mixed = len(mixed_places(self.graph, self.info, kept))
-        return (faults[RESOLVER], mixed, faults[DISAGREEMENT])
+        return (own, mixed, from_cif)
 
     def _enumerate_states(
         self, num_structures: Optional[int], *, report_unresolved: bool = True
@@ -1836,14 +1782,22 @@ class DisorderSolver:
     def _bond_threshold(self, atom_a: int, atom_b: int) -> float:
         symbol_a = self.info.symbols[atom_a]
         symbol_b = self.info.symbols[atom_b]
-        radius_a = get_atomic_radius(symbol_a) if has_atomic_radius(symbol_a) else 0.5
-        radius_b = get_atomic_radius(symbol_b) if has_atomic_radius(symbol_b) else 0.5
-        return get_bonding_threshold(
-            radius_a,
-            radius_b,
-            is_metal_element(symbol_a),
-            is_metal_element(symbol_b),
-        )
+        # Asked for millions of atom pairs, but of a handful of element pairs.
+        found = self._element_thresholds.get((symbol_a, symbol_b))
+        if found is None:
+            radius_a, radius_b = (
+                get_atomic_radius(s) if has_atomic_radius(s) else 0.5
+                for s in (symbol_a, symbol_b)
+            )
+            found = self._element_thresholds[symbol_a, symbol_b] = (
+                get_bonding_threshold(
+                    radius_a,
+                    radius_b,
+                    is_metal_element(symbol_a),
+                    is_metal_element(symbol_b),
+                )
+            )
+        return found
 
     def _bonded_neighbors(self, atom_idx: int, selected: set[int]) -> list[int]:
         others = [other for other in selected if other != atom_idx]
@@ -1855,10 +1809,61 @@ class DisorderSolver:
         ]
 
     def _minimum_image_distances(self, atom: int, others: list[int]) -> np.ndarray:
-        """Batch one site's contacts using the current (possibly repaired) positions."""
+        """Batch one site's contacts using the current (possibly repaired) positions.
+
+        For contact tests: ``inf`` stands for a distance that cannot be below
+        any bond threshold of ``atom`` (or the too-close H distance).
+        """
+        coords = self.info.frac_coords
+        return self._distances_within(
+            coords[atom] - coords[others], self._contact_reach(atom)
+        )
+
+    def _all_distances(self, atom: int, others: list[int]) -> np.ndarray:
+        """Minimum-image distances however long, for sums over them."""
         coords = self.info.frac_coords
         images = self._mic_fractional(coords[atom] - coords[others])
         return np.linalg.norm(images @ self.lattice, axis=1)
+
+    def _distances_within(self, deltas: np.ndarray, reach: float) -> np.ndarray:
+        """Minimum-image lengths of fractional ``deltas``; ``inf`` beyond ``reach``.
+
+        Some lengths above ``reach`` are still given. Only those that cannot be
+        within it skip the image search.
+        """
+        # A displacement is at least as long as its fractional component times
+        # the spacing of those lattice planes, whichever image is taken.
+        folded = deltas - np.rint(deltas) * self._periodic
+        bound = np.max(np.abs(folded) * self._plane_spacing, axis=-1, initial=0.0)
+        near = bound <= reach + 1e-6
+        distances = np.full(near.shape, np.inf)
+        if np.any(near):
+            images = self._mic_fractional(deltas[near])
+            distances[near] = np.linalg.norm(images @ self.lattice, axis=1)
+        return distances
+
+    def _contact_reach(self, atom: int) -> float:
+        symbol = self.info.symbols[atom]
+        reach = self._element_reach.get(symbol)
+        if reach is None:
+            present = {s: i for i, s in enumerate(self.info.symbols)}
+            reach = self._element_reach[symbol] = max(
+                DISORDER_CONFIG["SP_COMPLETION_TOO_CLOSE_H_DISTANCE"],
+                *(self._bond_threshold(atom, other) for other in present.values()),
+            )
+        return reach
+
+    @cached_property
+    def _periodic(self) -> np.ndarray:
+        pbc = getattr(self.info, "pbc", None)
+        return np.asarray((True, True, True) if pbc is None else pbc, dtype=bool)
+
+    @cached_property
+    def _plane_spacing(self) -> np.ndarray:
+        try:
+            return 1.0 / np.linalg.norm(np.linalg.inv(self.lattice), axis=0)
+        except np.linalg.LinAlgError:  # no planes, so no pair can be skipped
+            return np.zeros(3)
 
     def _snap_atom_to_partner(self, kept_atom: int, partner_atom: int) -> None:
         kept = self.info.frac_coords[kept_atom]
@@ -2260,12 +2265,9 @@ class DisorderSolver:
             return False
 
         frac = self.info.frac_coords[atoms]
-        diff = frac[:, None, :] - frac[None, :, :]
-        diff = self._mic_fractional(diff)
-        cart = np.einsum("ijk,kl->ijl", diff, self.lattice)
-        distances = np.linalg.norm(cart, axis=2)
-        pair_mask = np.triu(np.ones(distances.shape, dtype=bool), k=1)
-        return bool(np.any(distances[pair_mask] < threshold))
+        first, second = np.triu_indices(len(atoms), 1)
+        distances = self._distances_within(frac[first] - frac[second], threshold)
+        return bool(np.any(distances < threshold))
 
     def _apply_sp_completion(self, independent_set: List[int]) -> List[int]:
         """
@@ -2914,10 +2916,10 @@ class DisorderSolver:
             if h_atoms and hvy_atoms:
                 h_frac = self.info.frac_coords[h_atoms]
                 hvy_frac = self.info.frac_coords[hvy_atoms]
-                diff = h_frac[:, None, :] - hvy_frac[None, :, :]
-                diff = self._mic_fractional(diff)
-                cart_diff = np.einsum("nij,jk->nik", diff, self.lattice)
-                dists_h_hvy = np.linalg.norm(cart_diff, axis=2)
+                dists_h_hvy = self._distances_within(
+                    h_frac[:, None, :] - hvy_frac[None, :, :],
+                    H_BOND_CUTOFF,
+                )
 
                 orphan_H = set()
                 for hi, h_idx in enumerate(h_atoms):
@@ -2949,10 +2951,10 @@ class DisorderSolver:
             if o_atoms and h_atoms2:
                 o_frac = self.info.frac_coords[o_atoms]
                 h_frac2 = self.info.frac_coords[h_atoms2]
-                diff2 = o_frac[:, None, :] - h_frac2[None, :, :]
-                diff2 = self._mic_fractional(diff2)
-                cart_diff2 = np.einsum("nij,jk->nik", diff2, self.lattice)
-                dists_o_h = np.linalg.norm(cart_diff2, axis=2)  # (n_o, n_h)
+                dists_o_h = self._distances_within(
+                    o_frac[:, None, :] - h_frac2[None, :, :],
+                    max(O_H_CUTOFF, O_H_SWEEP_CUTOFF),
+                )
 
                 # Also compute H-to-all-heavy distances to check if H has
                 # another heavy anchor besides the incomplete O
@@ -2962,10 +2964,10 @@ class DisorderSolver:
                 if hvy_in_surv:
                     h_frac3 = self.info.frac_coords[h_atoms2]
                     hvy_frac3 = self.info.frac_coords[hvy_in_surv]
-                    diff3 = h_frac3[:, None, :] - hvy_frac3[None, :, :]
-                    diff3 = self._mic_fractional(diff3)
-                    cart_diff3 = np.einsum("nij,jk->nik", diff3, self.lattice)
-                    dists_h_hvy3 = np.linalg.norm(cart_diff3, axis=2)  # (n_h, n_hvy)
+                    dists_h_hvy3 = self._distances_within(
+                        h_frac3[:, None, :] - hvy_frac3[None, :, :],
+                        H_BOND_CUTOFF,
+                    )
                 else:
                     dists_h_hvy3 = None
 
@@ -3392,6 +3394,8 @@ class DisorderSolver:
             molecules,
             pbc,
             disorder_provenance=disorder_provenance,
+            # Made here from new molecules: no defensive copy needed.
+            _take_ownership=True,
         )
 
         return crystal

@@ -401,6 +401,22 @@ def _fast_fold_is_certified(cell: np.ndarray, mask: np.ndarray, folded: np.ndarr
     return np.all(safe | ~required, axis=1)
 
 
+def _fold_is_inside_packing_radius(cell, catalog, length) -> np.ndarray:
+    """Whether each length is safely below half the shortest translation ``T``.
+
+    Then ``|r+t|^2 - |r|^2 >= T (T - 2|r|)`` for every nonzero translation
+    ``t``. The margins are those of :func:`_fast_fold_is_certified`.
+    """
+    vectors = catalog[np.any(catalog != 0, axis=1)] @ cell
+    if not len(vectors):
+        return np.zeros(len(length), dtype=bool)
+    shortest = float(np.sqrt(np.einsum("ij,ij->i", vectors, vectors).min()))
+    length2 = length * length
+    guard = 64.0 * np.finfo(float).eps * (shortest * shortest + 1.0)
+    window = 2.0 * _tie_window_array(length2, length2)
+    return shortest * (shortest - 2.0 * length) > guard + window
+
+
 def cartesian_offsets_within(cell, pbc, radius: float) -> list[np.ndarray]:
     """Nonzero ``S @ cell`` with ``||S @ cell|| < radius``.
 
@@ -530,7 +546,22 @@ def _apply_catalog(frac, cell, mask, prepared) -> np.ndarray:
     fold_index = np.zeros(reduced_frac.shape, dtype=np.int64)
     fold_index[:, mask] = np.rint(reduced_frac[:, mask]).astype(np.int64)
     folded = reduced_frac - fold_index
-    overflow = np.linalg.norm(folded @ reduced, axis=1) > corner_radius + 1.0e-6
+    length = np.linalg.norm(folded @ reduced, axis=1)
+    overflow = length > corner_radius + 1.0e-6
+    # Most folds are provably the unique shortest image: search only the rest.
+    certified = _fold_is_inside_packing_radius(reduced, catalog, length)
+    unsure = ~certified
+    if np.any(unsure):
+        certified[unsure] = _fast_fold_is_certified(reduced, mask, folded[unsure])
+    certified &= ~overflow
+    if np.any(certified):
+        shifts = -(fold_index @ np.asarray(transform, dtype=np.int64))
+        shifts[:, ~mask] = 0
+        shifts = shifts.astype(int)
+        rest = ~certified
+        if np.any(rest):
+            shifts[rest] = _apply_catalog(frac[rest], cell, mask, prepared)
+        return shifts
     catalog64 = np.asarray(catalog, dtype=np.int64)
     mapped = catalog64 @ np.asarray(transform, dtype=np.int64)
     shifts = np.zeros((count, 3), dtype=int)

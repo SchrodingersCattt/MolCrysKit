@@ -119,7 +119,12 @@ def find_hydrogen_bond_networks(
     pbc = (True, True, True) if pbc is None else pbc
     positions = np.asarray(info.frac_coords, dtype=float) @ lattice
     radius = np.nextafter(config["MAX_DONOR_DONOR"], np.inf)
-    images = list(iter_neighbor_images(positions, lattice, pbc, radius))
+    # Every pair used below has a partly occupied H.
+    images = list(
+        iter_neighbor_images(
+            positions, lattice, pbc, radius, involving=partial & hydrogen
+        )
+    )
 
     def vector(image) -> np.ndarray:
         """Cartesian vector from ``image.first`` to its partner image."""

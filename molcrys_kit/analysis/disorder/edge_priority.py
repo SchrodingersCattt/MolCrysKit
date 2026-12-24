@@ -74,16 +74,18 @@ def add_or_promote_edge(
     known one).  This keeps the helper future-proof but logs no
     silent mismatch.
     """
-    if not graph.has_edge(u, v):
+    # Looked up once, without the views of ``graph[u][v]``: dense disorder
+    # sends a million pairs through here.
+    data = graph._adj.get(u, {}).get(v)
+    if data is None:
         graph.add_edge(u, v, conflict_type=new_type, **attrs)
         return
 
-    cur_type = graph[u][v].get("conflict_type", "")
+    cur_type = data.get("conflict_type", "")
     cur_pri = CONFLICT_PRIORITY.get(cur_type, 0)
     new_pri = CONFLICT_PRIORITY.get(new_type, 0)
     if new_pri <= cur_pri:
         return
 
-    graph[u][v]["conflict_type"] = new_type
-    for k, val in attrs.items():
-        graph[u][v][k] = val
+    data["conflict_type"] = new_type
+    data.update(attrs)

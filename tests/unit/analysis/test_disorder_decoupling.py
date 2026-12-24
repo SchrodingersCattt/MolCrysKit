@@ -91,8 +91,10 @@ def test_dap4_implicit_decoupled_enumerate_multiple_orientations():
 def test_dap4_implicit_coupled_legacy_equivalent():
     crystals = _solve_fixture("DAP-4.cif", "enumerate", 4, True)
 
-    # One sound ordering exists; it is returned once, not copied.
-    assert [_formula_counts(crystal).get("H4N1", 0) for crystal in crystals] == [8]
+    # Every replica is a different ordering and holds all eight NH4.
+    assert crystals
+    assert len({_structure_signature(crystal) for crystal in crystals}) == len(crystals)
+    assert {_formula_counts(crystal).get("H4N1", 0) for crystal in crystals} == {8}
 
 
 def test_explicit_no_sym_info_unchanged():

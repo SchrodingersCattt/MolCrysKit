@@ -141,16 +141,9 @@ class TestParseExpectedElementTotals:
         assert solver._parse_expected_element_totals() is None
 
     def test_fractional_multiplier(self):
-        """0.5(H2 O) with Z=4 → round(0.5*2)=1 H per comp, round(0.5*1)=0 O.
-        After ×Z: H=4, O filtered out (zero).
-        Realistic case: 0.5(H2O) means half a water in the asymmetric unit.
-        """
+        """Half a water per formula unit, four units: two whole waters a cell."""
         solver = _make_solver("0.5(H2 O)", 4)
-        result = solver._parse_expected_element_totals()
-        # round(0.5*2)=1 → H: 1*4=4; round(0.5*1)=0 → O: 0*4=0 (removed)
-        # Python's round(0.5) = 0 (banker's rounding), so O disappears
-        # This edge case is acceptable: filter gracefully degrades
-        assert result == {"H": 4}
+        assert solver._parse_expected_element_totals() == {"H": 4, "O": 2}
 
     def test_integer_multiplier(self):
         """2(H2 O) with Z=2 → H: 8, O: 4"""

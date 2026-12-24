@@ -25,7 +25,7 @@ from itertools import combinations, product
 import numpy as np
 
 from ...constants.config import DISORDER_GROUPING_CONFIG as CONFIG
-from ..interactions.bonding import get_bonding_threshold
+from ..interactions.bonding import get_bonding_threshold, get_bonding_thresholds
 from ._grouping_search import _NARROW as NARROW
 from ._grouping_search import Record
 
@@ -57,9 +57,7 @@ def solve_fragments(shared, sites, records) -> tuple[dict[int, Record], list, di
     def neighbours(i):
         if i not in bonded:
             found: dict[int, np.ndarray] = {}
-            for hit in shared.tree.query_ball_point(
-                shared.home[i], CONFIG["NEIGHBOR_CUTOFF_A"]
-            ):
+            for hit in _within_bonding(shared, i):
                 j = int(shared.origin[hit])
                 vector = shared.images[hit] - shared.home[i]
                 length = float(np.sqrt(vector @ vector))
@@ -163,6 +161,24 @@ def solve_fragments(shared, sites, records) -> tuple[dict[int, Record], list, di
             for i in part:
                 result[i] = Record(name, f"0.{label}", provenance)
     return result, incomplete, doubts
+
+
+def _within_bonding(shared, i):
+    """The images near ``i`` that can be bonded to it, in the tree's order."""
+    hits = np.asarray(
+        shared.tree.query_ball_point(shared.home[i], CONFIG["NEIGHBOR_CUTOFF_A"]),
+        dtype=int,
+    )
+    other = shared.origin[hits]
+    vectors = shared.images[hits] - shared.home[i]
+    limit = get_bonding_thresholds(
+        shared.radius[i],
+        np.asarray(shared.radius)[other],
+        shared.metal[i],
+        np.asarray(shared.metal)[other],
+    )
+    # The margin keeps the exact test, made by the caller, in charge.
+    return hits[np.einsum("ij,ij->i", vectors, vectors) < (limit + 1e-6) ** 2].tolist()
 
 
 def _narrow(vectors, chosen) -> bool:
