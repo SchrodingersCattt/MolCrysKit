@@ -2066,6 +2066,58 @@ def _fractional_sites_equivalent(
     return bool(np.allclose(delta, np.rint(delta), atol=tolerance, rtol=0.0))
 
 
+def _images_listed_under_another_group(
+    symbols, frac_coords, occupancies, groups, sym_ops, coincide
+) -> set[tuple[int, int]]:
+    """``(row, operation)`` images whose site another row states directly.
+
+    A molecule disordered about a symmetry element may be listed whole, so
+    that an image of a PART 1 atom falls on a listed atom of PART 2 (IQUHUY:
+    N on both ends of the molecule). Each such site belongs to the row that
+    reaches it by the earliest operation: what is listed outranks what is
+    generated, and one operation carries the whole listed molecule. Keeping
+    the first row instead would give one PART the same atom at both ends.
+
+    Rows are read this way only if each alternative lists one atom of the
+    orbit; tags that repeat or are missing within it say nothing of the kind.
+    """
+    skipped: set[tuple[int, int]] = set()
+    if len(sym_ops) < 2:
+        return skipped
+    images: dict[int, np.ndarray] = {}
+
+    def expand(i):
+        if i not in images:
+            images[i] = np.array([op.operate(frac_coords[i]) for op in sym_ops])
+        return images[i]
+
+    rows = [i for i, group in enumerate(groups) if group > 0 and symbols[i]]
+    for i in rows:
+        # Without a rival row of another group there is nothing to compare.
+        if not any(symbols[j] == symbols[i] and groups[j] != groups[i] for j in rows):
+            continue
+        orbit = [
+            j
+            for j in range(len(symbols))
+            if symbols[j] == symbols[i]
+            and abs(occupancies[j] - occupancies[i]) < 1e-6
+            and (j == i or coincide(expand(i) - frac_coords[j]).any())
+        ]
+        listed = [groups[j] for j in orbit]
+        if len(orbit) < 2 or min(listed) <= 0 or len(set(listed)) < len(listed):
+            continue
+        if any(
+            j != i and coincide(frac_coords[i] - frac_coords[j]).any() for j in orbit
+        ):
+            continue
+        for op_idx, site in enumerate(expand(i)):
+            if op_idx and any(
+                j != i and coincide(expand(j)[:op_idx] - site).any() for j in orbit
+            ):
+                skipped.add((i, op_idx))
+    return skipped
+
+
 def scan_cif_disorder(
     filepath: Optional[str] = None,
     *,
@@ -2458,6 +2510,19 @@ def scan_cif_disorder(
         protected_source_mask[left, others] = protected
         protected_source_mask[others, left] = protected
 
+    listed_elsewhere: set[tuple[int, int]] = set()
+    if not is_true_asu_export:
+        listed_elsewhere = _images_listed_under_another_group(
+            symbols,
+            frac_coords,
+            occupancies,
+            disorder_groups,
+            sym_ops,
+            lambda delta: _legacy_coincidence_mask(
+                np.atleast_2d(delta), lattice_matrix, fractional_limit
+            ),
+        )
+
     # For each original atom, apply each symmetry operation
     for i in range(len(labels)):
         if not labels[i] or not symbols[i]:  # Skip empty labels or symbols
@@ -2470,6 +2535,8 @@ def scan_cif_disorder(
 
         # Apply each symmetry operation with its index
         for op_idx, op in enumerate(sym_ops):
+            if (i, op_idx) in listed_elsewhere:
+                continue
             # Calculate new coordinate by applying the symmetry operation
             new_coord = op.operate(original_coord)
 

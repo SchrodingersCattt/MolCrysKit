@@ -14,6 +14,7 @@ from typing import List
 from itertools import combinations
 from .info import DisorderInfo
 from .edge_priority import add_or_promote_edge
+from .units import apply_units
 from ...constants.config import (
     DISORDER_CONFIG,
     BONDING_THRESHOLDS,
@@ -210,6 +211,7 @@ class DisorderGraphBuilder:
         self._add_implicit_sp_conflicts()
         self._resolve_valence_conflicts()
         self.graph.graph["sp_completion_pairs"] = self.sp_completion_pairs
+        apply_units(self.graph, self.info, self.lattice, coupled=self._coupled)
         return self.graph
 
     def _identify_conformers(self):

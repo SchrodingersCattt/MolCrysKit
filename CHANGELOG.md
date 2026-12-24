@@ -2,8 +2,25 @@
 
 ## Unreleased
 
+### Changed
+
+- **Default results of the disorder resolver change.** All methods choose an
+  alternative of a disordered place as a whole, so anions, CF3 groups and
+  solvents are no longer assembled from two orientations.
+- Among equally occupied alternatives the resolver takes those that give each
+  element the count the occupancies state, and completes partly occupied H
+  shells. NH4+ on an inversion centre keeps four H, and a half NO, half CN
+  ligand pair gives one of each with `coupled=False`.
+- `random` no longer fills the place of a rejected sample with a copy of
+  another replica. It is redrawn with the same seed; where no replacement turns
+  up, fewer replicas come back, with a warning and a provenance note.
+
 ### Added
 
+- `ReplicaCompositionWarning` and
+  `DisorderProvenance.composition_findings`: a replica that differs from the
+  neighbour counts, element sums, formula or molecules of its CIF is reported
+  once per call, also by `mck operate disorder` and its `--report`.
 - The `operate-molecular-crystal` skill gives the common edits on its first
   page, and a new page lists the Python calls for custom edits. `mck -h` shows the
   common commands ready to run, and the `molcrys_kit` docstring points to it.

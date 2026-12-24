@@ -145,6 +145,9 @@ def generate_ordered_replicas_from_disordered_sites(
             "must be provided."
         )
 
+    # Named in warnings about the returned replicas.
+    info.source_name = str(filepath) if filepath is not None else None
+
     if method == "random":
         # Resolve once so that both solver paths record the same seed.
         random_seed = resolve_random_seed(random_seed)

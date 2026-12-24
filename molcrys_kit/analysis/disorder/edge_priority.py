@@ -23,6 +23,9 @@ Priority rationale (highest to lowest):
 * ``symmetry_clash`` (90):  symmetry images of the same fragment that
   collapse onto one another (ghost overlap).  Geometrically derived
   but with explicit symmetry provenance.
+* ``alternative`` (85):  the two atoms belong to different alternatives of
+  one trusted place of the site grouping
+  (:mod:`~molcrys_kit.analysis.disorder.units`).
 * ``explicit`` (80):  assembly-based exclusion (different disorder
   groups in the same assembly).  Crystallographer-asserted exclusion.
 * ``valence`` (70):  the pair would over-coordinate one of the two
@@ -46,6 +49,7 @@ import networkx as nx
 CONFLICT_PRIORITY: dict[str, int] = {
     "logical_alternative": 100,
     "symmetry_clash": 90,
+    "alternative": 85,
     "explicit": 80,
     "valence": 70,
     "valence_geometry": 60,

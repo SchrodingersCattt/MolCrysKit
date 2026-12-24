@@ -49,6 +49,7 @@ from ...constants.config import (
     PARTIAL_OCCUPANCY_TOLERANCE,
 )
 from ...geometry.neighbors import iter_neighbor_images
+from .composition_check import CompositionCheck
 from .diagnostics import UnresolvedDisorderWarning, check_valence_completeness
 from .graph import DisorderGraphBuilder
 from .info import DisorderInfo
@@ -679,6 +680,8 @@ def order_hydrogen_bond_networks(
             random_seed=random_seed,
             return_kept_indices=True,
             symmetry_audit=False,
+            # The composition is checked below, on the whole structure.
+            report_unresolved=False,
         )
         mapped = [tuple(sorted(rest[i] for i in kept)) for _, kept in results]
         others = [list(kept) for kept in dict.fromkeys(mapped)] or [rest]
@@ -750,6 +753,8 @@ def order_hydrogen_bond_networks(
         candidates, audits = map(list, zip(*kept_pairs))
 
     replicas = []
+    check = CompositionCheck(solver)
+    per_replica = []
     for index, (kept, audit) in enumerate(zip(candidates, audits)):
         provenance = solver._build_provenance(
             kept, method, symmetry_audit=symmetry_audit, prepared_audit=audit
@@ -770,6 +775,9 @@ def order_hydrogen_bond_networks(
                 requested_count=max(1, num_structures or 1),
             )
         crystal = solver._reconstruct_crystal(kept, disorder_provenance=provenance)
+        findings = solver._composition_findings(check, kept, crystal)
+        per_replica.append(findings)
+        solver._record_findings(crystal, findings)
         for issue in check_valence_completeness(crystal, info):
             warnings.warn(
                 f"Valence-completeness check: {issue}",
@@ -777,4 +785,5 @@ def order_hydrogen_bond_networks(
                 stacklevel=3,
             )
         replicas.append((crystal, kept) if return_kept_indices else crystal)
+    solver._warn_unresolved(per_replica, [])
     return replicas

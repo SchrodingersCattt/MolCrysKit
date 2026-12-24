@@ -8,6 +8,7 @@ into valid, ordered MolecularCrystal objects by solving the Maximum Independent 
 import logging
 import heapq
 import math
+import warnings
 import numpy as np
 import networkx as nx
 import random as _random_module
@@ -25,8 +26,12 @@ except ImportError:  # phone / minimal install
 
 from ...structures.crystal import MolecularCrystal
 from .info import DisorderInfo
+from .diagnostics import ReplicaCompositionWarning, UnresolvedDisorderWarning
 from .provenance import DisorderProvenance, _package_version, resolve_random_seed
 from .symmetry_audit import audit_parent_symmetry
+from .balance import complete_hydrogens, conserve_elements, holds_counts
+from .composition_check import DISAGREEMENT, INCOMPLETE, CompositionCheck, summarise
+from .units import mixed_places
 from ...io.cif import identify_molecules
 from ...constants import get_atomic_radius, has_atomic_radius, is_metal_element
 from ...utils.lattice_mic import fractional_minimum_image
@@ -382,6 +387,27 @@ class DisorderSolver:
         # Step 2: Merge cross-asym-id chemical motifs (e.g., water O+H)
         self._merge_chemical_motifs()
 
+        # Step 3: the alternatives of the site grouping are chosen whole.
+        self._keep_units_whole()
+
+    def _keep_units_whole(self) -> None:
+        units = self.graph.graph.get("rigid_units", [])
+        if not units:
+            return
+        # A unit takes the place of the first group that held one of its atoms,
+        # so the order of the other decisions does not change.
+        unit_of = {atom: n for n, unit in enumerate(units) for atom in unit}
+        groups, placed = [], set()
+        for group in self.atom_groups:
+            for n in sorted({unit_of[a] for a in group if a in unit_of} - placed):
+                groups.append(list(units[n]))
+                placed.add(n)
+            rest = [a for a in group if a not in unit_of]
+            if rest:
+                groups.append(rest)
+        groups.extend(list(unit) for n, unit in enumerate(units) if n not in placed)
+        self.atom_groups = groups
+
     # Per-element settings for chemical-motif reconstruction
     # (water O + 2 H; ammonium N + 4 H).  Subclasses can extend.
     _MOTIF_BOND_CUTOFF = {"O": 1.4, "N": 1.5}  # Å, X-H upper bound
@@ -396,6 +422,7 @@ class DisorderSolver:
         {
             "logical_alternative",
             "symmetry_clash",
+            "alternative",
             "explicit",
             "valence",
         }
@@ -403,7 +430,9 @@ class DisorderSolver:
     # Conflict labels that justify promoting a kept site to occupancy 1.0
     # after a dropped neighbour.  Geometric/valence clashes remove illegal
     # overlaps but do not declare a crystallographic occupancy sum.
-    _OCCUPANCY_RESOLUTION_CONFLICTS = frozenset({"explicit", "implicit_sp"})
+    _OCCUPANCY_RESOLUTION_CONFLICTS = frozenset(
+        {"alternative", "explicit", "implicit_sp"}
+    )
     # Soft-conflict types and per-element rejection policy.  Water (O)
     # re-uses the historic pre-fix behaviour of rejecting the whole motif
     # if any pair of picked atoms has a soft conflict edge — this filters
@@ -1287,6 +1316,9 @@ class DisorderSolver:
                 all_alternatives.append(alternatives)
                 search_reports.append(report)
 
+        self._reference_independent_set = sorted(
+            conserve_elements(self, sorted(optimal_set), all_alternatives)
+        )
         return all_alternatives
 
     def _combine_alternatives(self, picked_alternatives) -> List[int]:
@@ -1982,7 +2014,8 @@ class DisorderSolver:
         completed_set = self._apply_sp_completion(repaired_set)
         completed_set = self._remove_too_close_sp_hydrogens(completed_set)
         cleaned_set = self._remove_orphan_hydrogens(completed_set)
-        return self._relocate_overcoord_sp_hydrogens(cleaned_set)
+        relocated_set = self._relocate_overcoord_sp_hydrogens(cleaned_set)
+        return complete_hydrogens(self, relocated_set)
 
     def _selected_complete_motif_count(
         self, independent_set: List[int], center_symbol: str
@@ -2166,6 +2199,7 @@ class DisorderSolver:
         *,
         symmetry_audit: bool = True,
         symmetry_consistent: bool = False,
+        report_unresolved: bool = True,
         _decision_enumerator=None,
     ) -> List[MolecularCrystal] | List[Tuple[MolecularCrystal, List[int]]]:
         """
@@ -2203,6 +2237,11 @@ class DisorderSolver:
             Keep only candidates that close under every parent operation.
             Default False. When True and no candidate closes, raise
             ``ValueError``.
+        report_unresolved : bool, optional
+            Issue :class:`~.diagnostics.UnresolvedDisorderWarning` and add
+            provenance notes when a returned replica contradicts the declared
+            formula or holds part of an alternative.  Default True; a caller
+            that solves only part of a structure turns it off.
         _decision_enumerator : callable, optional
             Private hook of the experimental decision model
             (:mod:`molcrys_kit.analysis.disorder.decisions`).  Only read for
@@ -2249,11 +2288,16 @@ class DisorderSolver:
             # Rely strictly on the Exclusion Graph + MWIS (Max Weight Independent Set).
             # This matches 'main' branch logic but with added benefit of Rigid Body groups.
 
-            independent_sets = [
-                self._max_weight_independent_set_by_groups(
-                    graph=self.graph, weight_attr="occupancy"
-                )
-            ]
+            selected = self._max_weight_independent_set_by_groups(
+                graph=self.graph, weight_attr="occupancy"
+            )
+            if not holds_counts(self, selected):
+                # Sets the balanced selection every mode starts from.
+                self._build_decision_alternatives()
+                balanced = self._reference_independent_set
+                if balanced != sorted(selected):
+                    selected = balanced
+            independent_sets = [selected]
 
         elif method == "random":
             count = max(1, num_structures or 1)
@@ -2264,24 +2308,15 @@ class DisorderSolver:
                 strict_formula=strict_formula,
                 symmetry_consistent=symmetry_consistent,
             )
-            base_coords = self.info.frac_coords
-            replicas = []
-            for index, (kept, coords, audit) in enumerate(chosen):
-                self.info.frac_coords = coords
-                replicas.extend(
-                    self._emit_replica(
-                        kept,
-                        method,
-                        symmetry_audit=symmetry_audit,
-                        prepared_audit=audit,
-                        return_kept_indices=return_kept_indices,
-                        random_seed=seed,
-                        replica_index=index,
-                        requested_count=count,
-                    )
-                )
-            self.info.frac_coords = base_coords
-            return replicas
+            return self._emit_replicas(
+                [(kept, coords) for kept, coords, _audit in chosen],
+                method,
+                symmetry_audit=symmetry_audit,
+                audits={tuple(int(i) for i in k): a for k, _c, a in chosen},
+                return_kept_indices=return_kept_indices,
+                report_unresolved=report_unresolved,
+                random_record={"random_seed": seed, "requested_count": count},
+            )
 
         elif method == "enumerate":
             if _decision_enumerator is not None:
@@ -2338,6 +2373,7 @@ class DisorderSolver:
         if decision_trace is not None:
             decision_trace["formula_filtered"] = list(cleaned_sets)
 
+
         audits_by_candidate: dict[tuple[int, ...], object] = {}
         if symmetry_consistent and cleaned_sets:
             paired = [
@@ -2382,60 +2418,128 @@ class DisorderSolver:
             reference_totals = self._selected_element_totals(reference_set)
             stabilised_sets = [reference_set]
             for cleaned_set in cleaned_sets[1:]:
-                drifted = (
-                    self._selected_element_totals(cleaned_set) != reference_totals
-                )
-                stabilised_sets.append(reference_set if drifted else cleaned_set)
+                differs = self._selected_element_totals(cleaned_set) != reference_totals
+                stabilised_sets.append(reference_set if differs else cleaned_set)
             cleaned_sets = stabilised_sets
 
         if decision_trace is not None:
             decision_trace["final"] = list(cleaned_sets)
             self._decision_trace = decision_trace
 
-        crystals = []
-        for independent_set in cleaned_sets:
-            crystals.extend(
-                self._emit_replica(
-                    independent_set,
-                    method,
-                    symmetry_audit=symmetry_audit,
-                    prepared_audit=audits_by_candidate.get(
-                        tuple(int(index) for index in independent_set)
-                    ),
-                    return_kept_indices=return_kept_indices,
-                )
+        return self._emit_replicas(
+            [(s, None) for s in cleaned_sets],
+            method,
+            symmetry_audit=symmetry_audit,
+            audits=audits_by_candidate,
+            return_kept_indices=return_kept_indices,
+            report_unresolved=report_unresolved,
+        )
+
+    def _warn_unresolved(self, per_replica, notes) -> None:
+        """One warning per call, for everything a user has to check."""
+        if any(per_replica):
+            category = ReplicaCompositionWarning
+            notes = [summarise(self.info, per_replica), *notes]
+        else:
+            category = UnresolvedDisorderWarning
+        if notes:
+            # Three frames up is the caller of the public entry point.
+            warnings.warn(" ".join(notes), category, stacklevel=4)
+
+    def _record_findings(self, crystal, findings, notes=()) -> None:
+        """Store what a check found on the replica's provenance."""
+        if findings:
+            notes = [summarise(self.info, [findings]), *notes]
+        provenance = crystal.disorder_provenance
+        crystal.disorder_provenance = replace(
+            provenance,
+            notes=(*provenance.notes, *notes),
+            composition_findings=tuple(findings),
+        )
+
+    def _composition_findings(self, check, independent_set, crystal) -> list[dict]:
+        findings = check.findings(independent_set)
+        # Where the formula and the occupancies already disagree, molecules
+        # that follow the occupancies are not a second fault.
+        if not any(f["cause"] == DISAGREEMENT for f in findings):
+            findings += check.molecule_findings(crystal)
+        short = self.graph.graph.get("incomplete_centres", ())
+        if short:
+            site, total = short[0]
+            findings.append(
+                {
+                    "check": "incomplete",
+                    "cause": INCOMPLETE,
+                    "atoms": [str(self.info.labels[site])],
+                    "count": len(short),
+                    "expected": round(float(total), 2),
+                }
             )
+        return findings
 
-        return crystals
+    def _unresolved_notes(self, independent_set: List[int]) -> list[str]:
+        """Disordered places of one replica that hold part of an alternative."""
+        mixed = mixed_places(self.graph, self.info, independent_set)
+        if not mixed:
+            return []
+        return [
+            f"The replica holds a part or a mixture of alternatives at "
+            f"{len(mixed)} disordered place(s), e.g. near site {mixed[0]}; "
+            "molecules there may be incomplete."
+        ]
 
-    def _emit_replica(
+    def _emit_replicas(
         self,
-        independent_set: List[int],
+        candidates: list,
         method: str,
         *,
         symmetry_audit: bool,
-        prepared_audit,
+        audits: dict,
         return_kept_indices: bool,
-        **random_record,
+        report_unresolved: bool,
+        random_record: Optional[dict] = None,
     ) -> list:
-        """Reconstruct one replica and run valence-completeness diagnostics."""
+        """Reconstruct the replicas, check them against the CIF, warn once.
+
+        ``candidates`` pairs each site list with the coordinates it was cleaned
+        to, or ``None`` for the current ones.  ``random_record`` is the seed and
+        requested count of ``method='random'``.
+        """
         from .diagnostics import check_valence_completeness
 
-        provenance = self._build_provenance(
-            independent_set,
-            method,
-            symmetry_audit=symmetry_audit,
-            prepared_audit=prepared_audit,
-        )
-        provenance = replace(provenance, **random_record)
-        crystal = self._reconstruct_crystal(
-            independent_set, disorder_provenance=provenance
-        )
-        for issue in check_valence_completeness(crystal, self.info):
-            logger.warning("Valence-completeness check: %s", issue)
-        if return_kept_indices:
-            return [(crystal, list(independent_set))]
-        return [crystal]
+        check = CompositionCheck(self) if report_unresolved and candidates else None
+        base_coords = self.info.frac_coords
+        crystals = []
+        unresolved: dict[str, None] = {}
+        per_replica: list[list[dict]] = []
+        for index, (independent_set, coords) in enumerate(candidates):
+            self.info.frac_coords = base_coords if coords is None else coords
+            provenance = self._build_provenance(
+                independent_set,
+                method,
+                symmetry_audit=symmetry_audit,
+                prepared_audit=audits.get(tuple(int(i) for i in independent_set)),
+            )
+            if random_record is not None:
+                provenance = replace(provenance, replica_index=index, **random_record)
+            crystal = self._reconstruct_crystal(
+                independent_set, disorder_provenance=provenance
+            )
+            if report_unresolved:
+                findings = self._composition_findings(check, independent_set, crystal)
+                per_replica.append(findings)
+                notes = self._unresolved_notes(independent_set)
+                unresolved.update(dict.fromkeys(notes))
+                self._record_findings(crystal, findings, notes)
+            for issue in check_valence_completeness(crystal, self.info):
+                logger.warning("Valence-completeness check: %s", issue)
+            if return_kept_indices:
+                crystals.append((crystal, list(independent_set)))
+            else:
+                crystals.append(crystal)
+        self.info.frac_coords = base_coords
+        self._warn_unresolved(per_replica, list(unresolved))
+        return crystals
 
     def _random_independent_set(
         self, rng: Optional[_random_module.Random] = None

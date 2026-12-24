@@ -7,11 +7,51 @@ from __future__ import annotations
 
 from dataclasses import replace
 
+from itertools import product
+
 import numpy as np
 
 from ...constants import get_atomic_radius, has_atomic_radius, is_metal_element
 from ...constants.config import DISORDER_GROUPING_CONFIG as CONFIG
 from ..interactions.bonding import get_bonding_threshold
+
+
+def _neighbour_tree(points: np.ndarray):
+    """``query_ball_point`` over ``points``; SciPy is a desktop dependency."""
+    try:
+        from scipy.spatial import cKDTree
+    except ImportError:
+        return _CellList(points)
+    return cKDTree(points)
+
+
+class _CellList:
+    """The part of ``cKDTree`` the grouping needs, in NumPy."""
+
+    SIZE = 3.5  # A, not below any search radius used here
+
+    def __init__(self, points: np.ndarray) -> None:
+        self.points = points
+        self.cells: dict[tuple, list[int]] = {}
+        for index, key in enumerate(np.floor(points / self.SIZE).astype(int)):
+            self.cells.setdefault(tuple(key), []).append(index)
+
+    def query_ball_point(self, x, r):
+        x = np.asarray(x, dtype=float)
+        if x.ndim == 2:
+            return [self.query_ball_point(row, r) for row in x]
+        reach = int(np.ceil(r / self.SIZE))
+        low = np.floor(x / self.SIZE).astype(int)
+        near = [
+            i
+            for step in product(range(-reach, reach + 1), repeat=3)
+            for i in self.cells.get(tuple(low + step), ())
+        ]
+        if not near:
+            return []
+        near = np.sort(near)
+        delta = self.points[near] - x
+        return near[np.einsum("ij,ij->i", delta, delta) <= r * r].tolist()
 
 
 class SiteImages:
@@ -21,9 +61,6 @@ class SiteImages:
     """
 
     def __init__(self, sites, lattice, pbc) -> None:
-        # SciPy is a desktop dependency; importing the package must not need it.
-        from scipy.spatial import cKDTree
-
         self.elem = [site.element for site in sites]
         self.occ = [site.occupancy for site in sites]
         radius = {
@@ -41,7 +78,7 @@ class SiteImages:
         )
         self.images = (frac[None, :, :] + shifts[:, None, :]).reshape(-1, 3) @ lattice
         self.origin = np.tile(np.arange(len(sites)), len(shifts))
-        self.tree = cKDTree(self.images)
+        self.tree = _neighbour_tree(self.images)
         self.home = frac @ lattice
 
 

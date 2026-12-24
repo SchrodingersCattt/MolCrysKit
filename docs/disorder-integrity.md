@@ -96,6 +96,44 @@ of H (within 0.12). Chosen H are written with occupancy 1.
 - The experimental decision model (`build_disorder_model`) does not apply ice
   rules.
 
+## Whole alternatives and counts
+
+The resolver takes from `group_disorder` which partial sites are one
+alternative of a place, and chooses such an alternative as a whole, so that an
+anion or a CF3 group is not assembled from two orientations. It does this only
+where the alternatives are complete: they hold non-H atoms, belong to a
+molecule, their mean occupancies add up to one within 0.1, and, for untagged
+sites, each can exist as written. Elsewhere the exclusion graph decides as
+before.
+
+The result is then held to two relations of the refinement itself. An ordered
+centre has as many neighbours as their occupancies add up to, and a cell holds
+the occupancy sum of each element. Among alternatives of equal occupancy the
+resolver takes those that meet them (symmetry copies of a half NO, half CN
+ligand pair come out one each), and it completes partly occupied H shells.
+
+Every replica is checked against the input. Where it keeps a different number
+of neighbours, of atoms per element, or a molecule that
+`_chemical_formula_moiety` does not list, one `ReplicaCompositionWarning` (a
+subclass of `UnresolvedDisorderWarning`) is raised for the call, the findings
+are stored in `disorder_provenance.composition_findings`, `mck operate
+disorder` prints them on stderr and `--report` writes them. `cause` says
+whether the resolver failed (`resolver`), the CIF holds no complete set
+(`incomplete_input`), or its formula and occupancies disagree
+(`input_disagreement`). The formula times Z outranks the occupancy sums.
+`strict_formula=True` still raises.
+
+With `method="random"`, a sample that departs from the CIF's counts further
+than the best one is redrawn from the same seeded generator instead of being
+replaced by a copy of another replica. When no replacement turns up, fewer
+replicas come back and an `UnresolvedDisorderWarning` says so. Where the
+formula filter already samples its valid states with replacement, replicas can
+repeat; provenance records how many do.
+
+The check does not find everything. It does not compare non-integer counts
+(solid solutions, partial solvent) or the H of individual molecules, and it
+cannot tell two isomers of the same formulas apart.
+
 ## Validate output
 
 `--strict-formula` (or `strict_formula=True`) requires a parseable and

@@ -341,6 +341,27 @@ def test_thresholds_shape_bonds_but_not_the_grouping():
     assert (first, second) in {(c.left, c.right) for c in forced.conflicts}
 
 
+@pytest.mark.parametrize("seed", range(4))
+def test_coinciding_sites_follow_the_input_order(seed):
+    """ClO4 turned about one Cl-O bond: the axial O of both copies coincide.
+
+    Swapping them changes nothing physical, so noise must not decide it.
+    """
+    noise = np.random.default_rng(seed).normal(0.0, 0.01, (8, 3))
+    turned = _TETRAHEDRON @ _rotation((1, 1, 1), 40).T
+    sites = 1.43 * np.vstack([_TETRAHEDRON, turned]) + noise
+    atoms, copy = _build(
+        [("Cl", (0, 0, 0))],
+        [("O", p) for p in sites[:4]],
+        [("O", p) for p in sites[4:]],
+        (0.5, 0.5),
+    )
+    found = group_disorder(atoms).sites
+    names = [{found[i].alternative_id for i, c in enumerate(copy) if c == k} for k in (0, 1)]
+    assert [len(n) for n in names] == [1, 1]
+    assert names[0] != names[1]
+
+
 def test_input_is_not_modified():
     ordered, fragment, axis = _fragment("CF3")
     atoms, _ = _rotated(ordered, fragment, axis, 40, (0.6, 0.4))

@@ -712,6 +712,16 @@ DISORDER_GROUPING_CONFIG = {
     "TRIAL_LIMIT": 1_500,
     "MAX_ALTERNATIVES": 6,
     "SAME_PLACE_A": 0.1,
+    # Largest distance of a neighbour-occupancy sum from a whole number (and of
+    # configuration weights from the refined occupancies) that still counts as
+    # a complete set: rounding and free refinement of the occupancies.
+    "CONSERVATION_TOLERANCE": 0.08,
+    # Bound of the exact configuration search (a work limit, not physics).
+    "CONFIGURATION_LIMIT": 20_000,
+    # The solver trusts a set of alternatives only when their occupancies sum
+    # to one within this: less means a partner is missing from the set (or the
+    # site is partly vacant), more means some of them coexist.
+    "UNIT_OCCUPANCY_SLACK": 0.1,
     # Two groupings that draw different bonds and score closer than this (in
     # units of one ideal bond) are reported as ambiguous.
     "TIE_MARGIN": 1.0,

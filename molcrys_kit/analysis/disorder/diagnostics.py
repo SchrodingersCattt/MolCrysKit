@@ -37,6 +37,14 @@ logger = logging.getLogger(__name__)
 class UnresolvedDisorderWarning(UserWarning):
     """A structure operation is continuing with unresolved site disorder."""
 
+
+class ReplicaCompositionWarning(UnresolvedDisorderWarning):
+    """A returned replica does not hold what the CIF says it should.
+
+    The findings are also stored on each replica as
+    ``disorder_provenance.composition_findings``.
+    """
+
 # Expected number of *bonded H atoms* for isolated (non-framework) heavy
 # atoms under standard protonation.  Only elements that frequently appear
 # as NH4+/NH3/H2O/etc. in organic/hybrid perovskite CIFs are listed;

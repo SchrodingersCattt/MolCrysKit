@@ -411,7 +411,8 @@ unchanged, because they contain no exclusive family.
 `group_disorder` in `analysis/disorder/grouping.py` answers, once per
 structure, which sites are ordered, which belong to the alternatives of which
 assembly, and which contacts are bonds. It serves viewers and is meant as the
-future input of the decision model. It does not feed the solver.
+future input of the decision model. The resolver reads it to keep the atoms of
+one alternative together (see [Disorder integrity](disorder-integrity.md#whole-alternatives-and-counts)).
 
 - CIF disorder groups are used as written. Partial sites without one are
   grouped from geometry by a bounded, deterministic search.
