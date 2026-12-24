@@ -1,659 +1,776 @@
 #!/usr/bin/env python
 """
-Visualize Disorder Exclusion Graphs with MOLECULAR UNWRAPPING.
+Show which disordered atoms of a CIF cannot be present together, and why.
 
-Features:
-1. Infer Chemical Bonds using PBC (Minimum Image Convention).
-2. Unwrap/Recenter molecules: Shifts atom coordinates so molecules appear contiguous
-   rather than fragmented by the unit cell box.
-3. Draws thick chemical bonds (skeleton) + thin colored conflict lines.
+The default figure has one row per kind of disordered place: the place with its
+ordered neighbours, one colour per alternative, and next to it which
+alternatives exclude each other.  ``--all-edges`` draws every atom pair of the
+exclusion graph over the whole cell instead.
+
+    python scripts/visualize_disorder_graphs.py structure.cif -o places.png
+
+Alternatives come from ``group_disorder``, exclusions from
+``DisorderGraphBuilder`` and the grouping's own contacts.  Needs matplotlib.
 """
 
+from __future__ import annotations
+
+import argparse
+import heapq
+import logging
 import sys
-import os
-import glob
-import numpy as np
-import networkx as nx
-import matplotlib.pyplot as plt
+import textwrap
+from collections import Counter, defaultdict
+from dataclasses import dataclass, field
+from itertools import combinations
 from pathlib import Path
-import re
-from time import time
 
-# Add project root to path
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+import networkx as nx
+import numpy as np
 
-import molcrys_kit as mck
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-try:
-    from molcrys_kit.io.cif import scan_cif_disorder
-    from molcrys_kit.analysis.disorder.graph import DisorderGraphBuilder
-except ImportError:
-    print("Warning: Could not import from molcrys_kit")
+from molcrys_kit.analysis.disorder.graph import DisorderGraphBuilder
+from molcrys_kit.analysis.disorder.grouping import group_disorder
+from molcrys_kit.constants import get_atomic_radius, is_metal_element
+from molcrys_kit.io.cif import scan_cif_disorder
 
-# --- CONSTANTS ---
-# Bond color and tolerance
-BOND_COLOR = "#34495e"
-BOND_TOLERANCE = 1.3  # Liberal tolerance to catch bonds
-NODE_COLOR_CYCLE = ["#ecf0f1", "#b2c55f", "#d49b68", "#6fb1dd", "#c981e6", "#f1c40f", "#e67e22", "#78afe7", "#d49b68", "#b2c55f"]
-# Color mapping for different conflict types
-COLOR_MAP = {
-    "logical_alternative": "#a17570",   # Red
-    "symmetry_clash": "#75658f",       # Purple
-    "explicit": "#63aa81",             # Green
-    "geometric": "#5c849e",            # Blue
-    "valence": "#cfaf7a",              # Orange
-    "valence_geometry": "#BD729B",     # Dark Purple
+# The exclusion graph of a larger cell takes several GB; above this the figure
+# uses the grouping alone unless --exclusion-graph is given.
+GRAPH_ATOM_LIMIT = 3000
+NEAR = 1.6  # Å: partial atoms closer than this compete for the same place
+MERGE_UNITS = 6  # places that exclude each other are drawn together up to this
+MAX_COLOURED = 6  # more alternatives than this: grey most of them
+CROWD = 24  # alternatives are greyed until the coloured ones have fewer atoms
+MAX_ROWS = 4
+# Okabe-Ito, safe for colour-blind readers.
+COLOURS = ("#0072B2", "#E69F00", "#009E73", "#CC79A7", "#56B4E9", "#D55E00")
+GHOST = "#b8b8b8"
+CONTACT = "#8b0000"
+REASONS = {
+    "logical_alternative": "other PART",
+    "explicit": "other PART",
+    "symmetry_clash": "symmetry copy",
+    "implicit_sp": "same special position",
+    "geometric": "too close",
+    "overlap": "too close",
+    "valence": "too many bonds",
+    "valence_geometry": "impossible angle",
+    "crowded": "impossible angle",
+    "dropped_bond": "other alternative",
+    "assembly": "other alternative",
 }
 
-VISUAL_CUTOFF = 5
+
+def reason_text(kind: str) -> str:
+    """Plain words for a conflict type; an unknown one is shown as it is."""
+    return REASONS.get(kind, str(kind))
 
 
-def get_element_radius(label):
-    match = re.match(r"([A-Z][a-z]?)", label)
-    if match:
-        el = match.group(1)
-        # Try to import from constants, fallback to local definition if needed
-        try:
-            from molcrys_kit.constants.config import BONDING_CONFIG
+@dataclass
+class Unit:
+    """The atoms of one alternative at one place."""
 
-            # Use atomic radii from constants if available
-            import json
-
-            with open(
-                os.path.join(
-                    os.path.dirname(__file__),
-                    "..",
-                    "molcrys_kit",
-                    "constants",
-                    "atomic_radii.json",
-                )
-            ) as f:
-                radii_data = json.load(f)
-            return radii_data.get(el, BONDING_CONFIG.get("DEFAULT_ATOMIC_RADIUS", 1.1))
-        except (ImportError, FileNotFoundError):
-            # Fallback covalent radii (Angstroms) - Extended to include common elements in crystal engineering
-            COVALENT_RADII = {
-                "H": 0.31,
-                "He": 0.28,
-                "Li": 1.28,
-                "Be": 0.96,
-                "B": 0.84,
-                "C": 0.76,
-                "N": 0.71,
-                "O": 0.66,
-                "F": 0.57,
-                "Ne": 0.58,
-                "Na": 1.66,
-                "Mg": 1.41,
-                "Al": 1.21,
-                "Si": 1.11,
-                "P": 1.07,
-                "S": 1.05,
-                "Cl": 1.02,
-                "Ar": 1.06,
-                "K": 2.03,
-                "Ca": 1.76,
-                "Sc": 1.90,
-                "Ti": 1.75,
-                "V": 1.64,
-                "Cr": 1.54,
-                "Mn": 1.39,
-                "Fe": 1.32,
-                "Co": 1.26,
-                "Ni": 1.24,
-                "Cu": 1.32,
-                "Zn": 1.22,
-                "Ga": 1.22,
-                "Ge": 1.20,
-                "As": 1.19,
-                "Se": 1.20,
-                "Br": 1.20,
-                "Kr": 1.16,
-                "Rb": 2.20,
-                "Sr": 1.95,
-                "Y": 1.90,
-                "Zr": 1.75,
-                "Nb": 1.64,
-                "Mo": 1.54,
-                "Ru": 1.46,
-                "Rh": 1.42,
-                "Pd": 1.39,
-                "Ag": 1.45,
-                "Cd": 1.44,
-                "In": 1.42,
-                "Sn": 1.39,
-                "Sb": 1.39,
-                "Te": 1.38,
-                "I": 1.39,
-                "Xe": 1.40,
-            }
-            return COVALENT_RADII.get(el, 1.1)
-    return 1.1
+    atoms: list[int]
+    occupancy: float
 
 
-def cell_parameters_to_matrix(a, b, c, alpha, beta, gamma):
-    """
-    Standard conversion from cell parameters to 3x3 matrix.
-    Aligns vector a along x-axis, b in xy-plane.
-    """
-    alpha_rad = np.radians(alpha)
-    beta_rad = np.radians(beta)
-    gamma_rad = np.radians(gamma)
+@dataclass
+class Place:
+    units: list[Unit]
+    # (unit, unit) -> {"reasons": Counter, "pairs": [(distance, atom, atom)]}
+    exclusions: dict = field(default_factory=dict)
+    elsewhere: Counter = field(default_factory=Counter)
+    copies: int = 1
 
-    # Calculate volume-related term
-    cos_alpha = np.cos(alpha_rad)
-    cos_beta = np.cos(beta_rad)
-    cos_gamma = np.cos(gamma_rad)
+    @property
+    def atoms(self) -> list[int]:
+        return [i for unit in self.units for i in unit.atoms]
 
-    v_volume = (
-        1
-        - cos_alpha**2
-        - cos_beta**2
-        - cos_gamma**2
-        + 2 * cos_alpha * cos_beta * cos_gamma
+
+@dataclass
+class Structure:
+    name: str
+    symbols: list[str]
+    labels: list[str]
+    frac: np.ndarray
+    lattice: np.ndarray
+    pbc: tuple
+    occupancy: np.ndarray
+    bonds: list[tuple[int, int, np.ndarray]]  # vector from left to right, Å
+    conflicts: dict[tuple[int, int], str]
+    places: list[Place]  # one per kind
+    n_places: int
+    empty_sites: int
+    used_graph: bool
+
+    def vector(self, left: int, right: int) -> np.ndarray:
+        """Shortest vector from ``left`` to ``right`` in Å."""
+        delta = self.frac[right] - self.frac[left]
+        delta = delta - np.round(delta) * np.asarray(self.pbc, dtype=float)
+        return delta @ self.lattice
+
+    def distance(self, left: int, right: int) -> float:
+        return float(np.linalg.norm(self.vector(left, right)))
+
+
+def analyse(path: str | Path, use_graph: bool | None = None) -> Structure:
+    """Read a CIF and sort its disorder into places and alternatives."""
+    info = scan_cif_disorder(str(path))
+    lattice = np.asarray(info.lattice_matrix, dtype=float)
+    frac = np.asarray(info.frac_coords, dtype=float)
+    occupancy = np.asarray(info.occupancies, dtype=float)
+    symbols = ["H" if s == "D" else s for s in info.symbols]
+    n = len(symbols)
+    pbc = tuple(getattr(info, "pbc", None) or (True, True, True))
+    grouping = group_disorder(info)
+    if use_graph is None:
+        use_graph = n <= GRAPH_ATOM_LIMIT
+    conflicts: dict[tuple[int, int], str] = {
+        (c.left, c.right): c.kind for c in grouping.conflicts
+    }
+    if use_graph:
+        # "dropped_bond" only says two atoms do not bond; whether they exclude
+        # each other is the graph's decision.
+        conflicts = {k: v for k, v in conflicts.items() if v != "dropped_bond"}
+        graph = DisorderGraphBuilder(info, lattice).build()
+        for u, v, data in graph.edges(data=True):
+            conflicts[(min(u, v), max(u, v))] = data.get("conflict_type", "unknown")
+
+    bonds = []
+    for bond in grouping.bonds:
+        delta = frac[bond.right] + np.asarray(bond.right_image_shift) - frac[bond.left]
+        bonds.append((bond.left, bond.right, delta @ lattice))
+
+    structure = Structure(
+        name=Path(path).stem,
+        symbols=symbols,
+        labels=[str(label).split("_")[0] for label in info.labels],
+        frac=frac,
+        lattice=lattice,
+        pbc=pbc,
+        occupancy=occupancy,
+        bonds=bonds,
+        conflicts=conflicts,
+        places=[],
+        n_places=0,
+        empty_sites=int((occupancy < 5e-4).sum()),
+        used_graph=use_graph,
     )
-
-    # Check for invalid cell parameters (can happen in incomplete CIFs)
-    if v_volume < 0:
-        raise ValueError(
-            "Invalid cell parameters - volume calculation resulted in negative value"
-        )
-
-    val = np.sqrt(v_volume)
-
-    # Construct lattice matrix
-    matrix = np.zeros((3, 3))
-    matrix[0, :] = [a, 0.0, 0.0]
-    matrix[1, :] = [b * cos_gamma, b * np.sin(gamma_rad), 0.0]
-    matrix[2, 0] = c * cos_beta
-    matrix[2, 1] = c * (cos_alpha - cos_beta * cos_gamma) / np.sin(gamma_rad)
-    matrix[2, 2] = c * val / np.sin(gamma_rad)
-
-    return matrix
+    _find_places(structure, grouping)
+    return structure
 
 
-def parse_lattice_from_cif(cif_path):
-    """
-    Manually parses cell parameters to avoid Pymatgen normalization issues.
-    """
-    params = {}
-    with open(cif_path, "r") as f:
-        for line in f:
-            line = line.strip()
-            # Remove comments
-            line = line.split("#")[0]
-            if not line:
-                continue
-
-            # Handle simple parameter lines - CIF format has values in the second column
-            if "_cell_length_a" in line:
-                values = line.split()
-                if len(values) >= 2:
-                    param_value = re.sub(r"\([^)]*\)", "", values[1])
-                    params["a"] = float(param_value)
-            elif "_cell_length_b" in line:
-                values = line.split()
-                if len(values) >= 2:
-                    param_value = re.sub(r"\([^)]*\)", "", values[1])
-                    params["b"] = float(param_value)
-            elif "_cell_length_c" in line:
-                values = line.split()
-                if len(values) >= 2:
-                    param_value = re.sub(r"\([^)]*\)", "", values[1])
-                    params["c"] = float(param_value)
-            elif "_cell_angle_alpha" in line:
-                values = line.split()
-                if len(values) >= 2:
-                    param_value = re.sub(r"\([^)]*\)", "", values[1])
-                    params["alpha"] = float(param_value)
-            elif "_cell_angle_beta" in line:
-                values = line.split()
-                if len(values) >= 2:
-                    param_value = re.sub(r"\([^)]*\)", "", values[1])
-                    params["beta"] = float(param_value)
-            elif "_cell_angle_gamma" in line:
-                values = line.split()
-                if len(values) >= 2:
-                    param_value = re.sub(r"\([^)]*\)", "", values[1])
-                    params["gamma"] = float(param_value)
-
-    if len(params) < 6:
-        raise ValueError(
-            f"Could not parse all 6 cell parameters from CIF {cif_path}. Found: {list(params.keys())}"
-        )
-
-    return cell_parameters_to_matrix(
-        params["a"],
-        params["b"],
-        params["c"],
-        params["alpha"],
-        params["beta"],
-        params["gamma"],
-    )
-
-
-def get_projection_matrix(lattice_matrix, view_axis="a"):
-    """
-    Generate a rotation matrix to project the crystal onto a specific plane.
-
-    Parameters:
-    -----------
-    lattice_matrix : np.ndarray
-        3x3 matrix of lattice vectors [a, b, c]
-    view_axis : str
-        The axis to look along ('a', 'b', or 'c').
-        - 'c': View along c (Show ab plane) -> Default behavior
-        - 'b': View along b (Show ac plane) -> Your request
-        - 'a': View along a (Show bc plane)
-    """
-    a_vec = lattice_matrix[0]
-    b_vec = lattice_matrix[1]
-    c_vec = lattice_matrix[2]
-
-    # Decide which vectors align to Screen X and Screen Y
-    if view_axis == "c":
-        # View along c: a -> X, b -> Y (approx)
-        u_vec = a_vec
-        v_vec = b_vec
-    elif view_axis == "b":
-        # View along b: a -> X, c -> Y (approx)
-        u_vec = a_vec
-        v_vec = c_vec
-    elif view_axis == "a":
-        # View along a: b -> X, c -> Y (approx)
-        u_vec = b_vec
-        v_vec = c_vec
-    else:
-        raise ValueError("view_axis must be 'a', 'b', or 'c'")
-
-    # Construct orthogonal basis for the screen
-    # 1. Align first vector (u) to Screen X
-    u_norm = u_vec / np.linalg.norm(u_vec)
-
-    # 2. Project second vector (v) to Screen XY plane (remove component along u)
-    v_proj = v_vec - np.dot(v_vec, u_norm) * u_norm
-
-    # Handle degenerate case (should not happen for valid unit cells)
-    if np.linalg.norm(v_proj) < 1e-6:
-        v_perp = np.array([0, 1, 0])
-    else:
-        v_perp = v_proj / np.linalg.norm(v_proj)
-
-    # 3. Third vector is the viewing direction (Screen Z)
-    w_norm = np.cross(u_norm, v_perp)
-    w_norm = w_norm / np.linalg.norm(w_norm)
-
-    # Return 3x3 rotation matrix
-    # Rows are the new basis vectors (X, Y, Z)
-    return np.array([u_norm, v_perp, w_norm])
-
-
-def mic_displacement(frac_u, frac_v):
-    """Calculate Minimum Image displacement vector in fractional coordinates."""
-    diff = frac_u - frac_v
-    # Round to nearest integer to find the closest image
-    image_shift = np.round(diff)
-    return diff - image_shift, image_shift
-
-
-def infer_bonds_pbc(graph, lattice_matrix):
-    """
-    Detect chemical bonds using vectorized numpy operations for high performance.
-    (Optimized replacement for the previous O(N^2) loop)
-    """
-    nodes = list(graph.nodes(data=True))
-    n_nodes = len(nodes)
-    if n_nodes == 0:
-        return []
-
-    # 1. 预处理数据 (Pre-fetch data to avoiding loop lookups)
-    node_indices = [n for n, _ in nodes]
-    frac_coords = np.array([d.get("frac_coord", [0.0, 0.0, 0.0]) for _, d in nodes])
-    disorder_groups = np.array([d.get("disorder_group", 0) for _, d in nodes])
-    radii = np.array([get_element_radius(d.get("label", "")) for _, d in nodes])
-
-    # 2. 向量化计算距离矩阵 (Vectorized Distance Calculation)
-    frac_diffs = frac_coords[:, np.newaxis, :] - frac_coords[np.newaxis, :, :]
-    frac_diffs -= np.round(frac_diffs)
-    cart_diffs = np.dot(frac_diffs, lattice_matrix)
-    dist_matrix = np.linalg.norm(cart_diffs, axis=2)
-
-    # 3. 向量化构建判断掩码 (Vectorized Logic Masks)
-    radii_sum = radii[:, np.newaxis] + radii[np.newaxis, :]
-    dist_mask = dist_matrix < (radii_sum * BOND_TOLERANCE)
-
-    g_matrix_i = disorder_groups[:, np.newaxis]
-    g_matrix_j = disorder_groups[np.newaxis, :]
-    group_mask = (g_matrix_i == 0) | (g_matrix_j == 0) | (g_matrix_i == g_matrix_j)
-
-    triu_mask = np.triu(np.ones((n_nodes, n_nodes), dtype=bool), k=1)
-
-    # 4. 综合所有条件
-    final_mask = dist_mask & group_mask & triu_mask
-
-    # 5. 提取结果
-    bond_indices = np.argwhere(final_mask)
-    bonds = [(node_indices[i], node_indices[j]) for i, j in bond_indices]
-
-    return bonds
-
-
-def unwrap_molecular_coordinates(graph, lattice_matrix):
-    """
-    Traverses the chemical bond network to 'unwrap' coordinates AND
-    aligns disjoint components (disorder parts) to the same location.
-    Returns:
-        pos: 2D projected coordinates for plotting
-        bonds: valid chemical bonds
-        unwrapped_frac_coords: 3D fractional coordinates (for distance calc)
-    """
-    # 1. Infer bonds to establish connectivity
-    bonds = infer_bonds_pbc(graph, lattice_matrix)
-
-    # 2. Build a temporary graph for traversal
-    bond_graph = nx.Graph()
-    bond_graph.add_nodes_from(graph.nodes(data=True))
-    bond_graph.add_edges_from(bonds)
-
-    # 3. Component Processing
-    unwrapped_frac_coords = {}
-    visited = set()
-
-    # Get all connected components
-    components = list(nx.connected_components(bond_graph))
-
-    # Process each component separately without forcing alignment to an anchor
-    for comp in components:
-        comp_list = list(comp)
-        root = comp_list[0]
-
-        # --- Internal Unwrapping (BFS) ---
-        if "frac_coord" not in graph.nodes[root]:
+def _find_places(s: Structure, grouping) -> None:
+    keys = {}
+    for i, site in enumerate(grouping.sites):
+        if s.occupancy[i] < 5e-4:
             continue
+        if site.assembly_id is not None or s.occupancy[i] < 0.999:
+            keys[i] = (site.assembly_id, site.alternative_id)
 
-        comp_coords = {}
-        comp_coords[root] = graph.nodes[root]["frac_coord"].copy()
-
-        queue = [root]
-        comp_visited = {root}
-
-        while queue:
-            parent = queue.pop(0)
-            parent_frac = comp_coords[parent]
-
-            for neighbor in bond_graph.neighbors(parent):
-                if neighbor in comp and neighbor not in comp_visited:
-                    if "frac_coord" not in graph.nodes[neighbor]:
-                        continue
-
-                    neigh_raw_frac = graph.nodes[neighbor]["frac_coord"]
-
-                    shift = np.round(neigh_raw_frac - parent_frac)
-                    unwrapped_frac = neigh_raw_frac - shift
-
-                    comp_coords[neighbor] = unwrapped_frac
-                    comp_visited.add(neighbor)
-                    queue.append(neighbor)
-
-        # Apply the unwrapped coordinates for this component directly
-        for node, coords in comp_coords.items():
-            unwrapped_frac_coords[node] = coords
-
-    # 4. Project to 2D Cartesian
-    rot_matrix = get_projection_matrix(lattice_matrix)
-    pos = {}
-
-    # Center the final plot
-    if unwrapped_frac_coords:
-        all_coords = np.array(list(unwrapped_frac_coords.values()))
-        center_frac = np.mean(all_coords, axis=0)
-    else:
-        center_frac = np.array([0.5, 0.5, 0.5])
-
-    for n in graph.nodes():
-        if n in unwrapped_frac_coords:
-            frac = unwrapped_frac_coords[n] - center_frac
-            cart = np.dot(frac, lattice_matrix)
-            aligned = np.dot(rot_matrix, cart)
-            pos[n] = (aligned[0], aligned[1])
-        else:
-            pos[n] = (np.random.rand(), np.random.rand())
-
-    # Return also the 3D coordinates for distance calculation
-    return pos, bonds, unwrapped_frac_coords
-
-
-def get_node_color(disorder_group):
-    """Get the color for a node based on its disorder group."""
-    if disorder_group < len(NODE_COLOR_CYCLE):
-        return NODE_COLOR_CYCLE[disorder_group]
-    return NODE_COLOR_CYCLE[disorder_group % len(NODE_COLOR_CYCLE)]
-
-
-def get_node_label(disorder_group):
-    """Get the label for a node based on its disorder group."""
-    if disorder_group == 0:
-        return "Main Scaffold"
-    return f"Disorder Group {disorder_group}"
-
-
-def get_edge_linestyle(conflict_type):
-    """Get the linestyle for an edge based on its conflict type."""
-    if conflict_type == "logical_alternative":
-        return "dashed"
-    elif conflict_type == "symmetry_clash":
-        return (0, (1, 1))  # Dotted pattern
-    return "solid"
-
-
-def plot_unwrapped_graph(graph, lattice_matrix, title, filename):
-    fig = plt.figure(figsize=(8, 6))  # Assign figure to variable
-    fig.patch.set_facecolor("white")  # White background for publication
-
-    # --- Step 1: Unwrap Coordinates (Base Component) ---
-    start_time = time()
-    # 获取基础的一份unwrap坐标
-    base_pos, valid_bonds, unwrapped_3d = unwrap_molecular_coordinates(graph, lattice_matrix)
-    end_time = time()
-    print(f"Unwrapping took {end_time - start_time:.2f} seconds")
-
-    # --- Step 2: Prepare for Periodic Replication ---
-    # 获取投影矩阵
-    rot_matrix = get_projection_matrix(lattice_matrix)
-    
-    # 计算晶格矢量在2D屏幕上的投影向量
-    # lattice_matrix rows are a, b, c vectors
-    vec_a_proj = np.dot(rot_matrix, lattice_matrix[0])[:2]
-    vec_b_proj = np.dot(rot_matrix, lattice_matrix[1])[:2]
-    vec_c_proj = np.dot(rot_matrix, lattice_matrix[2])[:2]
-
-    # 定义要绘制的副本范围 (Replicas)
-    # 对于3D框架，通常绘制 2x2 或 3x3 的区域能体现出连通性
-    # 这里使用 [-1, 0, 1] 可以绘制 3x3 的区域，或者仅用 [0, 1] 绘制 2x2
-    # ZIF-8 等立方晶系通常在 xy 平面平铺即可
-    x_range = range(-1, 1) # 修改这里控制横向副本数，例如 range(0, 2)
-    y_range = range(-1, 1) # 修改这里控制纵向副本数
-    z_range = range(-1, 1)         # 投影方向通常不需要堆叠
-
-    # 预处理：计算那些边是视觉上有效的（在基础坐标系中计算一次即可）
-    # 避免在循环中重复计算距离
-    visible_bond_edges = []
-    if valid_bonds:
-        for u, v in valid_bonds:
-            if u in unwrapped_3d and v in unwrapped_3d:
-                frac_diff = unwrapped_3d[u] - unwrapped_3d[v]
-                cart_dist = np.linalg.norm(np.dot(frac_diff, lattice_matrix))
-                if cart_dist < VISUAL_CUTOFF:
-                    visible_bond_edges.append((u, v))
-
-    # 预处理：Conflict Edges 分组
-    edges = graph.edges(data=True)
-    edges_by_type = {}
-    for u, v, d in edges:
-        conflict_type = d.get("conflict_type", "unknown")
-        # 同样做一次截断检查
-        if u in unwrapped_3d and v in unwrapped_3d:
-            frac_u = unwrapped_3d[u]
-            frac_v = unwrapped_3d[v]
-            cart_dist = np.linalg.norm(np.dot(frac_u - frac_v, lattice_matrix))
-            if cart_dist > VISUAL_CUTOFF:
-                continue
-        if conflict_type not in edges_by_type:
-            edges_by_type[conflict_type] = []
-        edges_by_type[conflict_type].append((u, v))
-
-    # 预处理：节点颜色和大小
-    node_colors = []
-    labels = {}
-    node_sizes = []
-    base_size = 50 
-    disorder_groups = set()
-    for n in graph.nodes():
-        group = graph.nodes[n].get("disorder_group", 0)
-        disorder_groups.add(group)
-        lbl = str(graph.nodes[n].get("label", str(n)))
-        labels[n] = lbl.split("_")[0]
-        node_sizes.append(base_size)
-        node_colors.append(get_node_color(group))
-
-    # --- Step 3: Drawing Loop (The "Copies" Logic) ---
-    # 遍历每一个平移向量，重复绘制整个图
-    for ix in x_range:
-        for iy in y_range:
-            for iz in z_range:
-                # 计算当前副本的屏幕偏移量
-                screen_shift = (ix * vec_a_proj) + (iy * vec_b_proj) + (iz * vec_c_proj)
-                
-                # 生成当前副本的坐标 pos
-                current_pos = {n: p + screen_shift for n, p in base_pos.items()}
-
-                # A. 绘制化学键 (Background)
-                if visible_bond_edges:
-                    nx.draw_networkx_edges(
-                        graph, current_pos,
-                        edgelist=visible_bond_edges,
-                        edge_color=BOND_COLOR,
-                        width=4.0, alpha=0.3
-                    )
-
-                # B. 绘制冲突边 (Conflict Edges)
-                for conflict_type, specific_edges in edges_by_type.items():
-                    if conflict_type in COLOR_MAP:
-                        color = COLOR_MAP[conflict_type]
-                        linestyle = get_edge_linestyle(conflict_type)
-                        nx.draw_networkx_edges(
-                            graph,
-                            current_pos,
-                            edgelist=specific_edges,
-                            edge_color=color,
-                            width=2.0,
-                            alpha=0.8,
-                            style=linestyle,
-                            connectionstyle="arc3,rad=0.2",
-                        )
-
-                # C. 绘制节点
-                nx.draw_networkx_nodes(
-                    graph,
-                    current_pos,
-                    node_color=node_colors,
-                    edgecolors=BOND_COLOR,
-                    linewidths=1,
-                    node_size=node_sizes,
-                )
-                
-                # Optional: Labels (建议只在中心副本绘制，防止太乱，或者全部绘制)
-                if ix == 0 and iy == 0 and len(graph.nodes) < 50:
-                     nx.draw_networkx_labels(graph, current_pos, labels, font_size=8, font_weight="bold")
-
-    # --- Step 4: Legend (Draw Once) ---
-    # (保持原有的 Legend 代码不变)
-    from matplotlib.lines import Line2D
-
-    node_legend_elements = []
-    for group in sorted(list(disorder_groups)):
-        color = get_node_color(group)
-        label = get_node_label(group)
-        node_legend_elements.append(
-            Line2D([0], [0], marker="o", color="w", markerfacecolor=color,
-                   markersize=10, label=label, markeredgecolor=BOND_COLOR, markeredgewidth=1.5)
-        )
-
-    edge_legend_elements = [
-        Line2D([0], [0], color=BOND_COLOR, lw=4, alpha=0.3, label="Chemical Bond")
+    # A place: atoms of one assembly that compete or share an ordered atom.
+    joined = nx.Graph()
+    joined.add_nodes_from(keys)
+    anchored = defaultdict(list)  # (ordered atom, assembly) -> partial atoms
+    for left, right, _ in s.bonds:
+        if left in keys and right in keys:
+            if keys[left][0] == keys[right][0]:
+                joined.add_edge(left, right)
+            continue
+        for centre, other in ((left, right), (right, left)):
+            beside = other in keys and centre not in keys
+            if beside and not is_metal_element(s.symbols[centre]):
+                anchored[centre, keys[other][0]].append(other)
+    for members in anchored.values():
+        nx.add_path(joined, members)
+    near = [
+        pair
+        for pair in s.conflicts
+        if pair[0] in keys and pair[1] in keys and s.distance(*pair) < NEAR
     ]
-    present_conflicts = set(edges_by_type.keys())
-    for conflict_type, col in COLOR_MAP.items():
-        if conflict_type in present_conflicts:
-            linestyle = get_edge_linestyle(conflict_type)
-            edge_legend_elements.append(
-                Line2D([0], [0], color=col, lw=2, alpha=0.8, 
-                       label=conflict_type.replace("_", " ").title(), linestyle=linestyle)
-            )
+    joined.add_edges_from((u, v) for u, v in near if keys[u][0] == keys[v][0])
+    groups = [sorted(c) for c in nx.connected_components(joined)]
 
-    all_legend_elements = node_legend_elements + edge_legend_elements
+    # Put small places that exclude each other into one picture.
+    where = {i: k for k, atoms in enumerate(groups) for i in atoms}
+    parent = list(range(len(groups)))
+    units = [{keys[i] for i in atoms} for atoms in groups]
 
-    plt.title(title, fontsize=16)
-    plt.axis("equal")
-    plt.axis("off")
+    def root(k):
+        while parent[k] != k:
+            k = parent[k] = parent[parent[k]]
+        return k
 
-    plt.legend(
-        handles=all_legend_elements,
-        loc="lower center",
-        frameon=False,
-        fontsize=12,
-        bbox_to_anchor=(0.5, -0.1), #稍微下移一点
-        ncol=3, # 稍微增加列数
+    for u, v in near:
+        a, b = root(where[u]), root(where[v])
+        if a != b and len(units[a] | units[b]) <= MERGE_UNITS:
+            parent[b] = a
+            units[a] |= units[b]
+    merged = defaultdict(list)
+    for k, atoms in enumerate(groups):
+        merged[root(k)].extend(atoms)
+
+    places, where = [], {}
+    for atoms in sorted(merged.values(), key=min):
+        by_key = defaultdict(list)
+        for i in sorted(atoms):
+            by_key[keys[i]].append(i)
+        members = sorted(by_key.items(), key=lambda item: min(item[1]))
+        place = Place([Unit(a, float(np.mean(s.occupancy[a]))) for _, a in members])
+        for u, (_, a) in enumerate(members):
+            for i in a:
+                where[i] = (len(places), u)
+        if not s.used_graph:
+            # Without the graph, alternatives of one assembly exclude each other.
+            for (u, (ku, _)), (v, (kv, _)) in combinations(enumerate(members), 2):
+                if ku[0] is not None and ku[0] == kv[0]:
+                    _exclusion(place, u, v)["reasons"]["assembly"] += 0
+        places.append(place)
+
+    for (i, j), kind in s.conflicts.items():
+        if i not in where or j not in where:
+            continue
+        (p, u), (q, v) = where[i], where[j]
+        if p != q:
+            if s.distance(i, j) < NEAR:
+                places[p].elsewhere[kind] += 1
+                places[q].elsewhere[kind] += 1
+        elif u != v:
+            if not s.used_graph and kind == "dropped_bond":
+                kind = "assembly"
+            entry = _exclusion(places[p], u, v)
+            entry["reasons"][kind] += 1
+            # Only the closest few are drawn: keep a heap of the farthest.
+            heapq.heappush(entry["pairs"], (-s.distance(i, j), i, j))
+            if len(entry["pairs"]) > 3:
+                heapq.heappop(entry["pairs"])
+    for place in places:
+        for entry in place.exclusions.values():
+            entry["pairs"] = sorted((-d, i, j) for d, i, j in entry["pairs"])
+
+    kinds: dict = {}
+    for place in places:
+        signature = (
+            tuple(
+                sorted(
+                    (formula(s, unit.atoms), round(unit.occupancy, 2))
+                    for unit in place.units
+                )
+            ),
+            len(place.exclusions),
+        )
+        if signature in kinds:
+            kinds[signature].copies += 1
+        else:
+            kinds[signature] = place
+    # Real choices first, the largest first.
+    s.places = sorted(
+        kinds.values(),
+        key=lambda p: (len(p.units) == 1, -len(p.atoms) * p.copies),
+    )
+    s.n_places = len(places)
+
+
+def _exclusion(place: Place, u: int, v: int) -> dict:
+    return place.exclusions.setdefault(
+        (min(u, v), max(u, v)), {"reasons": Counter(), "pairs": []}
     )
 
-    plt.tight_layout()
-    plt.savefig(filename, dpi=300, facecolor="white", bbox_inches="tight")
-    plt.close()
 
-def main():
-    input_files = []
-    input_files.extend(
-        [
-            "examples/ZIF-8.cif",
-            "examples/1-HTP.cif",
-            "examples/PAP-M5.cif",
-            "examples/PAP-H4.cif",
-            "examples/DAP-4.cif",
-            "examples/EAP-8.cif",
-            "examples/DAN-2.cif",
-        ]
-    )
-    input_files.extend(glob.glob("examples/TIL*.cif"))
-    input_files.extend(glob.glob("examples/1_*.cif"))
+def formula(s: Structure, atoms) -> str:
+    counts = Counter(s.symbols[i] for i in atoms)
+    order = sorted(counts, key=lambda e: (e != "C", e != "H", e))
+    return "".join(f"{e}{counts[e] if counts[e] > 1 else ''}" for e in order)
 
-    output_dir = Path("output/graph_viz_unwrapped")
-    output_dir.mkdir(parents=True, exist_ok=True)
 
-    for cif_file in input_files:
-        if not os.path.exists(cif_file):
+def most_together(place: Place) -> int:
+    """The most alternatives of the place that no exclusion keeps apart."""
+    graph = nx.Graph()
+    graph.add_nodes_from(range(len(place.units)))
+    graph.add_edges_from(place.exclusions)
+    if graph.number_of_nodes() > 40:
+        return len(nx.maximal_independent_set(graph, seed=0))
+    return max(len(c) for c in nx.find_cliques(nx.complement(graph)))
+
+
+def choice_text(place: Place) -> str:
+    n = len(place.units)
+    total = sum(unit.occupancy for unit in place.units)
+    if n == 1:
+        return f"present or absent (occupancy {total:.2f})"
+    most = most_together(place)
+    if most == 1:
+        text = f"pick 1 of {n}"
+    else:
+        text = f"at most {most} of these {n} together"
+    return f"{text} (occupancies add to {total:.2f})"
+
+
+def shown_units(place: Place) -> list[int]:
+    """The alternatives that get a colour.
+
+    All of them when that stays readable, otherwise a few that exclude each
+    other; the rest are drawn as grey dots.
+    """
+    n = len(place.units)
+    size = max(len(unit.atoms) for unit in place.units)
+    room = min(n if n <= MAX_COLOURED else 3, max(2, CROWD // size))
+    if room >= n:
+        return list(range(n))
+    chosen = [0]
+    for u in range(1, n):
+        if all((v, u) in place.exclusions for v in chosen):
+            chosen.append(u)
+        if len(chosen) == room:
+            break
+    return chosen
+
+
+def layout(s: Structure, place: Place, shown: list[int]):
+    """Unwrapped positions of the shown atoms and their ordered neighbours."""
+    core = [i for u in shown for i in place.units[u].atoms]
+    partial = set(place.atoms)
+    neighbours = defaultdict(list)
+    for left, right, vector in s.bonds:
+        neighbours[left].append((right, vector))
+        neighbours[right].append((left, -vector))
+    ordered, frontier = set(), set(core)
+    for _ in range(2):
+        frontier = {
+            j
+            for i in frontier
+            for j, _ in neighbours[i]
+            if s.occupancy[j] >= 0.999 and j not in partial and j not in ordered
+        }
+        if len(ordered) + len(frontier) > 40 and ordered:
+            break
+        ordered |= frontier
+    atoms = set(core) | ordered
+
+    # Grow from one atom along the shortest links, so molecules stay whole.
+    links = defaultdict(list)
+    for i in atoms:
+        links[i] = [(j, v) for j, v in neighbours[i] if j in atoms]
+    for i, j in s.conflicts:
+        if i in atoms and j in atoms:
+            vector = s.vector(i, j)
+            if np.linalg.norm(vector) < NEAR:
+                links[i].append((j, vector))
+                links[j].append((i, -vector))
+    positions: dict[int, np.ndarray] = {}
+    for seed in sorted(ordered) + core:
+        if seed in positions:
             continue
-        print(f"Processing {cif_file}...")
+        if positions:
+            anchor = next(iter(positions))
+            start = positions[anchor] + s.vector(anchor, seed)
+        else:
+            start = s.frac[seed] @ s.lattice
+        queue = [(0.0, seed, 0, start)]
+        order = 0
+        while queue:
+            _, i, _, position = heapq.heappop(queue)
+            if i in positions:
+                continue
+            positions[i] = position
+            for j, vector in links[i]:
+                if j not in positions:
+                    order += 1
+                    length = float(np.linalg.norm(vector))
+                    heapq.heappush(queue, (length, j, order, position + vector))
+    return core, sorted(ordered), positions
 
-        try:
-            # Replace Pymatgen lattice parsing with manual CIF parsing
-            lattice = parse_lattice_from_cif(cif_file)
-            info = scan_cif_disorder(cif_file)
 
-            builder = DisorderGraphBuilder(info, lattice)
+def screen_axes(points: np.ndarray, lattice: np.ndarray, view: str) -> np.ndarray:
+    """Two screen axes (rows) for looking along a cell axis or the clearest way."""
+    centred = points - points.mean(axis=0)
+    if view != "best":
+        directions = [lattice["abc".index(view)]]
+    else:
+        k = np.arange(240) + 0.5
+        z = k / 240
+        angle = k * np.pi * (3 - np.sqrt(5))
+        r = np.sqrt(1 - z**2)
+        directions = np.c_[r * np.cos(angle), r * np.sin(angle), z]
+    sample = centred
+    if len(sample) > 60:
+        sample = sample[np.linspace(0, len(sample) - 1, 60).astype(int)]
+    delta = (sample[:, None] - sample[None, :])[np.triu_indices(len(sample), 1)]
+    best, chosen = -1.0, None
+    for direction in directions:
+        w = direction / np.linalg.norm(direction)
+        flat = delta - np.outer(delta @ w, w)
+        # Count how far apart atoms look, up to a marker's width.
+        score = np.minimum(np.linalg.norm(flat, axis=1), 1.2).sum()
+        if score > best:
+            best, chosen = score, w
+    flat = centred - np.outer(centred @ chosen, chosen)
+    u = np.linalg.svd(flat, full_matrices=False)[2][0]
+    return np.array([u, np.cross(chosen, u)])
 
-            # --- BUILDER STRATEGY ---
-            builder.build()
 
-            plot_unwrapped_graph(
-                builder.graph,
-                lattice,
-                f"{Path(cif_file).stem} - Unwrapped Molecular View",
-                output_dir / f"{Path(cif_file).stem}_unwrapped.png",
+def _letters(index: int) -> str:
+    return chr(ord("A") + index) if index < 26 else str(index + 1)
+
+
+def draw_place(ax, s: Structure, place: Place, view: str) -> None:
+    shown = shown_units(place)
+    core, ordered, positions = layout(s, place, shown)
+    everything = core + ordered
+    points = np.array([positions[i] for i in everything])
+    axes = screen_axes(points, s.lattice, view)
+    xy = {i: axes @ (positions[i] - points.mean(axis=0)) for i in everything}
+    unit_of = {i: u for u in shown for i in place.units[u].atoms}
+
+    present = set(everything)
+    for left, right, vector in s.bonds:
+        if left not in present or right not in present:
+            continue
+        # Skip the image of a bond that is not the one drawn.
+        if np.linalg.norm(positions[right] - positions[left] - vector) > 0.1:
+            continue
+        units = {unit_of.get(left), unit_of.get(right)} - {None}
+        colour = COLOURS[shown.index(units.pop()) % 6] if units else "#777777"
+        ax.plot(*zip(xy[left], xy[right]), color=colour, lw=2.5, zorder=1)
+
+    # Alternatives that are not coloured, as faint dots.
+    ghosts = []
+    for u, unit in enumerate(place.units):
+        if u not in shown:
+            for i in unit.atoms:
+                anchor = min(core, key=lambda j: s.distance(j, i))
+                ghosts.append(
+                    axes @ (positions[anchor] + s.vector(anchor, i) - points.mean(0))
+                )
+    if ghosts:
+        ax.scatter(*np.array(ghosts).T, s=12, color=GHOST, zorder=0)
+
+    for i in ordered:
+        small = s.symbols[i] == "H"
+        ax.scatter(*xy[i], s=80 if small else 260, c="#dddddd", ec="#555555", zorder=2)
+        if not small:
+            ax.text(
+                *xy[i], s.symbols[i], ha="center", va="center", fontsize=7, zorder=3
             )
-        except Exception as e:
-            print(f"Error processing {cif_file}: {e}")
+    # Later alternatives are smaller, so coincident atoms both stay visible.
+    for rank, u in enumerate(shown):
+        for i in place.units[u].atoms:
+            size = (110 if s.symbols[i] == "H" else 280) * (1 - 0.11 * rank)
+            ax.scatter(
+                *xy[i], s=size, c=COLOURS[rank % 6], ec="white", lw=1, zorder=4 + rank
+            )
+
+    # Labels: atoms that look coincident share one.
+    heavy = [i for i in core if s.symbols[i] != "H"]
+    named = heavy if len(core) > 14 and heavy else core
+    if len(named) > 24:
+        named = [i for i in named if unit_of[i] == shown[0]]
+    spots: list[tuple[np.ndarray, list[int]]] = []
+    for i in named:
+        for spot, members in spots:
+            if np.linalg.norm(spot - xy[i]) < 0.3:
+                members.append(i)
+                break
+        else:
+            spots.append((xy[i], [i]))
+    written: set[str] = set()
+    for spot, members in spots:
+        names: dict[str, list[str]] = defaultdict(list)
+        for i in members:
+            letter = _letters(shown.index(unit_of[i]))
+            if letter not in names[s.labels[i]]:
+                names[s.labels[i]].append(letter)
+        text = "\n".join(
+            f"{name} ({'/'.join(letters)})" for name, letters in list(names.items())[:3]
+        )
+        # Symmetry copies repeat names; a large picture writes each once.
+        if len(core) > 14 and text in written:
             continue
+        written.add(text)
+        ax.annotate(
+            text,
+            spot,
+            xytext=(7, 7),
+            textcoords="offset points",
+            fontsize=7.5,
+            zorder=30,
+            bbox={
+                "boxstyle": "round,pad=0.1",
+                "fc": "white",
+                "ec": "none",
+                "alpha": 0.75,
+            },
+        )
+
+    lines = []
+    for (u, v), entry in place.exclusions.items():
+        if u in shown and v in shown and entry["pairs"]:
+            lines.append(entry["pairs"][0])
+    drawn: list[np.ndarray] = []
+    for distance, i, j in sorted(lines):
+        start = xy[i]
+        end = start + axes @ s.vector(i, j)
+        if np.linalg.norm(end - xy[j]) > 0.1:  # the drawn image is another one
+            end = xy[j]
+            distance = float(np.linalg.norm(positions[j] - positions[i]))
+        middle = (start + end) / 2
+        # One line per spot, so that the distances stay legible.
+        if len(drawn) == 4 or any(np.linalg.norm(middle - m) < 0.5 for m in drawn):
+            continue
+        drawn.append(middle)
+        ax.plot(*zip(start, end), color=CONTACT, ls=(0, (3, 2)), lw=1.3, zorder=20)
+        ax.text(
+            *middle,
+            f"{distance:.2f} Å",
+            color=CONTACT,
+            fontsize=7.5,
+            ha="center",
+            va="center",
+            zorder=25,
+            bbox={"boxstyle": "round,pad=0.1", "fc": "white", "ec": CONTACT, "lw": 0.5},
+        )
+    ax.set_aspect("equal", adjustable="datalim")
+    ax.margins(0.12)
+    ax.axis("off")
+
+
+def why(counts: Counter) -> list[tuple[str, int]]:
+    """Atom pairs per plain-words reason, the commonest first."""
+    merged: Counter = Counter()
+    for kind, count in counts.items():
+        merged[reason_text(kind)] += count
+    return sorted(merged.items(), key=lambda item: (-item[1], item[0]))
+
+
+def _pairs(count: int) -> str:
+    if not count:
+        return ""
+    return f", {count} atom pair{'s' if count > 1 else ''}"
+
+
+def draw_relations(ax, s: Structure, place: Place) -> None:
+    """Which alternatives exclude each other, and why."""
+    ax.axis("off")
+    ax.set_xlim(-1.6, 1.6)
+    ax.set_ylim(-2.3, 1.7)
+    shown = shown_units(place)
+    n = len(place.units)
+    order = shown + [u for u in range(n) if u not in shown]
+    colour = {
+        u: COLOURS[rank % 6] if u in shown else "#888888"
+        for rank, u in enumerate(order)
+    }
+    listed = order if n <= MAX_COLOURED else shown
+    lines = [
+        (
+            f"●  {_letters(rank)}: {formula(s, place.units[u].atoms)}, "
+            f"occupancy {place.units[u].occupancy:.2f}"
+            + ("" if u in shown else " (grey dots)"),
+            colour[u],
+        )
+        for rank, u in enumerate(listed)
+    ]
+    if n > MAX_COLOURED:
+        lines.append((f"●  {n - len(shown)} more, grey dots", "#888888"))
+    for row, (text, shade) in enumerate(lines):
+        ax.text(-1.5, -1.25 - 0.2 * row, text, color=shade, fontsize=9)
+
+    total: Counter = Counter()
+    for entry in place.exclusions.values():
+        for kind, count in entry["reasons"].items():
+            total[kind] = total.get(kind, 0) + count
+
+    if n > MAX_COLOURED:
+        ax.text(0, 0.9, f"{n} alternatives", ha="center", fontsize=16)
+        ax.text(0, 0.35, choice_text(place).split(" (")[0], ha="center", fontsize=13)
+        text = "\n".join(text for text, _ in why(total)[:3])
+        ax.text(0, -0.1, text, ha="center", va="top", fontsize=10, color=CONTACT)
+        return
+
+    slots = 2 * np.pi * np.arange(n) / n
+    angle = np.pi / 2 + (np.pi / n if n % 2 == 0 else 0) - slots
+    spot = 0.8 * np.c_[np.cos(angle), np.sin(angle)] + [0, 0.05]
+    if n == 2:
+        spot = np.array([[-0.95, 0.35], [0.95, 0.35]])
+    if n == 1:
+        spot = np.array([[0.0, 0.35]])
+    at = {u: spot[rank] for rank, u in enumerate(order)}
+    # One line style per set of reasons, explained in the caption.
+    keys = {
+        pair: ", ".join(text for text, _ in why(entry["reasons"])[:2])
+        for pair, entry in place.exclusions.items()
+    }
+    styles = dict(zip(sorted(set(keys.values())), ("-", "--", ":", "-.") * 3))
+    for (u, v), key in keys.items():
+        ax.plot(*zip(at[u], at[v]), color=CONTACT, lw=1.6, ls=styles[key], zorder=1)
+    for rank, u in enumerate(order):
+        x, y = at[u]
+        ax.scatter(x, y, s=520, color=colour[u], zorder=3)
+        ax.text(
+            x,
+            y,
+            _letters(rank),
+            color="white",
+            weight="bold",
+            ha="center",
+            va="center",
+            zorder=4,
+        )
+    if not keys:
+        return
+    if len(styles) == 1:
+        key = next(iter(styles))
+        pairs = why(total)[0][1] // len(keys) if len(why(total)) == 1 else 0
+        caption = [f"line = never together: {key}{_pairs(pairs)}"]
+    else:
+        names = {"-": "solid", "--": "dashed", ":": "dotted", "-.": "dash-dot"}
+        caption = ["a line = never together"]
+        caption += [f"{names[style]}: {key}" for key, style in styles.items()]
+    if len(keys) < n * (n - 1) // 2:
+        caption.append("no line = can be together")
+    ax.text(
+        0,
+        1.7,
+        "\n".join(textwrap.fill(c, 50) for c in caption),
+        ha="center",
+        va="top",
+        fontsize=8.5,
+        color=CONTACT,
+    )
+
+
+def figure_places(s: Structure, view: str, only: int | None = None):
+    import matplotlib.pyplot as plt
+
+    if only is not None:
+        if not 1 <= only <= len(s.places):
+            raise SystemExit(f"--place must be between 1 and {len(s.places)}")
+        rows = [(only, s.places[only - 1])]
+    else:
+        rows = list(enumerate(s.places, 1))[:MAX_ROWS]
+    if not rows:
+        raise SystemExit(f"{s.name}: no disordered site")
+    height = 4.6 * len(rows) + 1.2
+    fig = plt.figure(figsize=(11, height))
+    grid = fig.add_gridspec(
+        len(rows),
+        2,
+        width_ratios=(1.7, 1),
+        top=1 - 1.1 / height,
+        bottom=0.35 / height,
+        left=0.02,
+        right=0.98,
+        hspace=0.18,
+    )
+    for row, (number, place) in enumerate(rows):
+        ax = fig.add_subplot(grid[row, 0])
+        draw_place(ax, s, place, view)
+        times = f"  ×{place.copies} in the cell" if place.copies > 1 else ""
+        title = f"Place {number}{times}: {choice_text(place)}"
+        if place.elsewhere:
+            text = ", ".join(t for t, _ in why(place.elsewhere)[:2])
+            title += f"\nalso excludes atoms of neighbouring places ({text})"
+        ax.set_title(title, loc="left", fontsize=11)
+        draw_relations(fig.add_subplot(grid[row, 1]), s, place)
+    fig.suptitle(
+        f"{s.name}: what cannot be present together",
+        fontsize=15,
+        y=1 - 0.2 / height,
+    )
+    notes = [
+        f"{s.n_places} disordered place{'s' if s.n_places > 1 else ''}, "
+        f"{len(s.places)} kind{'s' if len(s.places) > 1 else ''}"
+        + ("" if len(rows) == len(s.places) else f", {len(rows)} shown (--place N)"),
+        "grey = ordered neighbours; dashed = closest excluded atom pairs",
+    ]
+    if not s.used_graph:
+        notes.append("large cell: grouping only (--exclusion-graph for the full one)")
+    if s.empty_sites:
+        notes.append(f"{s.empty_sites} sites of occupancy 0 not drawn")
+    fig.text(0.5, 1 - 0.55 / height, "; ".join(notes[:2]), ha="center", fontsize=9)
+    if notes[2:]:
+        fig.text(0.5, 1 - 0.75 / height, "; ".join(notes[2:]), ha="center", fontsize=9)
+    return fig
+
+
+def figure_all_edges(s: Structure, view: str):
+    """Every excluded atom pair of the cell, as the exclusion graph holds them."""
+    import matplotlib.pyplot as plt
+    from matplotlib.collections import LineCollection
+
+    cartesian = (s.frac % 1.0) @ s.lattice
+    axes = screen_axes(cartesian, s.lattice, view)
+    xy = (cartesian - cartesian.mean(axis=0)) @ axes.T
+    fig, ax = plt.subplots(figsize=(11, 10))
+
+    def lines(pairs):
+        segments = [(xy[i], xy[i] + axes @ vector) for i, _, vector in pairs]
+        return np.array(segments).reshape(-1, 2, 2)
+
+    ax.add_collection(LineCollection(lines(s.bonds), colors="#444444", lw=1.5))
+    by_reason = defaultdict(list)
+    for (i, j), kind in s.conflicts.items():
+        if kind != "dropped_bond":
+            by_reason[reason_text(kind)].append((i, j, s.vector(i, j)))
+    for rank, (text, pairs) in enumerate(sorted(by_reason.items())):
+        ax.add_collection(
+            LineCollection(
+                lines(pairs),
+                colors=COLOURS[rank % 6],
+                lw=0.5,
+                alpha=0.5,
+                label=f"{text} ({len(pairs)} atom pairs)",
+            )
+        )
+    partial = (s.occupancy < 0.999) & (s.occupancy >= 5e-4)
+    size = np.array([get_atomic_radius(e) for e in s.symbols]) * 25
+    ax.scatter(*xy[~partial].T, s=size[~partial], c="#dddddd", ec="#555555", lw=0.5)
+    ax.scatter(*xy[partial].T, s=size[partial], c=COLOURS[1], ec="#555555", lw=0.5)
+    ax.autoscale_view()
+    ax.set_aspect("equal", adjustable="datalim")
+    ax.axis("off")
+    ax.set_title(f"{s.name}: every excluded atom pair (orange = partial site)")
+    if by_reason:
+        legend = ax.legend(loc="upper center", bbox_to_anchor=(0.5, 0), frameon=False)
+        for line in legend.get_lines():
+            line.set(linewidth=3, alpha=1)
+    return fig
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0].strip())
+    parser.add_argument("cif", type=Path)
+    parser.add_argument("-o", "--output", type=Path, help="png, pdf or svg")
+    parser.add_argument("--place", type=int, help="draw only this kind of place")
+    parser.add_argument("--all-edges", action="store_true", help="every atom pair")
+    parser.add_argument("--view", choices=("a", "b", "c", "best"), default="best")
+    parser.add_argument(
+        "--exclusion-graph",
+        action="store_true",
+        help=f"build it above {GRAPH_ATOM_LIMIT} atoms too (several GB)",
+    )
+    args = parser.parse_args(argv)
+    if not args.cif.is_file():
+        parser.error(f"no such file: {args.cif}")
+    output = args.output or Path(f"{args.cif.stem}_disorder.png")
+    if output.suffix.lower() not in (".png", ".pdf", ".svg"):
+        parser.error("the output must be a .png, .pdf or .svg file")
+
+    import matplotlib
+
+    matplotlib.use("Agg")
+    wanted = True if args.exclusion_graph or args.all_edges else None
+    structure = analyse(args.cif, use_graph=wanted)
+    if args.all_edges:
+        figure = figure_all_edges(structure, args.view)
+    else:
+        figure = figure_places(structure, args.view, args.place)
+    output.parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(output, dpi=160, facecolor="white")
+    print(f"wrote {output}")
 
 
 if __name__ == "__main__":
+    logging.getLogger("molcrys_kit").setLevel(logging.ERROR)
     main()

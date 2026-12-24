@@ -98,6 +98,10 @@ of H (within 0.12). Chosen H are written with occupancy 1.
 
 ## Validate output
 
+To see which alternatives of a CIF exclude each other, and why, run
+`python scripts/visualize_disorder_graphs.py structure.cif -o places.png`
+(needs matplotlib; `--help` lists the options).
+
 `--strict-formula` (or `strict_formula=True`) requires a parseable and
 verified `_chemical_formula_moiety` and `_cell_formula_units_Z`; it fails
 when generated candidates do not match. The default emits a warning and keeps
