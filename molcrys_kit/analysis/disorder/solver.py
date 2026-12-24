@@ -32,6 +32,7 @@ from .info import DisorderInfo
 from .diagnostics import ReplicaCompositionWarning, UnresolvedDisorderWarning
 from .provenance import DisorderProvenance, _package_version, resolve_random_seed
 from .symmetry_audit import audit_parent_symmetry
+from .split_centres import split_centres, split_faults
 from .balance import (
     SiteContacts,
     complete_hydrogens,
@@ -1423,6 +1424,7 @@ class DisorderSolver:
                 space = math.prod(len(a) for a in alternatives)
                 atoms = {i for a in alternatives for members, _w in a for i in members}
                 targets = count_targets(self, atoms)
+                targets.split = self._split_centres
 
             def draw():
                 return conserve_elements(
@@ -1500,11 +1502,14 @@ class DisorderSolver:
                 audits.append(audit)
                 if audit.respects_parent_group is not True:
                     return False
+            worst = best_tier()[:2] if any(tiers.values()) else None
+            faults, mixed, from_cif = self._departures(cleaned, check, worst)
+            if worst is not None and (faults, mixed) > worst:
+                return False
             formula_ok = not has_formula or self._is_formula_valid(cleaned)
             sound = not self._has_too_close_contact(cleaned) and (
                 not reference_nh4 or self._ammonium_count(cleaned) >= reference_nh4
             )
-            faults, mixed, from_cif = self._departures(cleaned, check)
             tier = (faults, mixed, not formula_ok, not sound)
             tier += (max(0.0, from_cif - cif_faults),)
             entry = (cleaned, self.info.frac_coords.copy(), audit)
@@ -1564,6 +1569,12 @@ class DisorderSolver:
             misses = 0 if consider(draw()) else misses + 1
         if len(tiers[ideal]) < count and not pooled:
             try_pool()
+        if alternatives and 0 < len(tiers[ideal]) < count:
+            misses = 0
+            for picked in self._tie_broken_sets(alternatives, random_seed):
+                misses = 0 if consider(picked) else misses + 1
+                if len(tiers[ideal]) >= count or misses >= self._TIE_PATIENCE:
+                    break
         self.info.frac_coords = base_coords
 
         tier = best_tier()
@@ -1610,11 +1621,58 @@ class DisorderSolver:
             )
         return chosen
 
-    def _departures(self, kept: List[int], check) -> tuple[float, int, float]:
-        """``(resolver faults, mixed places, faults of the CIF)`` of a candidate."""
+    @cached_property
+    def _split_centres(self) -> list:
+        return split_centres(self)
+
+    # Consecutive draws without a new valid state before giving up on ties.
+    _TIE_PATIENCE = 8
+
+    def _tie_broken_sets(self, alternatives, seed):
+        """``optimal`` again and again, each time breaking its ties anew.
+
+        A component with more alternatives than are kept can hold many states
+        of the same occupancy of which the list has one (ClO3 ions on special
+        positions, joined by disordered H).  Yields nothing otherwise.
+        """
+        if not any(
+            report["scan_stopped"] or report["collection_overflow"] or report["cut"]
+            for report in self._decision_search_reports
+        ):
+            return
+        rng = _random_module.Random(f"ties:{seed}")
+        while True:
+            for node in self.graph.nodes:
+                self.graph.nodes[node]["jittered"] = self.graph.nodes[node].get(
+                    "occupancy", 1.0
+                ) * (1.0 + 1e-6 * rng.random())
+            picked = self._max_weight_independent_set_by_groups(
+                graph=self.graph, weight_attr="jittered"
+            )
+            yield conserve_elements(self, sorted(picked), alternatives)
+
+    def _departures(
+        self, kept: List[int], check, worst: Optional[tuple] = None
+    ) -> tuple[float, int, float]:
+        """``(resolver faults, mixed places, faults of the CIF)`` of a candidate.
+
+        A candidate already beyond ``worst`` (faults, mixed places) on the site
+        lists alone cannot be chosen; its molecules are then not built.
+        """
         if check is None:
             return (0.0, 0, 0.0)
         findings = check.findings(kept)
+        # A centre short of its ligands, whether or not the CIF states a moiety.
+        own = float(split_faults(self._split_centres, kept))
+        from_cif = 0.0
+        for finding in findings:
+            if finding["cause"] == RESOLVER:
+                own += finding_size(finding)
+            else:
+                from_cif += finding_size(finding)
+        mixed = len(mixed_places(self.graph, self.info, kept))
+        if worst is not None and (own, mixed) > worst:
+            return (own, mixed, from_cif)
         if (
             check.declared
             and check.partial
@@ -1623,16 +1681,13 @@ class DisorderSolver:
                 f["cause"] != RESOLVER and f.get("element") != "H" for f in findings
             )
         ):
-            findings += check.molecule_findings(
-                SimpleNamespace(molecules=self._ordered_molecules(kept))
+            # Only molecules the formula does not list: all the resolver's.
+            own += sum(
+                finding_size(finding)
+                for finding in check.molecule_findings(
+                    SimpleNamespace(molecules=self._ordered_molecules(kept))
+                )
             )
-        own = from_cif = 0.0
-        for finding in findings:
-            if finding["cause"] == RESOLVER:
-                own += finding_size(finding)
-            else:
-                from_cif += finding_size(finding)
-        mixed = len(mixed_places(self.graph, self.info, kept))
         return (own, mixed, from_cif)
 
     def _enumerate_states(
@@ -1699,20 +1754,19 @@ class DisorderSolver:
         tiers: dict[tuple, list] = {}
         seen: set[tuple] = set()
         budget = None if count is None else max(8 * count, 128)
-        for tried, raw in enumerate(candidates()):
-            found = len(tiers.get(ideal, ()))
-            if count is not None and (found >= count or tried > budget):
-                break
-            # Without a sound state the changes of pairs are not worth trying.
-            if not found and tried > (limit if limit is not None else cap):
-                break
+
+        def consider(raw) -> bool:
+            """Evaluate one candidate; True if it joins its rank."""
             self.info.frac_coords = base_coords.copy()
             kept = sorted(self._postprocess_independent_set(raw))
             key = self._state_key(kept)
             if key in seen:
-                continue
+                return False
             seen.add(key)
-            faults, mixed, from_cif = self._departures(kept, check)
+            worst = min(tiers)[:2] if tiers else None
+            faults, mixed, from_cif = self._departures(kept, check, worst)
+            if worst is not None and (faults, mixed) > worst:
+                return False
             rank = (
                 faults,
                 mixed,
@@ -1724,8 +1778,24 @@ class DisorderSolver:
             tier = tiers.setdefault(rank, [])
             totals = self._selected_element_totals(kept)
             if tier and totals != tier[0][3]:
-                continue
+                return False
             tier.append((kept, self.info.frac_coords.copy(), rank[2], totals))
+            return True
+
+        for tried, raw in enumerate(candidates()):
+            found = len(tiers.get(ideal, ()))
+            if count is not None and (found >= count or tried > budget):
+                break
+            # Without a sound state the changes of pairs are not worth trying.
+            if not found and tried > (limit if limit is not None else cap):
+                break
+            consider(raw)
+        if count is not None and 0 < len(tiers.get(ideal, ())) < count:
+            misses = 0
+            for raw in self._tie_broken_sets(alternatives, "enumerate"):
+                misses = 0 if consider(raw) and tiers.get(ideal) else misses + 1
+                if len(tiers[ideal]) >= count or misses >= self._TIE_PATIENCE:
+                    break
         self.info.frac_coords = base_coords
         if not tiers:
             return []

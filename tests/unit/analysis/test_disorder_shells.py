@@ -146,6 +146,11 @@ class _Line:
     def _bond_threshold(self, i, j):
         return 1.8
 
+    def _site_contacts(self):
+        from molcrys_kit.analysis.disorder.balance import SiteContacts
+
+        return SiteContacts(self)
+
 
 def test_stray_ligand_of_an_absent_centre_is_removed():
     from molcrys_kit.analysis.disorder.balance import complete_ligands

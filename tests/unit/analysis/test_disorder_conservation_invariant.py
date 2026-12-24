@@ -15,22 +15,15 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from molcrys_kit.analysis.disorder import (
-    generate_ordered_replicas_from_disordered_sites,
-)
 from molcrys_kit.analysis.interactions.bonding import get_bonding_threshold
 from molcrys_kit.constants import get_atomic_radius, is_metal_element
 from molcrys_kit.io.cif import scan_cif_disorder
 from molcrys_kit.utils.lattice_mic import fractional_minimum_image
 
+from disorder_solves import METHODS, solve
+
 DATA = Path(__file__).resolve().parents[2] / "data" / "cif"
 TOLERANCE = 0.08
-METHODS = {
-    "optimal": {},
-    "random": {"generate_count": 3, "random_seed": 42},
-    "enumerate": {"generate_count": 4},
-}
-
 
 def _integer(value, uncertainty=0.0):
     if uncertainty >= 0.5:
@@ -83,13 +76,7 @@ def _expected(path: str):
 def violations(path: str, method: str, coupled: bool) -> set[str]:
     """What the replicas of one call keep that the occupancies do not allow."""
     info, elements, centres = _expected(path)
-    replicas = generate_ordered_replicas_from_disordered_sites(
-        path,
-        method=method,
-        coupled=coupled,
-        symmetry_audit=False,
-        **METHODS[method],
-    )
+    replicas = solve(path, method, coupled)
     found = set()
     for replica in replicas:
         kept = set(replica.disorder_provenance.kept_indices)
@@ -120,17 +107,6 @@ EXCEPTIONS = {
 }
 # Ammonium H occupancies are too low in the CIF.
 MAY_DEPART = {"PAP-4.cif": {"H", "centre"}}
-# Large structures: optimal mode with the default coupled=False only, to bound CI
-# time. The regression table still runs their three modes.
-SLOW = (
-    "DAC-4",
-    "DAN-2",
-    "DAP-O4",
-    "PAP-4",
-    "ZIF-",
-    "MAF-4",
-    "anhydrousCaffeine",
-)
 CIFS = sorted(DATA.rglob("*.cif"))
 
 
@@ -138,8 +114,6 @@ CIFS = sorted(DATA.rglob("*.cif"))
 @pytest.mark.parametrize("method", METHODS)
 @pytest.mark.parametrize("cif", CIFS, ids=lambda p: p.stem)
 def test_replicas_hold_the_counts_of_the_cif(cif: Path, method: str, coupled: bool):
-    if cif.name.startswith(SLOW) and (coupled or method != "optimal"):
-        pytest.skip("large structure: optimal with coupled=False only")
     _info, elements, centres = _expected(str(cif))
     if not elements and not centres:
         pytest.skip("the occupancies fix no count")

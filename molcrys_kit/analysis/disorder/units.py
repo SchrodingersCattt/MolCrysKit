@@ -44,7 +44,7 @@ from ...constants import get_atomic_radius, has_atomic_radius, is_metal_element
 from ...constants.config import DISORDER_GROUPING_CONFIG as CONFIG
 from ...io.cif import DisorderInfo
 from ...utils.lattice_mic import fractional_minimum_image
-from .edge_priority import add_or_promote_edges
+from .edge_priority import add_or_promote_edge, add_or_promote_edges
 from .grouping import group_disorder
 
 _HYDROGEN = ("H", "D")
@@ -240,6 +240,40 @@ class _View:
             for i in heavy
         ) >= len(heavy)
 
+    def split_sites(self, unit) -> list[set[int]]:
+        """Image pairs of one site at half occupancy that ``unit`` lists both of.
+
+        Only in a written PART, and empty unless taking one of each pair
+        leaves no two atoms on top of each other.  Angles are not asked of the
+        rest: a minor part is often refined distorted.
+        """
+        occupancy = self.info.occupancies
+        labels = self.info.labels
+        if not all(self.info.disorder_groups[i] != 0 for i in unit):
+            return []
+        usual = float(np.median([occupancy[i] for i in unit]))
+        half = [
+            i
+            for i in unit
+            if abs(2 * occupancy[i] - usual) <= CONFIG["OCCUPANCY_TOLERANCE"]
+        ]
+        pairs, dropped = [], set()
+        for n, i in enumerate(half):
+            for j in half[n + 1 :]:
+                if (
+                    labels[i] == labels[j]
+                    and dropped.isdisjoint((i, j))
+                    and not self.possible([i, j])
+                ):
+                    pairs.append({i, j})
+                    dropped.add(j)
+        rest = [k for k in unit if k not in dropped]
+        if not pairs or any(
+            self.overlap(i, j) for n, i in enumerate(rest) for j in rest[n + 1 :]
+        ):
+            return []
+        return pairs
+
     def possible(self, unit) -> bool:
         """No two atoms overlap or sit impossibly around a shared centre."""
         unit = list(unit)
@@ -294,6 +328,10 @@ def mixed_places(graph, info: DisorderInfo, kept) -> list[str]:
             for unit in place.alternatives
         ]
         present = kept & set().union(*heavy)
+        # One position of a split site stands for the pair.
+        for pair in graph.graph.get("split_sites", ()):
+            if present & pair:
+                present |= pair
         if present not in heavy:
             found.append(str(info.labels[min(set().union(*heavy))]))
     return found
@@ -315,6 +353,7 @@ def apply_units(graph, info: DisorderInfo, lattice, *, coupled: bool) -> None:
     atom sets the solver must keep or drop whole.
     """
     graph.graph["rigid_units"] = []
+    graph.graph["split_sites"] = []
     graph.graph["grouping_places"] = []
     graph.graph["incomplete_centres"] = ()
     graph.graph["fragments"] = []
@@ -392,6 +431,22 @@ def apply_units(graph, info: DisorderInfo, lattice, *, coupled: bool) -> None:
             ):
                 superseded.append((u, v))
     graph.remove_edges_from(superseded)
+
+    # An alternative with one site split by a mirror lists both positions of
+    # it.  The pair stays exclusive; the other sites belong together.
+    for place in places:
+        for unit in place.alternatives:
+            if whole.issuperset(unit):
+                continue
+            pairs = view.split_sites(unit)
+            if not pairs:
+                continue
+            graph.graph["split_sites"].extend(pairs)
+            for u, v, kind in list(graph.subgraph(unit).edges(data="conflict_type")):
+                if kind in _SUPERSEDED and {u, v} not in pairs:
+                    graph.remove_edge(u, v)
+            for u, v in pairs:
+                add_or_promote_edge(graph, u, v, "alternative")
 
     for place in places:
         for n, left in enumerate(place.alternatives):

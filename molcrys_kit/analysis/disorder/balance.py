@@ -19,6 +19,7 @@ import numpy as np
 
 from ...constants import get_atomic_radius, has_atomic_radius, is_metal_element
 from ...constants.config import DISORDER_GROUPING_CONFIG as CONFIG
+from .split_centres import split_faults
 
 # Two alternatives are equally occupied within this (occupancies are printed
 # to two or more decimals).
@@ -110,6 +111,9 @@ class _Targets:
     def __init__(self, solver, atoms):
         info = solver.info
         self.symbols = info.symbols
+        # Positions of split centres (:func:`~.split_centres.split_centres`);
+        # only ``random`` asks for them, so ``optimal`` is not touched.
+        self.split: list = []
         heavy = [i for i, s in enumerate(self.symbols) if s not in ("H", "D")]
         sites: dict[str, list[float]] = {}
         for i in heavy:
@@ -163,7 +167,8 @@ class _Targets:
         # Molecules weigh double: correcting one of two complementary molecules
         # first moves the cell away from its own sum.
         total += 2 * sum(abs(len(m & selected) - n) for m, n in self.molecules)
-        return total + sum(abs(len(m & selected) - n) for m, n in self.centres)
+        total += sum(abs(len(m & selected) - n) for m, n in self.centres)
+        return total + split_faults(self.split, selected)
 
 
 def count_targets(solver, atoms):

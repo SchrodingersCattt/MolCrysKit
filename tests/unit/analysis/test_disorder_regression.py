@@ -37,7 +37,6 @@ from __future__ import annotations
 import os
 from collections import Counter
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Mapping
 
 import numpy as np
@@ -47,7 +46,10 @@ from ase.neighborlist import neighbor_list
 from molcrys_kit.analysis.disorder.process import (
     generate_ordered_replicas_from_disordered_sites,
 )
+from molcrys_kit.constants import get_atomic_radius
 from molcrys_kit.operations import assemble_replica_supercell
+
+from disorder_solves import solve
 
 
 CIF_DATA_DIR = os.path.normpath(
@@ -163,10 +165,6 @@ CASES: list[CifCase] = [
     CifCase(
         "cod-part-bf4-mirror", "cod_2226089_disorder.cif", 132,
         expected_element_totals={"B": 4, "C": 32, "F": 16, "H": 64, "N": 12, "O": 4},
-        # Known limit: the mirror splits PART 2 into groups that exclude each
-        # other, so only the PART 1 ordering is whole.  Further random replicas
-        # would hold BF3 or BF2 and rank below it.
-        minimum_random_replicas=1,
     ),
     CifCase(
         "cod-blank-pf6-conservation", "cod_2205045_disorder.cif", 216,
@@ -591,6 +589,41 @@ def _assert_nh4_tetrahedral(mol, lattice, pbc, *, label: str) -> None:
     )
 
 
+# Atom counts alone do not show that a replica is a molecule.
+HEAVY_CONTACT_FRACTION = 0.6
+
+
+class HeavyAtomOverlap(AssertionError):
+    """Two non-hydrogen atoms closer than any bond can bring them."""
+
+
+def _assert_no_heavy_overlap(crystals, context: str) -> None:
+    for index, crystal in enumerate(crystals):
+        atoms = crystal.to_ase()
+        atoms = atoms[atoms.numbers > 1]
+        symbols = atoms.get_chemical_symbols()
+        first, second, distance = neighbor_list(
+            "ijd",
+            atoms,
+            [HEAVY_CONTACT_FRACTION * get_atomic_radius(s) for s in symbols],
+        )
+        if len(distance):
+            k = int(np.argmin(distance))
+            raise HeavyAtomOverlap(
+                f"{context}#{index}: {symbols[first[k]]}-{symbols[second[k]]} "
+                f"{distance[k]:.3f} Å, under {HEAVY_CONTACT_FRACTION} of the "
+                f"covalent radii ({len(distance) // 2} such pairs)"
+            )
+
+
+# Replicas known to break the floor, as (case, method). Strict: once the
+# resolver is fixed these fail as XPASS and the entry has to go.
+KNOWN_HEAVY_OVERLAPS = {
+    # A thiocyanate folds until S and N are about 1.0 Å apart.
+    ("NatComm-1", "random"),
+}
+
+
 def _iter_nh4_fragments(crystal):
     """Yield molecules whose composition is exactly H4N1."""
     nh4_counter = Counter({"H": 4, "N": 1})
@@ -606,23 +639,6 @@ def _element_totals(crystal) -> dict[str, int]:
     return dict(totals)
 
 
-@lru_cache(maxsize=None)
-def _solve_cached(
-    path: str,
-    method: str,
-    generate_count: int,
-    random_seed: int | None,
-    coupled: bool = False,
-):
-    return generate_ordered_replicas_from_disordered_sites(
-        path,
-        generate_count=generate_count,
-        method=method,
-        random_seed=random_seed,
-        coupled=coupled,
-    )
-
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -635,7 +651,7 @@ def _resolve(path: str, coupled: bool = False):
     orphan atoms (degree 0 for elements that don't normally exist as
     isolated species).
     """
-    crystal = _solve_cached(path, "optimal", 1, None, coupled)[0]
+    crystal = solve(path, "optimal", coupled)[0]
     n_atoms = crystal.get_total_nodes()
 
     defects = 0
@@ -671,27 +687,10 @@ def cif_data_dir() -> str:
     return CIF_DATA_DIR
 
 
-# Structures whose solves take longest. Pull-request CI checks them with the
-# default coupled=False only; the others run under both settings.
-LARGE = (
-    "DAC-4",
-    "DAN-2",
-    "DAP-O4",
-    "PAP-4",
-    "ZIF-",
-    "MAF-4",
-    "anhydrousCaffeine",
-)
+COUPLED = pytest.mark.parametrize("coupled", (False, True), ids=("default", "coupled"))
 
 
-@pytest.fixture(params=(False, True), ids=("default", "coupled"))
-def coupled(request) -> bool:
-    case = request.node.callspec.params["case"]
-    if request.param and case.name.startswith(LARGE):
-        pytest.skip("large structure: default coupled=False only, to bound CI time")
-    return request.param
-
-
+@COUPLED
 @pytest.mark.parametrize("case", CASES, ids=_case_id)
 def test_disorder_regression(case: CifCase, coupled: bool, cif_data_dir: str):
     """Optimal-mode regression: atom count, over-coordination, element
@@ -744,6 +743,7 @@ def test_disorder_regression(case: CifCase, coupled: bool, cif_data_dir: str):
         f"the {case.min_interatomic_distance:.2f} Å threshold; two disorder "
         f"alternatives may have been resolved on top of each other"
     )
+    _assert_no_heavy_overlap([crystal], f"{case.name} optimal")
 
 
 # ---------------------------------------------------------------------------
@@ -751,15 +751,11 @@ def test_disorder_regression(case: CifCase, coupled: bool, cif_data_dir: str):
 # ---------------------------------------------------------------------------
 
 
-_MODE_PARAMS = [
-    pytest.param("enumerate", 4, id="enumerate"),
-]
-
-
-@pytest.mark.parametrize("method,n_replicas", _MODE_PARAMS)
+@pytest.mark.parametrize("method", ["enumerate"])
+@COUPLED
 @pytest.mark.parametrize("case", CASES, ids=_case_id)
 def test_disorder_replica_zero_matches_optimal(
-    case: CifCase, method: str, n_replicas: int, coupled: bool, cif_data_dir: str
+    case: CifCase, method: str, coupled: bool, cif_data_dir: str
 ):
     """The first enumerate replica is the deterministic MWIS reference."""
     if case.xfail_reason:
@@ -768,12 +764,14 @@ def test_disorder_replica_zero_matches_optimal(
     cif_path = os.path.join(cif_data_dir, case.cif)
     assert os.path.exists(cif_path), f"missing CIF fixture: {case.cif}"
 
-    crystals = _solve_cached(cif_path, method, n_replicas, 42, coupled)
+    crystals = solve(cif_path, method, coupled)
     assert crystals, f"{case.name}: {method} returned no replicas"
 
     _assert_matches_optimal(case, crystals[0], f"{case.name} {method}#0", coupled)
+    _assert_no_heavy_overlap(crystals[:1], f"{case.name} {method}")
 
 
+@COUPLED
 @pytest.mark.parametrize("case", CASES, ids=_case_id)
 def test_disorder_enumerate_all_replicas_match_optimal(
     case: CifCase, coupled: bool, cif_data_dir: str
@@ -785,16 +783,18 @@ def test_disorder_enumerate_all_replicas_match_optimal(
     cif_path = os.path.join(cif_data_dir, case.cif)
     assert os.path.exists(cif_path), f"missing CIF fixture: {case.cif}"
 
-    crystals = _solve_cached(cif_path, "enumerate", 4, 42, coupled)
+    crystals = solve(cif_path, "enumerate", coupled)
     assert crystals, f"{case.name}: enumerate returned no replicas"
 
     for idx, crystal in enumerate(crystals):
         _assert_matches_optimal(case, crystal, f"{case.name} enumerate#{idx}", coupled)
+    _assert_no_heavy_overlap(crystals, f"{case.name} enumerate")
 
 
+@COUPLED
 @pytest.mark.parametrize("case", CASES, ids=_case_id)
 def test_disorder_random_replica_chemistry_validity(
-    case: CifCase, coupled: bool, cif_data_dir: str
+    case: CifCase, coupled: bool, cif_data_dir: str, request
 ):
     """Random replicas may sample lower-occupancy populations, but
     must remain chemically valid: no broken NH4 motifs, no close contacts, and
@@ -805,7 +805,12 @@ def test_disorder_random_replica_chemistry_validity(
     cif_path = os.path.join(cif_data_dir, case.cif)
     assert os.path.exists(cif_path), f"missing CIF fixture: {case.cif}"
 
-    crystals = _solve_cached(cif_path, "random", 3, 42, coupled)
+    if (case.name, "random") in KNOWN_HEAVY_OVERLAPS:
+        request.applymarker(
+            pytest.mark.xfail(strict=True, raises=HeavyAtomOverlap, reason="SCN folded")
+        )
+
+    crystals = solve(cif_path, "random", coupled)
     minimum = case.minimum_random_replicas
     if coupled and case.name in COUPLED_SINGLE_STATE:
         minimum = 1
@@ -841,6 +846,7 @@ def test_disorder_random_replica_chemistry_validity(
             f"{case.name} random#{idx}: closest contact {d_min:.3f} Å "
             f"below the {case.min_interatomic_distance:.2f} Å threshold"
         )
+    _assert_no_heavy_overlap(crystals, f"{case.name} random")
 
 
 def _assert_matches_optimal(
@@ -1668,6 +1674,7 @@ def test_dap7_no_unphysical_proton_split(cif_data_dir: str):
             )
 
 
+@pytest.mark.xdist_group("DAP-O4.cif-optimal-0")
 def test_dapo4_topology(cif_data_dir: str):
     """DAP-O4: Fm-3c (IT 226), 8 diaminopropane dications + 24 perchlorate.
 

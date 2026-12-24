@@ -88,3 +88,50 @@ def test_match_ambiguous_fragment_returns_none_with_warning():
     assert fragments is not None
     with pytest.warns(RuntimeWarning, match="Ambiguous"):
         assert match_molecule_to_fragment(["O"], fragments) is None
+
+
+def _content(value):
+    return [(f.multiplier, f.composition) for f in parse_moiety_string(value)]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "[C22 H18 N10 Zn] 2[B F4]",
+        "{C22 H18 N10 Zn}, 2(B F4)",
+        "[C22 H18 N10 Zn 2+] 2(B F4 1-)",
+    ],
+)
+def test_parse_bracketed_entities(value):
+    assert _content(value) == [
+        (1.0, {"C": 22, "H": 18, "N": 10, "Zn": 1}),
+        (2.0, {"B": 1, "F": 4}),
+    ]
+
+
+def test_parse_nested_groups_and_trailing_solvent():
+    assert _content("Fe 2(C7 H10 N12), 2(B F4)")[0] == (
+        1.0,
+        {"Fe": 1, "C": 14, "H": 20, "N": 24},
+    )
+    assert _content("[C28 H26 N4 O4 Cu2][B F4]2 C H3 N O2")[1:] == [
+        (2.0, {"B": 1, "F": 4}),
+        (1.0, {"C": 1, "H": 3, "N": 1, "O": 2}),
+    ]
+    assert _content("(F6 P -)2") == [(2.0, {"F": 6, "P": 1})]
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "(C H3)2 S O",
+        "Cu(bpp)(BF4)",
+        "[Mn(C2 H3 O2)(PF6)",
+        "(C18 H30 Fe N24), 2(F6 P), (solv)",
+        "{[Ag(C4 H4)]B F4}n",
+        "[(H2 0)Mn](B F4)",
+    ],
+)
+def test_parse_uncertain_strings_stay_unparsed(value):
+    with pytest.warns(RuntimeWarning):
+        assert parse_moiety_string(value) is None

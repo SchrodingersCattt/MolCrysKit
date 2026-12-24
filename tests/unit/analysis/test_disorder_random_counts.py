@@ -5,6 +5,7 @@ from __future__ import annotations
 import warnings
 from collections import Counter
 
+import numpy as np
 import pytest
 
 from molcrys_kit.analysis.disorder import generate_ordered_replicas_from_disordered_sites
@@ -131,3 +132,83 @@ def test_dummy_site_is_not_an_atom(tmp_path, method):
     )
     assert list(scan_cif_disorder(str(path)).symbols) == ["C"]
     assert read_mol_crystal(str(path)).get_total_nodes() == 1
+
+
+def _split_perchlorate():
+    """A ClO4 of half occupancy at two positions 2.4 A apart, no moiety.
+
+    One O of each position is 1.89 A from the other Cl.
+    """
+    centre = np.array([6.2, 5.0, 5.0])
+    first = np.array([-0.631, 0.776, 0.0])
+    across = np.array([0.776, 0.631, 0.0])
+    side = np.array([0.0, 0.0, 1.0])
+    rows = ["Cl1 Cl 0.62 0.5 0.5 0.5"]
+    for n in range(4):
+        angle = 2 * np.pi * n / 3
+        arm = first
+        if n:
+            arm = -first / 3 + np.sqrt(8) / 3 * (
+                np.cos(angle) * across + np.sin(angle) * side
+            )
+        x, y, z = (centre + 1.39 * arm) / 10
+        rows.append(f"O{n + 1} O {x:.4f} {y:.4f} {z:.4f} 0.5")
+    return """data_split
+_cell_length_a 10
+_cell_length_b 10
+_cell_length_c 10
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+loop_
+_symmetry_equiv_pos_as_xyz
+'x,y,z'
+'-x,-y,-z'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+""" + "\n".join(rows)
+
+
+@pytest.mark.parametrize("method", ["random", "enumerate"])
+def test_each_ligand_follows_its_centre(tmp_path, method):
+    path = tmp_path / "split.cif"
+    path.write_text(_split_perchlorate())
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        replicas = generate_ordered_replicas_from_disordered_sites(
+            str(path),
+            method=method,
+            generate_count=4,
+            random_seed=1,
+            symmetry_audit=False,
+        )
+    assert len(replicas) == 2
+    for replica in replicas:
+        assert [m.get_chemical_formula() for m in replica.molecules] == ["ClO4"]
+
+
+def test_minor_part_with_a_site_split_by_a_mirror_is_reached():
+    """COD 2226089: PART 2 lists F2' on both sides of the mirror."""
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        replicas = generate_ordered_replicas_from_disordered_sites(
+            "tests/data/cif/cod_2226089_disorder.cif",
+            method="random",
+            generate_count=8,
+            random_seed=1,
+            symmetry_audit=False,
+        )
+    groups = scan_cif_disorder(
+        "tests/data/cif/cod_2226089_disorder.cif"
+    ).disorder_groups
+    minor = 0
+    for replica in replicas:
+        kept = replica.disorder_provenance.kept_indices
+        minor += sum(groups[i] == 2 for i in kept)
+        assert Counter(m.get_chemical_formula() for m in replica.molecules)["BF4"] == 4
+    assert minor
