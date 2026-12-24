@@ -28,6 +28,13 @@
   replica). It can now return fewer than `generate_count`, with a warning.
   Unsound NH4 draws are counted as NH4 molecules.
 
+### Fixed
+
+- `write_cif` keeps the handedness of a crystal whose cell is left-handed. It
+  was read back as the mirror image, with chiral molecules turned into their
+  enantiomers. 0.10.1 fixed this for slabs only. A symmetry (`asu`) or
+  statistical CIF of a left-handed cell now raises an error instead.
+
 ## 0.10.1 - 2026-12-23
 
 ### Added
