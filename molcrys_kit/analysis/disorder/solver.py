@@ -63,6 +63,7 @@ from ...constants import get_atomic_radius, has_atomic_radius, is_metal_element
 from ...utils.lattice_mic import fractional_minimum_image
 from ...constants.config import (
     DISORDER_CONFIG,
+    DISORDER_GROUPING_CONFIG,
     KEY_ASSEMBLY,
     KEY_ASYM_ID,
     KEY_ATOM_ID,
@@ -153,6 +154,7 @@ class DisorderSolver:
         self.info = info
         self.graph = graph
         self.lattice = lattice
+        self._input_frac = None  # set before the first site is moved
         self._coupled = coupled
         self.atom_groups = []  # Will store groups of atoms by (disorder_group, assembly)
         self._element_thresholds: dict[tuple[str, str], float] = {}
@@ -1986,13 +1988,6 @@ class DisorderSolver:
         except np.linalg.LinAlgError:  # no planes, so no pair can be skipped
             return np.zeros(3)
 
-    def _snap_atom_to_partner(self, kept_atom: int, partner_atom: int) -> None:
-        kept = self.info.frac_coords[kept_atom]
-        partner = self.info.frac_coords[partner_atom]
-        diff = partner - kept
-        diff = self._mic_fractional(diff)
-        self.info.frac_coords[kept_atom] = self._wrap_periodic(kept + 0.5 * diff)
-
     def _place_h_away_from_anchor_neighbors(
         self, h_atom: int, anchor_atom: int, selected: set[int]
     ) -> None:
@@ -2399,10 +2394,12 @@ class DisorderSolver:
         Complete negative-PART fragments that straddle a special position.
 
         The graph builder records conformer pairs where most same-label atoms
-        are nearly overlapping symmetry mates.  MWIS either keeps one half or
-        both halves; in both cases we collapse the overlapping sites onto their
-        average position and retain only the non-overlapping partner atoms that
-        complete the molecule.
+        nearly overlap a symmetry mate.  MWIS either keeps one half or both
+        halves.  One conformer keeps its sites, its mate's overlapping sites
+        are dropped and the mate's other sites complete the molecule.  A site
+        keeps its listed position: the mean of two images is a position the
+        CIF does not describe, and it collapses a fragment tilted out of the
+        mirror onto it.  The one exception is ``_bridge_torn_atoms``.
         """
         pairs = self.graph.graph.get("sp_completion_pairs", [])
         if not pairs:
@@ -2410,6 +2407,7 @@ class DisorderSolver:
 
         selected = set(independent_set)
         ordered = list(independent_set)
+        mate_of: dict[int, int] = {}
 
         for raw_a, raw_b in pairs:
             conf_a = set(raw_a)
@@ -2424,7 +2422,7 @@ class DisorderSolver:
             else:
                 kept, partner = conf_a, conf_b
 
-            snapped_partners = set()
+            replaced_partners = set()
             for kept_atom in sorted(kept):
                 if kept_atom not in selected:
                     continue
@@ -2444,18 +2442,95 @@ class DisorderSolver:
                 ):
                     continue
 
-                self._snap_atom_to_partner(kept_atom, best_atom)
-                snapped_partners.add(best_atom)
+                replaced_partners.add(best_atom)
+                mate_of[kept_atom] = best_atom
 
-            for partner_atom in sorted(snapped_partners):
+            for partner_atom in sorted(replaced_partners):
                 selected.discard(partner_atom)
 
-            for partner_atom in sorted(partner - snapped_partners):
+            stray = self._left_with_replaced_parent(partner, replaced_partners, kept)
+            selected -= stray
+            for partner_atom in sorted(partner - replaced_partners - stray):
                 if partner_atom not in selected:
                     selected.add(partner_atom)
                     ordered.append(partner_atom)
 
+        self._bridge_torn_atoms(selected, mate_of)
         return [atom for atom in ordered if atom in selected]
+
+    def _bridge_torn_atoms(self, selected: set, mate_of: dict) -> None:
+        """Set an atom that no listed position can hold midway to its image.
+
+        Such an atom bridges two images of one site (ipso C between mirrored
+        ring carbons) and neither it nor its image has the listed length to
+        both, so the input cannot give the molecule.  The listed positions
+        would leave one of the two bonds far shorter than the other; midway is
+        the only compromise, and ``geometry_findings`` reports it.
+        """
+        if self._input_frac is None:
+            self._input_frac = self.info.frac_coords.copy()
+        listed = listed_geometry(self.info, self.lattice)
+        if listed is None:
+            return
+        rows = self.info.asym_id
+        tolerance = DISORDER_GROUPING_CONFIG["ORIENTATION_TOLERANCE_A"]
+
+        def apart(position, atom) -> float:
+            delta = self._mic_fractional(self._input_frac[atom] - position)
+            return float(np.linalg.norm(delta @ self.lattice))
+
+        for atom, mate in sorted(mate_of.items()):
+            if atom not in selected:
+                continue
+            here, there = self._input_frac[atom], self._input_frac[mate]
+            for row in listed.neighbours.get(rows[atom], ()):
+                length = listed.bonds[rows[atom], row]
+                both = [
+                    i
+                    for i in selected
+                    if rows[i] == row
+                    and self._bond_threshold(atom, i) >= apart(here, i)
+                ]
+                if len(both) != 2 or any(
+                    all(abs(apart(site, i) - length) <= tolerance for i in both)
+                    for site in (here, there)
+                ):
+                    continue
+                middle = here + 0.5 * self._mic_fractional(there - here)
+                self.info.frac_coords[atom] = self._wrap_periodic(middle)
+                break
+
+    def _left_with_replaced_parent(
+        self, partner: set, replaced: set, kept: set
+    ) -> set:
+        """Hydrogens of ``partner`` that went out with their parent atom.
+
+        Where a parent is replaced by the kept image of its site, its hydrogen
+        completes the molecule only if it fits that image as it fitted the
+        parent.  A hydrogen off the mirror does not (the second CH2 hydrogen of
+        the other orientation).
+        """
+        symbols = self.info.symbols
+        heavy = [a for a in partner if symbols[a] not in ("H", "D")]
+        if not heavy:
+            return set()
+        tolerance = DISORDER_GROUPING_CONFIG["ORIENTATION_TOLERANCE_A"]
+        stray = set()
+        for h_atom in partner - replaced:
+            if symbols[h_atom] not in ("H", "D"):
+                continue
+            parent = min(heavy, key=lambda a: self._minimum_image_distance(h_atom, a))
+            if parent not in replaced:
+                continue
+            length = self._minimum_image_distance(h_atom, parent)
+            root = self._root_label(parent)
+            if not any(
+                self._root_label(a) == root
+                and abs(self._minimum_image_distance(h_atom, a) - length) <= tolerance
+                for a in kept
+            ):
+                stray.add(h_atom)
+        return stray
 
     def _remove_too_close_sp_hydrogens(self, independent_set: List[int]) -> List[int]:
         if not self.graph.graph.get("sp_completion_pairs"):

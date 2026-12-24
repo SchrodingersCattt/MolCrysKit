@@ -108,7 +108,11 @@ def test_a_flattened_ring_is_reported():
 
 @pytest.mark.xfail(
     strict=True,
-    reason="special-position completion averages a tilted ring onto the plane",
+    reason=(
+        "the CIF's ring sites cannot form a ring: C2 is bonded to C11 and its "
+        "mirror image and no listed position of C2 is 1.35 A from both, so it "
+        "stays midway between them"
+    ),
 )
 def test_a_ring_beside_a_special_position_keeps_its_geometry():
     crystal, _caught = _flattened()

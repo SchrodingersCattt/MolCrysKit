@@ -246,16 +246,47 @@ def geometry_findings(info, lattice, listed, frac, kept) -> list[dict]:
     if not wrong:
         return []
     (i, j), (found, expected) = sorted(wrong.items())[0]
+    torn = _input_cannot_join(geometry, listed, rows, arms, wrong)
     return [
         {
             "check": "geometry",
-            "cause": "resolver",
+            "cause": "input_disagreement" if torn else "resolver",
             "atoms": [str(info.labels[i]), str(info.labels[j])],
             "count": len(wrong),
             "expected": round(expected, 2),
             "found": round(found, 2),
         }
     ]
+
+
+def _input_cannot_join(geometry, listed, rows, arms, wrong) -> bool:
+    """Whether the input's own sites, and not the choice, make ``wrong``.
+
+    An atom bonded to two images of one row (two ring atoms mirrored into each
+    other) is torn when no site of its row has the listed length to both.  True
+    when every wrong pair hangs on such an atom.
+    """
+    sites_of: dict[int, list[int]] = defaultdict(list)
+    for site, row in enumerate(rows):
+        sites_of[row].append(site)
+    tolerance = CONFIG["ORIENTATION_TOLERANCE_A"]
+    torn: list[tuple[int, set[int]]] = []
+    for centre, partners in arms.items():
+        mates: dict[int, list[int]] = defaultdict(list)
+        for i, _vector in partners:
+            if (rows[centre], rows[i]) in listed.bonds:
+                mates[rows[i]].append(i)
+        for row, found in mates.items():
+            if len(found) != 2:
+                continue
+            length = listed.bonds[rows[centre], row]
+            apart = geometry.pairs(found, sites_of[rows[centre]])
+            if not np.any(np.all(np.abs(apart - length) <= tolerance, axis=0)):
+                torn.append((centre, {i for i, _vector in partners}))
+    return all(
+        any(c in (i, j) or {i, j} <= around for c, around in torn)
+        for i, j in wrong
+    )
 
 
 def orientation_places(info, lattice, listed) -> list[list[tuple[int, ...]]]:

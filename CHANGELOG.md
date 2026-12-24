@@ -54,6 +54,13 @@
 
 ### Fixed
 
+- Special-position completion of negative-PART molecules no longer moves atoms
+  to the mean of a site and its image, which flattened groups tilted out of a
+  mirror. Atoms keep a listed position or symmetry image, and a hydrogen off
+  the mirror is not added when its parent is represented by another image.
+  Only an atom bonded to two images of one site, with no listed position that
+  fits both, is still set midway; the warning then blames the CIF
+  (`phenethylammonium_sp_p21m.cif`, whose ring stays distorted).
 - **Results for a given `random` seed change.** `method="random"` returned the
   `optimal` structure as its first replica, so a call for one structure (the
   default) always returned `optimal`, whatever the seed. Every replica is now

@@ -505,6 +505,14 @@ def describe(finding: dict) -> str:
     """One finding as a sentence fragment."""
     if finding["check"] == "geometry":
         first, second = finding["atoms"]
+        if finding["cause"] == DISAGREEMENT:
+            return (
+                "the CIF's sites cannot form the molecule with its listed lengths "
+                "(an atom bonded to two images of one site has no position that "
+                f"fits both): {finding['count']} pair(s) are off, e.g. "
+                f"{first}-{second} at {finding['found']} A, listed "
+                f"{finding['expected']} A; such an atom is set midway between its images"
+            )
         return (
             f"resolver mixed or distorted orientations: {finding['count']} pair(s) of partly "
             f"occupied atoms are not at the listed distance, e.g. {first}-{second} "

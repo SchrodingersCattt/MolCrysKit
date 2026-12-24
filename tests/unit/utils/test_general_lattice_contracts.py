@@ -608,13 +608,6 @@ def test_partial_pbc_wrap_leaves_the_open_axis():
     from molcrys_kit.analysis.disorder.solver import DisorderSolver
 
     cell = np.diag([10.0, 10.0, 20.0])
-    info = _skew_info(
-        np.array([[0.1, 0.2, 2.4], [0.1, 0.2, 2.6]]),
-        pbc=(True, True, False),
-    )
-    solver = DisorderSolver(info, nx.Graph(), cell)
-    solver._snap_atom_to_partner(0, 1)
-    np.testing.assert_allclose(solver.info.frac_coords[0], [0.1, 0.2, 2.5])
 
     placed = _skew_info(
         np.array([[0.0, 0.0, 2.2], [0.0, 0.0, 2.0]]),
