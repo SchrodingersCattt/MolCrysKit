@@ -15,6 +15,7 @@ from itertools import combinations
 from .info import DisorderInfo
 from .edge_priority import add_or_promote_edge
 from .units import apply_units
+from ...constants import is_metal_element
 from ...constants.config import (
     DISORDER_CONFIG,
     BONDING_THRESHOLDS,
@@ -129,6 +130,26 @@ class DisorderGraphBuilder:
             if len(groups) > 1
         }
         self._multi_group_assemblies = complete_families if independent_assemblies else set()
+        # An assembly whose groups add up to one by themselves has no
+        # alternative left to share with another such assembly.
+        share = defaultdict(list)
+        for occupancy, assembly, group in zip(
+            info.occupancies, info.assemblies, info.disorder_groups
+        ):
+            if assembly in complete_families and group != 0:
+                share[assembly, group].append(occupancy)
+        self._closed_assemblies = {
+            assembly
+            for assembly in complete_families
+            if abs(
+                sum(
+                    np.mean(share[assembly, group])
+                    for group in groups_by_assembly[assembly]
+                )
+                - 1.0
+            )
+            < 0.02
+        }
         if not independent_assemblies and len(complete_families) > 1:
             logger.warning(
                 "Multiple multi-group assemblies detected. Legacy disorder "
@@ -429,9 +450,10 @@ class DisorderGraphBuilder:
                 assembly_b = self.info.assemblies[atoms_b[0]] if atoms_b[0] < len(self.info.assemblies) else ""
                 # Different explicit assemblies are independent. Atom-level
                 # geometry still checks for actual clashes later.
-                if (assembly_a != assembly_b
-                        and assembly_a in self._multi_group_assemblies
-                        and assembly_b in self._multi_group_assemblies):
+                if assembly_a != assembly_b and any(
+                    assembly_a in known and assembly_b in known
+                    for known in (self._multi_group_assemblies, self._closed_assemblies)
+                ):
                     continue
 
                 is_bonded_framework_interaction = False
@@ -689,13 +711,49 @@ class DisorderGraphBuilder:
             else:
                 threshold = DISORDER_CONFIG["HARD_SPHERE_THRESHOLD"]
 
-            if dist < threshold:
+            ghost = self._too_close_to_coexist(i, j, dist)
+            if dist < threshold or ghost:
                 overlap = dist < DISORDER_CONFIG["OVERLAP_SITE_THRESHOLD"]
                 bond_group_j = g_i if independent_assemblies else g_j
-                if is_implicit_sp_disorder or overlap or not self._are_bonded(symbol_i, symbol_j, dist, g_i, bond_group_j):
+                if is_implicit_sp_disorder or overlap or ghost or not self._are_bonded(symbol_i, symbol_j, dist, g_i, bond_group_j):
                     add_or_promote_edge(
                         self.graph, i, j, "geometric", distance=dist
                     )
+
+    def _too_close_to_coexist(self, i: int, j: int, dist: float) -> bool:
+        """Two partial sites that one configuration cannot both hold.
+
+        No two metals are this close, and neither are two H on two different
+        ordered atoms (both positions of one proton), whatever their names.
+        Elsewhere the disorder of the carrier decides; light-atom ligands are
+        also listed as split positions that other rules pair up.
+        """
+        first, second = self.info.symbols[i], self.info.symbols[j]
+        occupancy = self.info.occupancies
+        if max(occupancy[i], occupancy[j]) >= 0.999:
+            return False
+        if first in ("H", "D") and second in ("H", "D"):
+            if dist >= 1.0:
+                return False
+            carriers = self._ordered_carrier(i), self._ordered_carrier(j)
+            return None not in carriers and carriers[0] != carriers[1]
+        return (
+            is_metal_element(first)
+            and is_metal_element(second)
+            and dist < DISORDER_CONFIG["HARD_SPHERE_THRESHOLD"]
+        )
+
+    def _ordered_carrier(self, hydrogen: int):
+        """The nearest non-H atom of an H, if it is fully occupied and bonded."""
+        heavy = [
+            k for k, s in enumerate(self.info.symbols) if s not in ("H", "D")
+        ]
+        if not heavy:
+            return None
+        nearest = heavy[int(np.argmin(self.dist_matrix[hydrogen, heavy]))]
+        if self.dist_matrix[hydrogen, nearest] > 1.25:
+            return None
+        return nearest if self.info.occupancies[nearest] >= 0.999 else None
 
     def _add_implicit_sp_conflicts(self):
         """

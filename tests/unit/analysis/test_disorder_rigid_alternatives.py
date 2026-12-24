@@ -19,6 +19,7 @@ from molcrys_kit.analysis.disorder import (
 )
 from molcrys_kit.analysis.disorder import graph as graph_module
 from molcrys_kit.analysis.disorder import group_disorder
+from molcrys_kit.analysis.disorder import solver as solver_module
 from molcrys_kit.analysis.disorder._grouping_geometry import _CellList
 from molcrys_kit.analysis.disorder.diagnostics import UnresolvedDisorderWarning
 
@@ -77,8 +78,10 @@ def test_cod_anions_are_complete(name):
     "name", ["blank-valence-ClO4", "blank-special-position-BF4"]
 )
 def test_negative_control_without_units(name, monkeypatch):
-    """Without the units the same files lose ligands."""
+    """Without the units and the ligand count the same files lose ligands."""
     monkeypatch.setattr(graph_module, "apply_units", lambda *a, **k: None)
+    # The count of ligands per centre repairs these two files by itself.
+    monkeypatch.setattr(solver_module, "complete_ligands", lambda _solver, kept: kept)
     number, formula, count = COD_CASES[name]
     with pytest.raises(AssertionError):
         _assert_anions(order(_cod(number))[0], formula, count)

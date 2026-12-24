@@ -9,12 +9,14 @@ obeys the relation.
 
 from __future__ import annotations
 
+import re
 from itertools import combinations
-from math import comb
+from math import ceil, comb
 
+import networkx as nx
 import numpy as np
 
-from ...constants import is_metal_element
+from ...constants import get_atomic_radius, has_atomic_radius, is_metal_element
 from ...constants.config import DISORDER_GROUPING_CONFIG as CONFIG
 
 # Two alternatives are equally occupied within this (occupancies are printed
@@ -164,7 +166,16 @@ def conserve_elements(
             for members, weight in alternatives:
                 new = set(members)
                 old_occ, new_occ = mean(current - new), mean(new - current)
-                if old_occ is None or new_occ is None or abs(old_occ - new_occ) > _TIE:
+                # The first selection is greedy: an alternative that also holds
+                # more occupancy than the chosen one is no worse by occupancy.
+                better = sum(occupancy[i] for i in new) > sum(
+                    occupancy[i] for i in current
+                ) + _TIE
+                if not better and (
+                    old_occ is None
+                    or new_occ is None
+                    or abs(old_occ - new_occ) > _TIE
+                ):
                     continue
                 trial = (chosen - current) | new
                 score = targets.deviation(trial)
@@ -269,3 +280,444 @@ def complete_hydrogens(solver, selected) -> list[int]:
     before = sum(1 for i in set(selected) if symbols[i] in ("H", "D"))
     after = sum(1 for i in chosen if symbols[i] in ("H", "D"))
     return sorted(chosen) if abs(after - stated) < abs(before - stated) else list(selected)
+
+
+def complete_ligands(solver, selected) -> list[int]:
+    """Give each centre the number of terminal ligands its occupancies state.
+
+    An orientation need not exist as a set of equally occupied sites (a rotor
+    refined site by site, a ligand shared between symmetry images), and pairwise
+    exclusions then leave a centre with fewer or more neighbours than any
+    configuration has.  A kept non-metal centre holds
+    ``sum(occupancy ligand) / occupancy(centre positions)`` of them.  Where the
+    count differs, take that many of its sites with no impossible angle, those
+    occupied most like the centre first, then the lowest sum of 1/r.  Only
+    terminal ligands qualify: non-H sites with no H and no neighbour outside the
+    shell.
+    """
+    info = solver.info
+    symbols = info.symbols
+    occupancy = info.occupancies
+    heavy = [i for i, s in enumerate(symbols) if s not in ("H", "D")]
+    if all(occupancy[i] >= _FULL for i in heavy):
+        return list(selected)
+    hydrogens = [i for i, s in enumerate(symbols) if s in ("H", "D")]
+    chosen = set(selected)
+    cache: dict[int, dict[int, float]] = {}
+
+    def near(i):
+        if i not in cache:
+            others = heavy + hydrogens
+            distances = solver._minimum_image_distances(i, others)
+            cache[i] = {
+                j: float(d)
+                for j, d in zip(others, distances)
+                if 0.1 < d < solver._bond_threshold(i, j)
+            }
+        return cache[i]
+
+    def radius(i):
+        return get_atomic_radius(symbols[i]) if has_atomic_radius(symbols[i]) else 0.5
+
+    def overlap(i, j):
+        limit = CONFIG["CLASH_FRACTION"] * (radius(i) + radius(j))
+        return float(solver._minimum_image_distances(i, [j])[0]) < limit
+
+    # A partial site none of whose neighbours was chosen is left over from an
+    # alternative that is not there.  It goes while the cell holds more of its
+    # element than the occupancies add up to.
+    excess: dict[str, int] = {}
+    for symbol in {symbols[i] for i in heavy}:
+        values = [occupancy[i] for i in heavy if symbols[i] == symbol]
+        if (stated := cell_count(values)) is not None:
+            held = sum(symbols[i] == symbol for i in chosen)
+            excess[symbol] = held - stated
+    for i in sorted(chosen.intersection(heavy), key=lambda i: (occupancy[i], -i)):
+        if occupancy[i] >= _FULL or excess.get(symbols[i], 0) <= 0:
+            continue
+        around = [j for j in near(i) if symbols[j] not in ("H", "D")]
+        around = [j for j in around if not overlap(i, j)]
+        if around and not chosen.intersection(around):
+            chosen.discard(i)
+            excess[symbols[i]] -= 1
+
+    for centre in sorted(chosen.intersection(heavy)):
+        if centre not in chosen or is_metal_element(symbols[centre]):
+            continue
+        def another(p, j):
+            # A partial site on top of a partial centre is another position of
+            # that centre, not its ligand.
+            both = max(occupancy[p], occupancy[j]) < _FULL
+            return both and overlap(p, j)
+
+        ligands = [
+            j
+            for j in near(centre)
+            if symbols[j] not in ("H", "D") and not another(centre, j)
+        ]
+        if all(occupancy[j] >= _FULL for j in ligands):
+            continue
+        # Positions of a split centre hold the ligands between them.
+        positions = [centre] + [
+            j
+            for j in heavy
+            if j != centre
+            and symbols[j] == symbols[centre]
+            and occupancy[j] < _FULL
+            and occupancy[centre] < _FULL
+            and overlap(centre, j)
+        ]
+        total = float(sum(occupancy[j] for j in positions))
+        pool = sorted(
+            {
+                j
+                for p in positions
+                for j in near(p)
+                if symbols[j] not in ("H", "D") and not another(p, j)
+            }
+        )
+        if total <= 0 or total > 1 + CONFIG["CONSERVATION_TOLERANCE"]:
+            continue
+        count = _integer(sum(occupancy[j] for j in pool) / total)
+        kept = chosen.intersection(ligands)
+        # Where the occupancies also fix each element (an SCN read from either
+        # end), the ligands must have those too.
+        shares: dict[str, float] = {}
+        for j in pool:
+            shares[symbols[j]] = shares.get(symbols[j], 0.0) + occupancy[j] / total
+        wanted = {e: _integer(v) for e, v in shares.items()}
+        if None in wanted.values() or sum(wanted.values()) != count:
+            wanted = None
+        if count is None or (
+            len(kept) == count
+            and (
+                wanted is None
+                or all(sum(symbols[j] == e for j in kept) == n for e, n in wanted.items())
+            )
+        ):
+            continue
+        inside = set(pool) | set(positions)
+        if any(
+            (symbols[k] in ("H", "D"))
+            or (k not in inside and not is_metal_element(symbols[k]) and not overlap(k, j))
+            for j in ligands
+            for k in near(j)
+        ):
+            continue
+        if len(positions) > 1:
+            # Which ligand goes with which position of a split centre is known
+            # only where the occupancies say it.
+            ligands_here = [
+                j
+                for j in ligands
+                if abs(occupancy[j] - occupancy[centre]) <= CONFIG["OCCUPANCY_TOLERANCE"]
+            ]
+            if len(ligands_here) < count:
+                continue
+        else:
+            ligands_here = ligands
+        others = [k for k in chosen if k not in inside and symbols[k] not in ("H", "D")]
+        sites = [
+            j
+            for j in ligands_here
+            if not any(overlap(j, k) for k in others)
+        ]
+        best = _pick_ligands(solver, centre, sites, count, wanted, kept)
+        if best is not None:
+            chosen = (chosen - set(ligands)) | set(best)
+    if chosen == set(selected):
+        return list(selected)
+    return sorted(chosen)
+
+
+def _pick_ligands(solver, centre, sites, count, wanted, kept):
+    """``count`` of ``sites`` around ``centre`` that can be there together."""
+    info = solver.info
+    occupancy = info.occupancies
+    if count < 1 or count > len(sites):
+        return None
+    mismatch = {j: abs(float(occupancy[j] - occupancy[centre])) for j in sites}
+    sites = sorted(sites, key=lambda j: (round(mismatch[j], 3), j))
+    vectors = solver._mic_fractional(
+        info.frac_coords[sites] - info.frac_coords[centre]
+    ) @ solver.lattice
+    unit = vectors / np.linalg.norm(vectors, axis=1)[:, None]
+    cosine = unit @ unit.T
+    gap = np.linalg.norm(vectors[:, None] - vectors[None], axis=2)
+    for angle in (CONFIG["MIN_ANGLE_CENTRE_DEG"], CONFIG["IMPOSSIBLE_ANGLE_CENTRE_DEG"]):
+        limit = np.cos(np.radians(angle))
+        fits = (cosine < limit) & (gap > 0.1)
+        best: list = [(np.inf,), None]
+        budget = [CONFIG["CONFIGURATION_LIMIT"] * 5]
+
+        def search(start, rows, miss, energy):
+            budget[0] -= 1
+            if budget[0] < 0:
+                return
+            need = count - len(rows)
+            if not need:
+                if wanted is not None and any(
+                    sum(info.symbols[sites[r]] == e for r in rows) != n
+                    for e, n in wanted.items()
+                ):
+                    return
+                score = (
+                    round(miss, 2),
+                    round(energy, 3),
+                    -len(kept & {sites[r] for r in rows}),
+                )
+                if score < best[0]:
+                    best[0], best[1] = score, [sites[r] for r in rows]
+                return
+            for n in range(start, len(sites) - need + 1):
+                # Sites are in order of mismatch: none later can do better.
+                if round(miss + need * mismatch[sites[n]], 2) > best[0][0]:
+                    return
+                if all(fits[n, r] for r in rows):
+                    search(
+                        n + 1,
+                        [*rows, n],
+                        miss + mismatch[sites[n]],
+                        energy + sum(1.0 / gap[n, r] for r in rows),
+                    )
+
+        search(0, [], 0.0, 0.0)
+        if best[1] is not None:
+            return best[1]
+    return None
+
+
+def thin_vacancies(solver, selected) -> list[int]:
+    """Leave empty as many positions of a partly vacant species as are vacant.
+
+    Positions of an ion or solvent that exclude nothing are all chosen, so a
+    cell can hold more of them than their occupancies add up to.  Whole
+    molecules made only of partial sites go, least occupied and then most
+    crowded first, while every non-H element in them is in excess of both the
+    occupancy sum and the declared formula.
+    """
+    info = solver.info
+    symbols = info.symbols
+    occupancy = info.occupancies
+    values: dict[str, list[float]] = {}
+    for i, s in enumerate(symbols):
+        if s not in ("H", "D"):
+            values.setdefault(s, []).append(occupancy[i])
+    chosen = set(selected)
+    stated = solver._parse_expected_element_totals() or {}
+    excess: dict[str, int] = {}
+    for symbol, sites in values.items():
+        # Rounded up: never fewer than the occupancies occupy.
+        target = ceil(float(sum(sites)) - CONFIG["CONSERVATION_TOLERANCE"])
+        target = max(target, stated.get(symbol, 0), _formula_sum(info, symbol))
+        excess[symbol] = sum(symbols[i] == symbol for i in chosen) - target
+    if not any(n > 0 for n in excess.values()):
+        return list(selected)
+
+    order = sorted(chosen)
+    bonded = nx.Graph()
+    bonded.add_nodes_from(order)
+    for n, i in enumerate(order):
+        rest = order[n + 1 :]
+        if rest:
+            distances = solver._minimum_image_distances(i, rest)
+            bonded.add_edges_from(
+                (i, j)
+                for j, d in zip(rest, distances)
+                if d < solver._bond_threshold(i, j)
+            )
+    molecules = [
+        sorted(part)
+        for part in nx.connected_components(bonded)
+        if all(occupancy[i] < _FULL for i in part)
+        and not _shares_a_position(solver, part)
+    ]
+    while True:
+        best = None
+        for part in molecules:
+            held: dict[str, int] = {}
+            for i in part:
+                if symbols[i] not in ("H", "D"):
+                    held[symbols[i]] = held.get(symbols[i], 0) + 1
+            if not held or any(excess.get(s, 0) < n for s, n in held.items()):
+                continue
+            others = sorted(
+                i for i in chosen.difference(part) if symbols[i] not in ("H", "D")
+            )
+            crowding = sum(
+                float(np.sum(1.0 / solver._minimum_image_distances(i, others)))
+                for i in part
+                if others and symbols[i] not in ("H", "D")
+            )
+            key = (
+                round(float(np.mean([occupancy[i] for i in part])), 3),
+                -round(crowding, 6),
+                part,
+            )
+            if best is None or key < best[0]:
+                best = (key, part, held)
+        if best is None:
+            break
+        _key, part, held = best
+        molecules.remove(part)
+        chosen.difference_update(part)
+        for s, n in held.items():
+            excess[s] -= n
+    return sorted(chosen) if chosen != set(selected) else list(selected)
+
+
+def _formula_sum(info, symbol) -> int:
+    """Atoms of ``symbol`` per cell by ``_chemical_formula_sum`` x Z, or 0."""
+    text = info.formula_sum
+    if not text or not info.z_value:
+        return 0
+    found = re.findall(rf"(?<![A-Za-z]){symbol}(?![a-z])([0-9.]*)", text)
+    total = sum(float(n or 1) for n in found) * info.z_value
+    return round(total) if _integer(total) is not None else 0
+
+
+def _shares_a_position(solver, part) -> bool:
+    """Whether another element sits where an atom of ``part`` does.
+
+    Such a site is one side of a substitution, not a vacancy: how many of each
+    are there is a choice between them.
+    """
+    symbols = solver.info.symbols
+
+    def radius(i):
+        return get_atomic_radius(symbols[i]) if has_atomic_radius(symbols[i]) else 0.5
+
+    own = {symbols[i] for i in part} | {"H", "D"}
+    # An element of the molecule itself overlapping is another orientation of it.
+    others = [j for j, s in enumerate(symbols) if s not in own]
+    for i in part:
+        if symbols[i] in ("H", "D"):
+            continue
+        if not others:
+            continue
+        distances = solver._minimum_image_distances(i, others)
+        if any(
+            d < CONFIG["CLASH_FRACTION"] * (radius(i) + radius(j))
+            for j, d in zip(others, distances)
+        ):
+            return True
+    return False
+
+
+def surplus_hydrogens(solver, selected) -> tuple[list[int], list[int]]:
+    """Drop H where the replica holds more than the cell's occupancy sum.
+
+    Partly occupied H without a competitor (half an NH on each of four
+    ions) excludes nothing, so every site survives.  The cell holds the H sum
+    of the occupancies, and each carrier atom ``sum(occupancy H) /
+    occupancy(carrier)``; take the surplus from the molecules furthest above
+    their own sum.  Nothing is touched where the H occupancies cannot be added
+    up or contradict the formula.  Returns the new selection and the H kept on
+    the atoms one was taken from.
+    """
+    info = solver.info
+    symbols = info.symbols
+    occupancy = info.occupancies
+    unchanged = list(selected), []
+    hydrogens = [i for i, s in enumerate(symbols) if s in ("H", "D")]
+    if all(occupancy[i] >= _FULL for i in hydrogens):
+        return unchanged
+    chosen = set(selected)
+    total = float(sum(occupancy[i] for i in hydrogens))
+    stated = solver._parse_expected_element_totals()
+    if stated and ("H" in stated or "D" in stated):
+        target = stated.get("H", 0) + stated.get("D", 0)
+        if abs(total - target) >= 0.5:
+            return unchanged
+    else:
+        target = cell_count([occupancy[i] for i in hydrogens])
+    if target is None:
+        return unchanged
+    surplus = sum(1 for i in hydrogens if i in chosen) - target
+    if surplus <= 0:
+        return unchanged
+
+    heavy = [i for i, s in enumerate(symbols) if s not in ("H", "D")]
+    if not heavy:
+        return unchanged
+    sites: dict[int, list[int]] = {}
+    for h in hydrogens:
+        distances = solver._minimum_image_distances(h, heavy)
+        carrier = heavy[int(np.argmin(distances))]
+        if distances.min() < solver._bond_threshold(carrier, h):
+            sites.setdefault(carrier, []).append(h)
+    # A site occupied beyond its carriers counts something twice.
+    for h in hydrogens:
+        distances = solver._minimum_image_distances(h, heavy)
+        near = [
+            occupancy[j]
+            for j, d in zip(heavy, distances)
+            if d < solver._bond_threshold(j, h)
+        ]
+        if near and occupancy[h] > sum(near) + _TIE:
+            return unchanged
+
+    molecule = _molecules(solver, [i for i in heavy if i in chosen])
+    excess: dict[int, float] = {}
+    for carrier in molecule:
+        shell = sites.get(carrier, [])
+        kept = len(chosen.intersection(shell))
+        if kept:
+            expected = sum(occupancy[h] for h in shell) / occupancy[carrier]
+            excess[carrier] = kept - expected
+    whole: dict[int, float] = {}
+    for carrier, value in excess.items():
+        whole[molecule[carrier]] = whole.get(molecule[carrier], 0.0) + value
+
+    trimmed = set()
+    for _ in range(surplus):
+        candidates = [
+            c
+            for c, value in excess.items()
+            if value > _TIE
+            and any(occupancy[h] < _FULL for h in chosen.intersection(sites[c]))
+        ]
+        if not candidates:
+            return unchanged
+        carrier = max(
+            candidates,
+            key=lambda c: (round(whole[molecule[c]], 3), round(excess[c], 3), -c),
+        )
+        shell = sorted(chosen.intersection(sites[carrier]))
+
+        def crowding(h):
+            others = [j for j in shell if j != h]
+            if not others:
+                return 0.0
+            return float(np.sum(1.0 / solver._minimum_image_distances(h, others)))
+
+        drop = max(
+            (h for h in shell if occupancy[h] < _FULL),
+            key=lambda h: (round(crowding(h), 3), -occupancy[h], h),
+        )
+        chosen.remove(drop)
+        excess[carrier] -= 1
+        whole[molecule[carrier]] -= 1
+        trimmed.add(carrier)
+    kept = [h for c in trimmed for h in sites[c] if h in chosen]
+    return sorted(chosen), kept
+
+
+def _molecules(solver, atoms) -> dict[int, int]:
+    """Molecule number of each non-metal atom among ``atoms``."""
+    symbols = solver.info.symbols
+    members = [i for i in atoms if not is_metal_element(symbols[i])]
+    parent = {i: i for i in members}
+
+    def root(i):
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    for position, i in enumerate(members[:-1]):
+        others = members[position + 1 :]
+        for j, d in zip(others, solver._minimum_image_distances(i, others)):
+            if d < solver._bond_threshold(i, j):
+                parent[root(i)] = root(j)
+    return {i: root(i) for i in members}

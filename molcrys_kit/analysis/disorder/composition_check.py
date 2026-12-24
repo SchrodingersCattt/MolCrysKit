@@ -3,13 +3,20 @@
 Three quantities, none of them chemical knowledge: the number of covalent
 neighbours of each ordered centre (the sum of their occupancies), the number of
 atoms of each element per cell (the occupancy sum), and the declared formula
-times Z, which outranks the occupancy sum.  A count that is not an integer
-within tolerance fixes nothing and is not checked.
+(the moiety, else the sum) times Z, which outranks the occupancy sum.  A count
+that is not an integer within tolerance fixes nothing and is not checked.
+
+A moiety line need not follow the bonds: several ions may be written as one
+unit, and one bonded complex as several.  A molecule it does not list is
+reported only if it cannot be one of the unconnected parts of a listed unit.
 """
 
 from __future__ import annotations
 
 import os
+
+import networkx as nx
+import numpy as np
 
 from ...analysis.formula_moiety import parse_moiety_string
 from ...constants import is_metal_element
@@ -19,6 +26,8 @@ from .balance import cell_count
 
 _FULL = 0.999
 _SHOWN = 4
+# Formula units whose parts are looked for together (a dimer written in halves).
+_UNITS_TOGETHER = 4
 
 RESOLVER = "resolver"
 DISAGREEMENT = "input_disagreement"
@@ -32,6 +41,33 @@ def _integer(value: float):
 
 def _element(symbol: str) -> str:
     return "H" if symbol == "D" else symbol
+
+
+def _cover(target: dict, pieces: list, used: set, budget: list):
+    """Unused pieces, mutually unconnected in the input, adding up to ``target``."""
+    if not any(target.values()):
+        return []
+    tried = set()
+    for index, (heavy, parts) in enumerate(pieces):
+        budget[0] -= 1
+        if budget[0] < 0:
+            return None
+        if index in used or (heavy, parts) in tried:
+            continue
+        tried.add((heavy, parts))
+        if any(target.get(e, 0) < n for e, n in heavy):
+            continue
+        if any(parts & pieces[j][1] for j in used):
+            continue
+        rest = dict(target)
+        for element, n in heavy:
+            rest[element] -= n
+        used.add(index)
+        found = _cover(rest, pieces, used, budget)
+        if found is not None:
+            return [index, *found]
+        used.remove(index)
+    return None
 
 
 def _heavy(composition) -> tuple:
@@ -48,6 +84,7 @@ class CompositionCheck:
     """Expected counts of one input, evaluated once and applied per replica."""
 
     def __init__(self, solver):
+        self.solver = solver
         info = solver.info
         occupancy = info.occupancies
         self.info = info
@@ -67,6 +104,8 @@ class CompositionCheck:
             if value >= _FULL and name in shared:
                 self.counts[symbol] = None
         self.partial = {s for s, x in zip(symbols, occupancy) if x < _FULL}
+        self._cap_hydrogens(symbols, occupancy)
+        self._parts = None
         self.formula: dict[str, float] = {}
         # Non-H composition of each declared molecule.
         self.declared: set[tuple] = set()
@@ -79,10 +118,35 @@ class CompositionCheck:
             for symbol, count in fragment.composition.items():
                 key = _element(symbol)
                 per_unit[key] = per_unit.get(key, 0.0) + fragment.multiplier * count
+        self.units: list[tuple[tuple, int]] = []
         if info.z_value:
             self.formula = {s: n * info.z_value for s, n in per_unit.items()}
+            for fragment in fragments:
+                number = _integer(fragment.multiplier * info.z_value)
+                heavy = _heavy(fragment.composition)
+                if heavy and number:
+                    self.units.append((heavy, number))
         else:
             self.declared = set()
+        # _chemical_formula_sum per cell, the second statement of the content.
+        self.total: dict[str, float] = {}
+        if info.z_value and info.formula_sum:
+            for fragment in parse_moiety_string(info.formula_sum) or ():
+                for symbol, count in fragment.composition.items():
+                    key = _element(symbol)
+                    self.total[key] = self.total.get(key, 0.0) + (
+                        fragment.multiplier * count * info.z_value
+                    )
+        # A moiety line written per other than one formula unit (or missing
+        # an atom the sum has) names no molecules to compare with.
+        if self.total and any(
+            abs(self.total.get(s, 0.0) - self.formula.get(s, 0.0)) > 0.5
+            for s in {*self.total, *self.formula}
+            if s != "H"
+        ):
+            self.declared = set()
+        if not self.formula:
+            self.formula = dict(self.total)
         # "Cl2.5 O10" (PAP-M5) counts atoms of several ions; no molecule can
         # have that composition, so the moiety names none to compare with.
         if any(n != round(n) for heavy in self.declared for _symbol, n in heavy):
@@ -100,6 +164,30 @@ class CompositionCheck:
                 if min(values) < _FULL and (count := cell_count(values)) is not None:
                     self.fragments.append((symbol, frozenset(members), count))
         self._listed_low = self._short_of_formula(per_unit)
+
+    def _cap_hydrogens(self, symbols, occupancy) -> None:
+        """Do not count an H more often than the atom that carries it.
+
+        A full H listed on a half carbon adds up to twice what can be there.
+        """
+        hydrogens = [i for i, s in enumerate(symbols) if s == "H"]
+        carriers = [
+            i for i, s in enumerate(symbols) if s != "H" and not is_metal_element(s)
+        ]
+        if not carriers or all(occupancy[i] >= _FULL for i in carriers):
+            return
+        values = []
+        for h in hydrogens:
+            distances = self.solver._minimum_image_distances(h, carriers)
+            total = sum(
+                occupancy[j]
+                for j, d in zip(carriers, distances)
+                if d < self.solver._bond_threshold(j, h)
+            )
+            values.append(min(occupancy[h], total) if total else occupancy[h])
+        if sum(values) < sum(occupancy[h] for h in hydrogens) - 0.5:
+            self.sums["H"] = float(sum(values))
+            self.counts["H"] = cell_count(values)
 
     def _short_of_formula(self, per_unit) -> set[str]:
         """Elements the formula holds more of than the occupancies add up to.
@@ -154,35 +242,144 @@ class CompositionCheck:
         """Molecules whose non-H composition the formula does not list.
 
         H is left to the element counts (D, and protons a moiety line moves
-        between ions).  Metal-containing units are not compared: how far a
+        between ions).  Metal-containing units are not reported: how far a
         framework or complex extends is a matter of the bond criterion.
         """
         if not self.declared or not self.partial:
             return []
-        strange: dict[str, list] = {}
+        molecules, pieces, strange = [], [], []
         for molecule in crystal.molecules:
             symbols = molecule.get_chemical_symbols()
-            if any(is_metal_element(s) for s in symbols):
-                continue
             composition: dict[str, int] = {}
             for symbol in symbols:
                 composition[_element(symbol)] = composition.get(_element(symbol), 0) + 1
             heavy = _heavy(composition)
-            if heavy and heavy not in self.declared:
-                strange.setdefault(molecule.get_chemical_formula(), []).append(molecule)
+            if not heavy:
+                continue
+            if heavy not in self.declared and not any(
+                is_metal_element(s) for s in symbols
+            ):
+                strange.append(len(molecules))
+            molecules.append(molecule)
+            pieces.append(heavy)
+        if not strange:
+            return []
+        explained = self._parts_of_units(molecules, pieces)
+        left: dict[str, list] = {}
+        for index in strange:
+            if index not in explained:
+                molecule = molecules[index]
+                left.setdefault(molecule.get_chemical_formula(), []).append(molecule)
         found = []
-        for formula, molecules in sorted(strange.items()):
-            labels = molecules[0].arrays.get(KEY_LABEL)
+        for formula, group in sorted(left.items()):
+            labels = group[0].arrays.get(KEY_LABEL)
             found.append(
                 {
                     "check": "molecule",
                     "cause": RESOLVER,
                     "molecule": formula,
                     "atoms": [] if labels is None else [str(x) for x in labels[:_SHOWN]],
-                    "count": len(molecules),
+                    "count": len(group),
                 }
             )
         return found
+
+    def _parts_of_units(self, molecules, heavy) -> set[int]:
+        """Molecules that together make up units the moiety lists."""
+        wanted = [[composition, number] for composition, number in self.units]
+        used: set[int] = set()
+        for index, composition in enumerate(heavy):
+            for unit in wanted:
+                if unit[0] == composition and unit[1]:
+                    unit[1] -= 1
+                    used.add(index)
+                    break
+        pieces = [
+            (composition, self._input_parts(molecule))
+            for composition, molecule in zip(heavy, molecules)
+        ]
+        explained: set[int] = set()
+        for unit in wanted:
+            together = 1
+            while together <= min(unit[1], _UNITS_TOGETHER):
+                target = {element: n * together for element, n in unit[0]}
+                found = _cover(target, pieces, used, [20000])
+                if found is None:
+                    together += 1
+                    continue
+                explained.update(found)
+                unit[1] -= together
+                together = 1
+        return explained
+
+    def _input_parts(self, molecule) -> frozenset:
+        """Which unconnected parts of the input's non-metal sites it comes from.
+
+        Two molecules that the input joins through any of its alternatives are
+        pieces of one, never two ions written as one unit.
+        """
+        info = self.info
+        sites = [
+            i
+            for i, s in enumerate(self.symbols)
+            if s != "H" and not is_metal_element(s)
+        ]
+        if self._parts is None:
+            graph = nx.Graph()
+            graph.add_nodes_from(sites)
+            for position, i in enumerate(sites[:-1]):
+                others = sites[position + 1 :]
+                distances = self.solver._minimum_image_distances(i, others)
+                graph.add_edges_from(
+                    (i, j)
+                    for j, d in zip(others, distances)
+                    if 0.1 < d < self.solver._bond_threshold(i, j)
+                )
+            self._parts = {
+                i: number
+                for number, component in enumerate(nx.connected_components(graph))
+                for i in component
+            }
+        if not sites:
+            return frozenset()
+        fractional = molecule.get_positions() @ np.linalg.inv(self.solver.lattice)
+        coords = np.asarray(info.frac_coords)[sites]
+        found = set()
+        for symbol, position in zip(molecule.get_chemical_symbols(), fractional):
+            if _element(symbol) == "H" or is_metal_element(symbol):
+                continue
+            delta = self.solver._mic_fractional(coords - position)
+            distance = np.linalg.norm(delta @ self.solver.lattice, axis=1)
+            found.add(self._parts[sites[int(np.argmin(distance))]])
+        return frozenset(found)
+
+    def _without_rival(self, findings, kept) -> None:
+        """Name surplus atoms that nothing in the input could have removed.
+
+        A partly occupied site whose alternative is missing excludes no other
+        site, so it is kept in every replica although its occupancy counts for
+        less than one atom.  That is a gap in the input, not a wrong choice.
+        """
+        graph = self.solver.graph
+        for finding in findings:
+            if (
+                finding["check"] not in ("formula", "element")
+                or finding["cause"] != RESOLVER
+                or finding["found"] <= finding["expected"]
+            ):
+                continue
+            symbol = finding["element"]
+            alone = sum(
+                1.0 - self.info.occupancies[i]
+                for i in kept
+                if self.symbols[i] == symbol
+                and self.info.occupancies[i] < _FULL
+                and not (graph.has_node(i) and graph.degree(i))
+            )
+            tolerance = CONFIG["CONSERVATION_TOLERANCE"]
+            if alone + tolerance >= finding["found"] - finding["expected"]:
+                finding["cause"] = INCOMPLETE
+                finding["alone"] = True
 
     def findings(self, kept) -> list[dict]:
         """Count disagreements between one replica and the input, as plain data."""
@@ -239,7 +436,15 @@ class CompositionCheck:
         counts: dict[str, int] = {}
         for i in kept:
             counts[self.symbols[i]] = counts.get(self.symbols[i], 0) + 1
+        # Atoms that are exactly the formula sum are right whatever the moiety
+        # line says.
+        matches_sum = bool(self.total) and all(
+            _integer(self.total.get(s, 0.0)) == counts.get(s, 0)
+            for s in {*self.total, *counts}
+        )
         for symbol in sorted({*self.sums, *self.formula}):
+            if matches_sum:
+                break
             have = counts.get(symbol, 0)
             occupancies = self.counts.get(symbol, 0)
             declared = None
@@ -247,14 +452,19 @@ class CompositionCheck:
                 declared = _integer(self.formula[symbol])
             elif self.formula:
                 declared = 0
-            # Nothing was chosen for an element with only full sites.
-            if symbol not in self.partial and have == occupancies:
-                continue
             if declared is not None:
                 if have == declared:
                     continue
                 expected, check = declared, "formula"
-                cause = DISAGREEMENT if have == occupancies else RESOLVER
+                # The replica follows the occupancies and these miss the
+                # formula: the input's fault.
+                total = self.sums.get(symbol, 0.0)
+                tolerance = CONFIG["CONSERVATION_TOLERANCE"]
+                follows = have == occupancies or (
+                    abs(total - declared) > tolerance
+                    and total - 1 + tolerance < have < total + 1 - tolerance
+                )
+                cause = DISAGREEMENT if follows else RESOLVER
             elif occupancies is not None and have != occupancies:
                 expected, check, cause = occupancies, "element", RESOLVER
             else:
@@ -269,6 +479,7 @@ class CompositionCheck:
                     "occupancy_sum": round(self.sums.get(symbol, 0.0), 3),
                 }
             )
+        self._without_rival(found, kept)
         return found
 
 
@@ -316,6 +527,11 @@ def describe(finding: dict) -> str:
             f"expected, {finding['found']} kept"
         )
     symbol, expected, have = finding["element"], finding["expected"], finding["found"]
+    if finding.get("alone"):
+        return (
+            f"the CIF lists partly occupied {symbol} without an alternative; all of "
+            f"it is kept, {have} per cell where the CIF counts {expected}"
+        )
     if finding["cause"] == DISAGREEMENT:
         return (
             f"the CIF disagrees with itself for {symbol}: formula x Z gives "

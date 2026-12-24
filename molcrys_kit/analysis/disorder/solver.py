@@ -31,7 +31,15 @@ from .info import DisorderInfo
 from .diagnostics import ReplicaCompositionWarning, UnresolvedDisorderWarning
 from .provenance import DisorderProvenance, _package_version, resolve_random_seed
 from .symmetry_audit import audit_parent_symmetry
-from .balance import complete_hydrogens, conserve_elements, count_targets, holds_counts
+from .balance import (
+    complete_hydrogens,
+    complete_ligands,
+    conserve_elements,
+    count_targets,
+    holds_counts,
+    surplus_hydrogens,
+    thin_vacancies,
+)
 from .composition_check import (
     DISAGREEMENT,
     INCOMPLETE,
@@ -141,6 +149,9 @@ class DisorderSolver:
         # Sites whose choice was made outside the graph (ice-rule ordering);
         # they are written with occupancy 1.
         self._resolved_to_one: frozenset[int] = frozenset()
+        # Selection -> H chosen on a carrier that lists more of them than it
+        # holds; kept per selection, so that one draw does not affect another.
+        self._sharing_h: dict[frozenset[int], frozenset[int]] = {}
 
     def _periodic_axes(self) -> np.ndarray:
         raw = getattr(self.info, "pbc", None)
@@ -378,7 +389,7 @@ class DisorderSolver:
                                     conflict_atoms.add(idx2)
 
                     if not conflict_atoms:
-                        self.atom_groups.append(comp_atoms)
+                        self._add_body(comp_atoms)
                         continue
 
                     stable_local = [
@@ -388,7 +399,7 @@ class DisorderSolver:
                         stable_subgraph = temp_graph.subgraph(stable_local)
                         for sub_comp in nx.connected_components(stable_subgraph):
                             sub_atoms = [group_atoms[k] for k in sub_comp]
-                            self.atom_groups.append(sub_atoms)
+                            self._add_body(sub_atoms)
 
                     for atom_idx in conflict_atoms:
                         self.atom_groups.append([atom_idx])
@@ -398,6 +409,24 @@ class DisorderSolver:
 
         # Step 3: the alternatives of the site grouping are chosen whole.
         self._keep_units_whole()
+
+    def _add_body(self, atoms: list) -> None:
+        """Add bonded atoms as one rigid body.
+
+        A partial site that competes with another one must not take ordered
+        atoms with it when it is not chosen, so it is a body of its own.
+        """
+        competing = [
+            a
+            for a in atoms
+            if self.info.symbols[a] not in ("H", "D")
+            and self.info.occupancies[a] < 1.0
+            and self.graph.degree(a)
+        ]
+        if competing and any(self.info.occupancies[a] >= 1.0 for a in atoms):
+            self.atom_groups.extend([a] for a in competing)
+            atoms = [a for a in atoms if a not in competing]
+        self.atom_groups.append(atoms)
 
     def _keep_units_whole(self) -> None:
         units = self.graph.graph.get("rigid_units", [])
@@ -2065,6 +2094,15 @@ class DisorderSolver:
                     if element in frag.composition
                 )
                 totals[element] = per_unit * z
+        # Where the unrounded formula times Z is a whole number, that is the
+        # count: rounding 0.5(H2 O) per formula unit would lose its O.
+        for element in elements:
+            exact = z * sum(
+                frag.multiplier * frag.composition.get(element, 0.0)
+                for frag in fragments
+            )
+            if _is_integral_count(exact, tolerance=1e-6):
+                totals[element] = int(round(exact))
         # Remove elements with zero count (can happen with fractional multipliers)
         totals = {el: c for el, c in totals.items() if c > 0}
         return totals if totals else None
@@ -2165,12 +2203,37 @@ class DisorderSolver:
 
     def _postprocess_independent_set(self, independent_set: List[int]) -> List[int]:
         """Apply the standard disorder-cleanup pipeline to one candidate set."""
-        repaired_set = self._repair_motifs_in_set(independent_set)
+        repaired_set = self._repair_motifs_in_set(
+            self._restore_full_sites(independent_set)
+        )
         completed_set = self._apply_sp_completion(repaired_set)
         completed_set = self._remove_too_close_sp_hydrogens(completed_set)
         cleaned_set = self._remove_orphan_hydrogens(completed_set)
         relocated_set = self._relocate_overcoord_sp_hydrogens(cleaned_set)
-        return complete_hydrogens(self, relocated_set)
+        heavy_set = thin_vacancies(self, complete_ligands(self, relocated_set))
+        completed, shared = surplus_hydrogens(
+            self, complete_hydrogens(self, heavy_set)
+        )
+        if shared:
+            self._sharing_h[frozenset(completed)] = frozenset(shared)
+        return completed
+
+    def _restore_full_sites(self, independent_set: List[int]) -> List[int]:
+        """Return the fully occupied sites a whole-group choice took along.
+
+        A group that holds a metal at half occupancy and its full ligands is
+        rejected as one, but a full site nothing kept excludes belongs to
+        every configuration.
+        """
+        chosen = set(independent_set)
+        restored = []
+        for atom, occupancy in enumerate(self.info.occupancies):
+            if occupancy < 0.999 or atom in chosen or not self.graph.has_node(atom):
+                continue
+            if chosen.isdisjoint(self.graph.neighbors(atom)):
+                chosen.add(atom)
+                restored.append(atom)
+        return [*independent_set, *restored]
 
     def _selected_complete_motif_count(
         self, independent_set: List[int], center_symbol: str
@@ -2647,7 +2710,10 @@ class DisorderSolver:
         findings = check.findings(independent_set)
         # Where the formula and the occupancies already disagree, molecules
         # that follow the occupancies are not a second fault.
-        if not any(f["cause"] == DISAGREEMENT for f in findings):
+        if not any(
+            f["cause"] in (DISAGREEMENT, INCOMPLETE) and f.get("element") != "H"
+            for f in findings
+        ):
             findings += check.molecule_findings(crystal)
         short = self.graph.graph.get("incomplete_centres", ())
         if short:
@@ -2749,6 +2815,16 @@ class DisorderSolver:
                 independent_set.append(node)
         return independent_set
 
+    def _listed_water_h(self, oxygens, cutoff: float) -> dict[int, int]:
+        """H sites the input lists at each of ``oxygens``."""
+        hydrogens = [i for i, s in enumerate(self.info.symbols) if s in ("H", "D")]
+        if not hydrogens:
+            return dict.fromkeys(oxygens, 0)
+        return {
+            i: int(np.sum(self._minimum_image_distances(i, hydrogens) < cutoff))
+            for i in oxygens
+        }
+
     def _remove_orphan_hydrogens(self, independent_set: List[int]) -> List[int]:
         """
         Remove chemically impossible fragments from the independent set.
@@ -2820,6 +2896,8 @@ class DisorderSolver:
         else:
             for i in partial_O_indices:
                 is_water_O[i] = True  # no disqualifying atoms → all are water O
+
+        listed_h = self._listed_water_h(partial_O_indices, O_H_CUTOFF)
 
         def _do_pass(ind_set):
             """One round of orphan-H removal + incomplete-water removal."""
@@ -2896,9 +2974,24 @@ class DisorderSolver:
 
                 incomplete_O = set()
                 h_to_remove = set()
-                for oi, o_idx in enumerate(o_atoms):
+                # O the replica holds beyond the occupancy sum.
+                spare_O = sum(
+                    self.info.symbols[a] == "O" for a in surv_set
+                ) - sum(
+                    occ
+                    for s, occ in zip(self.info.symbols, self.info.occupancies)
+                    if s == "O"
+                )
+                order = sorted(
+                    range(len(o_atoms)),
+                    key=lambda k: (self.info.occupancies[o_atoms[k]], o_atoms[k]),
+                )
+                for oi, o_idx in ((k, o_atoms[k]) for k in order):
                     n_bonded_h = int(np.sum(dists_o_h[oi] < O_H_CUTOFF))
-                    if n_bonded_h < 2:
+                    # Where the CIF lists no H at this O, the water was not
+                    # located: drop it only if the occupancies ask for less O.
+                    unlocated = not listed_h[o_idx] and spare_O - len(incomplete_O) > 0.5
+                    if unlocated or n_bonded_h < min(2, listed_h[o_idx]):
                         incomplete_O.add(o_idx)
                         # Remove H within sweep range that have no other heavy anchor
                         if dists_h_hvy3 is not None:
@@ -3079,6 +3172,7 @@ class DisorderSolver:
         dropped = (
             list(disorder_provenance.dropped_indices) if disorder_provenance else None
         )
+        sharing = self._sharing_h.get(frozenset(kept), frozenset())
         for molecule in molecules:
             flat_indices = [
                 int(i)
@@ -3092,7 +3186,9 @@ class DisorderSolver:
                 KEY_OCCUPANCY,
                 np.array(
                     [
-                        self._resolved_occupancy_for_site(
+                        1.0
+                        if i in sharing
+                        else self._resolved_occupancy_for_site(
                             i, dropped_indices=dropped
                         )
                         for i in source_indices

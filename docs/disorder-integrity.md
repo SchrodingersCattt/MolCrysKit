@@ -130,6 +130,15 @@ whether the resolver failed (`resolver`), the CIF holds no complete set
 `random` and `enumerate` rank their candidates by this check, see
 [random replicas and seeds](#random-replicas-and-seeds).
 
+Partly occupied H that exclude nothing (half an NH on each of four ions) are
+dropped down to the cell's occupancy sum, taken from the molecules furthest
+above their own sum, where the formula does not contradict the occupancies.
+
+Without a usable moiety the check compares element totals with
+`_chemical_formula_sum` times Z. A moiety may write several ions as one unit:
+a molecule it does not list is reported only if it cannot be one of the parts
+of a listed unit that the input's alternatives never join.
+
 **No warning does not mean the result is right.** The check compares only what
 the CIF states as a whole number. It does not compare fractional counts (solid
 solutions, partial solvent) or the H of individual molecules, it cannot tell

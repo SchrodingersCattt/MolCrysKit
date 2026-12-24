@@ -35,6 +35,8 @@ class Fragment:
 _DECIMAL_RE = r"(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)"
 _ELEMENT_RE = re.compile(rf"([A-Z][a-z]?)({_DECIMAL_RE})?")
 _MULTIPLIER_RE = re.compile(rf"^({_DECIMAL_RE})\s*\((.*)\)$")
+# "2B F4": the multiplier written without parentheses.
+_BARE_MULTIPLIER_RE = re.compile(rf"^({_DECIMAL_RE})\s*(?=[A-Z])(.*)$")
 _CHARGE_RE = re.compile(r"^(?:(\d+))?([+-])$")
 
 
@@ -159,7 +161,7 @@ def _parse_fragment(token: str) -> Fragment:
     multiplier = 1.0
     body = raw
 
-    multiplier_match = _MULTIPLIER_RE.match(body)
+    multiplier_match = _MULTIPLIER_RE.match(body) or _BARE_MULTIPLIER_RE.match(body)
     if multiplier_match:
         multiplier = float(multiplier_match.group(1))
         body = multiplier_match.group(2).strip()

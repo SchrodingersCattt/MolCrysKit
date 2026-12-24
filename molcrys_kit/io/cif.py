@@ -1131,6 +1131,7 @@ class DisorderInfo:
     source_asu_index: List[int] = None  # ASU row that generated each expanded atom
     source_asu_fractional: np.ndarray = None  # Unexpanded ASU fractional coordinate
     atomic_masses: List[Optional[float]] = None  # Explicit masses, None when absent
+    formula_sum: str = None  # _chemical_formula_sum from CIF
 
     def __post_init__(self):
         if self.assemblies is None:
@@ -2175,6 +2176,9 @@ def scan_cif_disorder(
     # Formula moiety and Z come from the same parsed block on every install
     # profile (pymatgen or lightweight parser), with case-insensitive names.
     formula_moiety = _extract_formula_moiety(data_block)
+    formula_sum = _clean_cif_text_value(
+        _cif_block_value(data_block, "_chemical_formula_sum")
+    )
     z_value = _parse_cell_formula_units_z(
         _cif_block_value(data_block, "_cell_formula_units_Z")
     )
@@ -2659,6 +2663,7 @@ def scan_cif_disorder(
         u_cart=np.asarray(all_u_cart, dtype=float).reshape(-1, 9),
         lattice_matrix=lattice_matrix,
         formula_moiety=formula_moiety,
+        formula_sum=formula_sum,
         z_value=z_value,
         raw_type_symbols=all_raw_type_symbols,
         isotopes=all_isotopes,
