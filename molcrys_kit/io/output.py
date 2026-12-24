@@ -13,6 +13,7 @@ import sys
 import warnings
 from fractions import Fraction
 from io import StringIO
+from types import SimpleNamespace
 from typing import Optional, Sequence
 
 import numpy as np
@@ -560,6 +561,15 @@ def write_cif(
             lines.append(f"  {index + 1} '{_operation_xyz(operation)}'")
         lines.append("")
 
+    # Reversing all three vectors makes a left-handed cell right-handed. It spans
+    # the same lattice with the same parameters; only the fractions change sign.
+    lattice = np.asarray(crystal.lattice, dtype=float)
+    handed = 1.0
+    if _is_left_handed(lattice):
+        if forward_context is not None:
+            _context_parts(SimpleNamespace(lattice=lattice))
+        lattice, handed = -lattice, -1.0
+
     # Add cell parameters
     a, b, c, alpha, beta, gamma = crystal.get_lattice_parameters()
     lines.append(f"_cell_length_a                    {a:.6f}")
@@ -731,7 +741,7 @@ def write_cif(
         positions = mol.get_positions()
 
         for i, pos in enumerate(positions):
-            frac_pos = crystal.cartesian_to_fractional(pos)
+            frac_pos = handed * crystal.cartesian_to_fractional(pos)
             # Ensure fractional coordinates are in [0,1)
             frac_pos = frac_pos - np.floor(frac_pos)
 
@@ -825,7 +835,7 @@ def write_cif(
                                 end,
                                 all_frac_positions[molecule_offset + left],
                                 all_frac_positions[molecule_offset + right],
-                                crystal.lattice,
+                                lattice,
                             ),
                         )
                     )
@@ -894,7 +904,7 @@ def write_cif(
         )
 
     anisotropic_rows = []
-    cart_basis = np.asarray(crystal.lattice, dtype=float).T
+    cart_basis = lattice.T
     reciprocal_lengths = np.linalg.norm(np.linalg.inv(cart_basis), axis=1)
     cart_to_cif = np.linalg.inv(cart_basis @ np.diag(reciprocal_lengths))
     for label, raw_u_cart in zip(written_labels, all_u_cart):
@@ -994,8 +1004,6 @@ def _forward_context_for_io(obj, symmetry=None):
     """Resolve the validated forward context attached to a result."""
     if symmetry is not None:
         if not hasattr(symmetry, "lattice"):
-            from types import SimpleNamespace
-
             symmetry = SimpleNamespace(
                 lattice=np.asarray(obj.lattice, dtype=float),
                 operations=tuple(getattr(symmetry, "operations", symmetry)),
@@ -1013,9 +1021,20 @@ def _forward_context_for_io(obj, symmetry=None):
     return context
 
 
+def _is_left_handed(lattice) -> bool:
+    """A CIF holds lengths, angles and fractions, so every reader rebuilds a
+    right-handed cell and turns a left-handed one into its mirror image."""
+    return float(np.linalg.det(np.asarray(lattice, dtype=float))) < 0.0
+
+
 def _context_parts(context):
     if hasattr(context, "lattice"):
         lattice = np.asarray(getattr(context, "lattice"), dtype=float)
+        if _is_left_handed(lattice):
+            raise ValueError(
+                "cannot write a symmetry CIF for a left-handed cell: it would be "
+                "read back as the mirror image; use a right-handed cell"
+            )
     else:
         raise ValueError("symmetry context must provide a lattice")
     if hasattr(context, "operations"):
