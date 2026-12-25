@@ -45,14 +45,21 @@ KNOWN_ROWS_OFF = {
     "decision_model_two_orbits.cif": "one orientation is taken for all images of its rows",
     "orientation_pyridine_labelled.cif": "one orientation is taken for all images of its rows",
     "overlap_ag_n.cif": "H rows of overlapping rotors",
+    "synthetic_flipped_bridge.cif": "one orientation is taken for all images of its rows",
     "phenethylammonium_sp_p21m.cif": "the cleanup passes undo the solution",
 }
 
 
 @pytest.mark.parametrize("coupled", [False, True])
 @pytest.mark.parametrize("method", ["optimal", "random", "enumerate"])
-def test_two_mixed_sites_hold_one_sodium_each(method, coupled):
-    """Na 0.21 and 0.36 on 4 images each: 0.84 and 1.44, two Na per cell."""
+def test_two_mixed_sites_of_a_solid_solution(method, coupled):
+    """Na 0.21 and 0.36 on 4 images each, the rest NH4.
+
+    A solid solution (substitution rules): no cell has a count to keep, so
+    ``random`` draws each image on its own, ``optimal`` takes the integer
+    nearest each occupancy, ``enumerate`` keeps that composition, and every
+    position holds one occupant.
+    """
     path = os.path.join(CIF_DIR, "multisite_na_nh4.cif")
     info = scan_cif_disorder(path)
     options = {} if method == "optimal" else {"generate_count": 4, "random_seed": 1}
@@ -68,11 +75,10 @@ def test_two_mixed_sites_hold_one_sodium_each(method, coupled):
     for number, (_crystal, kept) in enumerate(replicas):
         held = collections.Counter(info.labels[i].split("_")[0] for i in kept)
         counts = [held[label] for label in ("Na1", "Na2", "N3", "N4")]
-        assert rows_off(info, kept) == 0, counts
-        assert held["Na1"] + held["Na2"] == 2, counts
-        # ``optimal``, and the first of ``enumerate``, is the closest rounding;
-        # other replicas may draw Na2 twice, as its fraction asks.
-        if method == "optimal" or (method == "enumerate" and number == 0):
+        assert counts[0] + counts[2] == 4 and counts[1] + counts[3] == 4, counts
+        if method != "random":
+            assert counts[0] + counts[1] == 2, counts
+        if method != "random" and number == 0:
             assert counts == [1, 1, 3, 3]
 
 
@@ -179,6 +185,11 @@ def test_lower_case_element_symbols_are_read(tmp_path):
     )
 
 
+# A file whose step-by-step structure has a fault, so the program is used.  The
+# Na/NH4 solid solution no longer is one: the substitution rules build it.
+_NEEDS_PROGRAM = os.path.join(CIF_DIR, "ZIF-4.cif")
+
+
 def _replica_and_warnings(path):
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
@@ -198,7 +209,7 @@ def test_no_limit_is_a_time(monkeypatch):
         return solve(*args, **kwargs)
 
     monkeypatch.setattr(scipy.optimize, "milp", spy)
-    _replica_and_warnings(os.path.join(CIF_DIR, "multisite_na_nh4.cif"))
+    _replica_and_warnings(_NEEDS_PROGRAM)
     assert seen
     assert all("time_limit" not in o and o["node_limit"] > 0 for o in seen)
 
@@ -207,7 +218,7 @@ def test_an_old_solver_is_warned_about_and_recorded(monkeypatch):
     """Only where the program would have been used."""
     monkeypatch.setattr("scipy.__version__", "1.9.3")
     assert whole_cell._solver_backend() is None
-    notes, said = _replica_and_warnings(os.path.join(CIF_DIR, "multisite_na_nh4.cif"))
+    notes, said = _replica_and_warnings(_NEEDS_PROGRAM)
     assert any("SciPy 1.10" in note for note in notes)
     assert any("SciPy 1.10" in text for text in said)
     notes, said = _replica_and_warnings(os.path.join(CIF_DIR, "DAP-4.cif"))
@@ -216,7 +227,7 @@ def test_an_old_solver_is_warned_about_and_recorded(monkeypatch):
 
 def test_a_reached_limit_is_recorded(monkeypatch):
     monkeypatch.setattr(whole_cell, "_MAX_CONSTRAINTS", 1)
-    notes, _said = _replica_and_warnings(os.path.join(CIF_DIR, "multisite_na_nh4.cif"))
+    notes, _said = _replica_and_warnings(_NEEDS_PROGRAM)
     assert any("whole-cell program not used" in note for note in notes)
 
 

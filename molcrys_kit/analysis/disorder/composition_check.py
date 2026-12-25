@@ -99,6 +99,10 @@ class CompositionCheck:
         info = solver.info
         occupancy = info.occupancies
         self.info = info
+        # Elements of a solid solution (and the H that goes with them) differ
+        # from cell to cell, so no stated count holds for one structure.
+        plan = solver.substitution_plan
+        self.solid = {_element(s) for s in plan.solid} | {"H"} if plan and plan.solid else set()
         symbols = [_element(s) for s in info.symbols]
         self.symbols = symbols
         sites: dict[str, list[float]] = {}
@@ -277,7 +281,7 @@ class CompositionCheck:
         between ions).  Metal-containing units are not reported: how far a
         framework or complex extends is a matter of the bond criterion.
         """
-        if not self.declared or not self.partial:
+        if not self.declared or not self.partial or self.solid:
             return []
         molecules, pieces, strange = [], [], []
         for molecule in crystal.molecules:
@@ -383,7 +387,7 @@ class CompositionCheck:
         """
         kept = list(kept)
         found = []
-        for symbol in sorted(self.mixed):
+        for symbol in sorted(self.mixed - self.solid):
             have = sum(1 for i in kept if self.symbols[i] == symbol)
             total = self.sums[symbol]
             declared = self.formula.get(symbol)
@@ -558,6 +562,16 @@ class CompositionCheck:
 
     def findings(self, kept) -> list[dict]:
         """Count disagreements between one replica and the input, as plain data."""
+        found = self._findings(kept)
+        if not self.solid:
+            return found
+        return [
+            f
+            for f in found
+            if f["check"] != "molecule" and f.get("element") not in self.solid
+        ]
+
+    def _findings(self, kept) -> list[dict]:
         info = self.info
         kept = set(kept)
         found = self._lost_full_sites(kept)
@@ -706,6 +720,22 @@ def describe(finding: dict) -> str:
             f"resolver mixed or distorted orientations: {finding['count']} pair(s) of partly "
             f"occupied atoms are not at the listed distance, e.g. {first}-{second} "
             f"at {finding['found']} A, listed {finding['expected']} A"
+        )
+    if finding["check"] == "unlisted":
+        symbol = finding["element"]
+        if symbol == "H":
+            return (
+                f"the CIF lists {finding['found']} H per cell where its formula "
+                f"gives {finding['expected']}; H of some occupants is missing"
+            )
+        if finding.get("bare"):
+            return (
+                f"the CIF lists no H on the {symbol} that replaces a metal ion; "
+                "the hydrogen of that occupant is missing"
+            )
+        return (
+            f"the occupancies of {symbol} add to {finding['found']} in one group, "
+            "not a whole number: the CIF leaves out a site or a vacancy"
         )
     if finding["check"] in _IMPOSSIBLE:
         first, second = finding["atoms"]

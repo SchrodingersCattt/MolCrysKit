@@ -1,0 +1,35 @@
+data_x
+_cell_formula_units_Z 2
+_cell_length_a 15.801392877697289
+_cell_length_b 6.08904059985983
+_cell_length_c 10.98211687947468
+_cell_angle_alpha 90
+_cell_angle_beta 90
+_cell_angle_gamma 90
+loop_
+_space_group_symop_operation_xyz
+'x,y,z'
+'-x,-y,-z'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+_atom_site_disorder_assembly
+_atom_site_disorder_group
+Pt1 Pt 0.28479 0.73903 0.40976 1 . .
+Cl1 Cl 0.28479 1.11676 0.40976 1 . .
+Cl2 Cl 0.28479 0.36130 0.40976 1 . .
+N1 N 0.41452 0.73903 0.40976 0.6 . 1
+C1 C 0.45850 0.73903 0.51937 0.6 . 1
+C2 C 0.54647 0.73903 0.51937 0.6 . 1
+C3 C 0.59045 0.73903 0.40976 0.6 . 1
+C4 C 0.54647 0.73903 0.30014 0.6 . 1
+C5 C 0.45850 0.73903 0.30014 0.6 . 1
+N5 N 0.41136 0.73903 0.40976 0.4 . 2
+C14 C 0.46296 0.73903 0.51195 0.4 . 2
+N6 N 0.54645 0.73903 0.47291 0.4 . 2
+C15 C 0.54645 0.73903 0.34660 0.4 . 2
+C16 C 0.46296 0.73903 0.30757 0.4 . 2

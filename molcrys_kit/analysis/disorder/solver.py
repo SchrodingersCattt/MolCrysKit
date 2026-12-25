@@ -13,6 +13,7 @@ import numpy as np
 import networkx as nx
 import random as _random_module
 import re
+from collections import Counter
 from dataclasses import replace
 from functools import cached_property
 from itertools import combinations, product
@@ -60,6 +61,7 @@ from .composition_check import (
 from .orientations import geometry_findings, listed_geometry
 from .replica_checks import connectivity_findings
 from .units import mixed_places
+from . import substitution
 from . import whole_cell
 from ...io.cif import identify_molecules
 from ...constants import get_atomic_radius, has_atomic_radius, is_metal_element
@@ -208,6 +210,14 @@ class DisorderSolver:
         # Check availability of symmetry info
         has_sym_info = hasattr(self.info, "sym_op_indices") and self.info.sym_op_indices
 
+        # Images in a solid solution differ from each other however the
+        # caller couples orientations.
+        solid = {
+            i
+            for entity in self._entities
+            if entity.level == "solid_solution"
+            for i in entity.sites
+        }
         for i in range(len(self.info.labels)):
             # Get disorder group and assembly for this atom
             disorder_group = self.info.disorder_groups[i]
@@ -220,7 +230,7 @@ class DisorderSolver:
             if (
                 has_sym_info
                 and disorder_group != 0
-                and (disorder_group < 0 or not self._coupled)
+                and (disorder_group < 0 or not self._coupled or i in solid)
             ):
                 sym_op = (
                     self.info.sym_op_indices[i]
@@ -1314,8 +1324,14 @@ class DisorderSolver:
                 all_alternatives.append(alternatives)
                 search_reports.append(report)
 
+        reference = sorted(optimal_set)
+        if self._entities or self._linkage:
+            self._plan = substitution.plan(
+                self.info, self._entities, all_alternatives, self._linkage
+            )
+            reference = self._representative(reference)
         self._reference_independent_set = sorted(
-            conserve_elements(self, sorted(optimal_set), all_alternatives)
+            conserve_elements(self, reference, all_alternatives)
         )
         return all_alternatives
 
@@ -1470,12 +1486,17 @@ class DisorderSolver:
                 targets = count_targets(self, atoms)
                 targets.split = self._split_centres
 
+            plan = self.substitution_plan
+
             def draw():
+                drawn = self._combine_alternatives(
+                    [self._weighted_choice(a, rng) for a in drawn_from]
+                )
+                if plan:
+                    drawn = plan.apply(drawn, plan.sample(rng))
                 return conserve_elements(
                     self,
-                    self._combine_alternatives(
-                        [self._weighted_choice(a, rng) for a in drawn_from]
-                    ),
+                    drawn,
                     alternatives,
                     rng=rng,
                     targets=targets,
@@ -1507,8 +1528,13 @@ class DisorderSolver:
         # A partly solved structure has no counts of its own to be held to.
         check = self._composition_check() if report_unresolved else None
         # NH4 groups are compared as molecules of the cleaned structure.
+        # Not where a solid solution trades ammonium for another occupant: a
+        # draw with fewer of them than the reference is as sound.
         reference_nh4 = 0
-        if any(self._is_complete_motif_group(g, "N") for g in self.atom_groups):
+        traded = self._entities and "N" in self.substitution_plan.solid
+        if not traded and any(
+            self._is_complete_motif_group(g, "N") for g in self.atom_groups
+        ):
             reference_nh4 = self._ammonium_count(
                 self._postprocess_independent_set(reference)
             )
@@ -1682,6 +1708,67 @@ class DisorderSolver:
         return chosen
 
     @cached_property
+    def _entities(self) -> list:
+        return substitution.analyze(self.info, self.lattice)
+
+    @cached_property
+    def _followers(self) -> list:
+        return substitution.followers(self.info, self.lattice, self._entities)
+
+    @cached_property
+    def _linkage(self) -> list:
+        return substitution.linkage_positions(self.info, self.lattice)
+
+    @property
+    def substitution_plan(self):
+        """:class:`~.substitution.Plan` of the input, ``None`` without any."""
+        if not (self._entities or self._linkage):
+            return None
+        if getattr(self, "_plan", None) is None:
+            self._build_decision_alternatives()
+        return self._plan
+
+    def _representative(self, selected: List[int]) -> List[int]:
+        """``selected`` with a solid solution at its representative content."""
+        plan = self.substitution_plan
+        if not plan:
+            return selected
+        picks = plan.representative()
+        if plan.linkage:
+            # Images that each take their own linkage isomer can clash or join
+            # up.  Then the orientations stay as the conflict graph chose them.
+            shared = plan.apply(selected, picks)
+            if shared != list(selected) and self._breaks(shared, selected):
+                picks = {
+                    k: n
+                    for k, n in picks.items()
+                    if k < 0 or not self._holds_linkage(plan, k)
+                }
+        return plan.apply(selected, picks)
+
+    def _holds_linkage(self, plan, component: int) -> bool:
+        places = {i for place in plan.linkage for i in place}
+        return any(places.intersection(m) for m, _w in plan.components[component])
+
+    def _breaks(self, kept, reference) -> bool:
+        """Whether ``kept`` holds other molecules than ``reference``, or a new
+        close contact.  Linkage isomers change neither."""
+        coords = self.info.frac_coords.copy()
+        found = []
+        for sites in (reference, kept):
+            self.info.frac_coords = coords.copy()
+            cleaned = self._postprocess_independent_set(sites)
+            found.append(
+                (
+                    self._molecule_formulas(cleaned),
+                    self._has_too_close_contact(cleaned),
+                )
+            )
+        self.info.frac_coords = coords
+        (before, clashed), (after, clashes) = found
+        return after != before or (clashes and not clashed)
+
+    @cached_property
     def _split_centres(self) -> list:
         return split_centres(self)
 
@@ -1735,7 +1822,7 @@ class DisorderSolver:
                 own += finding_size(finding)
             else:
                 from_cif += finding_size(finding)
-        mixed = len(mixed_places(self.graph, self.info, kept))
+        mixed = len(self._mixed_places(kept))
         if worst is not None and (own, mixed) > worst:
             return (own, mixed, from_cif)
         if (
@@ -1815,6 +1902,17 @@ class DisorderSolver:
             nh4 = self._ammonium_count(first)
         _faults, _mixed, cif_faults = self._departures(first, check)
 
+        # A solid solution has one representative content, site by site.
+        plan = self.substitution_plan
+        mixed_sites = (
+            {i for i in plan.sites if self.info.symbols[i] in plan.solid}
+            if plan
+            else set()
+        )
+
+        def content(kept):
+            return Counter(self.info.asym_id[i] for i in kept if i in mixed_sites)
+
         ideal = (0.0, 0, False, False, 0.0)
         tiers: dict[tuple, list] = {}
         seen: set[tuple] = set()
@@ -1828,6 +1926,8 @@ class DisorderSolver:
             if key in seen:
                 return False
             seen.add(key)
+            if content(kept) != content(first):
+                return False
             worst = min(tiers)[:2] if tiers else None
             faults, mixed, from_cif = self._departures(kept, check, worst)
             if worst is not None and (faults, mixed) > worst:
@@ -2382,6 +2482,15 @@ class DisorderSolver:
         expected_totals = self._parse_expected_element_totals()
         if not expected_totals:
             return True
+        plan = self.substitution_plan
+        if plan and plan.solid:
+            # Only the elements outside the solid solution have a cell count.
+            totals = self._selected_element_totals(independent_set)
+            return all(
+                totals.get(s, 0) == n
+                for s, n in expected_totals.items()
+                if s not in plan.solid and s != "H"
+            )
         if self._selected_element_totals(independent_set) != expected_totals:
             return False
 
@@ -2413,6 +2522,12 @@ class DisorderSolver:
         )
         if shared:
             self._sharing_h[frozenset(completed)] = frozenset(shared)
+        if self._entities:
+            completed = substitution.follow(self._followers, completed)
+            gone = substitution.displaced_hydrogens(
+                self.info, self.lattice, self._entities, completed
+            )
+            completed = [i for i in completed if i not in gone]
         # A row of occupancy zero is in no configuration.
         return [i for i in completed if self.info.occupancies[i] > 0]
 
@@ -2793,7 +2908,7 @@ class DisorderSolver:
                 balanced = self._reference_independent_set
                 if balanced != sorted(selected):
                     selected = balanced
-            independent_sets = [selected]
+            independent_sets = [self._representative(selected)]
 
         elif method == "random":
             count = max(1, num_structures or 1)
@@ -3030,6 +3145,15 @@ class DisorderSolver:
         ):
             findings += check.molecule_findings(crystal)
             findings += check.hydrogen_findings(crystal)
+        if self._entities:
+            stated = self._parse_expected_element_totals() or {}
+            said = any(f.get("element") == "H" for f in findings)
+            findings += substitution.input_findings(
+                self.info,
+                self.lattice,
+                self._entities,
+                None if said else stated.get("H"),
+            )
         short = self.graph.graph.get("incomplete_centres", ())
         if short:
             # Molecules cannot be expected to match when atoms are missing.
@@ -3064,12 +3188,29 @@ class DisorderSolver:
                 )
         return findings
 
-    def _unresolved_notes(self, independent_set: List[int]) -> list[str]:
+    def _mixed_places(self, kept) -> list[str]:
+        """:func:`~.units.mixed_places`, leaving out the positions of a solid
+        solution, each of which is filled on its own."""
+        plan = self.substitution_plan
+        alone = {i for place in plan.positions for i in place} if plan else set()
+        return mixed_places(self.graph, self.info, kept, alone)
+
+    def _unresolved_notes(
+        self, independent_set: List[int], method: str = "optimal"
+    ) -> list[str]:
         """Disordered places of one replica that hold part of an alternative."""
-        mixed = mixed_places(self.graph, self.info, independent_set)
+        mixed = self._mixed_places(independent_set)
+        plan = self.substitution_plan
+        notes = (
+            substitution.replica_notes(
+                self.info, self._entities, plan, independent_set, method
+            )
+            if plan
+            else []
+        )
         if not mixed:
-            return []
-        return [
+            return notes
+        return notes + [
             f"The replica holds a part or a mixture of alternatives at "
             f"{len(mixed)} disordered place(s), e.g. near site {mixed[0]}; "
             "molecules there may be incomplete."
@@ -3136,7 +3277,11 @@ class DisorderSolver:
                 geometry.append(distorted)
                 for known, new in zip((loud, quiet), whole_cell.notes(self)):
                     known.extend(new)
-                notes = [*self._unresolved_notes(independent_set), *shortfall, *loud]
+                notes = [
+                    *self._unresolved_notes(independent_set, method),
+                    *shortfall,
+                    *loud,
+                ]
                 unresolved.update(dict.fromkeys(notes))
                 self._record_findings(crystal, findings, [*notes, *quiet], distorted)
             for issue in check_valence_completeness(crystal, self.info):

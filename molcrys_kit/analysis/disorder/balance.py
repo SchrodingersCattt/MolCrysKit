@@ -115,7 +115,15 @@ class _Targets:
         # Positions of split centres (:func:`~.split_centres.split_centres`);
         # only ``random`` asks for them, so ``optimal`` is not touched.
         self.split: list = []
-        heavy = [i for i, s in enumerate(self.symbols) if s not in ("H", "D")]
+        # Substitutional sites are counted by entity, not over the cell
+        # (:mod:`~.substitution`).
+        plan = getattr(solver, "substitution_plan", None)
+        self.apart = frozenset(plan.sites) if plan else frozenset()
+        heavy = [
+            i
+            for i, s in enumerate(self.symbols)
+            if s not in ("H", "D") and i not in self.apart
+        ]
         sites: dict[str, list[float]] = {}
         for i in heavy:
             sites.setdefault(self.symbols[i], []).append(info.occupancies[i])
@@ -131,12 +139,14 @@ class _Targets:
         for fragment in solver.graph.graph.get("fragments", ()):
             by_symbol: dict[str, list[int]] = {}
             for i in fragment:
-                if self.symbols[i] not in ("H", "D"):
+                if self.symbols[i] not in ("H", "D") and i not in self.apart:
                     by_symbol.setdefault(self.symbols[i], []).append(i)
             for members in by_symbol.values():
                 values = [info.occupancies[i] for i in members]
                 if min(values) < _FULL and (n := cell_count(values)) is not None:
                     self.molecules.append((set(members), n))
+        if plan:
+            self.molecules.extend((set(sites), n) for sites, n in plan.constraints)
         # Ordered centres that hold a partial site of the atoms in question.
         self.centres = []
         partial = [i for i in heavy if info.occupancies[i] < _FULL]
@@ -162,7 +172,7 @@ class _Targets:
 
     def deviation(self, selected: set[int]) -> int:
         counts: dict[str, int] = {}
-        for i in selected:
+        for i in selected - self.apart:
             counts[self.symbols[i]] = counts.get(self.symbols[i], 0) + 1
         total = sum(abs(counts.get(s, 0) - n) for s, n in self.cell.items())
         # Molecules weigh double: correcting one of two complementary molecules
@@ -469,6 +479,11 @@ def _share_positions(solver, selected, partial) -> list[int]:
     occupancy = info.occupancies
     chosen = set(selected)
     positions, seen = [], set()
+    # Substitutional sites were chosen by entity (:mod:`~.substitution`).
+    plan = getattr(solver, "substitution_plan", None)
+    if plan:
+        seen.update(plan.sites)
+        partial = [i for i in partial if i not in plan.sites]
     for i in partial:
         if i in seen:
             continue

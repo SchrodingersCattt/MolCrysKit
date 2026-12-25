@@ -331,18 +331,27 @@ def test_existing_fixture_keeps_enumerate_order():
 
 
 def test_composition_changing_assignments_are_reported_not_substituted():
-    """``enumerate`` drops another composition; the model says which."""
+    """``enumerate`` drops another composition; the model says which.
+
+    Cl 0.70 / Br 0.30 on two images is a solid solution. Its representative
+    cell holds the whole numbers nearest 1.4 Cl and 0.6 Br, one of each
+    (substitution rules: "optimal" takes the integer nearest each occupancy and
+    "enumerate" keeps that composition), in either arrangement.
+    """
     legacy = _legacy(SUBSTITUTION)
     model = build_disorder_model(SUBSTITUTION)
     result = model.enumerate()
 
     assert model.count().assignments == 4
-    assert len(legacy) == 1
-    assert len(_without_repeats(kept for _crystal, kept in legacy)) == 1
+    assert len(legacy) == 2
+    assert len(_without_repeats(kept for _crystal, kept in legacy)) == 2
     assert [record.kept_site_indices for record in result.records] == (
         _without_repeats(kept for _crystal, kept in legacy)
     )
-    assert len(result.rejected) == 3
+    for crystal in result:
+        symbols = Counter(crystal.to_ase().get_chemical_symbols())
+        assert symbols == Counter({"Cl": 1, "Br": 1, "Na": 2})
+    assert len(result.rejected) == 2
     assert {item.reason for item in result.rejected} == {
         "composition_differs_from_first_replica"
     }

@@ -1214,6 +1214,8 @@ class DisorderInfo:
     source_asu_fractional: np.ndarray = None  # Unexpanded ASU fractional coordinate
     atomic_masses: List[Optional[float]] = None  # Explicit masses, None when absent
     formula_sum: str = None  # _chemical_formula_sum from CIF
+    # Standard uncertainty of an occupancy, by ``asym_id``; rows without one absent.
+    occupancy_su: dict = None
 
     def __post_init__(self):
         if self.assemblies is None:
@@ -2847,6 +2849,11 @@ def scan_cif_disorder(
         formula_sum=formula_sum,
         z_value=z_value,
         raw_type_symbols=all_raw_type_symbols,
+        occupancy_su={
+            row: su
+            for row, value in enumerate(data_block.get("_atom_site_occupancy", []))
+            if (su := (_parse_cif_number_with_su(value) or {}).get("standard_uncertainty"))
+        },
         isotopes=all_isotopes,
         site_formal_charges=all_site_formal_charges,
         atom_ids=all_atom_ids,

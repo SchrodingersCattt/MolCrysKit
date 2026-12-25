@@ -415,15 +415,18 @@ CASES: list[CifCase] = [
     # overlap_ag_n: metal/ammonium site-occupancy disorder where Ag and N
     # sit at the exact same coordinates (dist=0).  The OVERLAP_SITE_THRESHOLD
     # fix ensures a geometric conflict edge is created despite _are_bonded
-    # returning True for close metal-nonmetal pairs.  Ag must be excluded
-    # from the optimal (N-dominant) replica.
+    # returning True for close metal-nonmetal pairs.  Ag / NH4 is a solid
+    # solution: Ag 0.09 per formula unit, Z = 8, so the representative cell
+    # holds one Ag, the integer nearest 0.72, and 7 NH4 (substitution rules).
     # Each of the 8 N sites outside the dabco carries NH4+, so 144 H (the
     # table used to record 132, with H2N and H3N fragments).  The listed H
     # positions on the inversion centres allow no better than a 75 degree
     # H-N-H angle, so only the composition is asserted.
     CifCase(
-        "overlap-ag-n", "overlap_ag_n.cif", 336,
-        expected_element_totals={"C": 48, "Cl": 24, "H": 144, "N": 24, "O": 96},
+        "overlap-ag-n", "overlap_ag_n.cif", 332,
+        expected_element_totals={
+            "Ag": 1, "C": 48, "Cl": 24, "H": 140, "N": 23, "O": 96
+        },
     ),
     # multisite_na_nh4: Na/NH4+ solid solution at two crystallographically
     # independent sites sharing the same disorder_group.  The solver must
@@ -1688,33 +1691,37 @@ def test_dapo4_topology(cif_data_dir: str):
     )
 
 
-def test_overlap_ag_n_no_ag_in_optimal(cif_data_dir: str):
-    """Ag/N at the same site: Ag (occ=0.18) must be excluded from optimal."""
+def test_overlap_ag_n_representative_cell_holds_one_ag(cif_data_dir: str):
+    """Ag/NH4 on one place: 0.72 Ag per cell, so one in ``optimal``.
+
+    The H of the replaced ammonium goes with it (substitution rules).
+    """
     cif = os.path.join(cif_data_dir, "overlap_ag_n.cif")
     assert os.path.exists(cif), "overlap_ag_n.cif fixture not found"
 
     _, n_atoms, _, formulas = _resolve(cif)
-    assert n_atoms == 336
-    # NH4+ on all 8 ammonium sites (Hill notation as built by _resolve).
-    assert formulas["H4N1"] == 8, dict(formulas)
-    # Ag must not appear in the optimal replica (N is higher occupancy)
-    ag_count = sum(v for k, v in formulas.items() if "Ag" in k)
-    assert ag_count == 0, f"Ag should be excluded from optimal, got: {dict(formulas)}"
+    assert n_atoms == 332
+    assert formulas["H4N1"] == 7, dict(formulas)
+    assert formulas["Ag1"] == 1, dict(formulas)
 
 
 def test_multisite_na_nh4_enumerate_count(cif_data_dir: str):
-    """Na/NH4+ at 2 independent sites (coupled).
+    """Na/NH4+ at 2 independent sites, a solid solution.
 
-    ``enumerate`` keeps the element totals of its first replica; the other three
-    Na/N choices have other totals.  It used to return ``optimal`` four times.
+    ``enumerate`` keeps the representative composition (two Na per cell) and
+    lists distinct arrangements of it (substitution rules).  Its images are
+    independent even with ``coupled=True``.
     """
     cif = os.path.join(cif_data_dir, "multisite_na_nh4.cif")
     assert os.path.exists(cif), "multisite_na_nh4.cif fixture not found"
 
     replicas = generate_ordered_replicas_from_disordered_sites(
         cif, method="enumerate", generate_count=10, coupled=True,
+        return_kept_indices=True,
     )
-    assert len(replicas) == 1
+    assert len({tuple(sorted(kept)) for _crystal, kept in replicas}) == 10
+    for crystal, _kept in replicas:
+        assert crystal.to_ase().get_chemical_symbols().count("Na") == 2
 
 
 def test_synthetic_water_orientation_topology():
@@ -2041,18 +2048,12 @@ def test_orientation_pyridine_labelled_topology(coupled: bool) -> None:
     _assert_pyridine_rings(optimal[0])
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "Without disorder labels the two ring positions are solved as independent "
-        "choices and the hydrogens do not follow their carbon, so replicas contain "
-        "benzene plus a diazine or rings with a wrong hydrogen count. The cell-level "
-        "composition check passes because the element totals are unchanged. "
-        "Tracked in #98."
-    ),
-)
 def test_orientation_pyridine_unlabelled_topology() -> None:
-    """Label-free target: the same input without PART labels must give the same rings."""
+    """The same input without PART labels must give the same rings.
+
+    The two positions of a ring are occupants of one position each, held to one
+    N per molecule, and every H comes with its carbon (substitution rules).
+    """
     path = os.path.join(CIF_DATA_DIR, "orientation_pyridine_unlabelled.cif")
     replicas = generate_ordered_replicas_from_disordered_sites(
         filepath=path, generate_count=0, method="enumerate"

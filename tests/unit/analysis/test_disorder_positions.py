@@ -24,8 +24,10 @@ def test_two_halves_closer_than_any_bond_are_one_atom(tmp_path):
     assert _counts(tmp_path, atoms) == {"C": 1, "O": 1}
 
 
-def test_shared_positions_add_up_to_each_element(tmp_path):
-    # Al 0.75 / Fe 0.25 on four positions is three Al and one Fe.
+def test_each_solid_solution_position_takes_its_nearest_integer(tmp_path):
+    # Four unrelated positions, each Al 0.75 / Fe 0.25 with one image: a solid
+    # solution has no cell count, and "optimal" takes the integer nearest the
+    # occupancy of each asymmetric position (substitution rules).
     atoms = []
     for n in range(4):
         x = 2.0 + 4 * n
@@ -33,7 +35,7 @@ def test_shared_positions_add_up_to_each_element(tmp_path):
             (f"Al{n}", "Al", x, 5.0, 5.0, 0.75),
             (f"Fe{n}", "Fe", x, 5.0, 5.0, 0.25),
         ]
-    assert _counts(tmp_path, atoms) == {"Al": 3, "Fe": 1}
+    assert _counts(tmp_path, atoms) == {"Al": 4}
 
 
 def test_a_hydride_on_a_metal_is_kept(tmp_path):

@@ -49,15 +49,20 @@ def _draw(path, count, seed):
     return [tuple(sorted(r.disorder_provenance.kept_indices)) for r in replicas]
 
 
-def test_both_states_with_the_stated_counts_and_no_other(tmp_path):
+def test_two_independent_solid_solution_sites_are_drawn_independently(tmp_path):
+    """Two half N, half F positions that nothing ties: four states, not two.
+
+    Substitution rules: a count is conserved only where the occupancies of one
+    bonded entity add to whole numbers; a whole number over the cell is chance.
+    """
     path = tmp_path / "two.cif"
     path.write_text(_TWO_SITES)
     single = Counter(_draw(path, 1, seed)[0] for seed in range(400))
-    # N1 + F2 and F1 + N2; binomial standard deviation 0.025.
-    assert set(single) == {(0, 3), (1, 2)}
-    assert abs(single[(0, 3)] / 400 - 0.5) < 0.1
+    assert set(single) == {(0, 2), (0, 3), (1, 2), (1, 3)}
+    # Binomial standard deviation 0.022 about 0.25.
+    assert all(abs(n / 400 - 0.25) < 0.08 for n in single.values())
     four = _draw(path, 4, 3)
-    assert sorted(four) == [(0, 3), (1, 2)]
+    assert sorted(four) == [(0, 2), (0, 3), (1, 2), (1, 3)]
     assert _draw(path, 1, 3) == four[:1]
 
 

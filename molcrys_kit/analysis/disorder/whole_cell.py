@@ -26,7 +26,6 @@ import networkx as nx
 import numpy as np
 
 from ...constants.config import DISORDER_GROUPING_CONFIG as CONFIG
-from .balance import _alone
 from .composition_check import RESOLVER, finding_size
 from .orientations import geometry_findings, listed_geometry
 from .replica_checks import connectivity_findings
@@ -171,11 +170,15 @@ def element_aims(solver, lone=None) -> dict[str, tuple[float, float]]:
     info = solver.info
     if lone is None:
         lone = lone_sites(info, solver.graph)
+    apart = _apart(solver)
     stated = solver._parse_expected_element_totals() or {}
     totals: dict[str, float] = {}
     fixed: dict[str, int] = {}
     for site, (symbol, x) in enumerate(zip(info.symbols, info.occupancies)):
-        if x < _FULL and site not in lone:
+        if site in apart:
+            # What an entity holds of the formula is not the others' to make up.
+            stated.pop(symbol, None)
+        elif x < _FULL and site not in lone:
             totals[symbol] = totals.get(symbol, 0.0) + x
         else:
             fixed[symbol] = fixed.get(symbol, 0) + 1
@@ -187,51 +190,13 @@ def element_aims(solver, lone=None) -> dict[str, tuple[float, float]]:
     return aims
 
 
-def shared_sites(solver) -> frozenset[int]:
-    """Sites of the rows that trade a position with a row of another element.
-
-    Only here does a row left empty or doubled count against a structure.
-    Elsewhere the images of a row are one choice of orientation, which the
-    conflict graph, an assembly or a decision may take whole.
-    """
-    cached = getattr(solver, "_shared_sites", None)
-    if cached is not None:
-        return cached
-    info = solver.info
-    symbols, occupancy = info.symbols, info.occupancies
-    # Rows of a written assembly are tied by it.
-    partial = [
-        i
-        for i, x in enumerate(occupancy)
-        if x < _FULL and not (i < len(info.assemblies) and info.assemblies[i])
-    ]
-    hit: set = set()
-    seen: set[int] = set()
-    for i in partial:
-        if i in seen:
-            continue
-        distances = solver._minimum_image_distances(i, partial)
-        sites = [j for j, d in zip(partial, distances) if d < CONFIG["SAME_PLACE_A"]]
-        seen.update(sites)
-        if len({symbols[j] for j in sites}) > 1 and (
-            abs(sum(occupancy[j] for j in sites) - 1.0)
-            <= CONFIG["CONSERVATION_TOLERANCE"]
-            and _alone(solver, sites)
-        ):
-            hit.update(_row_of(info, j) for j in sites)
-    solver._shared_sites = frozenset(
-        site for site in partial if _row_of(info, site) in hit
-    )
-    return solver._shared_sites
-
-
 def elements_off(solver, kept, only=None) -> int:
     """Atoms by which the non-H element totals miss their aims.
 
     ``only`` limits the elements to those named.
     """
     info = solver.info
-    lone = lone_sites(info, solver.graph)
+    lone = lone_sites(info, solver.graph) | _apart(solver)
     had: dict[str, int] = {}
     for site in kept:
         if info.occupancies[site] < _FULL and site not in lone:
@@ -246,17 +211,16 @@ def elements_off(solver, kept, only=None) -> int:
     )
 
 
+def _apart(solver) -> frozenset[int]:
+    """Substitutional sites: no row or cell-wide element count holds them."""
+    plan = solver.substitution_plan
+    return frozenset(plan.sites) if plan else frozenset()
+
+
 def _counts_off(solver, kept) -> int:
-    """Rows and element totals missed where elements share positions."""
-    shared = shared_sites(solver)
-    if not shared:
-        return 0
-    info = solver.info
-    lone = lone_sites(info, solver.graph)
-    others = frozenset(range(len(info.symbols))) - shared
-    return rows_off(info, kept, lone | others) + elements_off(
-        solver, kept, {info.symbols[i] for i in shared}
-    )
+    """Conserved counts of substitutional entities that ``kept`` misses."""
+    plan = solver.substitution_plan
+    return plan.off(kept) if plan else 0
 
 
 def sampled_counts(solver, rng, lone=None) -> dict[int, int]:
@@ -271,9 +235,12 @@ def sampled_counts(solver, rng, lone=None) -> dict[int, int]:
     if lone is None:
         lone = lone_sites(info, solver.graph)
     by_element: dict[str, list] = {}
+    apart = _apart(solver)
     for row, sites in sorted(_image_rows(info).items()):
         partial = [
-            a for a in sites if info.occupancies[a] < _FULL and a not in lone
+            a
+            for a in sites
+            if info.occupancies[a] < _FULL and a not in lone and a not in apart
         ]
         if partial:
             total = float(sum(info.occupancies[a] for a in partial))
@@ -423,8 +390,12 @@ class Program:
             self.backend = None
             return
         column = {site: n for n, site in enumerate(self.sites)}
+        # Substitutional sites are taken as chosen (``keep``); the program
+        # only arranges the rest around them.
+        self.apart, self.keep = _apart(solver), frozenset()
+        counted = [a for a in self.sites if a not in self.apart]
         rows: dict[int, list[int]] = {}
-        for site in self.sites:
+        for site in counted:
             rows.setdefault(_row_of(info, site), []).append(site)
 
         edges = [(u, v) for u, v in graph.edges() if u in column and v in column]
@@ -432,7 +403,7 @@ class Program:
         n, m, k = len(self.sites), len(rows), len(bonds)
         symbols = info.symbols
         elements: dict[str, list[int]] = {}
-        for site in self.sites:
+        for site in counted:
             elements.setdefault(symbols[site], []).append(site)
         e = len(elements)
         # sites, row deviations (+, -), broken bonds, row excess (+, -),
@@ -589,6 +560,13 @@ class Program:
                 if row in counts:
                     low[index] = high[index] = counts[row]
         constraints = [constraint(matrix, low, high)]
+        lower, upper = np.zeros(self.size), self.upper
+        if self.apart:
+            kept = self.keep if prefer is None else set(prefer)
+            upper = upper.copy()
+            for column, site in enumerate(self.sites):
+                if site in self.apart:
+                    lower[column] = upper[column] = float(site in kept)
         for selection in exclude:
             had = set(selection)
             signs = np.array([1.0 if a in had else -1.0 for a in self.sites])
@@ -598,7 +576,7 @@ class Program:
             cost,
             constraints=constraints,
             integrality=self.integrality,
-            bounds=bounds(0.0, self.upper),
+            bounds=bounds(lower, upper),
             options=dict(node_limit=_NODE_LIMIT, mip_rel_gap=1e-4),
         )
         if result.status != 0:
@@ -719,6 +697,7 @@ class _Candidates:
         self.old = self.judge(*old_entry)
         self.old.counts = counts
         self.program = Program(solver, thin)
+        self.program.keep = frozenset(old_entry[0])
         self.seen: set = set()
         self.faults = np.inf
 
