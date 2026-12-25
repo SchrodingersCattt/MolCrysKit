@@ -12,13 +12,14 @@ every other, and replaces a current structure only when it has strictly fewer
 resolver faults, or as few with every count right where the current one has a
 row or element total off (see :func:`improve`).
 
-Needs :func:`scipy.optimize.milp`.  Without SciPy nothing is proposed, and the
-replicas are those of the step-by-step path.
+Needs :func:`scipy.optimize.milp` (SciPy 1.10).  Without it nothing is proposed
+and the step-by-step structure stands; where the program would have been used,
+that is warned about and noted in the provenance.  All limits count work, not
+time.  Reaching one is noted in the provenance (:func:`notes`).
 """
 
 from __future__ import annotations
 
-import logging
 from types import SimpleNamespace
 
 import networkx as nx
@@ -29,8 +30,6 @@ from .balance import _alone
 from .composition_check import RESOLVER, finding_size
 from .orientations import geometry_findings, listed_geometry
 from .replica_checks import connectivity_findings
-
-logger = logging.getLogger(__name__)
 
 # A row at least this occupied is a whole site and is not chosen.
 _FULL = 0.999
@@ -47,21 +46,80 @@ _HEAVY_OFF_COST, _H_OFF_COST, _ELEMENT_COST, _H_ELEMENT_COST = 8.0, 2.0, 2.0, 0.
 _EXACT = 0.05
 # Rows of one bond: occupancies this close, and images at the listed length.
 _SAME_OCCUPANCY_TOL, _BOND_LENGTH_TOL = 0.02, 0.05
-# Deterministic work limit; the time limit only guards against a stall.
-_NODE_LIMIT, _TIME_LIMIT_S = 2000, 2.0
+# Work limit of one solve.  No limit is a time: a result must not depend on how
+# fast or how busy the machine is.
+_NODE_LIMIT = 2000
 # Two non-H atoms closer than this are not two atoms of one configuration.
 _OVERLAP_A = 0.9
 # Candidates that improve nothing before no more are asked for.
 _PATIENCE = 2
 
+_UNUSED = "whole-cell program not used, the step-by-step structure stands"
+_UNCHECKED = "not checked whether the conflicts leave room for every row"
+_NO_SCIPY = (
+    "The whole-cell program needs SciPy 1.10 or newer (scipy.optimize.milp), which "
+    "is not installed; the step-by-step structure is returned, and with SciPy the "
+    "result may differ."
+)
+
 
 def _solver_backend():
     try:
+        import scipy
         from scipy.optimize import Bounds, LinearConstraint, milp
         from scipy.sparse import csr_array
     except ImportError:
         return None
+    if [int(part) for part in scipy.__version__.split(".")[:2]] < [1, 10]:
+        # 1.9 has ``milp`` but ignores ``node_limit``.
+        return None
     return milp, LinearConstraint, Bounds, csr_array
+
+
+def _note(solver, text: str, *, warn: bool = False) -> None:
+    """Say in the provenance (and, if ``warn``, aloud) that the program was not used."""
+    found = getattr(solver, "_whole_cell_notes", None)
+    if found is None:
+        found = solver._whole_cell_notes = {}
+    found[text] = found.get(text, False) or warn
+
+
+def notes(solver) -> tuple[list[str], list[str]]:
+    """``(to warn about, for the provenance only)`` since the last call."""
+    found = getattr(solver, "_whole_cell_notes", None) or {}
+    solver._whole_cell_notes = {}
+    return (
+        [text for text, warn in found.items() if warn],
+        [text for text, warn in found.items() if not warn],
+    )
+
+
+def _reason(result) -> str:
+    # Status 1 is "iteration or time limit"; the nodes are the only limit set.
+    return (
+        f"more than {_NODE_LIMIT} branch-and-bound nodes"
+        if result.status == 1
+        else str(result.message)
+    )
+
+
+def _cliques(edges) -> list[list[int]]:
+    """Cliques that together hold every edge; at most one site of each is kept."""
+    graph = nx.Graph(edges)
+    covered: set[tuple[int, int]] = set()
+    found = []
+    for u, v in edges:
+        if (u, v) in covered:
+            continue
+        clique = [u, v]
+        common = set(graph[u]) & set(graph[v])
+        while common:
+            w = min(common)
+            clique.append(w)
+            common &= set(graph[w])
+        covered.update((a, b) for a in clique for b in clique)
+        found.append(clique)
+    return found
 
 
 def _row_of(info, site: int) -> int:
@@ -278,29 +336,57 @@ def graph_shortfall(solver) -> list[tuple[str, int, int]]:
         for members in rows.values()
     ]
     floors = [(members, floor) for members, floor in floors if floor > 0]
-    if not edges or len(edges) > _MAX_CONSTRAINTS:
+    if not edges:
         return found
+    # Sites that exclude exactly the same sites (the atoms of one alternative)
+    # share a variable, "any of these is kept", that carries their conflicts.
+    neighbours: dict[int, set[int]] = {}
+    for u, v in edges:
+        neighbours.setdefault(u, set()).add(v)
+        neighbours.setdefault(v, set()).add(u)
+    alike: dict[frozenset[int], list[int]] = {}
+    for site in sorted(neighbours):
+        alike.setdefault(frozenset(neighbours[site]), []).append(site)
+    first = {site: group[0] for group in alike.values() for site in group}
+    cliques = _cliques(sorted({tuple(sorted((first[u], first[v]))) for u, v in edges}))
     n, m = len(sites), len(floors)
+    shared = {
+        group[0]: n + m + k
+        for k, group in enumerate(g for g in alike.values() if len(g) > 1)
+    }
+    excluded = [[(shared.get(a, column[a]), 1.0) for a in clique] for clique in cliques]
+    excluded += [
+        [(column[a], 1.0), (shared[group[0]], -1.0)]
+        for group in alike.values()
+        if len(group) > 1
+        for a in group
+    ]
+    if len(excluded) + m > _MAX_CONSTRAINTS:
+        _note(solver, f"{_UNCHECKED}: {len(excluded) + m} constraints")
+        return found
     data, row_of, col_of = [], [], []
-    low = [-np.inf] * len(edges) + [floor for _members, floor in floors]
-    high = [1.0] * len(edges) + [np.inf] * m
-    for q, (u, v) in enumerate(edges):
-        data += [1.0, 1.0]
-        row_of += [q, q]
-        col_of += [column[u], column[v]]
+    low = [-np.inf] * len(excluded) + [floor for _members, floor in floors]
+    high = [1.0] * len(cliques) + [0.0] * (len(excluded) - len(cliques))
+    high += [np.inf] * m
+    for q, terms in enumerate(excluded):
+        data += [value for _col, value in terms]
+        row_of += [q] * len(terms)
+        col_of += [col for col, _value in terms]
     for k, (members, _floor) in enumerate(floors):
         data += [1.0] * (len(members) + 1)
-        row_of += [len(edges) + k] * (len(members) + 1)
+        row_of += [len(excluded) + k] * (len(members) + 1)
         col_of += [*(column[a] for a in members), n + k]
-    matrix = csr_array((data, (row_of, col_of)), shape=(len(low), n + m))
+    size = n + m + len(shared)
+    matrix = csr_array((data, (row_of, col_of)), shape=(len(low), size))
     result = milp(
-        np.r_[np.zeros(n), np.ones(m)],
+        np.r_[np.zeros(n), np.ones(m), np.zeros(len(shared))],
         constraints=[constraint(matrix, low, high)],
-        integrality=np.r_[np.ones(n), np.zeros(m)],
-        bounds=bounds(0, np.r_[np.ones(n), np.full(m, np.inf)]),
-        options=dict(node_limit=_NODE_LIMIT, time_limit=_TIME_LIMIT_S),
+        integrality=np.r_[np.ones(n), np.zeros(size - n)],
+        bounds=bounds(0, np.r_[np.ones(n), np.full(m, np.inf), np.ones(len(shared))]),
+        options=dict(node_limit=_NODE_LIMIT),
     )
     if result.status != 0:
+        _note(solver, f"{_UNCHECKED}: {_reason(result)}")
         return found
     for k, (members, floor) in enumerate(floors):
         missing = int(round(result.x[n + k]))
@@ -318,11 +404,14 @@ class Program:
     """
 
     def __init__(self, solver, thin: bool = False) -> None:
+        self.solver = solver
         info, graph = solver.info, solver.graph
         occupancy = info.occupancies
         self.sites = [i for i, x in enumerate(occupancy) if x < _FULL]
         self.whole = [i for i, x in enumerate(occupancy) if x >= _FULL]
         self.backend = _solver_backend()
+        if len(self.sites) > _MAX_SITES:
+            _note(solver, f"{_UNUSED}: {len(self.sites)} partly occupied sites")
         if self.backend is None or not 0 < len(self.sites) <= _MAX_SITES:
             self.backend = None
             return
@@ -362,18 +451,7 @@ class Program:
             high.append(upper)
 
         # At most one site of every clique of conflicts.
-        conflicts = nx.Graph(edges)
-        covered: set[tuple[int, int]] = set()
-        for u, v in edges:
-            if (u, v) in covered:
-                continue
-            clique = [u, v]
-            common = set(conflicts[u]) & set(conflicts[v])
-            while common:
-                w = min(common)
-                clique.append(w)
-                common &= set(conflicts[w])
-            covered.update((a, b) for a in clique for b in clique)
+        for clique in _cliques(edges):
             constrain([(column[a], 1.0) for a in clique], -np.inf, 1.0)
         # Each row keeps as many images as its occupancy says, or pays for it,
         # and pays much more for leaving the floor and ceiling of that.
@@ -408,7 +486,7 @@ class Program:
             constrain([(column[b], 1.0), (column[a], -1.0), broken], -np.inf, 0.0)
 
         if len(low) > _MAX_CONSTRAINTS:
-            logger.info("whole-cell program not attempted: %d constraints", len(low))
+            _note(solver, f"{_UNUSED}: {len(low)} constraints")
             self.backend = None
             return
         _milp, _constraint, _bounds, csr_array = self.backend
@@ -521,18 +599,13 @@ class Program:
             constraints=constraints,
             integrality=self.integrality,
             bounds=bounds(0.0, self.upper),
-            options=dict(
-                node_limit=_NODE_LIMIT, time_limit=_TIME_LIMIT_S, mip_rel_gap=1e-4
-            ),
+            options=dict(node_limit=_NODE_LIMIT, mip_rel_gap=1e-4),
         )
         if result.status != 0:
-            # Out of time or nodes: an unproven solution would depend on the
-            # machine, so the step-by-step structure stands.
-            logger.info(
-                "whole-cell program not solved (status %d): %s",
-                result.status,
-                result.message,
-            )
+            # Infeasible with the bonds whole, or out of nodes: an unproven
+            # solution is not used, the step-by-step structure stands.
+            if result.status != 2:
+                _note(self.solver, f"{_UNUSED}: {_reason(result)}")
             return None
         taken = [a for a, x in zip(self.sites, result.x[:n]) if x > 0.5]
         return sorted(self.whole + taken)
@@ -697,7 +770,7 @@ def improve(
       earlier solutions excluded; for counts, only the first entry changes and
       the others must keep its element totals.
     """
-    if check is None or not current or _solver_backend() is None:
+    if check is None or not current:
         return None
     info = solver.info
     off = [_counts_off(solver, kept) for kept, _coords in current]
@@ -707,6 +780,9 @@ def improve(
     faults = solver._departures(current[0][0], check, split=split)[0]
     info.frac_coords = saved
     if faults <= 0 and not (any(off) if method == "random" else off[0]):
+        return None
+    if _solver_backend() is None:
+        _note(solver, _NO_SCIPY, warn=True)
         return None
     found = _Candidates(solver, check, base_coords, split, current[0], max(off))
     raw, optimum = found.take()

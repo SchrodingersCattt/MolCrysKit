@@ -192,8 +192,7 @@ ones, so it may return fewer than asked.
 The solution goes through the same cleanup and checks. It is used only if it
 has strictly fewer resolver faults, or as few with every traded row right and the
 same composition, and no more distorted geometry, contacts or formula
-mismatches. A program that is too large, or not solved within its limits,
-changes nothing.
+mismatches.
 
 This does not guarantee item 1 for every row. Elsewhere the images of a row are
 one choice of orientation, which the conflict graph, an assembly or a decision
@@ -205,9 +204,15 @@ element total is fixed first, so where it differs from the occupancy sum the
 expected row counts are not the occupancies: Na 0.21 and 0.36 on four images
 each give two Na per cell, not 2.28.
 
-SciPy is needed (`scipy.optimize.milp`). Without it this step is skipped and the
-replicas are those of the step-by-step path, which keeps element totals but not
-necessarily the count of each row.
+SciPy 1.10 or newer is needed (`scipy.optimize.milp`; the `desktop` extra asks for
+it). Without it this step is skipped and the replicas are those of the
+step-by-step path, which keeps element totals but not necessarily the count of
+each row. Where the program would have been used, an `UnresolvedDisorderWarning`
+says so and the provenance notes record it.
+
+The program has no time limit, so a result does not depend on the speed of the
+machine. Its limits count sites, constraints and branch-and-bound nodes. When one
+is reached the step-by-step structure stands and the provenance notes say why.
 
 ## Validate output
 

@@ -25,7 +25,9 @@
 - Where SciPy is available, the resolver also chooses all partly occupied
   sites in one integer program, and takes that structure where the
   step-by-step one has a resolver fault or a row or element count off that the
-  program gets right without doing worse in any check.
+  program gets right without doing worse in any check. It has no
+  time limit, so results do not depend on machine speed. The `desktop` extra now
+  asks for SciPy 1.10; without SciPy the skipped step is warned about.
 - `scan_cif_disorder` now assigns a site that is both a listed atom and a
   symmetry image of another row to the row that lists it. This changes PART,
   occupancy and label of such sites for every read, not only in the resolver.

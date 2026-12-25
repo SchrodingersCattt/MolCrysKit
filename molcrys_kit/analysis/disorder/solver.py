@@ -3110,6 +3110,7 @@ class DisorderSolver:
         per_replica: list[list[dict]] = []
         geometry: list[list[dict]] = []
         listed = listed_geometry(self.info, self.lattice) if check else None
+        loud, quiet = [], []  # what the whole-cell program could not do
         for index, (independent_set, coords) in enumerate(candidates):
             self.info.frac_coords = base_coords if coords is None else coords
             provenance = self._build_provenance(
@@ -3133,9 +3134,11 @@ class DisorderSolver:
                 )
                 per_replica.append(findings)
                 geometry.append(distorted)
-                notes = [*self._unresolved_notes(independent_set), *shortfall]
+                for known, new in zip((loud, quiet), whole_cell.notes(self)):
+                    known.extend(new)
+                notes = [*self._unresolved_notes(independent_set), *shortfall, *loud]
                 unresolved.update(dict.fromkeys(notes))
-                self._record_findings(crystal, findings, notes, distorted)
+                self._record_findings(crystal, findings, [*notes, *quiet], distorted)
             for issue in check_valence_completeness(crystal, self.info):
                 logger.warning("Valence-completeness check: %s", issue)
             if return_kept_indices:

@@ -5,12 +5,15 @@ import glob
 import os
 import re
 import warnings
+from types import SimpleNamespace
 
 import pytest
 
 from molcrys_kit.analysis.disorder import (
+    UnresolvedDisorderWarning,
     generate_ordered_replicas_from_disordered_sites as generate,
 )
+from molcrys_kit.analysis.disorder import whole_cell
 from molcrys_kit.analysis.disorder.whole_cell import rows_off
 from molcrys_kit.io.cif import scan_cif_disorder
 
@@ -174,3 +177,87 @@ def test_lower_case_element_symbols_are_read(tmp_path):
     assert sorted(m.get_chemical_formula() for m in lower.molecules) == sorted(
         m.get_chemical_formula() for m in upper.molecules
     )
+
+
+def _replica_and_warnings(path):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        crystal = generate(path)[0]
+    said = [str(w.message) for w in caught if issubclass(w.category, UnresolvedDisorderWarning)]
+    return crystal.disorder_provenance.notes, said
+
+
+def test_no_limit_is_a_time(monkeypatch):
+    """A result must not depend on how fast the machine is."""
+    import scipy.optimize
+
+    solve, seen = scipy.optimize.milp, []
+
+    def spy(*args, **kwargs):
+        seen.append(dict(kwargs["options"]))  # SciPy empties the one it gets
+        return solve(*args, **kwargs)
+
+    monkeypatch.setattr(scipy.optimize, "milp", spy)
+    _replica_and_warnings(os.path.join(CIF_DIR, "multisite_na_nh4.cif"))
+    assert seen
+    assert all("time_limit" not in o and o["node_limit"] > 0 for o in seen)
+
+
+def test_an_old_solver_is_warned_about_and_recorded(monkeypatch):
+    """Only where the program would have been used."""
+    monkeypatch.setattr("scipy.__version__", "1.9.3")
+    assert whole_cell._solver_backend() is None
+    notes, said = _replica_and_warnings(os.path.join(CIF_DIR, "multisite_na_nh4.cif"))
+    assert any("SciPy 1.10" in note for note in notes)
+    assert any("SciPy 1.10" in text for text in said)
+    notes, said = _replica_and_warnings(os.path.join(CIF_DIR, "DAP-4.cif"))
+    assert not any("SciPy" in text for text in [*notes, *said])
+
+
+def test_a_reached_limit_is_recorded(monkeypatch):
+    monkeypatch.setattr(whole_cell, "_MAX_CONSTRAINTS", 1)
+    notes, _said = _replica_and_warnings(os.path.join(CIF_DIR, "multisite_na_nh4.cif"))
+    assert any("whole-cell program not used" in note for note in notes)
+
+
+def test_graph_shortfall_equals_an_exhaustive_search():
+    """Whatever the conflicts, against every selection they allow."""
+    import itertools
+    import random
+
+    import networkx as nx
+
+    pytest.importorskip("scipy")
+    rng = random.Random(5)
+    seen = set()
+    for _ in range(30):
+        rows, images = 4, 3
+        sites = rows * images
+        graph = nx.Graph()
+        graph.add_nodes_from(range(sites))
+        # Whole alternatives excluding each other, and a few loose conflicts.
+        for _ in range(rng.randint(1, 3)):
+            nodes = rng.sample(range(sites), 6)
+            graph.add_edges_from(itertools.product(nodes[:3], nodes[3:]))
+        for _ in range(rng.randint(0, 6)):
+            graph.add_edge(*rng.sample(range(sites), 2))
+        occupancy = [rng.choice([0.34, 0.5, 0.67]) for _ in range(rows)]
+        info = SimpleNamespace(
+            occupancies=[occupancy[a // images] for a in range(sites)],
+            labels=[f"C{a // images}_{a}" for a in range(sites)],
+            asym_id=[a // images for a in range(sites)],
+        )
+        floors = [int(images * x + 1e-6) for x in occupancy]
+        fewest = min(
+            sum(
+                max(0, floor - sum(a in kept for a in range(r * images, (r + 1) * images)))
+                for r, floor in enumerate(floors)
+            )
+            for bits in range(1 << sites)
+            for kept in [{a for a in range(sites) if bits >> a & 1}]
+            if not any(u in kept and v in kept for u, v in graph.edges())
+        )
+        found = whole_cell.graph_shortfall(SimpleNamespace(info=info, graph=graph))
+        assert sum(floor - kept for _label, kept, floor in found) == fewest
+        seen.add(fewest)
+    assert len(seen) > 1
