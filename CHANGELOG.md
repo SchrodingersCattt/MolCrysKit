@@ -2,8 +2,54 @@
 
 ## Unreleased
 
+### Changed
+
+- **Occupancies of merged sites change, for every reader of a CIF** (the viewer
+  included). Where symmetry expansion merges more images of a partial atom than
+  its declared `_atom_site_site_symmetry_order` (a coordinate printed on a
+  mirror it is just off), the merged atom takes `occupancy * images / order`.
+  Rows of one orbit that each list a share of a site are added up where
+  `_chemical_formula_sum` times Z confirms it.
+- **Default results of the disorder resolver change.** All methods choose an
+  alternative of a disordered place as a whole, so anions, CF3 groups and
+  solvents are no longer assembled from two orientations.
+- Among equally occupied alternatives the resolver takes those that give each
+  element the count the occupancies state, and completes partly occupied H
+  shells. NH4+ on an inversion centre keeps four H, and a half NO, half CN
+  ligand pair gives one of each with `coupled=False`.
+- `random` and `enumerate` rank candidates by the same check that reports
+  `composition_findings` and return only the best rank found, each structure
+  once. Every `random` draw is repaired to the counts the occupancies fix.
+  `enumerate` drops candidates of another composition instead of repeating its
+  first replica, and warns when fewer than requested remain.
+- Where SciPy is available, the resolver also chooses all partly occupied
+  sites in one integer program, and takes that structure where the
+  step-by-step one has a resolver fault or a row or element count off that the
+  program gets right without doing worse in any check. It has no
+  time limit, so results do not depend on machine speed. The `desktop` extra now
+  asks for SciPy 1.10; without SciPy the skipped step is warned about.
+- `scan_cif_disorder` now assigns a site that is both a listed atom and a
+  symmetry image of another row to the row that lists it. This changes PART,
+  occupancy and label of such sites for every read, not only in the resolver.
+- An isolated disordered molecule with a part on a special position (a
+  thiocyanate with its carbon on a mirror) keeps one orientation as listed. A
+  replica whose partly occupied atoms are not at the listed distances raises
+  `ReplicaGeometryWarning` and records `geometry_findings` in its provenance.
+- With `coupled=False`, positive PARTs of two symmetry copies no longer exclude
+  each other where they share no contact and no bonded atom (half N, half CH at
+  both ends of a centrosymmetric molecule).
+
 ### Added
 
+- `ReplicaInputWarning`: differences that come from a CIF contradicting itself
+  or missing atoms no longer raise `ReplicaCompositionWarning`.
+- Replicas are also checked against the CIF's `_geom_bond` table, the
+  occupancies along each bond, the H of each moiety molecule and element totals
+  that are not whole numbers.
+- `ReplicaCompositionWarning` and
+  `DisorderProvenance.composition_findings`: a replica that differs from the
+  neighbour counts, element sums, formula or molecules of its CIF is reported
+  once per call, also by `mck operate disorder` and its `--report`.
 - The `operate-molecular-crystal` skill gives the common edits on its first
   page, and a new page lists the Python calls for custom edits. `mck -h` shows the
   common commands ready to run, and the `molcrys_kit` docstring points to it.
@@ -19,21 +65,29 @@
 
 ### Fixed
 
+- CIF type symbols written all in lower case (`co`) are read as the element.
+- Special-position completion of negative-PART molecules no longer moves atoms
+  to the mean of a site and its image, which flattened groups tilted out of a
+  mirror. Atoms keep a listed position or symmetry image, and a hydrogen off
+  the mirror is not added when its parent is represented by another image.
+  Only an atom bonded to two images of one site, with no listed position that
+  fits both, is still set midway; the warning then blames the CIF
+  (`phenethylammonium_sp_p21m.cif`, whose ring stays distorted).
 - **Results for a given `random` seed change.** `method="random"` returned the
   `optimal` structure as its first replica, so a call for one structure (the
   default) always returned `optimal`, whatever the seed. Every replica is now
   an occupancy-weighted draw.
+- Sites flagged `_atom_site_calc_flag dum` (ring centroids) are not read as
+  atoms; such files failed with `KeyError: '.'`.
 - `random` no longer returns the same structure twice (formula filtering
   sampled with replacement, and unsound draws were replaced by the first
   replica). It can now return fewer than `generate_count`, with a warning.
   Unsound NH4 draws are counted as NH4 molecules.
-
-### Fixed
-
 - `write_cif` keeps the handedness of a crystal whose cell is left-handed. It
   was read back as the mirror image, with chiral molecules turned into their
   enantiomers. 0.10.1 fixed this for slabs only. A symmetry (`asu`) or
   statistical CIF of a left-handed cell now raises an error instead.
+- Two symmetry images of one PART that are both fully occupied and do not overlap (a ring across a mirror) are both kept; a replica that loses a full site with nothing in its place now warns.
 
 ## 0.10.1 - 2026-12-23
 

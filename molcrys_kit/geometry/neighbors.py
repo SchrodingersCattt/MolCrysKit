@@ -171,7 +171,53 @@ def _candidate_batches(positions, cell, flags, radius):
         yield np.asarray(left), np.asarray(right)
 
 
-def _batch_images(first, second, direct, cell, flags, radius, inverse, check_deadline):
+def _marked_pair_batches(positions, cell, flags, radius, inverse, marked):
+    """Batches of the pairs with a marked point that have an image in reach.
+
+    A superset in the order of :func:`_candidate_batches`, for the exact test to
+    decide; found with a KD tree over the periodic images, since few points are
+    marked in a large cell. ``None`` without SciPy.
+    """
+    try:
+        from scipy.spatial import cKDTree
+    except ImportError:
+        return None
+    fractional = positions @ inverse
+    home = fractional - np.where(flags, np.floor(fractional), 0)
+    margin = (radius + 1e-5) * np.linalg.norm(inverse, axis=0)
+    steps = [
+        range(-int(m) - 1, int(m) + 2) if periodic else (0,)
+        for periodic, m in zip(flags, margin)
+    ]
+    chosen = np.flatnonzero(marked)
+    if not len(chosen):
+        return iter(())
+    tree = cKDTree(home[chosen] @ cell)
+    low, high = home[chosen].min(axis=0) - margin, home[chosen].max(axis=0) + margin
+    size = len(positions)
+    found = []
+    for step in product(*steps):
+        image = home + step
+        near = np.flatnonzero(np.all((image >= low) & (image <= high), axis=1))
+        if not len(near):
+            continue
+        hits = tree.query_ball_point(image[near] @ cell, radius + 1e-5)
+        second = np.repeat(near, [len(row) for row in hits])
+        first = chosen[
+            np.fromiter((i for row in hits for i in row), dtype=int, count=len(second))
+        ]
+        found.append(
+            np.unique(np.minimum(first, second) * size + np.maximum(first, second))
+        )
+    keys = np.unique(np.concatenate(found)) if found else np.zeros(0, dtype=int)
+    step = KINEMATICS_CONTACT_PAIR_BATCH_SIZE
+    return (
+        np.divmod(keys[start : start + step], size)
+        for start in range(0, len(keys), step)
+    )
+
+
+def _batch_images(first, second, direct, cell, flags, radius, inverse, check_deadline, marked=None):
     """Use the reciprocal-axis bound when the exact image box stays small."""
     fractional = direct @ inverse
     if np.any(np.abs(fractional) > 2**30):
@@ -185,11 +231,12 @@ def _batch_images(first, second, direct, cell, flags, radius, inverse, check_dea
     center[:, flags] = -np.rint(fractional[:, flags]).astype(int)
     fractional += center
     centered = direct + center @ cell
+    wanted = True if marked is None else marked[first] | marked[second]
     images = []
     for offset in product(*(range(-int(w), int(w) + 1) for w in width)):
         if check_deadline is not None:
             check_deadline()
-        possible = np.flatnonzero((np.abs(fractional + offset) <= bounds + rounding).all(axis=1))
+        possible = np.flatnonzero((np.abs(fractional + offset) <= bounds + rounding).all(axis=1) & wanted)
         distances = np.linalg.norm(centered[possible] + np.asarray(offset) @ cell, axis=1)
         for row, distance in zip(possible[distances < radius], distances[distances < radius]):
             shift = tuple(map(int, center[row] + offset))
@@ -206,12 +253,14 @@ def iter_neighbor_images(
     *,
     backend: str = "numpy",
     check_deadline: Callable[[], None] | None = None,
+    involving: np.ndarray | None = None,
 ) -> Iterator[NeighborImage]:
     """Enumerate each pair/image within the cutoff with fresh coordinates.
 
     The NumPy backend streams bounded pair batches from spatial bins. ASE is
     an optional backend for nonsingular cells. Both use the same orientation
-    and strict cutoff.
+    and strict cutoff. ``involving``, one flag per point, keeps only the
+    pairs with a flagged point, without building the others.
     """
     points = np.asarray(positions, dtype=float)
     flags = np.asarray(pbc, dtype=bool)
@@ -228,6 +277,11 @@ def iter_neighbor_images(
         raise ValueError("neighbor backend must be numpy or ase")
     if not len(points) or radius == 0:
         return
+    marked = None if involving is None else np.asarray(involving, dtype=bool)
+
+    def skip(a, b) -> bool:
+        return marked is not None and not (marked[a] or marked[b])
+
     if backend == "ase":
         from ase.neighborlist import primitive_neighbor_list
 
@@ -239,13 +293,19 @@ def iter_neighbor_images(
             NeighborImage(int(a), int(b), tuple(map(int, shift)), float(distance))
             for a, b, shift, distance in zip(i, j, shifts, distances)
             if (a < b or (a == b and tuple(shift) < _ZERO)) and distance < radius
+            and not skip(a, b)
         )
         return
 
     inverse = None
     if flags.any() and np.linalg.cond(lattice) <= 1e6:
         inverse = np.linalg.inv(lattice)
-    for first, second in _candidate_batches(points, lattice, flags, radius):
+    batches = None
+    if marked is not None and inverse is not None and len(points) > 128:
+        batches = _marked_pair_batches(points, lattice, flags, radius, inverse, marked)
+    if batches is None:
+        batches = _candidate_batches(points, lattice, flags, radius)
+    for first, second in batches:
         if check_deadline is not None:
             check_deadline()
         direct = points[second] - points[first]
@@ -253,16 +313,19 @@ def iter_neighbor_images(
             distances = np.linalg.norm(direct, axis=1)
             keep = (first != second) & (distances < radius)
             for a, b, distance in zip(first[keep], second[keep], distances[keep]):
-                yield NeighborImage(int(a), int(b), _ZERO, float(distance))
+                if not skip(a, b):
+                    yield NeighborImage(int(a), int(b), _ZERO, float(distance))
             continue
         if inverse is not None:
-            images = _batch_images(first, second, direct, lattice, flags, radius, inverse, check_deadline)
+            images = _batch_images(first, second, direct, lattice, flags, radius, inverse, check_deadline, marked)
             if images is not None:
                 yield from images
                 continue
         for a, b, delta in zip(first, second, direct):
             if check_deadline is not None:
                 check_deadline()
+            if skip(a, b):
+                continue
             for shift in translations_within_cartesian(delta, lattice, flags, radius):
                 image = tuple(map(int, shift))
                 if a != b or image < _ZERO:

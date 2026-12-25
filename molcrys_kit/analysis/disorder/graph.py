@@ -13,7 +13,9 @@ from collections import defaultdict
 from typing import List
 from itertools import combinations
 from .info import DisorderInfo
-from .edge_priority import add_or_promote_edge
+from .edge_priority import add_or_promote_edge, add_or_promote_edges
+from .units import apply_units
+from ...constants import is_metal_element
 from ...constants.config import (
     DISORDER_CONFIG,
     BONDING_THRESHOLDS,
@@ -79,6 +81,12 @@ def _complete_linkage_maxclust(dist: np.ndarray, n_clusters: int) -> np.ndarray:
     return labels
 
 
+# Distances up to here are exact in every cell; no limit reaches this far.
+_EXACT_REACH = 3.5
+# Cells with at most this many sites get every distance.
+_DENSE_SITES = 500
+
+
 class DisorderGraphBuilder:
     """
     Builds an exclusion graph from DisorderInfo data.
@@ -128,6 +136,26 @@ class DisorderGraphBuilder:
             if len(groups) > 1
         }
         self._multi_group_assemblies = complete_families if independent_assemblies else set()
+        # An assembly whose groups add up to one by themselves has no
+        # alternative left to share with another such assembly.
+        share = defaultdict(list)
+        for occupancy, assembly, group in zip(
+            info.occupancies, info.assemblies, info.disorder_groups
+        ):
+            if assembly in complete_families and group != 0:
+                share[assembly, group].append(occupancy)
+        self._closed_assemblies = {
+            assembly
+            for assembly in complete_families
+            if abs(
+                sum(
+                    np.mean(share[assembly, group])
+                    for group in groups_by_assembly[assembly]
+                )
+                - 1.0
+            )
+            < 0.02
+        }
         if not independent_assemblies and len(complete_families) > 1:
             logger.warning(
                 "Multiple multi-group assemblies detected. Legacy disorder "
@@ -154,6 +182,35 @@ class DisorderGraphBuilder:
         """Shortest fractional image. Non-periodic axes stay unwrapped."""
         return fractional_minimum_image(delta, self.lattice, self._pbc)
 
+    def _screen_spacing(self, n: int):
+        """Spacings of the lattice planes, to skip the images of far pairs.
+
+        ``None`` for a small cell, whose distances are all computed, and for a
+        singular lattice.
+        """
+        if n <= _DENSE_SITES:
+            return None
+        try:
+            return 1.0 / np.linalg.norm(np.linalg.inv(self.lattice), axis=0)
+        except np.linalg.LinAlgError:
+            return None
+
+    def _lengths(self, coord_diffs: np.ndarray) -> np.ndarray:
+        """Minimum-image lengths of ``(rows, columns, 3)`` differences."""
+        # Minimum image only along periodic axes. A slab vacuum direction
+        # stays unwrapped so atoms across the gap are not folded together.
+        coord_diffs = self._mic_fractional(coord_diffs)
+        cart_diffs = np.einsum("nij,jk->nik", coord_diffs, self.lattice)
+        return np.linalg.norm(cart_diffs, axis=2)
+
+    def _distance(self, i: int, j: int) -> float:
+        """``dist_matrix[i, j]``, also where the pair is beyond its reach."""
+        found = self.dist_matrix[i, j]
+        if found == np.inf:
+            coords = self.info.frac_coords
+            found = self._lengths((coords[i] - coords[j])[None, None])[0, 0]
+        return found
+
     def _precompute_metrics(self):
         coords = self.info.frac_coords
         n = len(coords)
@@ -165,13 +222,33 @@ class DisorderGraphBuilder:
                 "Distance matrix will be %.0f MB. This may be slow.",
                 n, n * n * 8 / 1e6
             )
-        # Precompute distance matrix with PBC (respecting actual periodicity)
-        coord_diffs = coords[:, None, :] - coords[None, :, :]
-        # Minimum image only along periodic axes. A slab vacuum direction
-        # stays unwrapped so atoms across the gap are not folded together.
-        coord_diffs = self._mic_fractional(coord_diffs)
-        cart_diffs = np.einsum("nij,jk->nik", coord_diffs, self.lattice)
-        self.dist_matrix = np.linalg.norm(cart_diffs, axis=2)
+        # Precompute distance matrix with PBC (respecting actual periodicity).
+        # In a large cell, pairs that are certainly beyond _EXACT_REACH (more
+        # than any limit they are compared with) hold inf; _distance() gives
+        # their length to the two callers that rank far pairs.
+        # A few rows at a time: the images of all n x n differences at once take
+        # several GB for a few thousand sites.
+        self.dist_matrix = np.empty((n, n))
+        spacing = self._screen_spacing(n)
+        step = max(1, 40_000 // max(n, 1))
+        for start in range(0, n, step):
+            stop = start + step
+            if spacing is None:
+                coord_diffs = coords[start:stop, None, :] - coords[None, :, :]
+                self.dist_matrix[start:stop] = self._lengths(coord_diffs)
+                continue
+            near = True
+            for axis in range(3):
+                delta = coords[start:stop, None, axis] - coords[None, :, axis]
+                if self._pbc is None or self._pbc[axis]:
+                    delta -= np.rint(delta)
+                near &= np.abs(delta) * spacing[axis] <= _EXACT_REACH
+            rows, columns = np.nonzero(near)
+            block = np.full(near.shape, np.inf)
+            block[rows, columns] = self._lengths(
+                (coords[start + rows] - coords[columns])[None]
+            )[0]
+            self.dist_matrix[start:stop] = block
 
         # Precompute close pairs: all (i, j) with i < j and dist < cutoff.
         # This is the maximum distance at which ANY edge (bond or conflict)
@@ -210,7 +287,43 @@ class DisorderGraphBuilder:
         self._add_implicit_sp_conflicts()
         self._resolve_valence_conflicts()
         self.graph.graph["sp_completion_pairs"] = self.sp_completion_pairs
+        apply_units(self.graph, self.info, self.lattice, coupled=self._coupled)
+        self._release_coexisting()
         return self.graph
+
+    def _release_coexisting(self) -> None:
+        """Drop exclusions between two sites that some configuration must share.
+
+        Exclusive sites are never both present, so their occupancies add up to
+        one at most.  A rule that pairs sites adding up to more would leave
+        them short of their occupancy.  A short contact stays: no two atoms
+        are that close, whatever the occupancies say.  Two full sites keep
+        their edge, as their PARTs were written without occupancies.  An H
+        is there no more often than the atom that carries it, whatever its
+        own row says.
+        """
+        occupancy = np.array(self.info.occupancies, dtype=float)
+        symbols = self.info.symbols
+        heavy = [k for k, s in enumerate(symbols) if s not in ("H", "D")]
+        for h, symbol in enumerate(symbols):
+            if symbol in ("H", "D") and heavy:
+                carrier = heavy[int(np.argmin(self.dist_matrix[h, heavy]))]
+                if self.dist_matrix[h, carrier] <= 1.25:
+                    occupancy[h] = min(occupancy[h], occupancy[carrier])
+        rows = getattr(self.info, "asym_id", None) or range(len(symbols))
+        limit = 1.0 + DISORDER_CONFIG["OCCUPANCY_SUM_TOLERANCE"]
+        self.graph.remove_edges_from(
+            [
+                (u, v)
+                for u, v, kind in self.graph.edges(data="conflict_type")
+                if kind != "geometric"
+                and rows[u] != rows[v]
+                and occupancy[u] + occupancy[v] > limit
+                and min(occupancy[u], occupancy[v]) < 0.999
+                and min(occupancy[u], occupancy[v]) > 0.001
+                and self.dist_matrix[u, v] >= DISORDER_CONFIG["HARD_SPHERE_THRESHOLD"]
+            ]
+        )
 
     def _identify_conformers(self):
         """
@@ -413,11 +526,19 @@ class DisorderGraphBuilder:
         """
         Add conflicts using Dual-Track Logic with Bonded Immunity for Framework.
         """
+        centroids = np.array(
+            [self._get_robust_centroid(list(conf)) for conf in self.conformers]
+        )
         for i, conf_a in enumerate(self.conformers):
-            for j, conf_b in enumerate(self.conformers):
-                if i >= j:
-                    continue
-
+            # One minimum-image call per row: one per pair costs O(n^2) calls.
+            diff_vecs = self._mic_fractional(centroids[i] - centroids[i + 1 :])
+            # Every conflict below needs centroids within the site radius, so
+            # only those partners are looked at (with a margin for rounding).
+            near = np.linalg.norm(diff_vecs @ self.lattice, axis=1) < (
+                DISORDER_CONFIG["SP_COMPLETION_SITE_RADIUS"] + 1e-6
+            )
+            for j in (np.flatnonzero(near) + i + 1).tolist():
+                conf_b = self.conformers[j]
                 atoms_a = list(conf_a)
                 atoms_b = list(conf_b)
 
@@ -427,9 +548,10 @@ class DisorderGraphBuilder:
                 assembly_b = self.info.assemblies[atoms_b[0]] if atoms_b[0] < len(self.info.assemblies) else ""
                 # Different explicit assemblies are independent. Atom-level
                 # geometry still checks for actual clashes later.
-                if (assembly_a != assembly_b
-                        and assembly_a in self._multi_group_assemblies
-                        and assembly_b in self._multi_group_assemblies):
+                if assembly_a != assembly_b and any(
+                    assembly_a in known and assembly_b in known
+                    for known in (self._multi_group_assemblies, self._closed_assemblies)
+                ):
                     continue
 
                 is_bonded_framework_interaction = False
@@ -449,11 +571,7 @@ class DisorderGraphBuilder:
                 
                 if is_bonded_framework_interaction:
                     continue 
-                centroid_a = self._get_robust_centroid(atoms_a)
-                centroid_b = self._get_robust_centroid(atoms_b)
-
-                diff_vec = centroid_a - centroid_b
-                diff_vec = self._mic_fractional(diff_vec)
+                diff_vec = diff_vecs[j - i - 1]
                 cart_dist_vec = np.dot(diff_vec, self.lattice)
                 centroid_dist = np.linalg.norm(cart_dist_vec)
 
@@ -484,6 +602,10 @@ class DisorderGraphBuilder:
                                 }
                                 if sop_a.isdisjoint(sop_b):
                                     continue
+                        elif not self._coupled and self._separate_places(
+                            atoms_a, atoms_b
+                        ):
+                            continue
                         self._add_conflict_edge(atoms_a, atoms_b, "logical_alternative")
                         continue
 
@@ -505,13 +627,76 @@ class DisorderGraphBuilder:
                             if has_clash:
                                 break
 
-                        if has_clash:
+                        if has_clash and not self._full_images_apart(atoms_a, atoms_b):
                             self._add_conflict_edge(atoms_a, atoms_b, "symmetry_clash")
 
+    def _full_images_apart(self, atoms_a, atoms_b) -> bool:
+        """Whether two symmetry images of one PART are both there.
+
+        Full occupancy says so (a ring across a mirror written as PART 1),
+        unless the images overlap, as for a molecule disordered over an
+        inversion centre with its occupancies left at 1.  The images are judged
+        as wholes.  Negative PARTs exclude their images by definition.
+        """
+        parts, assemblies = self.info.disorder_groups, self.info.assemblies
+        atoms = [*atoms_a, *atoms_b]
+        if (
+            parts[atoms_a[0]] <= 0
+            or len({assemblies[i] for i in atoms if self.info.symbols[i] not in ("H", "D")}) > 1
+            or any(self.info.occupancies[i] < 0.999 for i in atoms)
+        ):
+            return False
+        symbols = self.info.symbols
+        heavy_a = [i for i in atoms_a if symbols[i] not in ("H", "D")]
+        heavy_b = [i for i in atoms_b if symbols[i] not in ("H", "D")]
+        # H alone says nothing about where the molecules are.
+        return bool(heavy_a and heavy_b) and (
+            self.dist_matrix[np.ix_(heavy_a, heavy_b)].min()
+            >= DISORDER_CONFIG["SHORTEST_HEAVY_BOND_A"]
+        )
+
+    def _separate_places(self, atoms_a, atoms_b) -> bool:
+        """Whether two symmetry copies have nothing that makes them exclusive.
+
+        With ``coupled=False`` each copy chooses for itself, so PARTs of two
+        copies compete only where they meet: the same operation, a contact
+        between them, or an atom bonded to both.  Half an N and half a CH at
+        both ends of a centrosymmetric molecule are two such places, although
+        the ends are closer than the site radius.
+        """
+        sym_ops = self.info.sym_op_indices
+        if not sym_ops or {sym_ops[i] for i in atoms_a} & {
+            sym_ops[i] for i in atoms_b
+        }:
+            return False
+        if (
+            self.dist_matrix[np.ix_(atoms_a, atoms_b)].min()
+            < DISORDER_CONFIG["DISORDER_CLASH_THRESHOLD"]
+        ):
+            return False
+        symbols = self.info.symbols
+        parts = self.info.disorder_groups
+
+        def bonded_to(third, atoms):
+            return any(
+                self._are_bonded(
+                    symbols[third],
+                    symbols[i],
+                    self.dist_matrix[third, i],
+                    parts[third],
+                    parts[i],
+                )
+                for i in atoms
+            )
+
+        return not any(
+            bonded_to(third, atoms_a) and bonded_to(third, atoms_b)
+            for third in range(len(symbols))
+            if parts[third] == 0
+        )
+
     def _add_conflict_edge(self, atoms_a, atoms_b, type_str):
-        for u in atoms_a:
-            for v in atoms_b:
-                add_or_promote_edge(self.graph, u, v, type_str)
+        add_or_promote_edges(self.graph, atoms_a, atoms_b, type_str)
 
     def _has_different_symmetry_provenance(
         self, atoms_a: List[int], atoms_b: List[int]
@@ -546,24 +731,26 @@ class DisorderGraphBuilder:
             else:
                 no_assembly_disordered.append(i)
 
+        groups = np.asarray(dg)
+        # An atom without a symmetry operation is never guarded.
+        operations = np.asarray(sym_ops[:n_atoms]) if sym_ops else None
         for _assembly_label, members in assembly_groups.items():
-            for mi in range(len(members)):
-                i = members[mi]
+            member_array = np.asarray(members)
+            for mi, i in enumerate(members):
                 g_i = dg[i]
-                for mj in range(mi + 1, len(members)):
-                    j = members[mj]
-                    g_j = dg[j]
-                    if g_i == g_j:
-                        continue
-                    # Sym-op guard: in decoupled mode (or negative PARTs),
-                    # only atoms from the same symmetry provenance compete.
-                    if sym_ops and (not self._coupled or (g_i < 0 and g_j < 0)):
-                        sop_i = sym_ops[i] if i < len(sym_ops) else None
-                        sop_j = sym_ops[j] if j < len(sym_ops) else None
-                        if (sop_i is not None and sop_j is not None
-                                and sop_i != sop_j):
-                            continue
-                    add_or_promote_edge(self.graph, i, j, "explicit")
+                rest = member_array[mi + 1 :]
+                conflicting = groups[rest] != g_i
+                # Sym-op guard: in decoupled mode (or negative PARTs),
+                # only atoms from the same symmetry provenance compete.
+                if operations is not None and i < len(operations):
+                    guarded = rest < len(operations)
+                    if self._coupled:
+                        guarded &= (groups[rest] < 0) & (g_i < 0)
+                    guarded[guarded] = operations[rest[guarded]] != operations[i]
+                    conflicting &= ~guarded
+                add_or_promote_edges(
+                    self.graph, (i,), rest[conflicting].tolist(), "explicit"
+                )
 
         # --- Path 2: No-assembly conflicts (distance-dependent, use close_pairs) ---
         if no_assembly_disordered:
@@ -586,7 +773,16 @@ class DisorderGraphBuilder:
         asym_ids = self.info.asym_id if has_asym_info else None
         sym_ops = self.info.sym_op_indices if self.info.sym_op_indices else None
 
-        for idx in range(len(self._close_pairs)):
+        # Most close pairs are beyond every limit below: only two explicit
+        # groups use the clash distance, and only H pairs (< 1 A) and metals
+        # are too close to coexist at more than the hard-sphere one.
+        parts = np.asarray(dg)[self._close_pairs]
+        explicit = (parts > 0).all(axis=1) & (parts[:, 0] != parts[:, 1])
+        near = max(DISORDER_CONFIG["HARD_SPHERE_THRESHOLD"], 1.0)
+        limit = np.where(
+            explicit, max(DISORDER_CONFIG["DISORDER_CLASH_THRESHOLD"], near), near
+        )
+        for idx in np.flatnonzero(self._close_pair_dists < limit).tolist():
             i, j = int(self._close_pairs[idx, 0]), int(self._close_pairs[idx, 1])
             dist = self._close_pair_dists[idx]
             g_i = dg[i]
@@ -643,13 +839,68 @@ class DisorderGraphBuilder:
             else:
                 threshold = DISORDER_CONFIG["HARD_SPHERE_THRESHOLD"]
 
-            if dist < threshold:
+            ghost = self._too_close_to_coexist(i, j, dist) or (
+                # No real bond between non-H atoms is this short, so two
+                # positions whose occupancies leave room for one are one atom.
+                symbol_i not in ("H", "D")
+                and symbol_j not in ("H", "D")
+                and dist < DISORDER_CONFIG["SHORTEST_HEAVY_BOND_A"]
+                and occs[i] + occs[j] <= 1.0 + DISORDER_CONFIG["OCCUPANCY_SUM_TOLERANCE"]
+                # Within one negative PART are images that completion merges.
+                and (g_i != g_j or g_i == 0)
+            )
+            if dist < threshold or ghost:
                 overlap = dist < DISORDER_CONFIG["OVERLAP_SITE_THRESHOLD"]
                 bond_group_j = g_i if independent_assemblies else g_j
-                if is_implicit_sp_disorder or overlap or not self._are_bonded(symbol_i, symbol_j, dist, g_i, bond_group_j):
+                if is_implicit_sp_disorder or overlap or ghost or not self._are_bonded(symbol_i, symbol_j, dist, g_i, bond_group_j):
                     add_or_promote_edge(
                         self.graph, i, j, "geometric", distance=dist
                     )
+
+    def _too_close_to_coexist(self, i: int, j: int, dist: float) -> bool:
+        """Two partial sites that one configuration cannot both hold.
+
+        No two metals are this close, and neither are two H on two different
+        ordered atoms (both positions of one proton), whatever their names.
+        Elsewhere the disorder of the carrier decides; light-atom ligands are
+        also listed as split positions that other rules pair up.
+        """
+        first, second = self.info.symbols[i], self.info.symbols[j]
+        occupancy = self.info.occupancies
+        if max(occupancy[i], occupancy[j]) >= 0.999:
+            return False
+        if first in ("H", "D") and second in ("H", "D"):
+            if dist >= 1.0:
+                return False
+            carriers = self._ordered_carrier(i), self._ordered_carrier(j)
+            return None not in carriers and carriers[0] != carriers[1]
+        return (
+            is_metal_element(first)
+            and is_metal_element(second)
+            and dist < DISORDER_CONFIG["HARD_SPHERE_THRESHOLD"]
+        )
+
+    def _ordered_carrier(self, hydrogen: int):
+        """The nearest non-H atom of an H, if it is fully occupied and bonded."""
+        # Asked for every close pair of H: found once per H.
+        carriers = self.__dict__.setdefault("_carriers", {})
+        if hydrogen not in carriers:
+            if "_heavy_atoms" not in self.__dict__:
+                self._heavy_atoms = [
+                    k
+                    for k, s in enumerate(self.info.symbols)
+                    if s not in ("H", "D")
+                ]
+            carriers[hydrogen] = None
+            heavy = self._heavy_atoms
+            if heavy:
+                nearest = heavy[int(np.argmin(self.dist_matrix[hydrogen, heavy]))]
+                if (
+                    self.dist_matrix[hydrogen, nearest] <= 1.25
+                    and self.info.occupancies[nearest] >= 0.999
+                ):
+                    carriers[hydrogen] = nearest
+        return carriers[hydrogen]
 
     def _add_implicit_sp_conflicts(self):
         """
@@ -882,7 +1133,7 @@ class DisorderGraphBuilder:
         sub_dists = np.zeros((n_copies, n_copies))
         for ii in range(n_copies):
             for jj in range(ii + 1, n_copies):
-                d = self.dist_matrix[indices[ii], indices[jj]]
+                d = self._distance(indices[ii], indices[jj])
                 sub_dists[ii, jj] = d
                 sub_dists[jj, ii] = d
 
@@ -901,7 +1152,7 @@ class DisorderGraphBuilder:
                         u,
                         v,
                         "implicit_sp",
-                        distance=self.dist_matrix[u, v],
+                        distance=self._distance(u, v),
                     )
 
     def _are_bonded(self, s1, s2, dist, group1=0, group2=0):
@@ -1102,7 +1353,7 @@ class DisorderGraphBuilder:
         representatives = []
         for ai, cluster in asym_id_to_cluster.items():
             # Pick the atom nearest to the center
-            nearest = min(cluster, key=lambda n: self.dist_matrix[center_idx, n])
+            nearest = min(cluster, key=lambda n: self._distance(center_idx, n))
             representatives.append(nearest)
 
         logger.debug(
@@ -1239,7 +1490,12 @@ class DisorderGraphBuilder:
             self._find_trigonal_groups(atom_indices, cart_positions)
 
         else:
-            # Fallback: mutually exclusive
+            # Fallback: mutually exclusive.  That leaves one of them, so
+            # neighbours whose occupancies ask for more than one are not all
+            # alternatives: only those sharing a position are.
+            crowd = sum(self.info.occupancies[k] for k in atom_indices) > (
+                1.0 + DISORDER_CONFIG["OCCUPANCY_SUM_TOLERANCE"]
+            )
             for i_idx in atom_indices:
                 for j_idx in atom_indices:
                     if i_idx < j_idx:
@@ -1248,6 +1504,10 @@ class DisorderGraphBuilder:
                         g_i = self.info.disorder_groups[i_idx]
                         g_j = self.info.disorder_groups[j_idx]
                         if g_i != 0 and g_j != 0 and g_i == g_j:
+                            continue
+                        if crowd and self.dist_matrix[i_idx, j_idx] >= (
+                            DISORDER_CONFIG["SHORTEST_HEAVY_BOND_A"]
+                        ):
                             continue
                         add_or_promote_edge(self.graph, i_idx, j_idx, "valence")
 
@@ -1682,46 +1942,35 @@ class DisorderGraphBuilder:
                     return
 
     def _find_tetrahedral_groups(self, atom_indices, cart_positions):
-        n = len(atom_indices)
-        candidates = []
-        for combo in combinations(range(n), 4):
-            combo_pos = [cart_positions[i] for i in combo]
-            angles = []
-            for i in range(4):
-                for j in range(i + 1, 4):
-                    v1 = combo_pos[i]
-                    v2 = combo_pos[j]
-                    if np.allclose(v1, 0) or np.allclose(v2, 0):
-                        continue
-                    angles.append(np.degrees(angle_between_vectors(v1, v2)))
-            if angles:
-                score = sum(abs(a - 109.5) for a in angles)
-                candidates.append((score, [atom_indices[i] for i in combo]))
-
-        candidates.sort(key=lambda x: x[0])
-        self._apply_disjoint_groups(candidates, atom_indices)
+        self._apply_disjoint_groups(
+            self._angle_ranked_groups(atom_indices, cart_positions, 4), atom_indices
+        )
 
     def _find_trigonal_groups(self, atom_indices, cart_positions):
         """Find 2 sets of 3 atoms (NH3 geometry)"""
-        n = len(atom_indices)
-        candidates = []
-        for combo in combinations(range(n), 3):
-            combo_pos = [cart_positions[i] for i in combo]
-            angles = []
-            for i in range(3):
-                for j in range(i + 1, 3):
-                    v1 = combo_pos[i]
-                    v2 = combo_pos[j]
-                    if np.allclose(v1, 0) or np.allclose(v2, 0):
-                        continue
-                    angles.append(np.degrees(angle_between_vectors(v1, v2)))
-            if angles:
-                # Target angle 107-109 for NH3
-                score = sum(abs(a - 109.5) for a in angles)
-                candidates.append((score, [atom_indices[i] for i in combo]))
+        self._apply_disjoint_groups(
+            self._angle_ranked_groups(atom_indices, cart_positions, 3), atom_indices
+        )
 
+    def _angle_ranked_groups(self, atom_indices, cart_positions, size):
+        """``(score, atoms)`` of every group of ``size``, closest to 109.5 first."""
+        # Each pair's angle once: groups share most of their pairs.
+        usable = [not np.allclose(v, 0) for v in cart_positions]
+        deviation = {
+            (i, j): abs(
+                np.degrees(angle_between_vectors(cart_positions[i], cart_positions[j]))
+                - 109.5
+            )
+            for i, j in combinations(range(len(atom_indices)), 2)
+            if usable[i] and usable[j]
+        }
+        candidates = []
+        for combo in combinations(range(len(atom_indices)), size):
+            found = [deviation[p] for p in combinations(combo, 2) if p in deviation]
+            if found:
+                candidates.append((sum(found), [atom_indices[i] for i in combo]))
         candidates.sort(key=lambda x: x[0])
-        self._apply_disjoint_groups(candidates, atom_indices)
+        return candidates
 
     def _apply_disjoint_groups(self, candidates, all_atoms):
         """Helper to apply exclusions based on best disjoint candidate groups."""

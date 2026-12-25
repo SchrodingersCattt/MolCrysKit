@@ -72,6 +72,12 @@ class DisorderProvenance:
     realized_assignment: Optional[dict[str, Optional[str]]] = None
     constraint_status: Optional[str] = None
     violated_constraints: tuple[dict[str, Any], ...] = ()
+    # Where this replica differs from the neighbour counts, element sums or
+    # formula of the input; empty when it agrees with all that can be checked.
+    composition_findings: tuple[dict[str, Any], ...] = ()
+    # Where partly occupied atoms of one molecule are not at the distances the
+    # file lists for it (orientations mixed, or distorted by a clean-up).
+    geometry_findings: tuple[dict[str, Any], ...] = ()
     random_seed: Optional[int] = None
     replica_index: Optional[int] = None
     requested_count: Optional[int] = None
@@ -108,6 +114,14 @@ class DisorderProvenance:
             payload["constraint_status"] = self.constraint_status
             payload["violated_constraints"] = [
                 dict(item) for item in self.violated_constraints
+            ]
+        if self.composition_findings:
+            payload["composition_findings"] = [
+                dict(item) for item in self.composition_findings
+            ]
+        if self.geometry_findings:
+            payload["geometry_findings"] = [
+                dict(item) for item in self.geometry_findings
             ]
         return payload
 

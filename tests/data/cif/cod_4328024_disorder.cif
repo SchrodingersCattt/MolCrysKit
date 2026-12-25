@@ -1,0 +1,62 @@
+# Cell, symmetry and sites of COD entry 4328024 (https://www.crystallography.net/cod/4328024.cif, CC0).
+data_cod_4328024
+_cell_length_a 10.9589(14)
+_cell_length_b 10.9589(14)
+_cell_length_c 21.280(5)
+_cell_angle_alpha 90.00
+_cell_angle_beta 90.00
+_cell_angle_gamma 120.00
+_space_group_IT_number 148
+_symmetry_space_group_name_H-M 'R -3 :H'
+_chemical_formula_moiety 'C26 H32 Fe N12, 2(B F4)'
+_chemical_formula_sum 'C26 H32 B2 F8 Fe N12'
+_cell_formula_units_Z 3
+loop_
+_symmetry_equiv_pos_as_xyz
+'x, y, z'
+'-y, x-y, z'
+'-x+y, -x, z'
+'x+2/3, y+1/3, z+1/3'
+'-y+2/3, x-y+1/3, z+1/3'
+'-x+y+2/3, -x+1/3, z+1/3'
+'x+1/3, y+2/3, z+2/3'
+'-y+1/3, x-y+2/3, z+2/3'
+'-x+y+1/3, -x+2/3, z+2/3'
+'-x, -y, -z'
+'y, -x+y, -z'
+'x-y, x, -z'
+'-x+2/3, -y+1/3, -z+1/3'
+'y+2/3, -x+y+1/3, -z+1/3'
+'x-y+2/3, x+1/3, -z+1/3'
+'-x+1/3, -y+2/3, -z+2/3'
+'y+1/3, -x+y+2/3, -z+2/3'
+'x-y+1/3, x+2/3, -z+2/3'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+_atom_site_disorder_group
+_atom_site_symmetry_multiplicity
+Fe1 Fe 0.0000 0.0000 0.5000 1 . 6
+N1 N 0.03471(15) 0.15762(15) 0.55624(6) 1 . 1
+N2 N 0.01784(15) 0.13230(14) 0.61964(6) 1 . 1
+C1 C 0.0000 0.0000 0.64184(12) 1 . 3
+H1A H 0.0000 0.0000 0.6888 1 . 3
+C2 C 0.06749(18) 0.29068(18) 0.54994(8) 1 . 1
+H2A H 0.0856 0.3387 0.5109 1 . 1
+C3 C 0.07190(18) 0.35131(18) 0.60838(7) 1 . 1
+H3A H 0.0935 0.4455 0.6160 1 . 1
+C4 C 0.03905(17) 0.24865(18) 0.65235(7) 1 . 1
+C5 C 0.01846(19) 0.24718(19) 0.72210(8) 1 . 1
+H5A H 0.0774 0.2157 0.7431 1 . 1
+H5B H -0.0807 0.1826 0.7323 1 . 1
+H5C H 0.0453 0.3423 0.7364 1 . 1
+B1 B 0.3333 0.6667 0.8037(2) 0.776(6) 1 3
+F1 F 0.3333 0.6667 0.73883(11) 0.776(6) 1 3
+F2 F 0.4599(2) 0.6842(3) 0.82527(11) 0.776(6) 1 1
+B2 B 0.3333 0.6667 0.8151(7) 0.224(6) 5 3
+F1A F 0.3333 0.6667 0.8799(7) 0.224(6) 5 3
+F2A F 0.4687(8) 0.7000(15) 0.8000(8) 0.224(6) 5 1

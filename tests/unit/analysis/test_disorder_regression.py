@@ -37,7 +37,6 @@ from __future__ import annotations
 import os
 from collections import Counter
 from dataclasses import dataclass
-from functools import lru_cache
 from typing import Mapping
 
 import numpy as np
@@ -47,7 +46,10 @@ from ase.neighborlist import neighbor_list
 from molcrys_kit.analysis.disorder.process import (
     generate_ordered_replicas_from_disordered_sites,
 )
+from molcrys_kit.constants import get_atomic_radius
 from molcrys_kit.operations import assemble_replica_supercell
+
+from disorder_solves import solve
 
 
 CIF_DATA_DIR = os.path.normpath(
@@ -135,6 +137,43 @@ CASES: list[CifCase] = [
     CifCase(
         "cod-ice-vi", "cod_1567346_ice_vi.cif", 30,
         expected_element_totals={"H": 20, "O": 10},
+    ),
+    # One per way the graph used to split an alternative; anion completeness is
+    # asserted in test_disorder_rigid_alternatives.py.
+    CifCase(
+        "cod-blank-clo4", "cod_8100368_disorder.cif", 134,
+        expected_element_totals={"C": 48, "Cl": 4, "Cu": 2, "H": 48, "N": 8, "O": 24},
+    ),
+    CifCase(
+        "cod-blank-sp-bf4", "cod_4327772_disorder.cif", 69,
+        expected_element_totals={"B": 2, "C": 14, "F": 8, "Fe": 1, "H": 20, "N": 24},
+    ),
+    CifCase(
+        "cod-blank-pf6", "cod_4314166_disorder.cif", 128,
+        expected_defects=6,  # 4 P (six-coordinate, above MAX_COORD) and 2 H the refined model places between two atoms
+        expected_element_totals={"Ag": 4, "C": 36, "F": 24, "H": 48, "N": 12, "P": 4},
+    ),
+    CifCase(
+        "cod-part-bf4-clash", "cod_4328024_disorder.cif", 243,
+        expected_element_totals={"B": 6, "C": 78, "F": 24, "Fe": 3, "H": 96, "N": 36},
+    ),
+    CifCase(
+        "cod-part-pf6", "cod_2006788_disorder.cif", 180,
+        expected_defects=4,  # 4 six-coordinate P
+        expected_element_totals={"C": 60, "F": 24, "H": 76, "N": 4, "O": 12, "P": 4},
+    ),
+    CifCase(
+        "cod-part-bf4-mirror", "cod_2226089_disorder.cif", 132,
+        expected_element_totals={"B": 4, "C": 32, "F": 16, "H": 64, "N": 12, "O": 4},
+    ),
+    CifCase(
+        "cod-blank-pf6-conservation", "cod_2205045_disorder.cif", 216,
+        expected_defects=8,  # 4 six-coordinate P and 4 Cp-bound Co
+        expected_element_totals={"C": 72, "Co": 4, "F": 24, "H": 108, "N": 4, "P": 4},
+    ),
+    CifCase(
+        "cod-blank-bf4-coexisting", "cod_2205272_disorder.cif", 144,
+        expected_element_totals={"B": 8, "C": 16, "Cl": 4, "F": 32, "H": 64, "N": 16, "Pt": 4},
     ),
     CifCase(
         "synthetic-crowded-oxonium", "synthetic_crowded_oxonium.cif", 7,
@@ -295,13 +334,14 @@ CASES: list[CifCase] = [
         "1-HTP", "1-HTP.cif", 102,
         expected_element_totals={"C": 30, "Fe": 2, "H": 48, "N": 16, "O": 6},
     ),
-    # MAF-4: porous Zn-imidazolate framework whose CIF formula_sum
-    # ``C8 H14 N4 O2 Zn`` * Z=12 omits the disordered water guests; the
-    # solver retains 31 H2O, giving 14 extra H + 7 extra O over the
-    # framework-only formula.
+    # MAF-4: porous Zn-imidazolate framework, Zn(C4H5N2)2 . 2 H2O.  Its
+    # ``C8 H14 N4 O2 Zn`` x Z=12 includes the water: 24 per cell, as do the O
+    # occupancies (23.76), F(000) = 1632 (1702 with 31 water), the density
+    # 1.067 and the formula weight 263.60.  The 369 atoms expected before were
+    # the output of a resolver that kept every water site excluding no other.
     CifCase(
-        "MAF-4", "MAF-4.cif", 369,
-        expected_element_totals={"C": 96, "H": 182, "N": 48, "O": 31, "Zn": 12},
+        "MAF-4", "MAF-4.cif", 348,
+        expected_element_totals={"C": 96, "H": 168, "N": 48, "O": 24, "Zn": 12},
     ),
     CifCase(
         "DAN-2", "DAN-2.cif", 35,
@@ -320,6 +360,8 @@ CASES: list[CifCase] = [
     CifCase(
         "phenethylammonium-sp-p21m", "phenethylammonium_sp_p21m.cif", 88,
         expected_element_totals={"Br": 4, "C": 32, "F": 4, "H": 44, "N": 4},
+        # The other states clash; main reached two by copying the reference.
+        minimum_random_replicas=1,
     ),
     CifCase(
         "DAI-X1", "DAI-X1.cif", 112,
@@ -375,27 +417,35 @@ CASES: list[CifCase] = [
     # fix ensures a geometric conflict edge is created despite _are_bonded
     # returning True for close metal-nonmetal pairs.  Ag must be excluded
     # from the optimal (N-dominant) replica.
+    # Each of the 8 N sites outside the dabco carries NH4+, so 144 H (the
+    # table used to record 132, with H2N and H3N fragments).  The listed H
+    # positions on the inversion centres allow no better than a 75 degree
+    # H-N-H angle, so only the composition is asserted.
     CifCase(
-        "overlap-ag-n", "overlap_ag_n.cif", 324,
-        expected_element_totals={"C": 48, "Cl": 24, "H": 132, "N": 24, "O": 96},
+        "overlap-ag-n", "overlap_ag_n.cif", 336,
+        expected_element_totals={"C": 48, "Cl": 24, "H": 144, "N": 24, "O": 96},
     ),
     # multisite_na_nh4: Na/NH4+ solid solution at two crystallographically
     # independent sites sharing the same disorder_group.  The solver must
     # split the group by asym_id so each site is an independent decision
     # (4 combinations for 2 sites x 2 choices in coupled mode).
-    # 8 defects: bare N atoms without H (CIF has no riding H for NH4+).
+    # Formula sum Na0.28 N2.72 with Z=8, and Na occupancies 4x0.21 + 4x0.36 =
+    # 2.28: two Na in the cell, shared between the two sites, so 22 N. The 6
+    # defects are the bare N atoms without H (CIF has no riding H for NH4+).
     CifCase(
-        "multisite-na-nh4", "multisite_na_nh4.cif", 304, expected_defects=8,
-        expected_element_totals={"C": 48, "Cl": 24, "H": 112, "N": 24, "O": 96},
+        "multisite-na-nh4", "multisite_na_nh4.cif", 304, expected_defects=6,
+        expected_element_totals={
+            "C": 48, "Cl": 24, "H": 112, "N": 22, "Na": 2, "O": 96,
+        },
     ),
     # NOKGIH01: nitroprusside with linkage disorder (NO isomerism).
-    # formula_moiety = 'C5 Fe N6 O, 2(C4 H10 N O)'  Z=2
-    # Optimal (coupled) MWIS result differs from formula expectation because
-    # the single greedy solution cannot be corrected without enumeration.
-    # The stoichiometry filter corrects enumerate/random modes.
+    # formula_moiety = 'C5 Fe N6 O, 2(C4 H10 N O)'  Z=2, so C26 O6 per cell:
+    # each Fe holds one NO and one CN, on symmetry-related positions.
+    # coupled=True makes those two copies alike by definition and cannot give
+    # this; see COUPLED_TOTALS.
     CifCase(
         "NOKGIH01", "NOKGIH01.cif", 90,
-        expected_element_totals={"C": 28, "Fe": 2, "H": 40, "N": 16, "O": 4},
+        expected_element_totals={"C": 26, "Fe": 2, "H": 40, "N": 16, "O": 6},
     ),
     CifCase(
         "kinematic-self-image-strain",
@@ -472,21 +522,22 @@ CASES: list[CifCase] = [
 ]
 
 
-# The solver should not carry any expected cross-mode failures.  Keep the
-# mapping as an explicit tripwire: adding a new entry requires documenting the
-# reason in the corresponding case comment and should be temporary.
-KNOWN_INCONSISTENT_MODES: dict[tuple[str, str], str] = {
-    # NOKGIH01: formula-based stoichiometry filter corrects linkage-disorder
-    # replicas in enumerate/random modes, producing results that intentionally
-    # differ from the (uncorrected) optimal MWIS output.
-    ("NOKGIH01", "random"): "formula filter corrects linkage disorder replicas",
-    ("NOKGIH01", "enumerate"): "formula filter corrects linkage disorder replicas",
+# coupled=True forces symmetry copies onto one orientation.  Where the CIF's
+# occupancies need the copies to differ, its totals are those of the forced
+# choice (and the call warns).
+COUPLED_TOTALS: dict[str, dict[str, int]] = {
+    "NOKGIH01": {"C": 28, "Fe": 2, "H": 40, "N": 16, "O": 4},
 }
 
 
-# ---------------------------------------------------------------------------
-# NH4 / minimum-distance helpers
-# ---------------------------------------------------------------------------
+# coupled=True leaves these one state.
+COUPLED_SINGLE_STATE = frozenset({"DAI-4", "DAP-4"})
+
+
+def _expected_totals(case: CifCase, coupled: bool):
+    if coupled and case.name in COUPLED_TOTALS:
+        return COUPLED_TOTALS[case.name]
+    return case.expected_element_totals
 
 
 def _min_interatomic_distance(crystal) -> float:
@@ -542,6 +593,29 @@ def _assert_nh4_tetrahedral(mol, lattice, pbc, *, label: str) -> None:
     )
 
 
+# Atom counts alone do not show that a replica is a molecule.
+HEAVY_CONTACT_FRACTION = 0.6
+
+
+def _assert_no_heavy_overlap(crystals, context: str) -> None:
+    for index, crystal in enumerate(crystals):
+        atoms = crystal.to_ase()
+        atoms = atoms[atoms.numbers > 1]
+        symbols = atoms.get_chemical_symbols()
+        first, second, distance = neighbor_list(
+            "ijd",
+            atoms,
+            [HEAVY_CONTACT_FRACTION * get_atomic_radius(s) for s in symbols],
+        )
+        if len(distance):
+            k = int(np.argmin(distance))
+            raise AssertionError(
+                f"{context}#{index}: {symbols[first[k]]}-{symbols[second[k]]} "
+                f"{distance[k]:.3f} Å, under {HEAVY_CONTACT_FRACTION} of the "
+                f"covalent radii ({len(distance) // 2} such pairs)"
+            )
+
+
 def _iter_nh4_fragments(crystal):
     """Yield molecules whose composition is exactly H4N1."""
     nh4_counter = Counter({"H": 4, "N": 1})
@@ -557,36 +631,19 @@ def _element_totals(crystal) -> dict[str, int]:
     return dict(totals)
 
 
-@lru_cache(maxsize=None)
-def _solve_cached(
-    path: str,
-    method: str,
-    generate_count: int,
-    random_seed: int | None,
-    coupled: bool = True,
-):
-    return generate_ordered_replicas_from_disordered_sites(
-        path,
-        generate_count=generate_count,
-        method=method,
-        random_seed=random_seed,
-        coupled=coupled,
-    )
-
-
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
 
 
-def _resolve(path: str):
+def _resolve(path: str, coupled: bool = False):
     """Return (crystal, n_atoms, defects, formulas).
 
     `defects` counts both over-coordinated atoms (degree > MAX_COORD) and
     orphan atoms (degree 0 for elements that don't normally exist as
     isolated species).
     """
-    crystal = _solve_cached(path, "optimal", 1, None)[0]
+    crystal = solve(path, "optimal", coupled)[0]
     n_atoms = crystal.get_total_nodes()
 
     defects = 0
@@ -622,8 +679,12 @@ def cif_data_dir() -> str:
     return CIF_DATA_DIR
 
 
+COUPLED = pytest.mark.parametrize("coupled", (False, True), ids=("default", "coupled"))
+
+
+@COUPLED
 @pytest.mark.parametrize("case", CASES, ids=_case_id)
-def test_disorder_regression(case: CifCase, cif_data_dir: str):
+def test_disorder_regression(case: CifCase, coupled: bool, cif_data_dir: str):
     """Optimal-mode regression: atom count, over-coordination, element
     totals, NH4 chemistry, and minimum interatomic contact."""
     if case.xfail_reason:
@@ -632,7 +693,7 @@ def test_disorder_regression(case: CifCase, cif_data_dir: str):
     cif_path = os.path.join(cif_data_dir, case.cif)
     assert os.path.exists(cif_path), f"missing CIF fixture: {case.cif}"
 
-    crystal, n_atoms, defects, formulas = _resolve(cif_path)
+    crystal, n_atoms, defects, formulas = _resolve(cif_path, coupled)
 
     if case.expected_atoms is not None:
         assert n_atoms == case.expected_atoms, (
@@ -644,11 +705,12 @@ def test_disorder_regression(case: CifCase, cif_data_dir: str):
         f"atoms (over-coord or orphan), got {defects}"
     )
 
-    if case.expected_element_totals is not None:
+    expected_totals = _expected_totals(case, coupled)
+    if expected_totals is not None:
         actual_totals = _element_totals(crystal)
-        assert actual_totals == dict(case.expected_element_totals), (
+        assert actual_totals == dict(expected_totals), (
             f"{case.name}: per-element totals mismatch.\n"
-            f"  expected: {dict(case.expected_element_totals)}\n"
+            f"  expected: {dict(expected_totals)}\n"
             f"  actual:   {actual_totals}\n"
             f"  formulas: {dict(formulas)}"
         )
@@ -673,6 +735,7 @@ def test_disorder_regression(case: CifCase, cif_data_dir: str):
         f"the {case.min_interatomic_distance:.2f} Å threshold; two disorder "
         f"alternatives may have been resolved on top of each other"
     )
+    _assert_no_heavy_overlap([crystal], f"{case.name} optimal")
 
 
 # ---------------------------------------------------------------------------
@@ -680,69 +743,65 @@ def test_disorder_regression(case: CifCase, cif_data_dir: str):
 # ---------------------------------------------------------------------------
 
 
-_MODE_PARAMS = [
-    pytest.param("enumerate", 4, id="enumerate"),
-]
-
-
-@pytest.mark.parametrize("method,n_replicas", _MODE_PARAMS)
+@pytest.mark.parametrize("method", ["enumerate"])
+@COUPLED
 @pytest.mark.parametrize("case", CASES, ids=_case_id)
 def test_disorder_replica_zero_matches_optimal(
-    case: CifCase, method: str, n_replicas: int, cif_data_dir: str
+    case: CifCase, method: str, coupled: bool, cif_data_dir: str
 ):
     """The first enumerate replica is the deterministic MWIS reference."""
     if case.xfail_reason:
         pytest.xfail(case.xfail_reason)
 
-    if (case.name, method) in KNOWN_INCONSISTENT_MODES:
-        pytest.skip(KNOWN_INCONSISTENT_MODES[(case.name, method)])
-
     cif_path = os.path.join(cif_data_dir, case.cif)
     assert os.path.exists(cif_path), f"missing CIF fixture: {case.cif}"
 
-    crystals = _solve_cached(cif_path, method, n_replicas, 42)
+    crystals = solve(cif_path, method, coupled)
     assert crystals, f"{case.name}: {method} returned no replicas"
 
-    _assert_matches_optimal(case, crystals[0], f"{case.name} {method}#0")
+    _assert_matches_optimal(case, crystals[0], f"{case.name} {method}#0", coupled)
+    _assert_no_heavy_overlap(crystals[:1], f"{case.name} {method}")
 
 
+@COUPLED
 @pytest.mark.parametrize("case", CASES, ids=_case_id)
 def test_disorder_enumerate_all_replicas_match_optimal(
-    case: CifCase, cif_data_dir: str
+    case: CifCase, coupled: bool, cif_data_dir: str
 ):
     """Enumerate is deterministic: every returned replica must be optimal-equivalent."""
     if case.xfail_reason:
         pytest.xfail(case.xfail_reason)
-    if (case.name, "enumerate") in KNOWN_INCONSISTENT_MODES:
-        pytest.skip(KNOWN_INCONSISTENT_MODES[(case.name, "enumerate")])
 
     cif_path = os.path.join(cif_data_dir, case.cif)
     assert os.path.exists(cif_path), f"missing CIF fixture: {case.cif}"
 
-    crystals = _solve_cached(cif_path, "enumerate", 4, 42)
+    crystals = solve(cif_path, "enumerate", coupled)
     assert crystals, f"{case.name}: enumerate returned no replicas"
 
     for idx, crystal in enumerate(crystals):
-        _assert_matches_optimal(case, crystal, f"{case.name} enumerate#{idx}")
+        _assert_matches_optimal(case, crystal, f"{case.name} enumerate#{idx}", coupled)
+    _assert_no_heavy_overlap(crystals, f"{case.name} enumerate")
 
 
+@COUPLED
 @pytest.mark.parametrize("case", CASES, ids=_case_id)
 def test_disorder_random_replica_chemistry_validity(
-    case: CifCase, cif_data_dir: str
+    case: CifCase, coupled: bool, cif_data_dir: str
 ):
     """Random replicas may sample lower-occupancy populations, but
     must remain chemically valid: no broken NH4 motifs, no close contacts, and
     no severe atom-count collapse."""
     if case.xfail_reason:
         pytest.xfail(case.xfail_reason)
-    if (case.name, "random") in KNOWN_INCONSISTENT_MODES:
-        pytest.skip(KNOWN_INCONSISTENT_MODES[(case.name, "random")])
 
     cif_path = os.path.join(cif_data_dir, case.cif)
     assert os.path.exists(cif_path), f"missing CIF fixture: {case.cif}"
 
-    crystals = _solve_cached(cif_path, "random", 3, 42)
-    assert len(crystals) >= case.minimum_random_replicas, (
+    crystals = solve(cif_path, "random", coupled)
+    minimum = case.minimum_random_replicas
+    if coupled and case.name in COUPLED_SINGLE_STATE:
+        minimum = 1
+    assert len(crystals) >= minimum, (
         f"{case.name}: random returned too few replicas"
     )
 
@@ -774,15 +833,15 @@ def test_disorder_random_replica_chemistry_validity(
             f"{case.name} random#{idx}: closest contact {d_min:.3f} Å "
             f"below the {case.min_interatomic_distance:.2f} Å threshold"
         )
+    _assert_no_heavy_overlap(crystals, f"{case.name} random")
 
 
-def _assert_matches_optimal(case: CifCase, crystal, context: str) -> None:
+def _assert_matches_optimal(
+    case: CifCase, crystal, context: str, coupled: bool
+) -> None:
     """Strict optimal-equivalence assertion used by replica #0 and enumerate."""
-    expected_totals = (
-        dict(case.expected_element_totals)
-        if case.expected_element_totals is not None
-        else None
-    )
+    totals = _expected_totals(case, coupled)
+    expected_totals = None if totals is None else dict(totals)
 
     n_atoms = crystal.get_total_nodes()
     if case.expected_atoms is not None:
@@ -1602,6 +1661,7 @@ def test_dap7_no_unphysical_proton_split(cif_data_dir: str):
             )
 
 
+@pytest.mark.xdist_group("DAP-O4.cif-optimal-0")
 def test_dapo4_topology(cif_data_dir: str):
     """DAP-O4: Fm-3c (IT 226), 8 diaminopropane dications + 24 perchlorate.
 
@@ -1634,23 +1694,27 @@ def test_overlap_ag_n_no_ag_in_optimal(cif_data_dir: str):
     assert os.path.exists(cif), "overlap_ag_n.cif fixture not found"
 
     _, n_atoms, _, formulas = _resolve(cif)
-    assert n_atoms == 324
+    assert n_atoms == 336
+    # NH4+ on all 8 ammonium sites (Hill notation as built by _resolve).
+    assert formulas["H4N1"] == 8, dict(formulas)
     # Ag must not appear in the optimal replica (N is higher occupancy)
     ag_count = sum(v for k, v in formulas.items() if "Ag" in k)
     assert ag_count == 0, f"Ag should be excluded from optimal, got: {dict(formulas)}"
 
 
 def test_multisite_na_nh4_enumerate_count(cif_data_dir: str):
-    """Na/NH4+ at 2 independent sites must produce 4 replicas (coupled)."""
+    """Na/NH4+ at 2 independent sites (coupled).
+
+    ``enumerate`` keeps the element totals of its first replica; the other three
+    Na/N choices have other totals.  It used to return ``optimal`` four times.
+    """
     cif = os.path.join(cif_data_dir, "multisite_na_nh4.cif")
     assert os.path.exists(cif), "multisite_na_nh4.cif fixture not found"
 
     replicas = generate_ordered_replicas_from_disordered_sites(
         cif, method="enumerate", generate_count=10, coupled=True,
     )
-    assert len(replicas) == 4, (
-        f"Expected 4 replicas (2 sites x 2 choices), got {len(replicas)}"
-    )
+    assert len(replicas) == 1
 
 
 def test_synthetic_water_orientation_topology():

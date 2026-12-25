@@ -35,6 +35,7 @@ not imposed on an ordered network.
 from __future__ import annotations
 
 import itertools
+import math
 import random
 import warnings
 from dataclasses import dataclass, replace
@@ -49,6 +50,7 @@ from ...constants.config import (
     PARTIAL_OCCUPANCY_TOLERANCE,
 )
 from ...geometry.neighbors import iter_neighbor_images
+from .composition_check import CompositionCheck
 from .diagnostics import UnresolvedDisorderWarning, check_valence_completeness
 from .graph import DisorderGraphBuilder
 from .info import DisorderInfo
@@ -117,8 +119,18 @@ def find_hydrogen_bond_networks(
     pbc = getattr(info, "pbc", None)
     pbc = (True, True, True) if pbc is None else pbc
     positions = np.asarray(info.frac_coords, dtype=float) @ lattice
-    radius = np.nextafter(config["MAX_DONOR_DONOR"], np.inf)
-    images = list(iter_neighbor_images(positions, lattice, pbc, radius))
+    # The longest contact read below; donor-donor distances are built from
+    # the vectors to the donors.
+    radius = np.nextafter(
+        max(config["MAX_DONOR_H"], config["SHARED_BOND_H_H"], config["CLASH_H_H"]),
+        np.inf,
+    )
+    # Every pair used below has a partly occupied H.
+    images = list(
+        iter_neighbor_images(
+            positions, lattice, pbc, radius, involving=partial & hydrogen
+        )
+    )
 
     def vector(image) -> np.ndarray:
         """Cartesian vector from ``image.first`` to its partner image."""
@@ -130,14 +142,17 @@ def find_hydrogen_bond_networks(
 
     # Donor of each partial H: its nearest non-H atom, if that can donate.
     nearest: dict[int, tuple[float, int, np.ndarray]] = {}
+    # Plain lists: a dense cell has many images and NumPy scalars are slow.
+    hydrogen, partial = hydrogen.tolist(), partial.tolist()
+    low, high = config["MIN_DONOR_H"], config["MAX_DONOR_H"]
     for image in images:
+        if not low <= image.distance <= high:
+            continue
         for h, other, sign in (
             (image.first, image.second, 1.0),
             (image.second, image.first, -1.0),
         ):
             if not (hydrogen[h] and partial[h]) or hydrogen[other]:
-                continue
-            if not config["MIN_DONOR_H"] <= image.distance <= config["MAX_DONOR_H"]:
                 continue
             if h not in nearest or image.distance < nearest[h][0]:
                 nearest[h] = (image.distance, other, sign * vector(image))
@@ -153,17 +168,20 @@ def find_hydrogen_bond_networks(
         by_donor.setdefault(donor_of[h], []).append(h)
 
     bonds, exclusions = set(), set()
+    shared_h, clash_h = config["SHARED_BOND_H_H"], config["CLASH_H_H"]
+    closest, farthest = config["MIN_DONOR_DONOR"], config["MAX_DONOR_DONOR"]
     for image in images:
         a, b = image.first, image.second
         if a == b or a not in donor_of or b not in donor_of:
             continue
         pair = (min(a, b), max(a, b))
-        if image.distance < config["SHARED_BOND_H_H"]:
-            donor_distance = np.linalg.norm(vector(image) + to_donor[b] - to_donor[a])
-            if config["MIN_DONOR_DONOR"] <= donor_distance <= config["MAX_DONOR_DONOR"]:
+        if image.distance < shared_h:
+            between = vector(image) + to_donor[b] - to_donor[a]
+            # np.linalg.norm of one vector, without its overhead
+            if closest <= math.sqrt(between.dot(between)) <= farthest:
                 bonds.add(pair)
                 exclusions.add(pair)
-        if image.distance < config["CLASH_H_H"] and donor_of[a] != donor_of[b]:
+        if image.distance < clash_h and donor_of[a] != donor_of[b]:
             exclusions.add(pair)
     # Two positions on one donor at an acute angle are alternatives.
     cos_limit = np.cos(
@@ -679,6 +697,8 @@ def order_hydrogen_bond_networks(
             random_seed=random_seed,
             return_kept_indices=True,
             symmetry_audit=False,
+            # The composition is checked below, on the whole structure.
+            report_unresolved=False,
         )
         mapped = [tuple(sorted(rest[i] for i in kept)) for _, kept in results]
         others = [list(kept) for kept in dict.fromkeys(mapped)] or [rest]
@@ -750,6 +770,8 @@ def order_hydrogen_bond_networks(
         candidates, audits = map(list, zip(*kept_pairs))
 
     replicas = []
+    check = CompositionCheck(solver)
+    per_replica = []
     for index, (kept, audit) in enumerate(zip(candidates, audits)):
         provenance = solver._build_provenance(
             kept, method, symmetry_audit=symmetry_audit, prepared_audit=audit
@@ -770,6 +792,9 @@ def order_hydrogen_bond_networks(
                 requested_count=max(1, num_structures or 1),
             )
         crystal = solver._reconstruct_crystal(kept, disorder_provenance=provenance)
+        findings = solver._composition_findings(check, kept, crystal)
+        per_replica.append(findings)
+        solver._record_findings(crystal, findings)
         for issue in check_valence_completeness(crystal, info):
             warnings.warn(
                 f"Valence-completeness check: {issue}",
@@ -777,4 +802,5 @@ def order_hydrogen_bond_networks(
                 stacklevel=3,
             )
         replicas.append((crystal, kept) if return_kept_indices else crystal)
+    solver._warn_unresolved(per_replica, [])
     return replicas

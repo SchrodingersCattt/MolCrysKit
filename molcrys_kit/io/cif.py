@@ -7,6 +7,7 @@ It includes tools for handling disorder information and identifying molecular un
 
 from typing import Callable, Dict, Iterable, Iterator, List, Optional, Tuple
 import base64
+import itertools
 import copy
 import json
 import warnings
@@ -161,7 +162,17 @@ def _sanitize_cif_text_for_pymatgen(text: str) -> Tuple[str, bool]:
         numeric_cols = {
             col for col, tag in enumerate(tags) if tag in _PYMATGEN_NUMERIC_MISSING_TAGS
         }
-        if not numeric_cols:
+        # A site flagged ``dum`` (a ring centroid, say) is not an atom and has
+        # no element; every reader goes through here, so it is dropped once.
+        calc_col = next(
+            (
+                col
+                for col, tag in enumerate(tags)
+                if tag.lower() == "_atom_site_calc_flag"
+            ),
+            None,
+        )
+        if not numeric_cols and calc_col is None:
             i = j
             continue
         k = j
@@ -178,6 +189,11 @@ def _sanitize_cif_text_for_pymatgen(text: str) -> Tuple[str, bool]:
                 break
             tokens = stripped.split()
             if len(tokens) == len(tags):
+                if calc_col is not None and tokens[calc_col].lower() == "dum":
+                    out[k] = ""
+                    changed = True
+                    k += 1
+                    continue
                 row_changed = False
                 for col in numeric_cols:
                     if tokens[col] == "?":
@@ -444,6 +460,68 @@ def _pymatgen_cif_parser(
     return CifParser.from_str(text, **kwargs)
 
 
+def _canonical_contacts(first, second, shifts) -> list:
+    """Sorted, unique ``(left, right, shift)`` of directed periodic contacts."""
+    swap = first > second
+    left, right = np.where(swap, second, first), np.where(swap, first, second)
+    shifts = np.where(swap[:, None], -shifts, shifts)
+    # A self-image keeps the shift whose first non-zero component is negative.
+    leading = shifts[np.arange(len(shifts)), np.argmax(shifts != 0, axis=1)]
+    shifts = np.where(((left == right) & (leading > 0))[:, None], -shifts, shifts)
+    rows = np.unique(np.column_stack((left, right, shifts)), axis=0)
+    return [(row[0], row[1], (row[2], row[3], row[4])) for row in rows.tolist()]
+
+
+def _periodic_contacts(atoms, reach: float):
+    """``(i, j, d, S)`` of all directed contacts below ``reach``, or ``None``.
+
+    What ASE's ``neighbor_list`` returns, with the distance computed by the
+    same expression, but in memory proportional to the contacts found: its bins
+    are padded to the fullest one, which takes hundreds of MB where disorder
+    images pile up.  ``None`` without SciPy.
+    """
+    try:
+        from scipy.spatial import cKDTree
+    except ImportError:
+        return None
+    cell = np.asarray(atoms.get_cell(), dtype=float)
+    periodic = np.asarray(atoms.pbc, dtype=bool)
+    if not reach > 0 or abs(np.linalg.det(cell)) < 1e-8:
+        return None
+    positions = np.asarray(atoms.positions, dtype=float)
+    inverse = np.linalg.inv(cell)
+    fractional = positions @ inverse
+    wrap = np.where(periodic, np.floor(fractional), 0).astype(int)
+    home = fractional - wrap
+    margin = (reach + 1e-5) * np.linalg.norm(inverse, axis=0)
+    steps = [
+        range(-int(m) - 1, int(m) + 2) if p else (0,)
+        for p, m in zip(periodic, margin)
+    ]
+    tree = cKDTree(home @ cell)
+    low, high = home.min(axis=0) - margin, home.max(axis=0) + margin
+    parts = []
+    for step in itertools.product(*steps):
+        image = home + step
+        near = np.flatnonzero(np.all((image >= low) & (image <= high), axis=1))
+        if not len(near):
+            continue
+        hits = tree.query_ball_point(image[near] @ cell, reach + 1e-5)
+        second = np.repeat(near, [len(row) for row in hits])
+        first = np.fromiter(
+            (i for row in hits for i in row), dtype=int, count=len(second)
+        )
+        shift = np.asarray(step) - wrap[second] + wrap[first]
+        vector = positions[second] - positions[first] + shift.dot(cell)
+        distance = np.sqrt(np.sum(vector * vector, axis=1))
+        keep = (distance < reach) & ((first != second) | np.any(shift != 0, axis=1))
+        parts.append((first[keep], second[keep], distance[keep], shift[keep]))
+    if not parts:
+        empty = np.zeros(0, dtype=int)
+        return empty, empty, np.zeros(0), np.zeros((0, 3), dtype=int)
+    return tuple(np.concatenate(column) for column in zip(*parts))
+
+
 def _build_molecule_graph(
     atoms: Atoms,
     bond_thresholds: Optional[Dict[Tuple[str, str], float]] = None,
@@ -452,6 +530,7 @@ def _build_molecule_graph(
     explicit_bonds: Optional[List[Tuple[int, int]]] = None,
     explicit_bonds_only: bool = False,
     bond_filter: Optional[Callable[[int, int], bool]] = None,
+    contacts_only: bool = False,
 ) -> nx.Graph:
     """Build molecule membership and periodic-image bond provenance.
 
@@ -460,6 +539,10 @@ def _build_molecule_graph(
     periodic-image contact. Records use ``left < right``; self-image shifts
     are oriented with their first non-zero component negative. Each record
     carries a ``role`` of ``"covalent"`` or ``"coordination"``.
+
+    With ``contacts_only`` the sorted ``(left, right, shift)`` of the records
+    are returned instead: overlapping disorder images can make so many that
+    the records and the graph take hundreds of MB.
     """
     from ..constants.config import KEY_DISORDER_GROUP, KEY_SYM_OP_INDEX
 
@@ -475,7 +558,7 @@ def _build_molecule_graph(
         crystal_graph.add_node(i, symbol=symbols[i])
 
     if len(atoms) == 0 or bond_scale <= 0:
-        return crystal_graph
+        return [] if contacts_only else crystal_graph
 
     from ..analysis.interactions.bonding import get_bonding_threshold
     from ..structures.connectivity import classify_bond_role
@@ -527,9 +610,16 @@ def _build_molecule_graph(
     # materialise an already perceived canonical edge on a particular
     # display image without re-running bond perception.
     # -------------------------------------------------------------------------
-    i_list, j_list, d_list, D_vectors, shifts = neighbor_list(
-        "ijdDS", atoms, cutoff=candidate_cutoffs
-    )
+    found = None
+    if contacts_only and not explicit_bonds_only:
+        found = _periodic_contacts(atoms, max(candidate_cutoffs.values()))
+    if found is not None:
+        i_list, j_list, d_list, shifts = found
+        D_vectors = np.empty((len(d_list), 0))  # no records to fill
+    else:
+        i_list, j_list, d_list, D_vectors, shifts = neighbor_list(
+            "ijdDS", atoms, cutoff=candidate_cutoffs
+        )
 
     # Periodic self-image contacts are real topology edges for one-site
     # primitive cells, although the simple membership graph cannot represent
@@ -568,14 +658,13 @@ def _build_molecule_graph(
     D_vectors = D_vectors[compatible]
     shifts = shifts[compatible]
 
-    thresholds = np.fromiter(
-        (
-            threshold_by_pair[(symbols[int(i)], symbols[int(j)])]
-            for i, j in zip(i_list, j_list)
-        ),
+    code = {symbol: index for index, symbol in enumerate(unique_symbols)}
+    codes = np.array([code[symbol] for symbol in symbols], dtype=int)
+    table = np.array(
+        [[threshold_by_pair[(a, b)] for b in unique_symbols] for a in unique_symbols],
         dtype=float,
-        count=len(d_list),
     )
+    thresholds = table[codes[i_list], codes[j_list]]
     accepted = d_list < thresholds * bond_scale
     if bond_filter is not None:
         accepted &= np.fromiter(
@@ -585,6 +674,11 @@ def _build_molecule_graph(
         )
 
     canonical_records = {}
+    if contacts_only:
+        canonical_records = dict.fromkeys(
+            _canonical_contacts(i_list[accepted], j_list[accepted], shifts[accepted])
+        )
+        accepted = np.zeros_like(accepted)
     for i, j, D_vec, shift in zip(
         i_list[accepted],
         j_list[accepted],
@@ -610,20 +704,20 @@ def _build_molecule_graph(
                 vector = -vector
 
         key = (left, right, tuple(int(value) for value in image_shift))
-        canonical_records.setdefault(
-            key,
-            {
-                "left": left,
-                "right": right,
-                "right_image_shift": list(key[2]),
-                "vector": [float(value) for value in vector],
-                "role": classify_bond_role(
-                    symbols[left],
-                    symbols[right],
-                    float(np.linalg.norm(vector)),
-                ),
-            },
-        )
+        # The second orientation of a contact adds neither record nor edge.
+        if key in canonical_records:
+            continue
+        canonical_records[key] = {
+            "left": left,
+            "right": right,
+            "right_image_shift": list(key[2]),
+            "vector": [float(value) for value in vector],
+            "role": classify_bond_role(
+                symbols[left],
+                symbols[right],
+                float(np.linalg.norm(vector)),
+            ),
+        }
 
         # Keep the simple graph for molecule membership and unwrapping. The
         # renderer-ready record list preserves parallel periodic edges.
@@ -737,6 +831,9 @@ def _build_molecule_graph(
                     "order_known": bool(edge_attributes.get("order_known")),
                 },
             )
+
+    if contacts_only:
+        return sorted(canonical_records)
 
     crystal_graph.graph["bond_records"] = [
         canonical_records[key] for key in sorted(canonical_records)
@@ -1116,6 +1213,7 @@ class DisorderInfo:
     source_asu_index: List[int] = None  # ASU row that generated each expanded atom
     source_asu_fractional: np.ndarray = None  # Unexpanded ASU fractional coordinate
     atomic_masses: List[Optional[float]] = None  # Explicit masses, None when absent
+    formula_sum: str = None  # _chemical_formula_sum from CIF
 
     def __post_init__(self):
         if self.assemblies is None:
@@ -1695,6 +1793,8 @@ def _parse_atom_type_symbol(value) -> tuple[str, int, Optional[int]]:
     raises ``ValueError``.  The caller keeps the verbatim token separately.
     """
     raw = str(value).strip().strip("'\"").split(":", 1)[0]
+    # An all-lowercase file writes cobalt "co"; "CO" keeps its reading.
+    raw = raw[:1].upper() + raw[1:]
     match = re.match(r"^(?P<isotope>\d+)?(?P<element>[A-Z][a-z]?)(?P<tail>.*)$", raw)
     if match is None:
         token = _clean_species_string(raw)
@@ -2066,6 +2166,119 @@ def _fractional_sites_equivalent(
     return bool(np.allclose(delta, np.rint(delta), atol=tolerance, rtol=0.0))
 
 
+def _keep_content_of_merged_images(
+    occupancies, images_on_atom, row_of_atom, declared_orders
+) -> None:
+    """Add up images that rounding merged on a site the file calls more general.
+
+    A refined coordinate just off a mirror or axis can print as lying on it
+    (Cl1 of DAC-4, x = -0.00012 printed 0.000), so that two images of the atom
+    are merged though ``_atom_site_site_symmetry_order`` says 1.  The content
+    is kept by ``occupancy * images merged / declared order``.  Only a declared
+    order, a partial site and a result of at most one qualify.
+    """
+    for atom, images in images_on_atom.items():
+        row = row_of_atom[atom]
+        if row >= len(declared_orders) or declared_orders[row] in (".", "?", None):
+            continue
+        try:
+            order = int(_extract_numeric_value(declared_orders[row]))
+        except (ValueError, TypeError):
+            continue
+        if 0 < order < images and occupancies[atom] < 1.0:
+            content = occupancies[atom] * images / order
+            if content <= 1.0 + 1e-3:
+                occupancies[atom] = min(content, 1.0)
+
+
+def _sum_coincident_rows(
+    symbols, occupancies, rows_on_atom, row_occupancies, formula_sum, z_value
+) -> None:
+    """Add up the rows that symmetry puts on one site, where the formula asks.
+
+    Some files list every image of a general position, each with a share of the
+    occupancy (O3, O4, O5 of a threefold orbit at 1/3).  Keeping one of them
+    loses the rest.  Others repeat equivalent rows with the full value of each,
+    so the shares are added only for an element whose cell content then equals
+    ``_chemical_formula_sum`` times Z and does not without.
+    """
+    if not rows_on_atom or not formula_sum or not z_value:
+        return
+    counts = {
+        element: float(number or 1)
+        for element, number in re.findall(
+            r"([A-Z][a-z]?)\s*([0-9]*\.?[0-9]*)", str(formula_sum)
+        )
+    }
+    for element in {symbols[atom] for atom in rows_on_atom}:
+        summed = {
+            atom: occupancies[atom] + sum(row_occupancies[row] for row in rows)
+            for atom, rows in rows_on_atom.items()
+            if symbols[atom] == element
+        }
+        if max(summed.values()) > 1.0 + 1e-3 or element not in counts:
+            continue
+        expected = counts[element] * float(z_value)
+        listed = sum(o for o, s in zip(occupancies, symbols) if s == element)
+        added = listed + sum(v - occupancies[a] for a, v in summed.items())
+        tolerance = 2e-3 * expected
+        if abs(added - expected) <= tolerance < abs(listed - expected):
+            for atom, value in summed.items():
+                occupancies[atom] = min(value, 1.0)
+
+
+def _images_listed_under_another_group(
+    symbols, frac_coords, occupancies, groups, sym_ops, coincide
+) -> set[tuple[int, int]]:
+    """``(row, operation)`` images whose site another row states directly.
+
+    A molecule disordered about a symmetry element may be listed whole, so
+    that an image of a PART 1 atom falls on a listed atom of PART 2 (IQUHUY:
+    N on both ends of the molecule). Each such site belongs to the row that
+    reaches it by the earliest operation: what is listed outranks what is
+    generated, and one operation carries the whole listed molecule. Keeping
+    the first row instead would give one PART the same atom at both ends.
+
+    Rows are read this way only if each alternative lists one atom of the
+    orbit; tags that repeat or are missing within it say nothing of the kind.
+    """
+    skipped: set[tuple[int, int]] = set()
+    if len(sym_ops) < 2:
+        return skipped
+    images: dict[int, np.ndarray] = {}
+
+    def expand(i):
+        if i not in images:
+            images[i] = np.array([op.operate(frac_coords[i]) for op in sym_ops])
+        return images[i]
+
+    rows = [i for i, group in enumerate(groups) if group > 0 and symbols[i]]
+    for i in rows:
+        # Without a rival row of another group there is nothing to compare.
+        if not any(symbols[j] == symbols[i] and groups[j] != groups[i] for j in rows):
+            continue
+        orbit = [
+            j
+            for j in range(len(symbols))
+            if symbols[j] == symbols[i]
+            and abs(occupancies[j] - occupancies[i]) < 1e-6
+            and (j == i or coincide(expand(i) - frac_coords[j]).any())
+        ]
+        listed = [groups[j] for j in orbit]
+        if len(orbit) < 2 or min(listed) <= 0 or len(set(listed)) < len(listed):
+            continue
+        if any(
+            j != i and coincide(frac_coords[i] - frac_coords[j]).any() for j in orbit
+        ):
+            continue
+        for op_idx, site in enumerate(expand(i)):
+            if op_idx and any(
+                j != i and coincide(expand(j)[:op_idx] - site).any() for j in orbit
+            ):
+                skipped.add((i, op_idx))
+    return skipped
+
+
 def scan_cif_disorder(
     filepath: Optional[str] = None,
     *,
@@ -2108,6 +2321,9 @@ def scan_cif_disorder(
     # Formula moiety and Z come from the same parsed block on every install
     # profile (pymatgen or lightweight parser), with case-insensitive names.
     formula_moiety = _extract_formula_moiety(data_block)
+    formula_sum = _clean_cif_text_value(
+        _cif_block_value(data_block, "_chemical_formula_sum")
+    )
     z_value = _parse_cell_formula_units_z(
         _cif_block_value(data_block, "_cell_formula_units_Z")
     )
@@ -2431,8 +2647,14 @@ def scan_cif_disorder(
     # must both survive, including in P1.  Equivalence is tested in fractional
     # space below; a Cartesian distance cutoff would collapse valid sites just
     # off a special-position plane.
-    coords_by_symbol: dict[str, list[np.ndarray]] = {}
-    sources_by_symbol: dict[str, list[int]] = {}
+    # Coordinates and source rows of the atoms placed so far, one growing
+    # (coords, sources, count) array pair per element.
+    placed_by_symbol: dict[str, list] = {}
+    atoms_by_symbol: dict[str, list[int]] = {}
+    # Other rows whose images fell on an atom already placed.
+    rows_on_atom: dict[int, set[int]] = {}
+    # Images of an atom's own row that fell on it, the atom itself included.
+    images_on_atom: dict[int, int] = {}
     lattice_matrix = lattice.matrix
     if not is_true_asu_export:
         fractional_limit = _legacy_fractional_limit(lattice_matrix)
@@ -2458,6 +2680,19 @@ def scan_cif_disorder(
         protected_source_mask[left, others] = protected
         protected_source_mask[others, left] = protected
 
+    listed_elsewhere: set[tuple[int, int]] = set()
+    if not is_true_asu_export:
+        listed_elsewhere = _images_listed_under_another_group(
+            symbols,
+            frac_coords,
+            occupancies,
+            disorder_groups,
+            sym_ops,
+            lambda delta: _legacy_coincidence_mask(
+                np.atleast_2d(delta), lattice_matrix, fractional_limit
+            ),
+        )
+
     # For each original atom, apply each symmetry operation
     for i in range(len(labels)):
         if not labels[i] or not symbols[i]:  # Skip empty labels or symbols
@@ -2465,11 +2700,21 @@ def scan_cif_disorder(
 
         original_coord = frac_coords[i]
         sym_i = symbols[i]
-        bucket = coords_by_symbol.setdefault(sym_i, [])
-        bucket_sources = sources_by_symbol.setdefault(sym_i, [])
+        placed = placed_by_symbol.get(sym_i)
+        if placed is None:
+            capacity = max(1, symbols.count(sym_i) * len(sym_ops))
+            placed = placed_by_symbol[sym_i] = [
+                np.empty((capacity, 3)),
+                np.empty(capacity, dtype=int),
+                0,
+            ]
+        bucket, bucket_sources, _ = placed
+        bucket_atoms = atoms_by_symbol.setdefault(sym_i, [])
 
         # Apply each symmetry operation with its index
         for op_idx, op in enumerate(sym_ops):
+            if (i, op_idx) in listed_elsewhere:
+                continue
             # Calculate new coordinate by applying the symmetry operation
             new_coord = op.operate(original_coord)
 
@@ -2479,9 +2724,9 @@ def scan_cif_disorder(
             # Vectorised dedup against every existing image of this element.
             # Only fractional-coordinate equivalence is a crystallographic
             # coincidence; nearby Cartesian positions remain distinct sites.
-            if bucket:
-                existing = np.asarray(bucket)
-                deltas = existing - new_coord
+            n_placed = placed[2]
+            if n_placed:
+                deltas = bucket[:n_placed] - new_coord
                 if is_true_asu_export:
                     coincident = np.all(
                         np.isclose(
@@ -2496,9 +2741,13 @@ def scan_cif_disorder(
                     coincident = _legacy_coincidence_mask(
                         deltas, lattice_matrix, fractional_limit
                     )
-                existing_sources = np.asarray(bucket_sources, dtype=int)
-                protected = protected_source_mask[i, existing_sources]
+                protected = protected_source_mask[i, bucket_sources[:n_placed]]
                 if np.any(coincident & ~protected):
+                    first = int(np.argmax(coincident & ~protected))
+                    if bucket_sources[first] != i:
+                        rows_on_atom.setdefault(bucket_atoms[first], set()).add(i)
+                    else:
+                        images_on_atom[bucket_atoms[first]] += 1
                     continue
 
             # Add the new atom with its expanded coordinates and metadata
@@ -2557,8 +2806,26 @@ def scan_cif_disorder(
             else:
                 all_site_sym_orders.append(site_sym_orders[i])
 
-            bucket.append(new_coord)
-            bucket_sources.append(i)
+            bucket[placed[2]] = new_coord
+            bucket_sources[placed[2]] = i
+            placed[2] += 1
+            bucket_atoms.append(len(all_labels) - 1)
+            images_on_atom[len(all_labels) - 1] = 1
+
+    _keep_content_of_merged_images(
+        all_occupancies,
+        images_on_atom,
+        all_source_asu_indices,
+        data_block.get("_atom_site_site_symmetry_order", []),
+    )
+    _sum_coincident_rows(
+        all_symbols,
+        all_occupancies,
+        rows_on_atom,
+        occupancies,
+        formula_sum,
+        z_value,
+    )
 
     # Convert lists to appropriate formats
     all_frac_coords = np.array(all_frac_coords)
@@ -2577,6 +2844,7 @@ def scan_cif_disorder(
         u_cart=np.asarray(all_u_cart, dtype=float).reshape(-1, 9),
         lattice_matrix=lattice_matrix,
         formula_moiety=formula_moiety,
+        formula_sum=formula_sum,
         z_value=z_value,
         raw_type_symbols=all_raw_type_symbols,
         isotopes=all_isotopes,

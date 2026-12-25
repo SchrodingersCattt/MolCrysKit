@@ -8,11 +8,15 @@ into valid, ordered MolecularCrystal objects by solving the Maximum Independent 
 import logging
 import heapq
 import math
+import warnings
 import numpy as np
 import networkx as nx
 import random as _random_module
 import re
 from dataclasses import replace
+from functools import cached_property
+from itertools import combinations, product
+from types import SimpleNamespace
 from typing import List, Optional, Tuple
 
 logger = logging.getLogger(__name__)
@@ -25,13 +29,44 @@ except ImportError:  # phone / minimal install
 
 from ...structures.crystal import MolecularCrystal
 from .info import DisorderInfo
+from .diagnostics import (
+    ReplicaCompositionWarning,
+    ReplicaGeometryWarning,
+    ReplicaInputWarning,
+    UnresolvedDisorderWarning,
+)
 from .provenance import DisorderProvenance, _package_version, resolve_random_seed
 from .symmetry_audit import audit_parent_symmetry
+from .split_centres import split_centres, split_faults
+from .balance import (
+    SiteContacts,
+    complete_hydrogens,
+    complete_ligands,
+    conserve_elements,
+    count_targets,
+    fill_shared_positions,
+    holds_counts,
+    surplus_hydrogens,
+    thin_vacancies,
+)
+from .composition_check import (
+    DISAGREEMENT,
+    INCOMPLETE,
+    RESOLVER,
+    CompositionCheck,
+    finding_size,
+    summarise,
+)
+from .orientations import geometry_findings, listed_geometry
+from .replica_checks import connectivity_findings
+from .units import mixed_places
+from . import whole_cell
 from ...io.cif import identify_molecules
 from ...constants import get_atomic_radius, has_atomic_radius, is_metal_element
 from ...utils.lattice_mic import fractional_minimum_image
 from ...constants.config import (
     DISORDER_CONFIG,
+    DISORDER_GROUPING_CONFIG,
     KEY_ASSEMBLY,
     KEY_ASYM_ID,
     KEY_ATOM_ID,
@@ -95,6 +130,10 @@ def _is_integral_count(value: float, *, tolerance: float = 1e-9) -> bool:
     return np.isfinite(value) and abs(value - round(value)) <= tolerance
 
 
+# Above this many combinations of places a component keeps its own list.
+_MAX_PLACE_CHOICES = 4096
+
+
 class DisorderSolver:
     """
     Solves the disorder problem by finding independent sets in the exclusion graph.
@@ -122,11 +161,17 @@ class DisorderSolver:
         self.info = info
         self.graph = graph
         self.lattice = lattice
+        self._input_frac = None  # set before the first site is moved
         self._coupled = coupled
         self.atom_groups = []  # Will store groups of atoms by (disorder_group, assembly)
+        self._element_thresholds: dict[tuple[str, str], float] = {}
+        self._element_reach: dict[str, float] = {}
         # Sites whose choice was made outside the graph (ice-rule ordering);
         # they are written with occupancy 1.
         self._resolved_to_one: frozenset[int] = frozenset()
+        # Selection -> H chosen on a carrier that lists more of them than it
+        # holds; kept per selection, so that one draw does not affect another.
+        self._sharing_h: dict[frozenset[int], frozenset[int]] = {}
 
     def _periodic_axes(self) -> np.ndarray:
         raw = getattr(self.info, "pbc", None)
@@ -208,11 +253,9 @@ class DisorderSolver:
                 group_set = set(group_atoms)
                 whole_group_has_conflict = False
                 for idx1 in group_atoms:
-                    for idx2 in group_atoms:
-                        if idx1 != idx2 and self.graph.has_edge(idx1, idx2):
-                            whole_group_has_conflict = True
-                            break
-                    if whole_group_has_conflict:
+                    shared = self.graph.adj[idx1].keys() & group_set
+                    if shared - {idx1}:
+                        whole_group_has_conflict = True
                         break
 
                 if not whole_group_has_conflict:
@@ -244,9 +287,6 @@ class DisorderSolver:
                     cart_coords = np.dot(group_coords, self.lattice)
                     _pbc = getattr(self.info, "pbc", None)
                     _pbc = _pbc if _pbc is not None else (True, True, True)
-                    dist_matrix = get_distances(
-                        cart_coords, cart_coords, cell=self.lattice, pbc=_pbc
-                    )[1]
                     temp_graph = nx.Graph()
                     temp_graph.add_nodes_from(range(len(group_atoms)))
                     # Connect same-asym_id atoms (symop copies of same site)
@@ -260,27 +300,9 @@ class DisorderSolver:
                         for k in range(len(bucket) - 1):
                             temp_graph.add_edge(bucket[k], bucket[k + 1])
                     # Connect bonded atoms
-                    for i in range(len(group_atoms)):
-                        for j in range(i + 1, len(group_atoms)):
-                            symbol_i = self.info.symbols[group_atoms[i]]
-                            symbol_j = self.info.symbols[group_atoms[j]]
-                            radius_i = (
-                                get_atomic_radius(symbol_i)
-                                if has_atomic_radius(symbol_i)
-                                else 0.5
-                            )
-                            radius_j = (
-                                get_atomic_radius(symbol_j)
-                                if has_atomic_radius(symbol_j)
-                                else 0.5
-                            )
-                            is_metal_i = is_metal_element(symbol_i)
-                            is_metal_j = is_metal_element(symbol_j)
-                            threshold = get_bonding_threshold(
-                                radius_i, radius_j, is_metal_i, is_metal_j
-                            )
-                            if dist_matrix[i, j] < threshold:
-                                temp_graph.add_edge(i, j)
+                    temp_graph.add_edges_from(
+                        self._bonded_pairs(group_atoms, cart_coords)
+                    )
                     # Each connected component becomes a rigid body
                     for comp in nx.connected_components(temp_graph):
                         self.atom_groups.append([group_atoms[i] for i in sorted(comp)])
@@ -288,17 +310,9 @@ class DisorderSolver:
 
                 # There are internal conflicts: use spatial clustering to split into
                 # sub-groups (connected components), then check each sub-group.
-                # Build a temporary distance graph using ASE's get_distances
+                # Build a temporary distance graph
                 group_coords = self.info.frac_coords[group_atoms]
                 cart_coords = np.dot(group_coords, self.lattice)
-
-                # Calculate pairwise distances between atoms in the group
-                # Using ASE's get_distances which handles PBC
-                _pbc = getattr(self.info, "pbc", None)
-                _pbc = _pbc if _pbc is not None else (True, True, True)
-                dist_matrix = get_distances(
-                    cart_coords, cart_coords, cell=self.lattice, pbc=_pbc
-                )[1]
 
                 # Create a temporary graph for clustering
                 temp_graph = nx.Graph()
@@ -306,37 +320,7 @@ class DisorderSolver:
 
                 # Connect atoms based on bonding thresholds calculated from atomic radii
                 # This keeps molecules (like ClO4 or Methylammonium) together as rigid bodies
-                for i in range(len(group_atoms)):
-                    for j in range(i + 1, len(group_atoms)):
-                        distance = dist_matrix[i, j]
-
-                        # Get symbols for both atoms
-                        symbol_i = self.info.symbols[group_atoms[i]]
-                        symbol_j = self.info.symbols[group_atoms[j]]
-
-                        # Get atomic radii
-                        radius_i = (
-                            get_atomic_radius(symbol_i)
-                            if has_atomic_radius(symbol_i)
-                            else 0.5
-                        )
-                        radius_j = (
-                            get_atomic_radius(symbol_j)
-                            if has_atomic_radius(symbol_j)
-                            else 0.5
-                        )
-
-                        # Check if atoms are metals
-                        is_metal_i = is_metal_element(symbol_i)
-                        is_metal_j = is_metal_element(symbol_j)
-
-                        # Calculate bonding threshold
-                        threshold = get_bonding_threshold(
-                            radius_i, radius_j, is_metal_i, is_metal_j
-                        )
-
-                        if distance < threshold:
-                            temp_graph.add_edge(i, j)
+                temp_graph.add_edges_from(self._bonded_pairs(group_atoms, cart_coords))
 
                 # Find connected components (potential "Rigid Bodies")
                 components = list(nx.connected_components(temp_graph))
@@ -364,7 +348,7 @@ class DisorderSolver:
                                     conflict_atoms.add(idx2)
 
                     if not conflict_atoms:
-                        self.atom_groups.append(comp_atoms)
+                        self._add_body(comp_atoms)
                         continue
 
                     stable_local = [
@@ -374,13 +358,75 @@ class DisorderSolver:
                         stable_subgraph = temp_graph.subgraph(stable_local)
                         for sub_comp in nx.connected_components(stable_subgraph):
                             sub_atoms = [group_atoms[k] for k in sub_comp]
-                            self.atom_groups.append(sub_atoms)
+                            self._add_body(sub_atoms)
 
                     for atom_idx in conflict_atoms:
                         self.atom_groups.append([atom_idx])
 
         # Step 2: Merge cross-asym-id chemical motifs (e.g., water O+H)
         self._merge_chemical_motifs()
+
+        # Step 3: the alternatives of the site grouping are chosen whole.
+        self._keep_units_whole()
+
+    def _bonded_pairs(self, atoms: list, cart_coords: np.ndarray):
+        """``(i, j)``, ``i < j``, of the ``atoms`` within bonding distance.
+
+        A few rows of distances at a time: ASE holds 28 images of every pair
+        of a skewed cell at once, several GB for a group of 2000 sites.
+        """
+        pbc = getattr(self.info, "pbc", None)
+        pbc = pbc if pbc is not None else (True, True, True)
+        members = np.asarray(atoms, dtype=int)
+        step = max(1, 20_000 // len(atoms))
+        for start in range(0, len(atoms) - 1, step):
+            rows = get_distances(
+                cart_coords[start : start + step],
+                cart_coords[start:],
+                cell=self.lattice,
+                pbc=pbc,
+            )[1]
+            for k, row in enumerate(rows):
+                i = start + k
+                limits = self._bond_limits(atoms[i])[members[i + 1 :]]
+                for j in np.flatnonzero(row[k + 1 :] < limits).tolist():
+                    yield i, i + 1 + j
+
+    def _add_body(self, atoms: list) -> None:
+        """Add bonded atoms as one rigid body.
+
+        A partial site that competes with another one must not take ordered
+        atoms with it when it is not chosen, so it is a body of its own.
+        """
+        competing = [
+            a
+            for a in atoms
+            if self.info.symbols[a] not in ("H", "D")
+            and self.info.occupancies[a] < 1.0
+            and self.graph.degree(a)
+        ]
+        if competing and any(self.info.occupancies[a] >= 1.0 for a in atoms):
+            self.atom_groups.extend([a] for a in competing)
+            atoms = [a for a in atoms if a not in competing]
+        self.atom_groups.append(atoms)
+
+    def _keep_units_whole(self) -> None:
+        units = self.graph.graph.get("rigid_units", [])
+        if not units:
+            return
+        # A unit takes the place of the first group that held one of its atoms,
+        # so the order of the other decisions does not change.
+        unit_of = {atom: n for n, unit in enumerate(units) for atom in unit}
+        groups, placed = [], set()
+        for group in self.atom_groups:
+            for n in sorted({unit_of[a] for a in group if a in unit_of} - placed):
+                groups.append(list(units[n]))
+                placed.add(n)
+            rest = [a for a in group if a not in unit_of]
+            if rest:
+                groups.append(rest)
+        groups.extend(list(unit) for n, unit in enumerate(units) if n not in placed)
+        self.atom_groups = groups
 
     # Per-element settings for chemical-motif reconstruction
     # (water O + 2 H; ammonium N + 4 H).  Subclasses can extend.
@@ -396,6 +442,7 @@ class DisorderSolver:
         {
             "logical_alternative",
             "symmetry_clash",
+            "alternative",
             "explicit",
             "valence",
         }
@@ -403,7 +450,9 @@ class DisorderSolver:
     # Conflict labels that justify promoting a kept site to occupancy 1.0
     # after a dropped neighbour.  Geometric/valence clashes remove illegal
     # overlaps but do not declare a crystallographic occupancy sum.
-    _OCCUPANCY_RESOLUTION_CONFLICTS = frozenset({"explicit", "implicit_sp"})
+    _OCCUPANCY_RESOLUTION_CONFLICTS = frozenset(
+        {"alternative", "explicit", "implicit_sp"}
+    )
     # Soft-conflict types and per-element rejection policy.  Water (O)
     # re-uses the historic pre-fix behaviour of rejecting the whole motif
     # if any pair of picked atoms has a soft conflict edge — this filters
@@ -982,8 +1031,13 @@ class DisorderSolver:
         List[int]
             List of node indices forming the independent set
         """
-        # Use provided graph or fallback to self.graph
-        working_graph = graph.copy() if graph is not None else self.graph.copy()
+        # Use provided graph or fallback to self.graph.  Atoms leave through
+        # ``removed``: copying a graph with 10^6 edges costs more than the pass.
+        working_graph = graph if graph is not None else self.graph
+        removed: set = set()
+
+        def available(node) -> bool:
+            return node not in removed and working_graph.has_node(node)
 
         # Calculate weight for each Group (sum of atom weights)
         # Also factor in degree (number of conflicts) to mimic main branch's heuristic:
@@ -1050,42 +1104,15 @@ class DisorderSolver:
             group = self.atom_groups[group_idx]
 
             # Check if ALL atoms in the Group are currently available in the graph
-            all_available = all(working_graph.has_node(node) for node in group)
-
-            if not all_available:
+            # Neighbours of every chosen atom are removed, so available atoms
+            # have no conflict with the set chosen so far.
+            if not all(available(node) for node in group):
                 continue
 
-            # Since we removed neighbors immediately upon selection,
-            # if the nodes are present, they are guaranteed to be valid candidates
-            # (unless internal conflicts exist, but we checked that).
-
-            # Double check for conflicts with already selected set (Defensive coding)
-            no_conflicts = True
+            independent_set.extend(group)
             for node in group:
-                for selected_node in independent_set:
-                    if working_graph.has_edge(node, selected_node):
-                        no_conflicts = False
-                        break
-                if not no_conflicts:
-                    break
-
-            # If the group is valid, add all its atoms to the independent set
-            if all_available and no_conflicts:
-                # Add all atoms in this group to the independent set
-                independent_set.extend(group)
-
-                # Remove all group members AND their neighbors from the graph
-                nodes_to_remove = []
-                for node in group:
-                    nodes_to_remove.append(node)
-                    # Add neighbors of this node
-                    nodes_to_remove.extend(list(working_graph.neighbors(node)))
-
-                # Remove duplicates
-                nodes_to_remove = list(set(nodes_to_remove))
-
-                # Remove from working graph
-                working_graph.remove_nodes_from(nodes_to_remove)
+                removed.add(node)
+                removed.update(working_graph.neighbors(node))
 
         return independent_set
 
@@ -1287,6 +1314,9 @@ class DisorderSolver:
                 all_alternatives.append(alternatives)
                 search_reports.append(report)
 
+        self._reference_independent_set = sorted(
+            conserve_elements(self, sorted(optimal_set), all_alternatives)
+        )
         return all_alternatives
 
     def _combine_alternatives(self, picked_alternatives) -> List[int]:
@@ -1305,6 +1335,33 @@ class DisorderSolver:
         if not any(weights):
             weights = [1.0] * len(alternatives)
         return rng.choices(alternatives, weights=weights, k=1)[0]
+
+    def _by_occupancy(self, alternatives):
+        """What a random draw picks from for one component, with probabilities.
+
+        An orientation is there with its occupancy, however many atoms it has,
+        and independent positions multiply.  Where a component is made of
+        known places, the choices are one orientation per place that the graph
+        lets coexist; otherwise the alternatives and their summed weights stay.
+        """
+        atoms = set().union(*(set(members) for members, _weight in alternatives))
+        places, covered = [], set()
+        for place, _sound in self.graph.graph.get("grouping_places", ()):
+            inside = set().union(*place.alternatives)
+            if inside & atoms:
+                places.append([set(unit) for unit in place.alternatives])
+                covered |= inside
+        if covered != atoms or math.prod(map(len, places)) > _MAX_PLACE_CHOICES:
+            return alternatives
+        occupancy = self.info.occupancies
+        choices = []
+        for units in product(*places):
+            members = set().union(*units)
+            if self.graph.subgraph(members).number_of_edges():
+                continue
+            probability = math.prod(min(occupancy[i] for i in u) for u in units)
+            choices.append((sorted(members), probability))
+        return choices or alternatives
 
     def _enumerate_weighted_products(
         self,
@@ -1362,16 +1419,22 @@ class DisorderSolver:
         *,
         strict_formula: bool = False,
         symmetry_consistent: bool = False,
+        report_unresolved: bool = True,
     ) -> list:
         """Draw up to ``count`` distinct ordered structures at random.
 
         One alternative per decision component is drawn with probability
         proportional to its summed occupancy; a draw is kept if the cleaned
         structure is new and passes the filters.  The ``optimal`` structure
-        has no special position.  Filters, in order of preference: the
-        declared formula (when parseable), then no contact below 0.65 A and no
-        fewer complete NH4 groups than ``optimal``.  When no candidate passes
-        them, the best class that exists is returned with a warning.
+        has no special position.  Each draw is first repaired among equally
+        occupied alternatives to the counts the occupancies fix
+        (:func:`~.balance.conserve_elements`).  Candidates are then ranked by,
+        in order: departures from the counts the CIF states
+        (:class:`~.composition_check.CompositionCheck`), the declared formula
+        (when parseable), then no contact below 0.65 A and no fewer NH4
+        molecules than ``optimal``.  Only the best rank found is returned.
+        Departures that the CIF itself causes count only beyond those of
+        ``optimal``.
 
         The draws form one stream whose stopping rule does not depend on
         ``count``, so a smaller ``count`` returns a prefix of a larger one.
@@ -1397,14 +1460,25 @@ class DisorderSolver:
 
         rng = _random_module.Random(random_seed)
         space = None
+        targets = None
         try:
             alternatives = self._build_decision_alternatives()
+            drawn_from = [self._by_occupancy(a) for a in alternatives]
             if alternatives:
                 space = math.prod(len(a) for a in alternatives)
+                atoms = {i for a in alternatives for members, _w in a for i in members}
+                targets = count_targets(self, atoms)
+                targets.split = self._split_centres
 
             def draw():
-                return self._combine_alternatives(
-                    [self._weighted_choice(a, rng) for a in alternatives]
+                return conserve_elements(
+                    self,
+                    self._combine_alternatives(
+                        [self._weighted_choice(a, rng) for a in drawn_from]
+                    ),
+                    alternatives,
+                    rng=rng,
+                    targets=targets,
                 )
 
         except Exception:
@@ -1424,9 +1498,14 @@ class DisorderSolver:
             return []
 
         base_coords = self.info.frac_coords.copy()
-        reference = self._max_weight_independent_set_by_groups(
-            graph=self.graph, weight_attr="occupancy"
-        )
+        if alternatives:
+            reference = self._reference_independent_set
+        else:
+            reference = self._max_weight_independent_set_by_groups(
+                graph=self.graph, weight_attr="occupancy"
+            )
+        # A partly solved structure has no counts of its own to be held to.
+        check = self._composition_check() if report_unresolved else None
         # NH4 groups are compared as molecules of the cleaned structure.
         reference_nh4 = 0
         if any(self._is_complete_motif_group(g, "N") for g in self.atom_groups):
@@ -1434,14 +1513,20 @@ class DisorderSolver:
                 self._postprocess_independent_set(reference)
             )
 
-        # 0: formula and geometry pass; 1: formula only; 2: geometry only.
-        tiers: list[list] = [[], [], [], []]
+        cif_faults = self._departures(
+            self._postprocess_independent_set(reference), check
+        )[2]
+
+        # Keyed by (resolver faults, mixed places, formula mismatch, unsound
+        # geometry, CIF faults beyond the reference's); the least is returned.
+        ideal = (0.0, 0, False, False, 0.0)
+        tiers: dict[tuple, list] = {ideal: []}
         seen_raw: set[tuple[int, ...]] = set()
-        seen_cleaned: set[tuple[int, ...]] = set()
+        seen_cleaned: set[tuple] = set()
         audits: list = []
 
-        def best_tier() -> int:
-            return next((i for i, tier in enumerate(tiers) if tier), len(tiers) - 1)
+        def best_tier() -> tuple:
+            return min((key for key, tier in tiers.items() if tier), default=ideal)
 
         def consider(raw) -> bool:
             """Evaluate one draw; True if it extends the best class so far."""
@@ -1451,7 +1536,7 @@ class DisorderSolver:
             seen_raw.add(raw_key)
             self.info.frac_coords = base_coords.copy()
             cleaned = self._postprocess_independent_set(raw)
-            key = tuple(sorted(cleaned))
+            key = self._state_key(cleaned)
             if key in seen_cleaned:
                 return False
             seen_cleaned.add(key)
@@ -1461,12 +1546,18 @@ class DisorderSolver:
                 audits.append(audit)
                 if audit.respects_parent_group is not True:
                     return False
+            worst = best_tier()[:2] if any(tiers.values()) else None
+            faults, mixed, from_cif = self._departures(cleaned, check, worst)
+            if worst is not None and (faults, mixed) > worst:
+                return False
             formula_ok = not has_formula or self._is_formula_valid(cleaned)
             sound = not self._has_too_close_contact(cleaned) and (
                 not reference_nh4 or self._ammonium_count(cleaned) >= reference_nh4
             )
-            tier = (0 if formula_ok else 2) + (0 if sound else 1)
-            tiers[tier].append((cleaned, self.info.frac_coords.copy(), audit))
+            tier = (faults, mixed, not formula_ok, not sound)
+            tier += (max(0.0, from_cif - cif_faults),)
+            entry = (cleaned, self.info.frac_coords.copy(), audit)
+            tiers.setdefault(tier, []).append(entry)
             return tier == best_tier()
 
         def try_pool() -> None:
@@ -1495,7 +1586,7 @@ class DisorderSolver:
                 keyed.append((math.log(weight) + gumbel, atoms))
             keyed.sort(key=lambda item: item[0], reverse=True)
             for _key, atoms in keyed:
-                if len(tiers[0]) >= count:
+                if len(tiers[ideal]) >= count:
                     return
                 seen_raw.discard(tuple(sorted(atoms)))
                 consider(atoms)
@@ -1503,28 +1594,51 @@ class DisorderSolver:
         patience = DISORDER_CONFIG["RANDOM_MAX_REPEATS"]
         draws = misses = 0
         pooled = False
-        while len(tiers[0]) < count:
+        while len(tiers[ideal]) < count:
             exhausted = space is not None and len(seen_raw) >= space
             if (
                 not pooled
-                and not tiers[0]
+                and not tiers[ideal]
                 and (exhausted or draws >= patience or misses >= patience)
             ):
                 try_pool()
                 pooled = True
                 continue
-            if not tiers[0] and pooled and len(tiers[best_tier()]) >= count:
+            # No stopping rule may depend on ``count`` (the prefix property).
+            if not tiers[ideal] and pooled:
                 break
             if exhausted or misses >= patience:
                 break
             draws += 1
             misses = 0 if consider(draw()) else misses + 1
-        if len(tiers[0]) < count and not pooled:
+        if len(tiers[ideal]) < count and not pooled:
             try_pool()
+        if alternatives and 0 < len(tiers[ideal]) < count:
+            misses = 0
+            for picked in self._tie_broken_sets(alternatives, random_seed):
+                misses = 0 if consider(picked) else misses + 1
+                if len(tiers[ideal]) >= count or misses >= self._TIE_PATIENCE:
+                    break
         self.info.frac_coords = base_coords
 
         tier = best_tier()
         chosen = tiers[tier][:count]
+        if check is not None and alternatives and not symmetry_consistent:
+            solved = whole_cell.improve(
+                self,
+                check,
+                [(kept, coords) for kept, coords, _audit in chosen],
+                base_coords,
+                method="random",
+                prefer=draw,
+                rng=_random_module.Random(f"whole:{random_seed}"),
+            )
+            if solved:
+                chosen = [(kept, coords, None) for kept, coords in solved]
+                mismatch = has_formula and not all(
+                    self._is_formula_valid(kept) for kept, _coords in solved
+                )
+                tier = (0.0, 0, mismatch, False, 0.0)
         if symmetry_consistent:
             if not chosen:
                 notes = [
@@ -1545,7 +1659,7 @@ class DisorderSolver:
                     "An unassessed metric was not treated as a proved failure.",
                     n_unknown,
                 )
-        if tier >= 2 and chosen:
+        if tier[2] and chosen:
             message = (
                 "No ordered candidate matches the declared formula moiety and Z; "
                 "the input formula or disorder metadata may be incomplete or incorrect."
@@ -1553,7 +1667,7 @@ class DisorderSolver:
             if strict_formula:
                 raise ValueError(message)
             logger.warning("%s Returning unvalidated candidates.", message)
-        if tier % 2 and chosen:
+        if tier[3] and chosen:
             logger.warning(
                 "Every random candidate has a contact below 0.65 A or lacks a "
                 "complete NH4 group; verify the result."
@@ -1566,6 +1680,205 @@ class DisorderSolver:
                 count,
             )
         return chosen
+
+    @cached_property
+    def _split_centres(self) -> list:
+        return split_centres(self)
+
+    # Consecutive draws without a new valid state before giving up on ties.
+    _TIE_PATIENCE = 8
+
+    def _tie_broken_sets(self, alternatives, seed):
+        """``optimal`` again and again, each time breaking its ties anew.
+
+        A component with more alternatives than are kept can hold many states
+        of the same occupancy of which the list has one (ClO3 ions on special
+        positions, joined by disordered H).  Yields nothing otherwise.
+        """
+        if not any(
+            report["scan_stopped"] or report["collection_overflow"] or report["cut"]
+            for report in self._decision_search_reports
+        ):
+            return
+        rng = _random_module.Random(f"ties:{seed}")
+        while True:
+            for node in self.graph.nodes:
+                self.graph.nodes[node]["jittered"] = self.graph.nodes[node].get(
+                    "occupancy", 1.0
+                ) * (1.0 + 1e-6 * rng.random())
+            picked = self._max_weight_independent_set_by_groups(
+                graph=self.graph, weight_attr="jittered"
+            )
+            yield conserve_elements(self, sorted(picked), alternatives)
+
+    def _departures(
+        self,
+        kept: List[int],
+        check,
+        worst: Optional[tuple] = None,
+        *,
+        split: bool = True,
+    ) -> tuple[float, int, float]:
+        """``(resolver faults, mixed places, faults of the CIF)`` of a candidate.
+
+        A candidate already beyond ``worst`` (faults, mixed places) on the site
+        lists alone cannot be chosen; its molecules are then not built.
+        """
+        if check is None:
+            return (0.0, 0, 0.0)
+        findings = check.findings(kept)
+        # A centre short of its ligands, whether or not the CIF states a moiety.
+        own = float(split_faults(self._split_centres, kept)) if split else 0.0
+        from_cif = 0.0
+        for finding in findings:
+            if finding["cause"] == RESOLVER:
+                own += finding_size(finding)
+            else:
+                from_cif += finding_size(finding)
+        mixed = len(mixed_places(self.graph, self.info, kept))
+        if worst is not None and (own, mixed) > worst:
+            return (own, mixed, from_cif)
+        if (
+            check.declared
+            and check.partial
+            and abs(np.linalg.det(self.lattice)) > 1e-8
+            and not any(
+                f["cause"] != RESOLVER and f.get("element") != "H" for f in findings
+            )
+        ):
+            # Only molecules the formula does not list: all the resolver's.
+            own += sum(
+                finding_size(finding)
+                for finding in check.molecule_findings(
+                    SimpleNamespace(molecules=self._ordered_molecules(kept))
+                )
+            )
+        return (own, mixed, from_cif)
+
+    def _enumerate_states(
+        self, num_structures: Optional[int], *, report_unresolved: bool = True
+    ) -> list:
+        """Distinct ordered structures, ``optimal`` first, then by occupancy.
+
+        Candidates are ranked as ``random`` ranks them and only the best rank
+        is returned, so a positive ``num_structures`` is a cap that fewer
+        states may fill.  All have the element totals of the first; others are
+        dropped.  Returns ``(kept_indices, frac_coords, formula_mismatch)``.
+        """
+        alternatives = self._build_decision_alternatives()
+        if not alternatives:
+            return []
+        reference = self._reference_independent_set
+        count = num_structures if num_structures and num_structures > 0 else None
+        cap = self._MAX_ENUMERATED_STRUCTURES
+        if count is not None:
+            limit = min(max(4 * count, 64), cap)
+        else:
+            total = math.prod(len(a) for a in alternatives)
+            limit = cap if total > cap else None
+            if limit is not None:
+                logger.warning(
+                    "Enumerate mode found more than %d alternative combinations; "
+                    "searching the top %d by occupancy",
+                    cap,
+                    cap,
+                )
+
+        def candidates():
+            yield reference
+            yield from self._enumerate_weighted_products(alternatives, limit=limit)
+            # A state of low weight can lie beyond the top products: change one
+            # or two decisions of the reference.  "All" already stands for the
+            # products, up to the enumeration cap.
+            if count is None:
+                return
+            own = [{i for atoms, _w in a for i in atoms} for a in alternatives]
+            for size in (1, 2):
+                for chosen in combinations(range(len(alternatives)), size):
+                    for picks in product(*(alternatives[i] for i in chosen)):
+                        trial = set(reference)
+                        for i, (atoms, _weight) in zip(chosen, picks):
+                            trial = (trial - own[i]) | set(atoms)
+                        yield sorted(trial)
+
+        base_coords = self.info.frac_coords.copy()
+        check = self._composition_check() if report_unresolved else None
+        has_formula = report_unresolved and bool(
+            self.info.formula_moiety
+            and self.info.z_value
+            and self._parse_expected_element_totals()
+        )
+        first = self._postprocess_independent_set(reference)
+        clashes = self._has_too_close_contact(first)
+        nh4 = 0
+        if any(self._is_complete_motif_group(g, "N") for g in self.atom_groups):
+            nh4 = self._ammonium_count(first)
+        _faults, _mixed, cif_faults = self._departures(first, check)
+
+        ideal = (0.0, 0, False, False, 0.0)
+        tiers: dict[tuple, list] = {}
+        seen: set[tuple] = set()
+        budget = None if count is None else max(8 * count, 128)
+
+        def consider(raw) -> bool:
+            """Evaluate one candidate; True if it joins its rank."""
+            self.info.frac_coords = base_coords.copy()
+            kept = sorted(self._postprocess_independent_set(raw))
+            key = self._state_key(kept)
+            if key in seen:
+                return False
+            seen.add(key)
+            worst = min(tiers)[:2] if tiers else None
+            faults, mixed, from_cif = self._departures(kept, check, worst)
+            if worst is not None and (faults, mixed) > worst:
+                return False
+            rank = (
+                faults,
+                mixed,
+                has_formula and not self._is_formula_valid(kept),
+                (not clashes and self._has_too_close_contact(kept))
+                or bool(nh4 and self._ammonium_count(kept) < nh4),
+                max(0.0, from_cif - cif_faults),
+            )
+            tier = tiers.setdefault(rank, [])
+            totals = self._selected_element_totals(kept)
+            if tier and totals != tier[0][3]:
+                return False
+            tier.append((kept, self.info.frac_coords.copy(), rank[2], totals))
+            return True
+
+        for tried, raw in enumerate(candidates()):
+            found = len(tiers.get(ideal, ()))
+            if count is not None and (found >= count or tried > budget):
+                break
+            # Without a sound state the changes of pairs are not worth trying.
+            if not found and tried > (limit if limit is not None else cap):
+                break
+            consider(raw)
+        if count is not None and 0 < len(tiers.get(ideal, ())) < count:
+            misses = 0
+            for raw in self._tie_broken_sets(alternatives, "enumerate"):
+                misses = 0 if consider(raw) and tiers.get(ideal) else misses + 1
+                if len(tiers[ideal]) >= count or misses >= self._TIE_PATIENCE:
+                    break
+        self.info.frac_coords = base_coords
+        if not tiers:
+            return []
+        states = [entry[:3] for entry in tiers[min(tiers)][:count]]
+        solved = whole_cell.improve(
+            self,
+            check,
+            [(kept, coords) for kept, coords, _bad in states],
+            base_coords,
+            method="enumerate",
+        )
+        self.info.frac_coords = base_coords
+        if solved:
+            states = [
+                (kept, coords, has_formula and not self._is_formula_valid(kept))
+                for kept, coords in solved
+            ]
+        return states
 
     def _solve_enumerate(self, num_structures: Optional[int]) -> List[List[int]]:
         component_alternatives = self._build_decision_alternatives()
@@ -1620,14 +1933,33 @@ class DisorderSolver:
     def _bond_threshold(self, atom_a: int, atom_b: int) -> float:
         symbol_a = self.info.symbols[atom_a]
         symbol_b = self.info.symbols[atom_b]
-        radius_a = get_atomic_radius(symbol_a) if has_atomic_radius(symbol_a) else 0.5
-        radius_b = get_atomic_radius(symbol_b) if has_atomic_radius(symbol_b) else 0.5
-        return get_bonding_threshold(
-            radius_a,
-            radius_b,
-            is_metal_element(symbol_a),
-            is_metal_element(symbol_b),
-        )
+        # Asked for millions of atom pairs, but of a handful of element pairs.
+        found = self._element_thresholds.get((symbol_a, symbol_b))
+        if found is None:
+            radius_a, radius_b = (
+                get_atomic_radius(s) if has_atomic_radius(s) else 0.5
+                for s in (symbol_a, symbol_b)
+            )
+            found = self._element_thresholds[symbol_a, symbol_b] = (
+                get_bonding_threshold(
+                    radius_a,
+                    radius_b,
+                    is_metal_element(symbol_a),
+                    is_metal_element(symbol_b),
+                )
+            )
+        return found
+
+    def _bond_limits(self, atom: int) -> np.ndarray:
+        """:meth:`_bond_threshold` of ``atom`` with every site."""
+        rows = self.__dict__.setdefault("_limit_rows", {})
+        symbol = self.info.symbols[atom]
+        row = rows.get(symbol)
+        if row is None:
+            row = rows[symbol] = np.array(
+                [self._bond_threshold(atom, j) for j in range(len(self.info.symbols))]
+            )
+        return row
 
     def _bonded_neighbors(self, atom_idx: int, selected: set[int]) -> list[int]:
         others = [other for other in selected if other != atom_idx]
@@ -1639,17 +1971,92 @@ class DisorderSolver:
         ]
 
     def _minimum_image_distances(self, atom: int, others: list[int]) -> np.ndarray:
-        """Batch one site's contacts using the current (possibly repaired) positions."""
+        """Batch one site's contacts using the current (possibly repaired) positions.
+
+        For contact tests: ``inf`` stands for a distance that cannot be below
+        any bond threshold of ``atom`` (or the too-close H distance).
+        """
+        rows = self._contact_rows()
+        row = rows.get(atom)
+        if row is None:
+            coords = self.info.frac_coords
+            row = rows[atom] = self._distances_within(
+                coords[atom] - coords, self._contact_reach(atom)
+            )
+        return row[np.asarray(others, dtype=int)]
+
+    def _site_contacts(self) -> "SiteContacts":
+        """Bonded and overlapping sites of each site at the current positions."""
+        rows = self._contact_rows()
+        found = rows.get("contacts")
+        if found is None:
+            found = rows["contacts"] = SiteContacts(self)
+        return found
+
+    def _contact_rows(self) -> dict:
+        """Rows of distances already asked for at the current positions.
+
+        Cleanup steps and draws ask for the same ones over and over.  Passes
+        move sites, in place or by swapping the array, so the rows are kept per
+        set of coordinate values: the two used last, one of which is normally
+        the input.
+        """
+        coords = self.info.frac_coords
+        states = self.__dict__.setdefault("_contact_states", [])
+        for position, (seen, rows) in enumerate(states):
+            if np.array_equal(seen, coords):
+                if position:
+                    states.insert(0, states.pop(position))
+                return rows
+        states.insert(0, (np.array(coords), {}))
+        del states[2:]
+        return states[0][1]
+
+    def _all_distances(self, atom: int, others: list[int]) -> np.ndarray:
+        """Minimum-image distances however long, for sums over them."""
         coords = self.info.frac_coords
         images = self._mic_fractional(coords[atom] - coords[others])
         return np.linalg.norm(images @ self.lattice, axis=1)
 
-    def _snap_atom_to_partner(self, kept_atom: int, partner_atom: int) -> None:
-        kept = self.info.frac_coords[kept_atom]
-        partner = self.info.frac_coords[partner_atom]
-        diff = partner - kept
-        diff = self._mic_fractional(diff)
-        self.info.frac_coords[kept_atom] = self._wrap_periodic(kept + 0.5 * diff)
+    def _distances_within(self, deltas: np.ndarray, reach: float) -> np.ndarray:
+        """Minimum-image lengths of fractional ``deltas``; ``inf`` beyond ``reach``.
+
+        Some lengths above ``reach`` are still given. Only those that cannot be
+        within it skip the image search.
+        """
+        # A displacement is at least as long as its fractional component times
+        # the spacing of those lattice planes, whichever image is taken.
+        folded = deltas - np.rint(deltas) * self._periodic
+        bound = np.max(np.abs(folded) * self._plane_spacing, axis=-1, initial=0.0)
+        near = bound <= reach + 1e-6
+        distances = np.full(near.shape, np.inf)
+        if np.any(near):
+            images = self._mic_fractional(deltas[near])
+            distances[near] = np.linalg.norm(images @ self.lattice, axis=1)
+        return distances
+
+    def _contact_reach(self, atom: int) -> float:
+        symbol = self.info.symbols[atom]
+        reach = self._element_reach.get(symbol)
+        if reach is None:
+            present = {s: i for i, s in enumerate(self.info.symbols)}
+            reach = self._element_reach[symbol] = max(
+                DISORDER_CONFIG["SP_COMPLETION_TOO_CLOSE_H_DISTANCE"],
+                *(self._bond_threshold(atom, other) for other in present.values()),
+            )
+        return reach
+
+    @cached_property
+    def _periodic(self) -> np.ndarray:
+        pbc = getattr(self.info, "pbc", None)
+        return np.asarray((True, True, True) if pbc is None else pbc, dtype=bool)
+
+    @cached_property
+    def _plane_spacing(self) -> np.ndarray:
+        try:
+            return 1.0 / np.linalg.norm(np.linalg.inv(self.lattice), axis=0)
+        except np.linalg.LinAlgError:  # no planes, so no pair can be skipped
+            return np.zeros(3)
 
     def _place_h_away_from_anchor_neighbors(
         self, h_atom: int, anchor_atom: int, selected: set[int]
@@ -1688,6 +2095,8 @@ class DisorderSolver:
         best_frac = None
         best_score = -np.inf
         original_frac = self.info.frac_coords[h_atom].copy()
+        others = [other for other in selected if other not in (h_atom, anchor_atom)]
+        limits = self._bond_limits(h_atom)[np.asarray(others, dtype=int)]
 
         for direction in directions:
             new_cart = (
@@ -1697,13 +2106,15 @@ class DisorderSolver:
             new_frac = self._wrap_periodic(np.dot(new_cart, inv_lattice))
             self.info.frac_coords[h_atom] = new_frac
 
+            # Rows of distances find the closest contacts; only those are
+            # measured again one by one, which the choice between equally good
+            # directions depends on.
             min_margin = np.inf
-            for other in selected:
-                if other in (h_atom, anchor_atom):
-                    continue
-                dist = self._minimum_image_distance(h_atom, other)
-                threshold = self._bond_threshold(h_atom, other)
-                min_margin = min(min_margin, dist - threshold)
+            if others:
+                rough = self._all_distances(h_atom, others) - limits
+                for n in np.flatnonzero(rough <= rough.min() + 1e-8):
+                    dist = self._minimum_image_distance(h_atom, others[n])
+                    min_margin = min(min_margin, dist - limits[n])
 
             if min_margin > best_score:
                 best_score = min_margin
@@ -1727,14 +2138,13 @@ class DisorderSolver:
         )
 
     def _can_add_motif_group(self, motif_atoms: set[int], selected: set[int]) -> bool:
+        others = list(selected - motif_atoms)
         for atom in motif_atoms:
-            for other in selected - motif_atoms:
-                if self._minimum_image_distance(atom, other) < 0.65:
-                    return False
-                if not self.graph.has_edge(atom, other):
-                    continue
-                conflict_type = self.graph[atom][other].get("conflict_type", "")
-                if conflict_type in self._MOTIF_HARD_CONFLICTS:
+            if (self._minimum_image_distances(atom, others) < 0.65).any():
+                return False
+            adjacent = self.graph.adj[atom]
+            for other in adjacent.keys() & selected - motif_atoms:
+                if adjacent[other].get("conflict_type", "") in self._MOTIF_HARD_CONFLICTS:
                     return False
         return True
 
@@ -1878,6 +2288,15 @@ class DisorderSolver:
                     if element in frag.composition
                 )
                 totals[element] = per_unit * z
+        # Where the unrounded formula times Z is a whole number, that is the
+        # count: rounding 0.5(H2 O) per formula unit would lose its O.
+        for element in elements:
+            exact = z * sum(
+                frag.multiplier * frag.composition.get(element, 0.0)
+                for frag in fragments
+            )
+            if _is_integral_count(exact, tolerance=1e-6):
+                totals[element] = int(round(exact))
         # Remove elements with zero count (can happen with fractional multipliers)
         totals = {el: c for el, c in totals.items() if c > 0}
         return totals if totals else None
@@ -1978,11 +2397,41 @@ class DisorderSolver:
 
     def _postprocess_independent_set(self, independent_set: List[int]) -> List[int]:
         """Apply the standard disorder-cleanup pipeline to one candidate set."""
-        repaired_set = self._repair_motifs_in_set(independent_set)
+        repaired_set = self._repair_motifs_in_set(
+            self._restore_full_sites(independent_set)
+        )
         completed_set = self._apply_sp_completion(repaired_set)
         completed_set = self._remove_too_close_sp_hydrogens(completed_set)
-        cleaned_set = self._remove_orphan_hydrogens(completed_set)
-        return self._relocate_overcoord_sp_hydrogens(cleaned_set)
+        cleaned_set = self._remove_orphan_hydrogens(
+            self._hydrogens_follow_their_oxygen(completed_set)
+        )
+        relocated_set = self._relocate_overcoord_sp_hydrogens(cleaned_set)
+        filled_set = fill_shared_positions(self, relocated_set)
+        heavy_set = thin_vacancies(self, complete_ligands(self, filled_set))
+        completed, shared = surplus_hydrogens(
+            self, complete_hydrogens(self, heavy_set)
+        )
+        if shared:
+            self._sharing_h[frozenset(completed)] = frozenset(shared)
+        # A row of occupancy zero is in no configuration.
+        return [i for i in completed if self.info.occupancies[i] > 0]
+
+    def _restore_full_sites(self, independent_set: List[int]) -> List[int]:
+        """Return the fully occupied sites a whole-group choice took along.
+
+        A group that holds a metal at half occupancy and its full ligands is
+        rejected as one, but a full site nothing kept excludes belongs to
+        every configuration.
+        """
+        chosen = set(independent_set)
+        restored = []
+        for atom, occupancy in enumerate(self.info.occupancies):
+            if occupancy < 0.999 or atom in chosen or not self.graph.has_node(atom):
+                continue
+            if chosen.isdisjoint(self.graph.neighbors(atom)):
+                chosen.add(atom)
+                restored.append(atom)
+        return [*independent_set, *restored]
 
     def _selected_complete_motif_count(
         self, independent_set: List[int], center_symbol: str
@@ -2009,22 +2458,21 @@ class DisorderSolver:
             return False
 
         frac = self.info.frac_coords[atoms]
-        diff = frac[:, None, :] - frac[None, :, :]
-        diff = self._mic_fractional(diff)
-        cart = np.einsum("ijk,kl->ijl", diff, self.lattice)
-        distances = np.linalg.norm(cart, axis=2)
-        pair_mask = np.triu(np.ones(distances.shape, dtype=bool), k=1)
-        return bool(np.any(distances[pair_mask] < threshold))
+        first, second = np.triu_indices(len(atoms), 1)
+        distances = self._distances_within(frac[first] - frac[second], threshold)
+        return bool(np.any(distances < threshold))
 
     def _apply_sp_completion(self, independent_set: List[int]) -> List[int]:
         """
         Complete negative-PART fragments that straddle a special position.
 
         The graph builder records conformer pairs where most same-label atoms
-        are nearly overlapping symmetry mates.  MWIS either keeps one half or
-        both halves; in both cases we collapse the overlapping sites onto their
-        average position and retain only the non-overlapping partner atoms that
-        complete the molecule.
+        nearly overlap a symmetry mate.  MWIS either keeps one half or both
+        halves.  One conformer keeps its sites, its mate's overlapping sites
+        are dropped and the mate's other sites complete the molecule.  A site
+        keeps its listed position: the mean of two images is a position the
+        CIF does not describe, and it collapses a fragment tilted out of the
+        mirror onto it.  The one exception is ``_bridge_torn_atoms``.
         """
         pairs = self.graph.graph.get("sp_completion_pairs", [])
         if not pairs:
@@ -2032,6 +2480,7 @@ class DisorderSolver:
 
         selected = set(independent_set)
         ordered = list(independent_set)
+        mate_of: dict[int, int] = {}
 
         for raw_a, raw_b in pairs:
             conf_a = set(raw_a)
@@ -2046,7 +2495,7 @@ class DisorderSolver:
             else:
                 kept, partner = conf_a, conf_b
 
-            snapped_partners = set()
+            replaced_partners = set()
             for kept_atom in sorted(kept):
                 if kept_atom not in selected:
                     continue
@@ -2066,18 +2515,95 @@ class DisorderSolver:
                 ):
                     continue
 
-                self._snap_atom_to_partner(kept_atom, best_atom)
-                snapped_partners.add(best_atom)
+                replaced_partners.add(best_atom)
+                mate_of[kept_atom] = best_atom
 
-            for partner_atom in sorted(snapped_partners):
+            for partner_atom in sorted(replaced_partners):
                 selected.discard(partner_atom)
 
-            for partner_atom in sorted(partner - snapped_partners):
+            stray = self._left_with_replaced_parent(partner, replaced_partners, kept)
+            selected -= stray
+            for partner_atom in sorted(partner - replaced_partners - stray):
                 if partner_atom not in selected:
                     selected.add(partner_atom)
                     ordered.append(partner_atom)
 
+        self._bridge_torn_atoms(selected, mate_of)
         return [atom for atom in ordered if atom in selected]
+
+    def _bridge_torn_atoms(self, selected: set, mate_of: dict) -> None:
+        """Set an atom that no listed position can hold midway to its image.
+
+        Such an atom bridges two images of one site (ipso C between mirrored
+        ring carbons) and neither it nor its image has the listed length to
+        both, so the input cannot give the molecule.  The listed positions
+        would leave one of the two bonds far shorter than the other; midway is
+        the only compromise, and ``geometry_findings`` reports it.
+        """
+        if self._input_frac is None:
+            self._input_frac = self.info.frac_coords.copy()
+        listed = listed_geometry(self.info, self.lattice)
+        if listed is None:
+            return
+        rows = self.info.asym_id
+        tolerance = DISORDER_GROUPING_CONFIG["ORIENTATION_TOLERANCE_A"]
+
+        def apart(position, atom) -> float:
+            delta = self._mic_fractional(self._input_frac[atom] - position)
+            return float(np.linalg.norm(delta @ self.lattice))
+
+        for atom, mate in sorted(mate_of.items()):
+            if atom not in selected:
+                continue
+            here, there = self._input_frac[atom], self._input_frac[mate]
+            for row in listed.neighbours.get(rows[atom], ()):
+                length = listed.bonds[rows[atom], row]
+                both = [
+                    i
+                    for i in selected
+                    if rows[i] == row
+                    and self._bond_threshold(atom, i) >= apart(here, i)
+                ]
+                if len(both) != 2 or any(
+                    all(abs(apart(site, i) - length) <= tolerance for i in both)
+                    for site in (here, there)
+                ):
+                    continue
+                middle = here + 0.5 * self._mic_fractional(there - here)
+                self.info.frac_coords[atom] = self._wrap_periodic(middle)
+                break
+
+    def _left_with_replaced_parent(
+        self, partner: set, replaced: set, kept: set
+    ) -> set:
+        """Hydrogens of ``partner`` that went out with their parent atom.
+
+        Where a parent is replaced by the kept image of its site, its hydrogen
+        completes the molecule only if it fits that image as it fitted the
+        parent.  A hydrogen off the mirror does not (the second CH2 hydrogen of
+        the other orientation).
+        """
+        symbols = self.info.symbols
+        heavy = [a for a in partner if symbols[a] not in ("H", "D")]
+        if not heavy:
+            return set()
+        tolerance = DISORDER_GROUPING_CONFIG["ORIENTATION_TOLERANCE_A"]
+        stray = set()
+        for h_atom in partner - replaced:
+            if symbols[h_atom] not in ("H", "D"):
+                continue
+            parent = min(heavy, key=lambda a: self._minimum_image_distance(h_atom, a))
+            if parent not in replaced:
+                continue
+            length = self._minimum_image_distance(h_atom, parent)
+            root = self._root_label(parent)
+            if not any(
+                self._root_label(a) == root
+                and abs(self._minimum_image_distance(h_atom, a) - length) <= tolerance
+                for a in kept
+            ):
+                stray.add(h_atom)
+        return stray
 
     def _remove_too_close_sp_hydrogens(self, independent_set: List[int]) -> List[int]:
         if not self.graph.graph.get("sp_completion_pairs"):
@@ -2166,6 +2692,7 @@ class DisorderSolver:
         *,
         symmetry_audit: bool = True,
         symmetry_consistent: bool = False,
+        report_unresolved: bool = True,
         _decision_enumerator=None,
     ) -> List[MolecularCrystal] | List[Tuple[MolecularCrystal, List[int]]]:
         """
@@ -2203,6 +2730,11 @@ class DisorderSolver:
             Keep only candidates that close under every parent operation.
             Default False. When True and no candidate closes, raise
             ``ValueError``.
+        report_unresolved : bool, optional
+            Issue :class:`~.diagnostics.UnresolvedDisorderWarning` and add
+            provenance notes when a returned replica contradicts the declared
+            formula or holds part of an alternative.  Default True; a caller
+            that solves only part of a structure turns it off.
         _decision_enumerator : callable, optional
             Private hook of the experimental decision model
             (:mod:`molcrys_kit.analysis.disorder.decisions`).  Only read for
@@ -2244,16 +2776,24 @@ class DisorderSolver:
                         atom_idx
                     ]
 
+        # The public ``enumerate`` returns cleaned, distinct states.
+        self._keeps_assignment = _decision_enumerator is not None
+        states = None
         if method == "optimal":
             # [FIX] Do NOT apply stoichiometry constraints.
             # Rely strictly on the Exclusion Graph + MWIS (Max Weight Independent Set).
             # This matches 'main' branch logic but with added benefit of Rigid Body groups.
 
-            independent_sets = [
-                self._max_weight_independent_set_by_groups(
-                    graph=self.graph, weight_attr="occupancy"
-                )
-            ]
+            selected = self._max_weight_independent_set_by_groups(
+                graph=self.graph, weight_attr="occupancy"
+            )
+            if not holds_counts(self, selected):
+                # Sets the balanced selection every mode starts from.
+                self._build_decision_alternatives()
+                balanced = self._reference_independent_set
+                if balanced != sorted(selected):
+                    selected = balanced
+            independent_sets = [selected]
 
         elif method == "random":
             count = max(1, num_structures or 1)
@@ -2263,31 +2803,25 @@ class DisorderSolver:
                 seed,
                 strict_formula=strict_formula,
                 symmetry_consistent=symmetry_consistent,
+                report_unresolved=report_unresolved,
             )
-            base_coords = self.info.frac_coords
-            replicas = []
-            for index, (kept, coords, audit) in enumerate(chosen):
-                self.info.frac_coords = coords
-                replicas.extend(
-                    self._emit_replica(
-                        kept,
-                        method,
-                        symmetry_audit=symmetry_audit,
-                        prepared_audit=audit,
-                        return_kept_indices=return_kept_indices,
-                        random_seed=seed,
-                        replica_index=index,
-                        requested_count=count,
-                    )
-                )
-            self.info.frac_coords = base_coords
-            return replicas
+            return self._emit_replicas(
+                [(kept, coords) for kept, coords, _audit in chosen],
+                method,
+                symmetry_audit=symmetry_audit,
+                audits={tuple(int(i) for i in k): a for k, _c, a in chosen},
+                return_kept_indices=return_kept_indices,
+                report_unresolved=report_unresolved,
+                random_record={"random_seed": seed, "requested_count": count},
+            )
+
+        elif method == "enumerate" and _decision_enumerator is None:
+            states = self._enumerate_states(
+                num_structures, report_unresolved=report_unresolved
+            )
 
         elif method == "enumerate":
-            if _decision_enumerator is not None:
-                independent_sets = _decision_enumerator(self, num_structures)
-            else:
-                independent_sets = self._solve_enumerate(num_structures)
+            independent_sets = _decision_enumerator(self, num_structures)
         else:
             raise ValueError(
                 f"Unknown method: {method}. Use 'optimal', 'random', or 'enumerate'"
@@ -2296,9 +2830,29 @@ class DisorderSolver:
         # Post-process: remove orphan H/D atoms that lack bonded heavy-atom
         # partners in the survived set.  This fixes cross-asym-id water
         # disorder (e.g., MAF-4) where O and H are clustered independently.
-        cleaned_sets = []
-        for independent_set in independent_sets:
-            cleaned_sets.append(self._postprocess_independent_set(independent_set))
+        coords_of: dict[tuple[int, ...], np.ndarray] = {}
+        input_coords = self.info.frac_coords.copy()
+        if states is None:
+            cleaned_sets = []
+            for independent_set in independent_sets:
+                cleaned_sets.append(self._postprocess_independent_set(independent_set))
+        else:
+            cleaned_sets = [kept for kept, _coords, _bad in states]
+            coords_of = {tuple(kept): coords for kept, coords, _bad in states}
+
+        if method == "optimal" and report_unresolved and not symmetry_consistent:
+            solved = whole_cell.improve(
+                self,
+                self._composition_check(),
+                [(cleaned_sets[0], self.info.frac_coords.copy())],
+                input_coords,
+                # Only ``random`` and ``enumerate`` look for split centres.
+                split=False,
+            )
+            if solved:
+                kept, coords = solved[0]
+                cleaned_sets = [kept]
+                self.info.frac_coords = coords
 
         # Decision-model bookkeeping only: snapshots of the candidate list at
         # each filter, compared by object identity.  Never read by the solver.
@@ -2323,7 +2877,10 @@ class DisorderSolver:
         if cleaned_sets and self.info.formula_moiety and self.info.z_value:
             expected = self._parse_expected_element_totals()
             if expected:
-                valid = [s for s in cleaned_sets if self._is_formula_valid(s)]
+                if states is None:
+                    valid = [s for s in cleaned_sets if self._is_formula_valid(s)]
+                else:  # ranked already, each on its own coordinates
+                    valid = [kept for kept, _coords, bad in states if not bad]
                 if valid:
                     cleaned_sets = valid
                 else:
@@ -2338,12 +2895,16 @@ class DisorderSolver:
         if decision_trace is not None:
             decision_trace["formula_filtered"] = list(cleaned_sets)
 
+
         audits_by_candidate: dict[tuple[int, ...], object] = {}
         if symmetry_consistent and cleaned_sets:
-            paired = [
-                (candidate, audit_parent_symmetry(self.info, candidate, self.lattice))
-                for candidate in cleaned_sets
-            ]
+            base_coords = self.info.frac_coords
+            paired = []
+            for candidate in cleaned_sets:
+                self.info.frac_coords = coords_of.get(tuple(candidate), base_coords)
+                audit = audit_parent_symmetry(self.info, candidate, self.lattice)
+                paired.append((candidate, audit))
+            self.info.frac_coords = base_coords
             audits_by_candidate = {
                 tuple(int(index) for index in candidate): audit
                 for candidate, audit in paired
@@ -2377,65 +2938,218 @@ class DisorderSolver:
         if decision_trace is not None:
             decision_trace["symmetry_filtered"] = list(cleaned_sets)
 
-        if cleaned_sets and method == "enumerate":
+        if cleaned_sets and method == "enumerate" and states is None:
+            # Decision model only: ``_collect`` rejects the repeated entries.
             reference_set = cleaned_sets[0]
             reference_totals = self._selected_element_totals(reference_set)
             stabilised_sets = [reference_set]
             for cleaned_set in cleaned_sets[1:]:
-                drifted = (
-                    self._selected_element_totals(cleaned_set) != reference_totals
-                )
-                stabilised_sets.append(reference_set if drifted else cleaned_set)
+                differs = self._selected_element_totals(cleaned_set) != reference_totals
+                stabilised_sets.append(reference_set if differs else cleaned_set)
             cleaned_sets = stabilised_sets
 
         if decision_trace is not None:
             decision_trace["final"] = list(cleaned_sets)
             self._decision_trace = decision_trace
 
-        crystals = []
-        for independent_set in cleaned_sets:
-            crystals.extend(
-                self._emit_replica(
-                    independent_set,
-                    method,
-                    symmetry_audit=symmetry_audit,
-                    prepared_audit=audits_by_candidate.get(
-                        tuple(int(index) for index in independent_set)
-                    ),
-                    return_kept_indices=return_kept_indices,
-                )
+        shortfall = []
+        if (
+            states is not None
+            and method == "enumerate"
+            and num_structures
+            and 0 < len(cleaned_sets) < num_structures
+        ):
+            shortfall.append(
+                f"{len(cleaned_sets)} of the {num_structures} requested enumerate "
+                "replicas returned: no further distinct structure of this "
+                "composition and consistency was found."
             )
 
-        return crystals
+        return self._emit_replicas(
+            [(s, coords_of.get(tuple(s))) for s in cleaned_sets],
+            method,
+            symmetry_audit=symmetry_audit,
+            audits=audits_by_candidate,
+            return_kept_indices=return_kept_indices,
+            report_unresolved=report_unresolved,
+            shortfall=shortfall,
+        )
 
-    def _emit_replica(
+    def _warn_unresolved(
+        self, per_replica, notes, stacklevel: int = 4, geometry=()
+    ) -> None:
+        """One warning per category for everything a user has to check.
+
+        Wrong geometry, a wrong composition and a CIF that contradicts itself
+        are told apart by their classes.
+        """
+        if any(geometry):
+            warnings.warn(
+                summarise(self.info, list(geometry)),
+                ReplicaGeometryWarning,
+                stacklevel=stacklevel,
+            )
+        ours = [[f for f in r if f["cause"] == "resolver"] for r in per_replica]
+        theirs = [[f for f in r if f["cause"] != "resolver"] for r in per_replica]
+        if any(theirs):
+            warnings.warn(
+                summarise(self.info, theirs)
+                + " The split cannot be verified against these; inspect the replica.",
+                ReplicaInputWarning,
+                stacklevel=stacklevel,
+            )
+        if any(ours):
+            category = ReplicaCompositionWarning
+            notes = [summarise(self.info, ours), *notes]
+        else:
+            category = UnresolvedDisorderWarning
+        if notes:
+            # By default three frames up is the caller of the public entry point.
+            warnings.warn(" ".join(notes), category, stacklevel=stacklevel)
+
+    def _record_findings(self, crystal, findings, notes=(), geometry=()) -> None:
+        """Store what a check found on the replica's provenance."""
+        if findings or geometry:
+            notes = [summarise(self.info, [[*findings, *geometry]]), *notes]
+        provenance = crystal.disorder_provenance
+        crystal.disorder_provenance = replace(
+            provenance,
+            notes=(*provenance.notes, *notes),
+            composition_findings=tuple(findings),
+            geometry_findings=tuple(geometry),
+        )
+
+    def _composition_findings(self, check, independent_set, crystal) -> list[dict]:
+        findings = check.findings(independent_set)
+        findings += check.mixed_findings(independent_set)
+        # Where the formula and the occupancies already disagree, molecules
+        # that follow the occupancies are not a second fault.
+        if not any(
+            f["cause"] in (DISAGREEMENT, INCOMPLETE) and f.get("element") != "H"
+            for f in findings
+        ):
+            findings += check.molecule_findings(crystal)
+            findings += check.hydrogen_findings(crystal)
+        short = self.graph.graph.get("incomplete_centres", ())
+        if short:
+            # Molecules cannot be expected to match when atoms are missing.
+            for finding in findings:
+                if finding["check"] in ("molecule", "hydrogen"):
+                    finding["cause"] = INCOMPLETE
+            site, total = short[0]
+            findings.append(
+                {
+                    "check": "incomplete",
+                    "cause": INCOMPLETE,
+                    "atoms": [str(self.info.labels[site])],
+                    "count": len(short),
+                    "expected": round(float(total), 2),
+                }
+            )
+        # Say where the conflicts themselves rule a row out.  It explains
+        # another fault; on its own an occupancy may just round that way.
+        if any(f["cause"] == RESOLVER for f in findings):
+            rows = whole_cell.graph_shortfall(self)
+            if rows:
+                label, kept, floor = max(rows, key=lambda r: r[2] - r[1])
+                findings.append(
+                    {
+                        "check": "graph",
+                        "cause": RESOLVER,
+                        "atoms": [label],
+                        "count": len(rows),
+                        "found": kept,
+                        "expected": floor,
+                    }
+                )
+        return findings
+
+    def _unresolved_notes(self, independent_set: List[int]) -> list[str]:
+        """Disordered places of one replica that hold part of an alternative."""
+        mixed = mixed_places(self.graph, self.info, independent_set)
+        if not mixed:
+            return []
+        return [
+            f"The replica holds a part or a mixture of alternatives at "
+            f"{len(mixed)} disordered place(s), e.g. near site {mixed[0]}; "
+            "molecules there may be incomplete."
+        ]
+
+    def _composition_check(self) -> "CompositionCheck":
+        """The check at the current positions, built once for each set."""
+        coords = self.info.frac_coords
+        kept = self.__dict__.get("_check_at")
+        if kept is None or not np.array_equal(kept[0], coords):
+            kept = self._check_at = (np.array(coords), CompositionCheck(self))
+        return kept[1]
+
+    def _emit_replicas(
         self,
-        independent_set: List[int],
+        candidates: list,
         method: str,
         *,
         symmetry_audit: bool,
-        prepared_audit,
+        audits: dict,
         return_kept_indices: bool,
-        **random_record,
+        report_unresolved: bool,
+        random_record: Optional[dict] = None,
+        shortfall: list = (),
     ) -> list:
-        """Reconstruct one replica and run valence-completeness diagnostics."""
+        """Reconstruct the replicas, check them against the CIF, warn once.
+
+        ``candidates`` pairs each site list with the coordinates it was cleaned
+        to, or ``None`` for the current ones.  ``random_record`` is the seed and
+        requested count of ``method='random'``.
+        """
         from .diagnostics import check_valence_completeness
 
-        provenance = self._build_provenance(
-            independent_set,
-            method,
-            symmetry_audit=symmetry_audit,
-            prepared_audit=prepared_audit,
+        check = self._composition_check() if report_unresolved and candidates else None
+        base_coords = self.info.frac_coords
+        crystals = []
+        unresolved: dict[str, None] = {}
+        per_replica: list[list[dict]] = []
+        geometry: list[list[dict]] = []
+        listed = listed_geometry(self.info, self.lattice) if check else None
+        loud, quiet = [], []  # what the whole-cell program could not do
+        for index, (independent_set, coords) in enumerate(candidates):
+            self.info.frac_coords = base_coords if coords is None else coords
+            provenance = self._build_provenance(
+                independent_set,
+                method,
+                symmetry_audit=symmetry_audit,
+                prepared_audit=audits.get(tuple(int(i) for i in independent_set)),
+            )
+            if random_record is not None:
+                provenance = replace(provenance, replica_index=index, **random_record)
+            crystal = self._reconstruct_crystal(
+                independent_set, disorder_provenance=provenance
+            )
+            if report_unresolved:
+                findings = self._composition_findings(check, independent_set, crystal)
+                distorted = geometry_findings(
+                    self.info, self.lattice, listed, base_coords, independent_set
+                )
+                distorted += connectivity_findings(
+                    self.info, self.lattice, self.info.frac_coords, independent_set
+                )
+                per_replica.append(findings)
+                geometry.append(distorted)
+                for known, new in zip((loud, quiet), whole_cell.notes(self)):
+                    known.extend(new)
+                notes = [*self._unresolved_notes(independent_set), *shortfall, *loud]
+                unresolved.update(dict.fromkeys(notes))
+                self._record_findings(crystal, findings, [*notes, *quiet], distorted)
+            for issue in check_valence_completeness(crystal, self.info):
+                logger.warning("Valence-completeness check: %s", issue)
+            if return_kept_indices:
+                crystals.append((crystal, list(independent_set)))
+            else:
+                crystals.append(crystal)
+        self.info.frac_coords = base_coords
+        self._warn_unresolved(
+            per_replica, list(unresolved), stacklevel=5, geometry=geometry
         )
-        provenance = replace(provenance, **random_record)
-        crystal = self._reconstruct_crystal(
-            independent_set, disorder_provenance=provenance
-        )
-        for issue in check_valence_completeness(crystal, self.info):
-            logger.warning("Valence-completeness check: %s", issue)
-        if return_kept_indices:
-            return [(crystal, list(independent_set))]
-        return [crystal]
+        return crystals
 
     def _random_independent_set(
         self, rng: Optional[_random_module.Random] = None
@@ -2457,6 +3171,87 @@ class DisorderSolver:
             if not connected_to_set:
                 independent_set.append(node)
         return independent_set
+
+    def _listed_water_h(self, oxygens, cutoff: float) -> dict[int, int]:
+        """H sites the input lists at each of ``oxygens``."""
+        hydrogens = [i for i, s in enumerate(self.info.symbols) if s in ("H", "D")]
+        if not hydrogens:
+            return dict.fromkeys(oxygens, 0)
+        return {
+            i: int(np.sum(self._minimum_image_distances(i, hydrogens) < cutoff))
+            for i in oxygens
+        }
+
+    def _hydrogens_of_every_configuration(self) -> set[int]:
+        """Fully occupied H that no choice of alternatives can leave without
+        a carrier: a hydride on a metal, or an H on a fully occupied atom."""
+        info = self.info
+        heavy = [i for i, s in enumerate(info.symbols) if s not in ("H", "D")]
+        kept = set()
+        for i, (symbol, occupancy) in enumerate(zip(info.symbols, info.occupancies)):
+            if symbol not in ("H", "D") or occupancy < 0.999:
+                continue
+            distances = self._minimum_image_distances(i, heavy)
+            near = [
+                j
+                for j, d in zip(heavy, distances)
+                if d < DISORDER_CONFIG["ORPHAN_H_BOND_CUTOFF"]
+            ]
+            if near:
+                if all(info.occupancies[j] >= 0.999 for j in near):
+                    kept.add(i)
+            elif any(
+                is_metal_element(info.symbols[j]) and d < self._bond_threshold(i, j)
+                for j, d in zip(heavy, distances)
+            ):
+                kept.add(i)
+        return kept
+
+    def _hydrogens_follow_their_oxygen(self, selected: List[int]) -> List[int]:
+        """Move a chosen H image that has no carrier to a chosen O lacking it.
+
+        Symmetry images of one H row are chosen apart from the images of its
+        O, so a partly occupied water can be left with its H on an empty site.
+        """
+        info = self.info
+        cutoff = DISORDER_CONFIG["WATER_O_H_CUTOFF"]
+        partial = [
+            i
+            for i, o in enumerate(info.occupancies)
+            if o < 0.999 and info.symbols[i] == "O"
+        ]
+        chosen = set(selected)
+        waters = [i for i in partial if i in chosen]
+        if not waters:
+            return selected
+        listed = self._listed_water_h(partial, cutoff)
+        hydrogens = [i for i, s in enumerate(info.symbols) if s in ("H", "D")]
+        heavy = [i for i in chosen if info.symbols[i] not in ("H", "D")]
+        if not hydrogens or not any(listed[i] for i in waters):
+            return selected
+
+        def near(i, others, reach):
+            distances = self._minimum_image_distances(i, others)
+            return [j for j, d in zip(others, distances) if d < reach]
+
+        stray: dict[int, list[int]] = {}
+        for h in sorted(chosen.intersection(hydrogens)):
+            if info.occupancies[h] < 0.999 and not near(h, heavy, cutoff):
+                stray.setdefault(info.asym_id[h], []).append(h)
+        for o in waters:
+            here = near(o, hydrogens, cutoff)
+            lacking = min(2, listed[o]) - len(chosen.intersection(here))
+            for h in here:
+                if lacking <= 0:
+                    break
+                spare = stray.get(info.asym_id[h])
+                held = list(chosen.intersection(hydrogens))
+                if h in chosen or not spare or near(h, held, 1.0):
+                    continue
+                chosen.discard(spare.pop())
+                chosen.add(h)
+                lacking -= 1
+        return [*[i for i in selected if i in chosen], *sorted(chosen - set(selected))]
 
     def _remove_orphan_hydrogens(self, independent_set: List[int]) -> List[int]:
         """
@@ -2530,6 +3325,9 @@ class DisorderSolver:
             for i in partial_O_indices:
                 is_water_O[i] = True  # no disqualifying atoms → all are water O
 
+        listed_h = self._listed_water_h(partial_O_indices, O_H_CUTOFF)
+        kept_h = self._hydrogens_of_every_configuration()
+
         def _do_pass(ind_set):
             """One round of orphan-H removal + incomplete-water removal."""
             survived = list(ind_set)
@@ -2545,10 +3343,10 @@ class DisorderSolver:
             if h_atoms and hvy_atoms:
                 h_frac = self.info.frac_coords[h_atoms]
                 hvy_frac = self.info.frac_coords[hvy_atoms]
-                diff = h_frac[:, None, :] - hvy_frac[None, :, :]
-                diff = self._mic_fractional(diff)
-                cart_diff = np.einsum("nij,jk->nik", diff, self.lattice)
-                dists_h_hvy = np.linalg.norm(cart_diff, axis=2)
+                dists_h_hvy = self._distances_within(
+                    h_frac[:, None, :] - hvy_frac[None, :, :],
+                    H_BOND_CUTOFF,
+                )
 
                 orphan_H = set()
                 for hi, h_idx in enumerate(h_atoms):
@@ -2562,7 +3360,7 @@ class DisorderSolver:
                         H_BOND_CUTOFF,
                         sorted(orphan_H),
                     )
-                surv_set -= orphan_H
+                surv_set -= orphan_H - kept_h
 
             # --- Pass 2: incomplete water O ---
             # For each surviving water O, count bonded H in survived set.
@@ -2580,10 +3378,10 @@ class DisorderSolver:
             if o_atoms and h_atoms2:
                 o_frac = self.info.frac_coords[o_atoms]
                 h_frac2 = self.info.frac_coords[h_atoms2]
-                diff2 = o_frac[:, None, :] - h_frac2[None, :, :]
-                diff2 = self._mic_fractional(diff2)
-                cart_diff2 = np.einsum("nij,jk->nik", diff2, self.lattice)
-                dists_o_h = np.linalg.norm(cart_diff2, axis=2)  # (n_o, n_h)
+                dists_o_h = self._distances_within(
+                    o_frac[:, None, :] - h_frac2[None, :, :],
+                    max(O_H_CUTOFF, O_H_SWEEP_CUTOFF),
+                )
 
                 # Also compute H-to-all-heavy distances to check if H has
                 # another heavy anchor besides the incomplete O
@@ -2593,10 +3391,10 @@ class DisorderSolver:
                 if hvy_in_surv:
                     h_frac3 = self.info.frac_coords[h_atoms2]
                     hvy_frac3 = self.info.frac_coords[hvy_in_surv]
-                    diff3 = h_frac3[:, None, :] - hvy_frac3[None, :, :]
-                    diff3 = self._mic_fractional(diff3)
-                    cart_diff3 = np.einsum("nij,jk->nik", diff3, self.lattice)
-                    dists_h_hvy3 = np.linalg.norm(cart_diff3, axis=2)  # (n_h, n_hvy)
+                    dists_h_hvy3 = self._distances_within(
+                        h_frac3[:, None, :] - hvy_frac3[None, :, :],
+                        H_BOND_CUTOFF,
+                    )
                 else:
                     dists_h_hvy3 = None
 
@@ -2605,9 +3403,24 @@ class DisorderSolver:
 
                 incomplete_O = set()
                 h_to_remove = set()
-                for oi, o_idx in enumerate(o_atoms):
+                # O the replica holds beyond the occupancy sum.
+                spare_O = sum(
+                    self.info.symbols[a] == "O" for a in surv_set
+                ) - sum(
+                    occ
+                    for s, occ in zip(self.info.symbols, self.info.occupancies)
+                    if s == "O"
+                )
+                order = sorted(
+                    range(len(o_atoms)),
+                    key=lambda k: (self.info.occupancies[o_atoms[k]], o_atoms[k]),
+                )
+                for oi, o_idx in ((k, o_atoms[k]) for k in order):
                     n_bonded_h = int(np.sum(dists_o_h[oi] < O_H_CUTOFF))
-                    if n_bonded_h < 2:
+                    # Where the CIF lists no H at this O, the water was not
+                    # located: drop it only if the occupancies ask for less O.
+                    unlocated = not listed_h[o_idx] and spare_O - len(incomplete_O) > 0.5
+                    if unlocated or n_bonded_h < min(2, listed_h[o_idx]):
                         incomplete_O.add(o_idx)
                         # Remove H within sweep range that have no other heavy anchor
                         if dists_h_hvy3 is not None:
@@ -2642,7 +3455,7 @@ class DisorderSolver:
                         sorted(h_to_remove),
                     )
                 surv_set -= incomplete_O
-                surv_set -= h_to_remove
+                surv_set -= h_to_remove - kept_h
 
             return [a for a in survived if a in surv_set]
 
@@ -2764,9 +3577,9 @@ class DisorderSolver:
             return 1.0
         if not dropped_indices:
             return refined
-        for other in dropped_indices:
-            if other == source_index:
-                continue
+        # Only a conflict partner can resolve the site.
+        neighbours = self.graph._adj.get(source_index, {})
+        for other in neighbours.keys() & dropped_indices:
             if self._pair_resolves_occupancy_to_one(source_index, other):
                 return 1.0
         return refined
@@ -2788,6 +3601,7 @@ class DisorderSolver:
         dropped = (
             list(disorder_provenance.dropped_indices) if disorder_provenance else None
         )
+        sharing = self._sharing_h.get(frozenset(kept), frozenset())
         for molecule in molecules:
             flat_indices = [
                 int(i)
@@ -2801,7 +3615,9 @@ class DisorderSolver:
                 KEY_OCCUPANCY,
                 np.array(
                     [
-                        self._resolved_occupancy_for_site(
+                        1.0
+                        if i in sharing
+                        else self._resolved_occupancy_for_site(
                             i, dropped_indices=dropped
                         )
                         for i in source_indices
@@ -2952,12 +3768,35 @@ class DisorderSolver:
             pbc=self._periodicity(),
         )
 
+    def _state_key(self, independent_set: List[int]) -> tuple:
+        """Elements and positions: two site lists can spell one structure."""
+        frac = np.round(self.info.frac_coords[list(independent_set)], 3)
+        frac = np.where(self._periodic_axes(), np.round(frac % 1.0, 3) % 1.0, frac)
+        return tuple(
+            sorted(
+                (self.info.symbols[i], *row)
+                for i, row in zip(independent_set, frac.tolist())
+            )
+        )
+
+    def _ordered_molecules(self, independent_set: List[int]) -> list:
+        """Molecules of one candidate, without building a ``MolecularCrystal``."""
+        key = (
+            tuple(independent_set),
+            self.info.frac_coords[list(independent_set)].tobytes(),
+        )
+        cached = getattr(self, "_last_molecules", None)
+        if cached is None or cached[0] != key:
+            molecules = identify_molecules(
+                self._ordered_atoms(independent_set), disorder_policy="as_refined"
+            )
+            self._last_molecules = cached = (key, molecules)
+        return cached[1]
+
     def _molecule_formulas(self, independent_set: List[int]) -> dict[str, int]:
         """Count molecules per formula without building a ``MolecularCrystal``."""
         counts: dict[str, int] = {}
-        for molecule in identify_molecules(
-            self._ordered_atoms(independent_set), disorder_policy="as_refined"
-        ):
+        for molecule in self._ordered_molecules(independent_set):
             formula = molecule.get_chemical_formula()
             counts[formula] = counts.get(formula, 0) + 1
         return counts
@@ -2982,6 +3821,8 @@ class DisorderSolver:
             molecules,
             pbc,
             disorder_provenance=disorder_provenance,
+            # Made here from new molecules: no defensive copy needed.
+            _take_ownership=True,
         )
 
         return crystal

@@ -138,6 +138,7 @@ def disorder(
     import json
 
     from molcrys_kit.analysis.disorder import generate_ordered_replicas_from_disordered_sites
+    from molcrys_kit.analysis.disorder.composition_check import describe
 
     try:
         replicas = generate_ordered_replicas_from_disordered_sites(
@@ -172,6 +173,13 @@ def disorder(
                 ),
                 err=True,
             )
+    for index, crystal in enumerate(crystals):
+        provenance = crystal.disorder_provenance
+        for finding in (
+            *getattr(provenance, "composition_findings", ()),
+            *getattr(provenance, "geometry_findings", ()),
+        ):
+            click.echo(f"Replica {index}: {describe(finding)}", err=True)
     if report_path is not None:
         rows = []
         for index, (crystal, partial_count) in enumerate(zip(crystals, partial_counts)):

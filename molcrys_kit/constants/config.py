@@ -366,6 +366,7 @@ DISORDER_CONFIG = {
     "SP_COMPLETION_RELOCATED_C_H_DISTANCE": 1.09,
     "SP_COMPLETION_UNDERCOORD_H_SEARCH": 1.7,
     # Orphan-H removal cutoffs (post-processing in _remove_orphan_hydrogens):
+    "SHORTEST_HEAVY_BOND_A": 1.0,  # Å — no two non-H atoms are closer
     "ORPHAN_H_BOND_CUTOFF": 1.4,  # Å — H must have a heavy atom within this to not be orphan
     "WATER_O_H_CUTOFF": 1.4,  # Å — O-H bond for water completeness check
     "WATER_O_H_SWEEP_CUTOFF": 2.0,  # Å — wider sweep: remove H near an incomplete water O
@@ -712,6 +713,18 @@ DISORDER_GROUPING_CONFIG = {
     "TRIAL_LIMIT": 1_500,
     "MAX_ALTERNATIVES": 6,
     "SAME_PLACE_A": 0.1,
+    # Largest distance of a neighbour-occupancy sum from a whole number (and of
+    # configuration weights from the refined occupancies) that still counts as
+    # a complete set: rounding and free refinement of the occupancies.
+    "CONSERVATION_TOLERANCE": 0.08,
+    # Bound of the exact configuration search (a work limit, not physics).
+    "CONFIGURATION_LIMIT": 20_000,
+    # The solver trusts a set of alternatives only when their occupancies sum
+    # to one within this: less means a partner is missing from the set (or the
+    # site is partly vacant), more means some of them coexist.
+    "UNIT_OCCUPANCY_SLACK": 0.1,
+    # Symmetry images have the listed distances; this covers rounded coordinates.
+    "ORIENTATION_TOLERANCE_A": 0.05,
     # Two groupings that draw different bonds and score closer than this (in
     # units of one ideal bond) are reported as ambiguous.
     "TIE_MARGIN": 1.0,

@@ -1,0 +1,46 @@
+# Cell, symmetry and sites of COD entry 4327772 (https://www.crystallography.net/cod/4327772.cif, CC0).
+data_cod_4327772
+_cell_length_a 9.944(3)
+_cell_length_b 9.944(3)
+_cell_length_c 8.126(2)
+_cell_angle_alpha 90.00
+_cell_angle_beta 90.00
+_cell_angle_gamma 120.00
+_space_group_IT_number 147
+_symmetry_space_group_name_H-M 'P -3'
+_chemical_formula_moiety 'Fe 2(C7 H10 N12), 2(B F4)'
+_chemical_formula_sum 'C14 H20 B2 F8 Fe N24'
+_cell_formula_units_Z 1
+loop_
+_symmetry_equiv_pos_as_xyz
+'x, y, z'
+'-y, x-y, z'
+'-x+y, -x, z'
+'-x, -y, -z'
+'y, -x+y, -z'
+'x-y, x, -z'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+_atom_site_symmetry_multiplicity
+Fe Fe 0.0000 0.0000 0.0000 1 6
+N1 N 0.38054(16) 0.20608(16) 0.30029(18) 1 1
+N2 N 0.31065(18) 0.05872(18) 0.3573(2) 1 1
+N3 N 0.19331(18) -0.02246(18) 0.2621(2) 1 1
+N4 N 0.18521(16) 0.07050(16) 0.14326(17) 1 1
+C1 C 0.51872(19) 0.3296(2) 0.3811(2) 1 1
+H1A H 0.5089 0.3131 0.5016 1 1
+H1B H 0.5264 0.4310 0.3578 1 1
+C2 C 0.6667 0.3333 0.3214(4) 1 3
+H2 H 0.6667 0.3333 0.1983 1 3
+C5 C 0.30336(19) 0.2114(2) 0.1701(2) 1 1
+H5 H 0.3286 0.3013 0.1067 1 1
+B1 B 0.3333 0.6667 0.1123(3) 1 3
+F1 F 0.3740(8) 0.5612(8) 0.0516(11) 0.33 1
+F2 F 0.4349(8) 0.8145(6) 0.0525(11) 0.33 1
+F3 F 0.3333 0.6667 0.2826(3) 1 3
+F4 F 0.1825(7) 0.6220(10) 0.0636(18) 0.33 1

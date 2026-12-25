@@ -1,0 +1,52 @@
+# Cell, symmetry and sites of COD entry 2205272 (https://www.crystallography.net/cod/2205272.cif, CC0).
+data_cod_2205272
+_cell_length_a 9.580(2)
+_cell_length_b 13.416(2)
+_cell_length_c 10.743(2)
+_cell_angle_alpha 90.00
+_cell_angle_beta 90.00
+_cell_angle_gamma 90.00
+_space_group_IT_number 72
+_symmetry_space_group_name_H-M 'I b a m'
+_chemical_formula_moiety 'C8 H32 Cl2 N8 Pt2 4+ , 4B1 F4 -'
+_chemical_formula_sum 'C8 H32 B4 Cl2 F16 N8 Pt2'
+_cell_formula_units_Z 2
+loop_
+_symmetry_equiv_pos_as_xyz
+'x, y, z'
+'-x, -y, z'
+'-x+1/2, y+1/2, -z'
+'x+1/2, -y+1/2, -z'
+'x+1/2, y+1/2, z+1/2'
+'-x+1/2, -y+1/2, z+1/2'
+'-x+1, y+1, -z+1/2'
+'x+1, -y+1, -z+1/2'
+'-x, -y, -z'
+'x, y, -z'
+'x-1/2, -y-1/2, z'
+'-x-1/2, y-1/2, z'
+'-x+1/2, -y+1/2, -z+1/2'
+'x+1/2, y+1/2, -z+1/2'
+'x, -y, z+1/2'
+'-x, y, z+1/2'
+loop_
+_atom_site_label
+_atom_site_type_symbol
+_atom_site_fract_x
+_atom_site_fract_y
+_atom_site_fract_z
+_atom_site_occupancy
+Pt Pt 0.0000 0.0000 0.2500 1
+Cl Cl 0.0000 0.0000 0.0341(2) 0.50
+N N 0.1600(4) 0.1013(3) 0.2481(4) 1
+H1 H 0.1686 0.1280 0.1716 1
+H2 H 0.1422 0.1508 0.3024 1
+C C 0.2911(6) 0.0495(6) 0.2832(6) 1
+H3 H 0.2949 0.0395 0.3726 1
+H4 H 0.3715 0.0887 0.2583 1
+B B 0.4161(13) 0.2019(9) 0.0000 1
+F1 F 0.4757(6) 0.2377(5) 0.1052(5) 1
+F2 F 0.456(2) 0.1003(8) 0.0000 0.60
+'F2'' F 0.337(3) 0.1231(14) 0.0000 0.40
+F3 F 0.2852(17) 0.208(3) 0.0000 0.60
+'F3'' F 0.311(3) 0.283(2) 0.0000 0.40

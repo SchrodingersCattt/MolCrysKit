@@ -362,6 +362,34 @@ def _gram_off_diagonal_is_numerical_zero(cell: np.ndarray) -> bool:
     return bool(np.max(off) <= 8.0 * np.finfo(float).eps * scale)
 
 
+_CELL_CACHE: dict[tuple, tuple] = {}
+
+
+def _cell_terms(cell: np.ndarray, mask: np.ndarray) -> tuple:
+    """What a batch of displacements needs that only the cell sets.
+
+    Kept per cell, since small batches would otherwise spend their time here.
+    """
+    matrix = np.asarray(cell, dtype=float)
+    mask = np.asarray(mask, dtype=bool)
+    key = (matrix.tobytes(), mask.tobytes())
+    terms = _CELL_CACHE.get(key)
+    if terms is None:
+        gram = matrix @ matrix.T
+        periodic = mask & (np.linalg.norm(matrix, axis=1) > LATTICE_MIC_ROW_NORM_EPS)
+        diagonal = np.diag(gram).copy()
+        off = np.abs(gram)
+        np.fill_diagonal(off, 0.0)
+        bias = off @ periodic.astype(float)
+        singular = abs(float(np.linalg.det(matrix))) <= LATTICE_MIC_CELL_DET_EPS
+        orthogonal = _metric_is_orthogonal(matrix)
+        terms = (gram, periodic, diagonal, bias, diagonal - bias, singular, orthogonal)
+        if len(_CELL_CACHE) >= _GENERAL_CACHE_MAX:
+            _CELL_CACHE.clear()
+        _CELL_CACHE[key] = terms
+    return terms
+
+
 def _fast_fold_is_certified(cell: np.ndarray, mask: np.ndarray, folded: np.ndarray) -> np.ndarray:
     """Whether each folded row is the unique shortest image.
 
@@ -380,16 +408,8 @@ def _fast_fold_is_certified(cell: np.ndarray, mask: np.ndarray, folded: np.ndarr
     components of ``r`` stay in ``q`` and are not assumed to lie in
     ``[-1/2, 1/2]``.
     """
-    gram = np.asarray(cell, dtype=float) @ np.asarray(cell, dtype=float).T
-    periodic = np.asarray(mask, dtype=bool) & (
-        np.linalg.norm(cell, axis=1) > LATTICE_MIC_ROW_NORM_EPS
-    )
+    gram, periodic, diagonal, bias, dominance = _cell_terms(cell, mask)[:5]
     query = folded @ gram
-    diagonal = np.diag(gram)
-    off = np.abs(gram)
-    np.fill_diagonal(off, 0.0)
-    bias = off @ periodic.astype(float)
-    dominance = diagonal - bias
     slack = dominance - 2.0 * np.abs(query)
     guard = 32.0 * np.finfo(float).eps * (
         np.abs(diagonal) + bias + 2.0 * np.abs(query) + 1.0
@@ -399,6 +419,22 @@ def _fast_fold_is_certified(cell: np.ndarray, mask: np.ndarray, folded: np.ndarr
     safe = slack > guard + window[:, None]
     required = np.broadcast_to(periodic, safe.shape)
     return np.all(safe | ~required, axis=1)
+
+
+def _fold_is_inside_packing_radius(cell, catalog, length) -> np.ndarray:
+    """Whether each length is safely below half the shortest translation ``T``.
+
+    Then ``|r+t|^2 - |r|^2 >= T (T - 2|r|)`` for every nonzero translation
+    ``t``. The margins are those of :func:`_fast_fold_is_certified`.
+    """
+    vectors = catalog[np.any(catalog != 0, axis=1)] @ cell
+    if not len(vectors):
+        return np.zeros(len(length), dtype=bool)
+    shortest = float(np.sqrt(np.einsum("ij,ij->i", vectors, vectors).min()))
+    length2 = length * length
+    guard = 64.0 * np.finfo(float).eps * (shortest * shortest + 1.0)
+    window = 2.0 * _tie_window_array(length2, length2)
+    return shortest * (shortest - 2.0 * length) > guard + window
 
 
 def cartesian_offsets_within(cell, pbc, radius: float) -> list[np.ndarray]:
@@ -457,8 +493,7 @@ def _orthogonal_shifts(frac: np.ndarray, cell: np.ndarray, mask: np.ndarray) -> 
     is the lexicographically smaller tied shift.
     """
     shifts = np.zeros(frac.shape, dtype=int)
-    lengths = np.linalg.norm(cell, axis=1)
-    active = np.flatnonzero(mask & (lengths > LATTICE_MIC_ROW_NORM_EPS))
+    active = np.flatnonzero(_cell_terms(cell, mask)[1])
     if active.size:
         shifts[:, active] = -np.floor(frac[:, active] + 0.5).astype(int)
     return shifts
@@ -530,7 +565,22 @@ def _apply_catalog(frac, cell, mask, prepared) -> np.ndarray:
     fold_index = np.zeros(reduced_frac.shape, dtype=np.int64)
     fold_index[:, mask] = np.rint(reduced_frac[:, mask]).astype(np.int64)
     folded = reduced_frac - fold_index
-    overflow = np.linalg.norm(folded @ reduced, axis=1) > corner_radius + 1.0e-6
+    length = np.linalg.norm(folded @ reduced, axis=1)
+    overflow = length > corner_radius + 1.0e-6
+    # Most folds are provably the unique shortest image: search only the rest.
+    certified = _fold_is_inside_packing_radius(reduced, catalog, length)
+    unsure = ~certified
+    if np.any(unsure):
+        certified[unsure] = _fast_fold_is_certified(reduced, mask, folded[unsure])
+    certified &= ~overflow
+    if np.any(certified):
+        shifts = -(fold_index @ np.asarray(transform, dtype=np.int64))
+        shifts[:, ~mask] = 0
+        shifts = shifts.astype(int)
+        rest = ~certified
+        if np.any(rest):
+            shifts[rest] = _apply_catalog(frac[rest], cell, mask, prepared)
+        return shifts
     catalog64 = np.asarray(catalog, dtype=np.int64)
     mapped = catalog64 @ np.asarray(transform, dtype=np.int64)
     shifts = np.zeros((count, 3), dtype=int)
@@ -577,9 +627,10 @@ def _fractional_shifts(frac, cell, mask) -> np.ndarray:
     count = len(frac)
     if count == 0 or not np.any(mask):
         return np.zeros((count, 3), dtype=int)
-    if abs(float(np.linalg.det(cell))) <= LATTICE_MIC_CELL_DET_EPS:
+    singular, orthogonal = _cell_terms(cell, mask)[5:]
+    if singular:
         return _shifts_via_scalar(frac @ cell, cell, mask)
-    if _metric_is_orthogonal(cell):
+    if orthogonal:
         shifts = _orthogonal_shifts(frac, cell, mask)
         certified = _fast_fold_is_certified(cell, mask, frac + shifts)
         if np.all(certified):

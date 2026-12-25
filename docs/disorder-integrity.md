@@ -43,15 +43,19 @@ only if drawn.
 - Replicas of one call are **distinct**, but not a uniform sample of
   configurations. Fewer than `generate_count` are returned, with a warning,
   when no more are found.
-- A draw is rejected if it does not match a parseable declared formula, has a
-  contact below 0.65 Å or has fewer NH4 molecules than `optimal`. When every
-  candidate fails, the best ones are returned with a warning
-  (`strict_formula=True` raises on a formula mismatch). If rejection sampling
+- Each draw is first repaired, among equally occupied alternatives, to the
+  element, molecule and neighbour counts the occupancies fix.
+- Candidates are ranked by the departures the replica check below finds, then
+  by a mismatch with a parseable declared formula, then by a contact below
+  0.65 Å or fewer NH4 molecules than `optimal`. Only the best rank found is
+  returned; a candidate that departs from the CIF's counts never ranks with one
+  that agrees. Departures the CIF itself causes count only beyond those of
+  `optimal`. `strict_formula=True` raises on a formula mismatch. If drawing
   finds too few, the highest-weight combinations and `optimal` are tried in a
-  weighted random order.
-- Nothing else checks chemistry. Without a usable declared formula a drawn
-  replica can differ from `optimal` in composition (lost or extra atoms in a
-  fragment). Inspect drawn replicas before use.
+  weighted random order, so a state among very many can be missed.
+- `enumerate` ranks candidates the same way, returns each structure once and
+  all with the element totals of the first. It drops other totals rather than
+  repeating a replica, and warns when fewer than `generate_count` remain.
 - Each replica's `disorder_provenance` records `random_seed`, `replica_index`,
   `requested_count` and `molcrys_kit_version`. With `random_seed=None` a new
   32-bit seed is drawn from system entropy and recorded. The same input,
@@ -95,6 +99,120 @@ of H (within 0.12). Chosen H are written with occupancy 1.
   with an `UnresolvedDisorderWarning`. That solver does not enforce H counts.
 - The experimental decision model (`build_disorder_model`) does not apply ice
   rules.
+
+## Whole alternatives and counts
+
+The resolver takes from `group_disorder` which partial sites are one
+alternative of a place, and chooses such an alternative as a whole, so that an
+anion or a CF3 group is not assembled from two orientations. It does this only
+where the alternatives are complete: they hold non-H atoms, belong to a
+molecule, their mean occupancies add up to one within 0.1, and, for untagged
+sites, each can exist as written. Elsewhere the exclusion graph decides as
+before.
+
+The result is then held to two relations of the refinement itself. An ordered
+centre has as many neighbours as their occupancies add up to, and a cell holds
+the occupancy sum of each element. Among alternatives of equal occupancy the
+resolver takes those that meet them (symmetry copies of a half NO, half CN
+ligand pair come out one each), and it completes partly occupied H shells.
+
+Every replica is checked against the input. The warning class says whose fault
+a difference is; all are subclasses of `UnresolvedDisorderWarning` and are
+raised at most once per call.
+
+| Warning | Meaning |
+| --- | --- |
+| `ReplicaCompositionWarning` | The split may be wrong: a replica keeps a different number of neighbours, of atoms per element or a molecule that the moiety does not list, although the CIF allows the right one. |
+| `ReplicaGeometryWarning` (a subclass of the above) | The split may be wrong: atoms are all there but joined or placed unlike anything the CIF states. |
+| `ReplicaInputWarning` | The CIF contradicts itself or is incomplete (formula against occupancies, a partner site that is missing); the replica follows the occupancies, but the split cannot be verified against such a file and may also be wrong. Filtering `ReplicaCompositionWarning` does not catch it. |
+
+The findings are stored in `disorder_provenance.composition_findings` and
+`geometry_findings`, `mck operate disorder` prints them on stderr and
+`--report` writes them. `cause` is `resolver` for the first two classes, and
+`incomplete_input` or `input_disagreement` for the third. The formula times Z
+outranks the occupancy sums. `strict_formula=True` still raises.
+
+Composition is compared as follows: neighbour counts of ordered centres,
+element totals (a total that is not a whole number is reported when the replica is off by more than
+one atom and a tenth of it),
+molecules against the moiety, and, where the replica holds exactly the H of the
+formula, molecules whose H differ by two or more. Geometry is compared with the
+listed coordinates (distances within one orientation), with the CIF's
+`_geom_bond` table (two atoms bonded in the replica that the table never joins;
+a table that names atoms the file lacks is ignored), and with the occupancies
+(a bond between very different occupancies where a matching alternative was
+left out). Whatever the CIF says, a replica is also reported when two atoms are
+closer than any bond or two terminal ligands of one atom are at an impossible
+angle, unless only fully occupied sites are involved.
+
+`random` and `enumerate` rank their candidates by this check, see
+[random replicas and seeds](#random-replicas-and-seeds).
+
+Partly occupied H that exclude nothing (half an NH on each of four ions) are
+dropped down to the cell's occupancy sum, taken from the molecules furthest
+above their own sum, where the formula does not contradict the occupancies.
+
+Without a usable moiety the check compares element totals with
+`_chemical_formula_sum` times Z. A moiety may write several ions as one unit:
+a molecule it does not list is reported only if it cannot be one of the parts
+of a listed unit that the input's alternatives never join.
+
+**No warning does not mean the result is right.** The check can only compare
+with what the CIF states. It cannot see a wrong choice that keeps the counts
+and uses only listed distances and bonds (for example swapped disorder group
+labels, or two isomers of the same formulas), it judges no geometry that the CIF
+itself lists, and it says nothing about protonation or charge. Inspect replicas
+before relying on them.
+
+## Whole-cell integer program
+
+The resolver builds a structure step by step and then repairs it. Where that
+structure has a resolver fault, or a row left empty or doubled at a position that
+elements trade, all partly occupied sites are also chosen at once (`whole_cell.py`) from the conflict graph and the bonds the
+CIF lists. A bond the CIF
+lists is never broken, so a listed molecule is taken whole or left out, even where
+that misses a row or an element total; a solution that breaks more listed bonds,
+or leaves more pieces of molecules, than the structure it would replace is not
+used.  In order of weight:
+
+1. every asymmetric-unit row keeps the floor or ceiling of
+   `occupancy x images`;
+2. each element adds up to what the formula leaves for it, or, where the
+   formula and the occupancies differ by an atom or more, to the nearest
+   integer of the occupancy sum;
+3. among the roundings left, the one closest to the occupancies is taken.
+
+A partly occupied row that excludes nothing is kept whole. Only where faults
+remain is it also chosen by its occupancy, and that solution is used if it has
+fewer of them. Where a structure has a fault and the conflicts alone allow no
+selection that fills every row, a finding names the row and the shortfall.
+`random` drops a replica it cannot replace rather than list it beside better
+ones, so it may return fewer than asked.
+
+The solution goes through the same cleanup and checks. It is used only if it
+has strictly fewer resolver faults, or as few with every traded row right and the
+same composition, and no more distorted geometry, contacts or formula
+mismatches.
+
+This does not guarantee item 1 for every row. Elsewhere the images of a row are
+one choice of orientation, which the conflict graph, an assembly or a decision
+may take for all of them, so one alternative can hold every image and the other
+none.
+
+`random` draws the rounding of each row in proportion to its fraction. The
+element total is fixed first, so where it differs from the occupancy sum the
+expected row counts are not the occupancies: Na 0.21 and 0.36 on four images
+each give two Na per cell, not 2.28.
+
+SciPy 1.10 or newer is needed (`scipy.optimize.milp`; the `desktop` extra asks for
+it). Without it this step is skipped and the replicas are those of the
+step-by-step path, which keeps element totals but not necessarily the count of
+each row. Where the program would have been used, an `UnresolvedDisorderWarning`
+says so and the provenance notes record it.
+
+The program has no time limit, so a result does not depend on the speed of the
+machine. Its limits count sites, constraints and branch-and-bound nodes. When one
+is reached the step-by-step structure stands and the provenance notes say why.
 
 ## Validate output
 

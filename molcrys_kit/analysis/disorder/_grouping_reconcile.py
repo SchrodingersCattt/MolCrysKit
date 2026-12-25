@@ -10,7 +10,7 @@ from dataclasses import replace
 import numpy as np
 
 from ...constants.config import DISORDER_GROUPING_CONFIG as CONFIG
-from ..interactions.bonding import get_bonding_threshold
+from ..interactions.bonding import get_bonding_threshold, get_bonding_thresholds
 
 
 def reconcile(shared, records):
@@ -170,7 +170,8 @@ def reconcile(shared, records):
 def _near(shared, atoms, reach):
     """``(i, j, vector)`` for every image of an atom ``j`` within ``reach``.
 
-    Both atoms are in ``atoms``.
+    Both atoms are in ``atoms``, a map from atom to unit.  Pairs of one unit,
+    and pairs too far apart to clash or bond, are left out: most are.
     """
     index = np.fromiter(atoms, dtype=int)
     found = shared.tree.query_ball_point(shared.home[index], reach)
@@ -179,25 +180,45 @@ def _near(shared, atoms, reach):
     second = shared.origin[hits]
     wanted = np.isin(second, index) & (second != first)
     first, hits, second = first[wanted], hits[wanted], second[wanted]
-    return zip(
-        first.tolist(), second.tolist(), shared.images[hits] - shared.home[first]
+    number: dict = {}
+    unit = np.full(len(shared.radius), -1)
+    for i, key in atoms.items():
+        unit[i] = number.setdefault(key, len(number))
+    vectors = shared.images[hits] - shared.home[first]
+    radius, metal = np.asarray(shared.radius), np.asarray(shared.metal)
+    limit = np.maximum(
+        CONFIG["CLASH_FRACTION"] * (radius[first] + radius[second]),
+        get_bonding_thresholds(
+            radius[first], radius[second], metal[first], metal[second]
+        ),
     )
+    # The margin keeps the exact test, made by the caller, in charge.
+    wanted = (unit[first] != unit[second]) & (
+        np.einsum("ij,ij->i", vectors, vectors) < (limit + 1e-6) ** 2
+    )
+    return zip(first[wanted].tolist(), second[wanted].tolist(), vectors[wanted])
 
 
 def _around_centres(shared, unit_of) -> set[tuple[int, int]]:
     """Atoms of two assemblies that crowd a centre which is certainly there."""
     around: dict[int, list[tuple[int, np.ndarray]]] = {}
     reach = CONFIG["NEIGHBOR_CUTOFF_A"]
+    origin = np.asarray(shared.origin, dtype=int)
+    occupancy = np.asarray(shared.occ, dtype=float)
+    centre = ~np.asarray(shared.metal, dtype=bool) & (
+        np.asarray(shared.radius, dtype=float) >= CONFIG["LIGHT_RADIUS_A"]
+    )
     for i in unit_of:
-        for hit in shared.tree.query_ball_point(shared.home[i], reach):
-            k = int(shared.origin[hit])
-            if (
-                k == i
-                or shared.metal[k]
-                or shared.radius[k] < CONFIG["LIGHT_RADIUS_A"]
-                or shared.occ[k] + shared.occ[i] <= 1.0 + CONFIG["OCCUPANCY_TOLERANCE"]
-            ):
-                continue
+        hits = np.asarray(
+            shared.tree.query_ball_point(shared.home[i], reach), dtype=int
+        )
+        sites = origin[hits]
+        keep = (
+            (sites != i)
+            & centre[sites]
+            & (occupancy[sites] + occupancy[i] > 1.0 + CONFIG["OCCUPANCY_TOLERANCE"])
+        )
+        for hit, k in zip(hits[keep].tolist(), sites[keep].tolist()):
             vector = shared.home[i] - shared.images[hit]
             if float((vector @ vector) ** 0.5) < get_bonding_threshold(
                 shared.radius[i], shared.radius[k], shared.metal[i], False

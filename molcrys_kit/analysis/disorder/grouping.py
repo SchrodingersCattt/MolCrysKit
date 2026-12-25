@@ -47,7 +47,8 @@ group's symmetry images. That function is unchanged.
 Relation to :class:`~molcrys_kit.analysis.disorder.DisorderModel`
 -----------------------------------------------------------------
 The grouping describes sites; it does not choose an occupancy realisation and
-does not feed the solver, whose graph, replicas and defaults are untouched. It
+is not the solver: the resolver reads its sites to choose an alternative as a
+whole, and keeps its own exclusion graph and search. It
 is intended as the future input of the decision model, not as a second model
 beside it.
 """
@@ -77,6 +78,7 @@ from ...io.cif import (
     scan_cif_disorder,
 )
 from ...structures.crystal import MolecularCrystal
+from ._grouping_conservation import solve_fragments
 from ._grouping_geometry import Geometry, SiteImages, split_overlapping_images
 from ._grouping_reconcile import reconcile
 from ._grouping_search import Record, assign
@@ -166,12 +168,18 @@ class Conflict:
 
 @dataclass(frozen=True)
 class DisorderGrouping:
-    """Result of :func:`group_disorder`; indices follow the input atom order."""
+    """Result of :func:`group_disorder`; indices follow the input atom order.
+
+    ``incomplete`` lists ``(site, sum)`` for fully occupied non-metal centres
+    whose neighbour occupancies do not add up to a whole number: the model
+    holds no complete set of neighbours there.
+    """
 
     sites: tuple[SiteAssignment, ...]
     assemblies: tuple[Assembly, ...]
     bonds: tuple[Bond, ...]
     conflicts: tuple[Conflict, ...]
+    incomplete: tuple[tuple[int, float], ...] = ()
 
     def may_bond(self, left: int, right: int) -> bool:
         """False only for two different alternatives of one assembly."""
@@ -262,6 +270,7 @@ def group_disorder(
     excluded: dict[tuple[int, int], str] = {}
     doubts: dict[str, list[str]] = {}
     shared_names: set[str] = set()
+    incomplete: list = []
     notes: dict[str, tuple[str, bool]] = {}
     periodic = bool(atoms.get_pbc().any())
     # Only inference and clashes between assemblies need the neighbour search.
@@ -272,7 +281,10 @@ def group_disorder(
             sites, _complete_cell(cell) if periodic else np.eye(3), atoms.get_pbc()
         )
         if periodic:
+            solved, incomplete, narrow = solve_fragments(shared, sites, records)
+            records.update(solved)
             excluded, doubts, shared_names = _infer(shared, sites, records)
+            doubts.update(narrow)
         merged, overlaps, crowded, notes = reconcile(shared, records)
         excluded.update(dict.fromkeys(overlaps, "overlap"))
         excluded.update(dict.fromkeys(crowded, "crowded"))
@@ -307,6 +319,7 @@ def group_disorder(
             Conflict(left, right, conflicts[(left, right)])
             for left, right in sorted(conflicts)
         ),
+        incomplete=tuple(incomplete),
     )
 
 
@@ -492,18 +505,17 @@ def _without_groups(atoms: Atoms) -> Atoms:
 
 def _bonds(atoms, assignments, bond_thresholds, bond_scale, explicit_bonds):
     """MCK's distance bonds in one pass, split into kept and dropped."""
-    graph = _build_molecule_graph(
+    contacts = _build_molecule_graph(
         _without_groups(atoms),
         bond_thresholds=bond_thresholds,
         bond_scale=bond_scale,
         explicit_bonds=explicit_bonds,
+        contacts_only=True,
     )
     bonds: list[Bond] = []
     dropped: list[tuple[int, int]] = []
-    for record in graph.graph["bond_records"]:
-        left, right = record["left"], record["right"]
+    for left, right, shift in contacts:
         if _compatible(assignments[left], assignments[right]):
-            shift = tuple(int(v) for v in record["right_image_shift"])
             bonds.append(Bond(left, right, shift))
         else:
             dropped.append((left, right))
