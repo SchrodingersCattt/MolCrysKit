@@ -87,6 +87,7 @@
   was read back as the mirror image, with chiral molecules turned into their
   enantiomers. 0.10.1 fixed this for slabs only. A symmetry (`asu`) or
   statistical CIF of a left-handed cell now raises an error instead.
+- Two symmetry images of one PART that are both fully occupied and do not overlap (a ring across a mirror) are both kept; a replica that loses a full site with nothing in its place now warns.
 
 ## 0.10.1 - 2026-12-23
 

@@ -627,8 +627,33 @@ class DisorderGraphBuilder:
                             if has_clash:
                                 break
 
-                        if has_clash:
+                        if has_clash and not self._full_images_apart(atoms_a, atoms_b):
                             self._add_conflict_edge(atoms_a, atoms_b, "symmetry_clash")
+
+    def _full_images_apart(self, atoms_a, atoms_b) -> bool:
+        """Whether two symmetry images of one PART are both there.
+
+        Full occupancy says so (a ring across a mirror written as PART 1),
+        unless the images overlap, as for a molecule disordered over an
+        inversion centre with its occupancies left at 1.  The images are judged
+        as wholes.  Negative PARTs exclude their images by definition.
+        """
+        parts, assemblies = self.info.disorder_groups, self.info.assemblies
+        atoms = [*atoms_a, *atoms_b]
+        if (
+            parts[atoms_a[0]] <= 0
+            or len({assemblies[i] for i in atoms if self.info.symbols[i] not in ("H", "D")}) > 1
+            or any(self.info.occupancies[i] < 0.999 for i in atoms)
+        ):
+            return False
+        symbols = self.info.symbols
+        heavy_a = [i for i in atoms_a if symbols[i] not in ("H", "D")]
+        heavy_b = [i for i in atoms_b if symbols[i] not in ("H", "D")]
+        # H alone says nothing about where the molecules are.
+        return bool(heavy_a and heavy_b) and (
+            self.dist_matrix[np.ix_(heavy_a, heavy_b)].min()
+            >= DISORDER_CONFIG["SHORTEST_HEAVY_BOND_A"]
+        )
 
     def _separate_places(self, atoms_a, atoms_b) -> bool:
         """Whether two symmetry copies have nothing that makes them exclusive.

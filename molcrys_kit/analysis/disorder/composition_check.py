@@ -20,6 +20,7 @@ import numpy as np
 
 from ...analysis.formula_moiety import parse_moiety_string
 from ...constants import is_metal_element
+from ...constants.config import DISORDER_CONFIG
 from ...constants.config import DISORDER_GROUPING_CONFIG as CONFIG
 from ...constants.config import KEY_LABEL
 from .balance import cell_count
@@ -509,13 +510,59 @@ class CompositionCheck:
                 finding["cause"] = INCOMPLETE
                 finding["alone"] = True
 
+    def _lost_full_sites(self, kept) -> list[dict]:
+        """Full non-H sites left out although nothing kept takes their place.
+
+        Sites of one PART and symmetry operation are one image: it is accounted
+        for if any of them overlaps a kept site or excludes one of another PART.
+        """
+        info, graph = self.info, self.solver.graph
+        heavy = [i for i, s in enumerate(self.symbols) if s != "H"]
+        left = [i for i in heavy if i not in kept and info.occupancies[i] >= _FULL]
+        if not left:
+            return []
+        there = [i for i in heavy if i in kept]
+        parts, operations = info.disorder_groups, info.sym_op_indices
+        images: dict[tuple, list[int]] = {}
+        for i in left:
+            operation = operations[i] if operations else 0
+            images.setdefault((parts[i], info.assemblies[i], operation), []).append(i)
+
+        def replaced(i):
+            if graph.has_node(i) and any(
+                j in kept and parts[j] != parts[i] for j in graph.neighbors(i)
+            ):
+                return True
+            return bool(there) and (
+                min(self.solver._minimum_image_distances(i, there))
+                < DISORDER_CONFIG["SHORTEST_HEAVY_BOND_A"]
+            )
+
+        lost = [
+            i
+            for members in images.values()
+            if not any(replaced(i) for i in members)
+            for i in members
+        ]
+        if not lost:
+            return []
+        return [
+            {
+                "check": "lost",
+                "cause": RESOLVER,
+                "atoms": sorted({str(info.labels[i]) for i in lost})[:_SHOWN],
+                "expected": len(lost),
+                "found": 0,
+            }
+        ]
+
     def findings(self, kept) -> list[dict]:
         """Count disagreements between one replica and the input, as plain data."""
-        if not self.partial:
-            return []
         info = self.info
         kept = set(kept)
-        found: list[dict] = []
+        found = self._lost_full_sites(kept)
+        if not self.partial:
+            return found
 
         short = self._listed_low
         wrong: dict[tuple[int, int, str], list[str]] = {}
@@ -700,6 +747,11 @@ def describe(finding: dict) -> str:
             f"resolver failed: {finding['count']} molecule(s) hold "
             f"{finding['found']} {finding['element']} where their occupancies add up "
             f"to {finding['expected']} (near {', '.join(finding['atoms'])})"
+        )
+    if finding["check"] == "lost":
+        return (
+            f"resolver left out {finding['expected']} fully occupied site(s) "
+            f"({', '.join(finding['atoms'])}) with nothing in their place"
         )
     if finding["check"] == "graph":
         return (
