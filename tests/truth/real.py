@@ -17,8 +17,8 @@ from pathlib import Path
 from model import Case, Exactly, place
 
 _DATA = Path(__file__).resolve().parents[1] / "data" / "cif"
-_BENCH = Path(os.environ.get("TRUTH_BENCH_DIR", "/home/claude/bench/cif"))
-_COD = Path(os.environ.get("TRUTH_COD_DIR", "/home/claude/truth_work/cod"))
+_BENCH = Path(os.environ.get("TRUTH_BENCH_DIR", "cif-bench"))
+_COD = Path(os.environ.get("TRUTH_COD_DIR", "cif-cod"))
 
 
 def _f(*labels):
