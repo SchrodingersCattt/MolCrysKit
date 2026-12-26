@@ -140,3 +140,25 @@ def test_analyze_edit_exits_one_and_prints_json(tmp_path):
 def test_unknown_edit_is_rejected(bulk):
     with pytest.raises(ValueError, match="Unknown edit"):
         check_edit(bulk, bulk, "polish")
+
+
+def test_failed_sanity_check_names_the_atoms(bulk):
+    """The names follow the atom order of the sanity check, not of the molecules."""
+    first, second = bulk.molecules[0], bulk.molecules[1].copy()
+    second.translate(first.get_positions()[0] - second.get_positions()[0] + [0.3, 0, 0])
+    report = check_edit(bulk, with_molecules(bulk, [first, second]), "desolvate")
+    [clash] = [c for c in report.checks if c["name"] == "sanity:hard_clash"]
+    label = first.get_chemical_symbols()[0]
+    x, y, z = (first.get_positions()[0] @ np.linalg.inv(np.array(bulk.lattice))) % 1.0
+    place = f"({x:.3f}, {y:.3f}, {z:.3f})"
+    assert any(place in item and "0.30 A apart" in item for item in clash["items"]), label
+    assert clash["name"] in report.to_dict()["checked"]
+    assert "repeat" in report.to_dict()
+
+
+def test_missing_hydrogen_of_the_input_is_not_a_failure_of_the_edit(tmp_path):
+    source = CIF / "issue226_explicit_alternatives.cif"
+    out = tmp_path / "ordered.cif"
+    result = run("operate", "disorder", source, "-o", out, "--check")
+    assert result.exit_code == 0, result.output
+    assert "warn sanity:hydrogen_presence" in result.output
