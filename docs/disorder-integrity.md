@@ -76,7 +76,7 @@ search (`molcrys_kit/analysis/disorder/ice_rules.py`; thresholds in
 `ICE_RULE_CONFIG`). No flag is needed, and `read_mol_crystal(...,
 resolve_disorder=True)` and `mck operate disorder` use the same path.
 
-A network is treated when two partial H sites without a disorder group, on
+A network is treated when two partial H sites on
 different fully occupied O, N or F donors 2.3-3.2 Å apart, are less than 1.5 Å
 from each other, and every donor of the connected network has a whole number
 of H (within 0.12). Chosen H are written with occupancy 1.
@@ -94,9 +94,15 @@ of H (within 0.12). Chosen H are written with occupancy 1.
 - Other disorder in the same crystal (PART groups, guests) goes to the general
   solver. The two are chosen independently: an `UnresolvedDisorderWarning` is
   issued when another disordered site lies within 1.5 Å of the network.
-- A network with disorder groups on some of its H, or with a donor whose
-  occupancies do not add up to a whole number, is left to the general solver
-  with an `UnresolvedDisorderWarning`. That solver does not enforce H counts.
+- Two positive PART numbers can label the two positions of a proton across
+  one shared bond, or the two sites of a donor with one H. The occupancies
+  must add to one within 0.12. A named assembly must represent only those
+  two H rows and their symmetry copies. Without assembly names the same
+  numbers may recur on independent pairs.
+- An assembly coupled to heavy atoms or multiple H rows, incompatible PART
+  labels, or a fractional H count on a donor sends the affected network to
+  the general solver. An `UnresolvedDisorderWarning` gives the reason.
+  That solver does not enforce H counts.
 - The experimental decision model (`build_disorder_model`) does not apply ice
   rules.
 
@@ -143,9 +149,19 @@ a table that names atoms the file lacks is ignored), and with the occupancies
 (a bond between very different occupancies where a matching alternative was
 left out). Whatever the CIF says, a replica is also reported when two atoms are
 closer than any bond or two terminal ligands of one atom are at an impossible
-angle, unless only fully occupied sites are involved.
+angle involving a partial site.
 
-`random` and `enumerate` rank their candidates by this check, see
+The final contact check also covers fully occupied atoms and combined ice
+and guest selections. It examines periodic images on the actual periodic
+axes, including skew cells. Contacts below 0.65 Å or heavy-atom contacts
+below 70% of the sum of the two covalent radii trigger
+`ReplicaGeometryWarning`. The overlap finding includes the closest pair's
+labels, distance in Å, image shift on the second atom and short contact count.
+An ordered input without alternatives keeps its sites even if they clash.
+A missing fully occupied site without a PART is reported even if a nearby
+site was retained. These final diagnostics do not rerank the candidates.
+
+`random` and `enumerate` use the candidate checks described in
 [random replicas and seeds](#random-replicas-and-seeds).
 
 Partly occupied H that exclude nothing (half an NH on each of four ions) are
@@ -385,3 +401,35 @@ If the structure still has partial occupancy and the format cannot express it
 (POSCAR, plain XYZ), the write is refused unless `--allow-lossy-occupancy` is
 set. CIF and ExtXYZ preserve occupancy. A permitted lossy write still warns
 when occupancy is dropped.
+
+
+## Progress and reproducible timing
+
+CIF reads, site grouping and disorder resolution report the current stage
+and elapsed time through the `molcrys_kit.progress` logger at INFO level,
+at most once per ten seconds. Nested stages share a timer. In Python,
+configure an INFO handler before calling the API. The CLI uses stderr and
+`mck --quiet` suppresses progress while retaining warnings.
+
+Run the same benchmark script from the changed checkout against each
+worktree with one desktop environment. For example, with the worktrees in
+sibling directories and a separately downloaded public CIF,
+
+```sh
+for tree in ../old ../base .; do
+  PYTHONPATH="$tree" python benchmarks/disorder_scaling.py --repeats 3 \
+    --synthetic --audit optimal --audit random 7707559.cif \
+    tests/data/cif/cod_1538173_ice_ih.cif tests/data/cif/cod_4314166_disorder.cif
+done
+```
+
+The script sets numerical thread counts to one, times the Click entry points
+in process and emits JSON lines with individual seconds, medians and output
+digests. Pass `--cold` to launch the installed `mck` for every sample,
+including startup and using text inventory. The optional Python audits repeat selections with seed 42 and report
+retained atoms, missing full sites, per-molecule formulas, periodic contacts
+below 0.65 Å and warning counts. Compare matching environments and inputs.
+The synthetic Fm-3m controls deliberately vary density at fixed fractional
+coordinates. Their timings and reproducibility are useful even when the
+input has no chemically meaningful unique solution. Normal tests check
+work counts, clique prefixes and score equivalence instead of wall time.

@@ -1130,29 +1130,32 @@ class DisorderGraphBuilder:
         if n_sites < 1 or n_sites >= n_copies:
             return
 
-        sub_dists = np.zeros((n_copies, n_copies))
-        for ii in range(n_copies):
-            for jj in range(ii + 1, n_copies):
-                d = self._distance(indices[ii], indices[jj])
-                sub_dists[ii, jj] = d
-                sub_dists[jj, ii] = d
+        # Recover screened-out distances in one minimum-image call per
+        # symmetry orbit. Keep the global screening matrix unchanged.
+        sub_dists = self.dist_matrix[np.ix_(indices, indices)]
+        rows, cols = np.nonzero(np.triu(np.isinf(sub_dists), k=1))
+        if len(rows):
+            coords = self.info.frac_coords[indices]
+            distances = self._lengths((coords[rows] - coords[cols])[None])[0]
+            sub_dists[rows, cols] = sub_dists[cols, rows] = distances
 
         # NumPy-only equivalent of scipy.cluster.hierarchy
         # linkage(method="complete") + fcluster(criterion="maxclust"), so the
         # phone profile (NumPy + NetworkX) needs no SciPy here.
         labels = _complete_linkage_maxclust(sub_dists, n_sites)
         for cluster_id in set(labels):
-            cluster_members = [indices[k] for k in range(n_copies)
+            cluster_members = [k for k in range(n_copies)
                                if labels[k] == cluster_id]
             for ii in range(len(cluster_members)):
                 for jj in range(ii + 1, len(cluster_members)):
-                    u, v = cluster_members[ii], cluster_members[jj]
+                    a, b = cluster_members[ii], cluster_members[jj]
+                    u, v = indices[a], indices[b]
                     add_or_promote_edge(
                         self.graph,
                         u,
                         v,
                         "implicit_sp",
-                        distance=self._distance(u, v),
+                        distance=sub_dists[a, b],
                     )
 
     def _are_bonded(self, s1, s2, dist, group1=0, group2=0):

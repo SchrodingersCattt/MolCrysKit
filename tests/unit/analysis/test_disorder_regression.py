@@ -129,6 +129,10 @@ class CifCase:
 
 
 CASES: list[CifCase] = [
+    CifCase(
+        "synthetic-ice-part", "synthetic_ice_part.cif", 24,
+        expected_element_totals={"H": 16, "O": 8},
+    ),
     # COD 1538173 / 1567346: proton-disordered ice without PART labels.
     CifCase(
         "cod-ice-ih", "cod_1538173_ice_ih.cif", 12,
@@ -928,6 +932,14 @@ def test_cod_ice_topology(cif: str, n_water: int, cif_data_dir: str):
     assert Counter(m.get_chemical_formula() for m in crystal.molecules) == {
         "H2O": n_water
     }
+
+
+def test_synthetic_ice_part_topology(cif_data_dir):
+    crystal = generate_ordered_replicas_from_disordered_sites(
+        os.path.join(cif_data_dir, "synthetic_ice_part.cif")
+    )[0]
+    assert Counter(m.get_chemical_formula() for m in crystal.molecules) == {"H2O": 8}
+    assert any("ice rules" in note for note in crystal.disorder_provenance.notes)
 
 
 def test_synthetic_sf4_seesaw_topology(cif_data_dir: str):

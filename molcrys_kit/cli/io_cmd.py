@@ -217,12 +217,25 @@ def _source_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int], int
     return n_partial, occupancy_sum, assemblies, groups, special
 
 
-def _loaded_disorder_stats(dinfo) -> tuple[int, float, list[str], list[int]]:
-    n_partial = DisorderInfo.count_partial_occupancies(dinfo.occupancies)
-    occupancy_sum = float(sum(dinfo.occupancies))
-    assemblies = _assembly_labels(dinfo.assemblies)
-    groups = _nonzero_groups(dinfo.disorder_groups)
-    return n_partial, occupancy_sum, assemblies, groups
+def _loaded_disorder_stats(crystal) -> tuple[int, float, list[str], list[int]]:
+    # Read only the three metadata columns. Exporting the entire crystal to
+    # ASE would also reconstruct periodic bond records and chemistry.
+    from molcrys_kit.constants.config import KEY_ASSEMBLY, KEY_DISORDER_GROUP, KEY_OCCUPANCY
+
+    def column(key, default):
+        for molecule in crystal.molecules:
+            if key in molecule.arrays:
+                yield from molecule.arrays[key]
+            else:
+                yield from [default] * len(molecule)
+
+    occupancies = list(column(KEY_OCCUPANCY, 1.0))
+    return (
+        DisorderInfo.count_partial_occupancies(occupancies),
+        float(sum(occupancies)),
+        _assembly_labels(column(KEY_ASSEMBLY, "")),
+        _nonzero_groups(column(KEY_DISORDER_GROUP, 0)),
+    )
 
 
 def _counting_space_label(crystal) -> str:
@@ -372,11 +385,10 @@ def info(
             )
             source_has_disorder = dinfo.has_disorder
 
-    loaded_info = DisorderInfo.from_crystal(crystal)
     loaded_partial, loaded_occupancy_sum, loaded_assemblies, loaded_groups = (
-        _loaded_disorder_stats(loaded_info)
+        _loaded_disorder_stats(crystal)
     )
-    loaded_has_disorder = loaded_info.has_disorder
+    loaded_has_disorder = bool(loaded_partial or loaded_groups)
     # The --resolve-disorder flag is a request, not proof of success.
     # Provenance records that configuration selection was applied; it does
     # not imply that every remaining site has unit occupancy. Retained
@@ -470,6 +482,7 @@ def molecules(
     """
     crystal = load_crystal(
         input,
+        attach_chemistry=False,  # Inventory uses the element-labelled distance graph.
         resolve_disorder=resolve_disorder,
         bond_scale=bond_scale,
         strict_formula=strict_formula,
