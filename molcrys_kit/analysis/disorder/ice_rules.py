@@ -82,11 +82,13 @@ class HydrogenBondNetwork:
     counts: Tuple[Tuple[int, int], ...]
     bonds: Tuple[Tuple[int, int], ...]
     exclusions: Tuple[Tuple[int, int], ...]
+    # Sites on a hydrogen bond that a fully occupied H already holds.
+    blocked: Tuple[int, ...] = ()
 
     def is_valid(self, filled: Sequence[int]) -> bool:
         """Return whether filling exactly ``filled`` obeys the ice rules."""
         chosen = set(filled)
-        if not chosen <= set(self.sites):
+        if not chosen <= set(self.sites) or chosen & set(self.blocked):
             return False
         held = {donor: 0 for donor, _ in self.counts}
         for site, donor in zip(self.sites, self.donors):
@@ -101,65 +103,107 @@ class HydrogenBondNetwork:
 # ---------------------------------------------------------------------------
 
 
-def _part_conflicts(info, by_donor, bonds):
-    """Identify labels that cannot safely be replaced by local ice rules.
+def _part_conflicts(info, by_donor, neighbours):
+    """H sites whose PART belongs to more than the H itself, with the reason.
 
-    A written assembly can describe two ASU rows and their symmetry copies.
-    With no assembly, local numbers can recur on independent bonds. Require
-    one opposite alternative per site, either across a shared bond or on a
-    donor whose two sites jointly carry one H.
+    PART numbers on H only restate which positions exclude each other, however
+    they are written: the geometry says it as well.  They mean more where the
+    donor carries partly occupied non-H atoms of the same PART (a disordered
+    CH3-OH): its H then comes and goes with them.
     """
     groups = info.disorder_groups
     assemblies = info.assemblies or [""] * len(groups)
-    members = {}
-    for i, group in enumerate(groups):
-        if group:
-            members.setdefault(assemblies[i], set()).add(i)
-    mates = {}
-    for a, b in bonds:
-        mates.setdefault(a, set()).add(b)
-        mates.setdefault(b, set()).add(a)
-    donor_pair = {}
-    for sites in by_donor.values():
-        if len(sites) == 2:
-            a, b = sites
-            donor_pair[a], donor_pair[b] = b, a
-
-    def complementary(a, b):
-        return (
-            b is not None
-            and groups[a] != groups[b]
-            and assemblies[a] == assemblies[b]
-            and abs(info.occupancies[a] + info.occupancies[b] - 1)
-            <= ICE_RULE_CONFIG["OCCUPANCY_SUM_TOLERANCE"]
-        )
-
     problems = {}
-    for name, indices in members.items():
-        parts = {groups[i] for i in indices}
-        rows = {
-            info.asym_id[i] if info.asym_id and info.asym_id[i] >= 0 else i
-            for i in indices
+    for donor, sites in by_donor.items():
+        tied = {
+            (assemblies[j], groups[j])
+            for j in neighbours.get(donor, ())
+            if groups[j]
+            and info.symbols[j] not in _HYDROGEN
+            and info.occupancies[j] < 1.0 - PARTIAL_OCCUPANCY_TOLERANCE
         }
-        if any(info.symbols[i] not in _HYDROGEN for i in indices):
-            reason = "the PART assembly also contains heavy atoms"
-        elif len(parts) != 2 or min(parts) <= 0:
-            reason = "PART does not identify two positive H alternatives"
-        elif name and len(rows) != 2:
-            reason = "the PART assembly couples multiple H sites"
-        elif not all(
-            (
-                len(mates.get(i, ())) == 1
-                and all(j in indices and complementary(i, j) for j in mates[i])
-            )
-            or (donor_pair.get(i) in indices and complementary(i, donor_pair[i]))
-            for i in indices
-        ):
-            reason = "PART H positions are not complementary local alternatives"
-        else:
-            continue
-        problems.update(dict.fromkeys(indices, reason))
+        for i in sites:
+            if groups[i] and (assemblies[i], groups[i]) in tied:
+                problems[i] = "the PART of a donor's H also contains heavy atoms"
     return problems
+
+
+def _aligned(to_h: np.ndarray, to_partner: np.ndarray, config) -> bool:
+    """Whether an H points along the line from its donor to another atom."""
+    limit = math.cos(math.radians(config["MAX_HBOND_ANGLE_DEG"]))
+    lengths = math.sqrt(to_h.dot(to_h)) * math.sqrt(to_partner.dot(to_partner))
+    return float(to_h.dot(to_partner)) >= limit * lengths
+
+
+def _full_hydrogens(info, positions, lattice, pbc, donors):
+    """Fully occupied H on the donor elements: ``(donor, vector to it)`` each."""
+    config = ICE_RULE_CONFIG
+    full = [
+        i
+        for i, symbol in enumerate(info.symbols)
+        if symbol in _HYDROGEN
+        and info.occupancies[i] >= 1.0 - PARTIAL_OCCUPANCY_TOLERANCE
+    ]
+    if not full or not donors:
+        return {}, {}
+    atoms = [i for i, s in enumerate(info.symbols) if s in config["DONOR_ELEMENTS"]]
+    index = full + atoms
+    owner: dict[int, tuple[float, int, np.ndarray]] = {}
+    for image in iter_neighbor_images(
+        positions[index], lattice, pbc, config["MAX_DONOR_H"]
+    ):
+        for a, b, sign in ((image.first, image.second, 1), (image.second, image.first, -1)):
+            if a < len(full) <= b and image.distance >= config["MIN_DONOR_H"]:
+                h = index[a]
+                if h not in owner or image.distance < owner[h][0]:
+                    step = (
+                        positions[index[image.second]]
+                        + np.asarray(image.shift) @ lattice
+                        - positions[index[image.first]]
+                    )
+                    owner[h] = (image.distance, index[b], sign * step)
+    return (
+        {h: donor for h, (_d, donor, _v) in owner.items()},
+        {h: v for h, (_d, _donor, v) in owner.items()},
+    )
+
+
+def _blocked_by_full(config, positions, lattice, pbc, donor_of, to_donor, full_of, full_to):
+    """Partial H sites whose hydrogen bond a full H of the other end holds."""
+    if not full_of or not donor_of:
+        return set()
+    partial, full = sorted(donor_of), sorted(full_of)
+    index = partial + full
+    blocked = set()
+    reach = max(config["SHARED_BOND_H_H"], config["MAX_ALIGNED_H_H"])
+    for image in iter_neighbor_images(positions[index], lattice, pbc, reach):
+        a, b, sign = image.first, image.second, 1
+        if a >= len(partial):
+            a, b, sign = b, a, -1
+        if not a < len(partial) <= b:
+            continue
+        h, other = index[a], index[b]
+        if donor_of[h] == full_of[other]:
+            # On one donor at an acute angle: one H seen twice.
+            u, v = -to_donor[h], -full_to[other]
+            limit = math.radians(DISORDER_CONFIG["OCCUPANCY_MIN_SIMULTANEOUS_ANGLE_DEG"])
+            if u @ v > math.cos(limit) * np.linalg.norm(u) * np.linalg.norm(v):
+                blocked.add(h)
+            continue
+        step = sign * (
+            positions[index[image.second]]
+            + np.asarray(image.shift) @ lattice
+            - positions[index[image.first]]
+        )
+        between = step + full_to[other] - to_donor[h]
+        length = float(np.linalg.norm(between))
+        if config["MIN_DONOR_DONOR"] <= length <= config["MAX_DONOR_DONOR"] and (
+            image.distance < config["SHARED_BOND_H_H"]
+            or _aligned(-to_donor[h], between, config)
+            and _aligned(-full_to[other], -between, config)
+        ):
+            blocked.add(h)
+    return blocked
 
 
 def find_hydrogen_bond_networks(
@@ -184,7 +228,12 @@ def find_hydrogen_bond_networks(
     # The longest contact read below; donor-donor distances are built from
     # the vectors to the donors.
     radius = np.nextafter(
-        max(config["MAX_DONOR_H"], config["SHARED_BOND_H_H"], config["CLASH_H_H"]),
+        max(
+            config["MAX_DONOR_H"],
+            config["SHARED_BOND_H_H"],
+            config["CLASH_H_H"],
+            config["MAX_ALIGNED_H_H"],
+        ),
         np.inf,
     )
     # Every pair used below has a partly occupied H.
@@ -218,6 +267,8 @@ def find_hydrogen_bond_networks(
                 continue
             if h not in nearest or image.distance < nearest[h][0]:
                 nearest[h] = (image.distance, other, sign * vector(image))
+    # Heavy atoms beside each donor, to read what a PART is about.
+    neighbours: dict[int, set[int]] = {}
     donor_of, to_donor = {}, {}
     for h, (_, donor, offset) in nearest.items():
         if info.symbols[donor] in config["DONOR_ELEMENTS"] and not partial[donor]:
@@ -227,6 +278,19 @@ def find_hydrogen_bond_networks(
     by_donor: dict[int, list[int]] = {}
     for h in sorted(donor_of):
         by_donor.setdefault(donor_of[h], []).append(h)
+    if any(info.disorder_groups[h] for h in donor_of):
+        heavy = [i for i, h in enumerate(hydrogen) if not h]
+        for donor in by_donor:
+            delta = info.frac_coords[heavy] - info.frac_coords[donor]
+            delta = delta - np.round(delta) * np.asarray(pbc, dtype=float)
+            close = np.linalg.norm(delta @ lattice, axis=1) < config["MAX_DONOR_NEIGHBOUR"]
+            neighbours[donor] = {heavy[k] for k in np.flatnonzero(close)} - {donor}
+
+    # Full H of the same donors: they hold their bond, and nothing else can.
+    full_of, full_to = _full_hydrogens(info, positions, lattice, pbc, set(by_donor))
+    blocked = _blocked_by_full(
+        config, positions, lattice, pbc, donor_of, to_donor, full_of, full_to
+    )
 
     bonds, exclusions = set(), set()
     shared_h, clash_h = config["SHARED_BOND_H_H"], config["CLASH_H_H"]
@@ -236,12 +300,15 @@ def find_hydrogen_bond_networks(
         if a == b or a not in donor_of or b not in donor_of:
             continue
         pair = (min(a, b), max(a, b))
-        if image.distance < shared_h:
-            between = vector(image) + to_donor[b] - to_donor[a]
-            # np.linalg.norm of one vector, without its overhead
-            if closest <= math.sqrt(between.dot(between)) <= farthest:
-                bonds.add(pair)
-                exclusions.add(pair)
+        between = vector(image) + to_donor[b] - to_donor[a]
+        # np.linalg.norm of one vector, without its overhead
+        if closest <= math.sqrt(between.dot(between)) <= farthest and (
+            image.distance < shared_h
+            or _aligned(-to_donor[a], between, config)
+            and _aligned(-to_donor[b], -between, config)
+        ):
+            bonds.add(pair)
+            exclusions.add(pair)
         if image.distance < clash_h and donor_of[a] != donor_of[b]:
             exclusions.add(pair)
     # Two positions on one donor at an acute angle are alternatives.
@@ -260,11 +327,11 @@ def find_hydrogen_bond_networks(
     for group in by_donor.values():
         graph.add_edges_from(zip(group, group[1:]))
 
-    problems = _part_conflicts(info, by_donor, bonds)
+    problems = _part_conflicts(info, by_donor, neighbours)
     networks, skipped = [], []
     for component in sorted(nx.connected_components(graph), key=min):
         shared = sorted(p for p in bonds if p[0] in component)
-        if not shared:
+        if not shared and not blocked & component:
             continue
         sites = tuple(sorted(component))
         donors = tuple(donor_of[h] for h in sites)
@@ -285,7 +352,7 @@ def find_hydrogen_bond_networks(
                 "a whole number of H (occupancies do not add up to an integer)"
             )
             continue
-        networks.append(
+        network = (
             HydrogenBondNetwork(
                 sites=sites,
                 donors=donors,
@@ -293,8 +360,18 @@ def find_hydrogen_bond_networks(
                 counts=tuple(counts),
                 bonds=tuple(shared),
                 exclusions=tuple(sorted(p for p in exclusions if p[0] in component)),
+                blocked=tuple(sorted(blocked & component)),
             )
         )
+        if network.blocked and not _flow_feasible(network):
+            skipped.append(
+                "fully occupied H already hold bonds that partly occupied H need, "
+                "so the file itself puts two H on one hydrogen bond"
+            )
+            network = replace(network, blocked=())
+            if not shared:
+                continue
+        networks.append(network)
     return networks, skipped
 
 
@@ -325,9 +402,12 @@ def _flow_feasible(network: HydrogenBondNetwork) -> bool:
     """
     group = _disjoint_groups(network)
     flow = nx.DiGraph()
+    flow.add_nodes_from(("source", "sink"))
     for donor, count in network.counts:
         flow.add_edge("source", ("donor", donor), capacity=count)
     for site, donor in zip(network.sites, network.donors):
+        if site in network.blocked:
+            continue
         bond = ("bond", group[site])
         previous = flow.get_edge_data(("donor", donor), bond, {"capacity": 0})
         flow.add_edge(("donor", donor), bond, capacity=previous["capacity"] + 1)
@@ -453,7 +533,8 @@ def _search(
         return
     if spare < 0:
         return
-    start = [item for d in range(len(need)) for item in forced(d)]
+    start = [(local[site], 0) for site in network.blocked]
+    start += [item for d in range(len(need)) for item in forced(d)]
     if not spare:
         start += [item for g in range(len(grouped)) for item in last_open(g)]
     if not propagate(start):
