@@ -61,6 +61,7 @@ from typing import List, Optional
 
 import numpy as np
 
+from ...utils._progress import monitored
 from ...compat.atoms import _complete_cell
 from ...constants.config import (
     DISORDER_GROUPING_CONFIG as CONFIG,
@@ -232,6 +233,7 @@ class _Site:
     site_symmetry_order: int
 
 
+@monitored("Grouping alternative sites")
 def group_disorder(
     structure,
     *,

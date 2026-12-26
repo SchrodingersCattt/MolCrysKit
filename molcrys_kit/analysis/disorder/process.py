@@ -6,6 +6,7 @@ Phase 1 (Data Extraction) -> Phase 2 (Graph Building) -> Phase 3 (Structure Gene
 """
 
 from typing import List, Optional, Tuple, Union
+from ...utils._progress import monitored, progress
 from ...structures.crystal import MolecularCrystal
 from .graph import DisorderGraphBuilder
 from .solver import DisorderSolver
@@ -32,7 +33,7 @@ def generate_ordered_replicas_from_disordered_sites(
     Process a disordered structure through the full disorder handling pipeline.
 
     Proton-disordered hydrogen-bond networks (ice, hydrates, hydroxyl rings:
-    partially occupied H without disorder groups near both ends of O-H...O
+    partially occupied H near both ends of O-H...O
     contacts) are ordered under the ice rules, see
     :mod:`molcrys_kit.analysis.disorder.ice_rules`.  For them ``random`` and
     ``enumerate`` return distinct orderings, ``coupled`` does not apply to the
@@ -119,74 +120,78 @@ def generate_ordered_replicas_from_disordered_sites(
         If neither ``filepath`` nor ``crystal`` is provided, or if both
         are provided simultaneously.
     """
-    if crystal is not None and filepath is not None:
-        raise ValueError(
-            "'filepath' and 'crystal' are mutually exclusive — "
-            "provide one or the other, not both."
+    with monitored("Reading disorder sites"):
+        if crystal is not None and filepath is not None:
+            raise ValueError(
+                "'filepath' and 'crystal' are mutually exclusive — "
+                "provide one or the other, not both."
+            )
+
+        if crystal is not None:
+            # --- in-memory path: reconstruct DisorderInfo from crystal arrays ---
+            info = DisorderInfo.from_crystal(crystal)
+            lattice_matrix = info.lattice_matrix
+        elif filepath is not None:
+            # --- CIF path (backward compatible) ---
+            info = scan_cif_disorder(filepath)
+            lattice_matrix = info.lattice_matrix
+            if lattice_matrix is None:
+                # Fallback: parse lattice via pymatgen (should not happen with
+                # updated scan_cif_disorder, but keeps backward compat).
+                parser = _pymatgen_cif_parser(filepath)
+                structure = parser.parse_structures()[0]
+                lattice_matrix = structure.lattice.matrix
+        else:
+            raise ValueError(
+                "Either 'filepath' (CIF path) or 'crystal' (MolecularCrystal) "
+                "must be provided."
+            )
+
+        # Named in warnings about the returned replicas.
+        info.source_name = str(filepath) if filepath is not None else None
+
+        if method == "random":
+            # Resolve once so that both solver paths record the same seed.
+            random_seed = resolve_random_seed(random_seed)
+
+        # Proton-disordered hydrogen-bond networks (ice rules) have their own
+        # exact solver; None means there is none and nothing below changes.
+        progress("Checking proton networks")
+        ordered = order_hydrogen_bond_networks(
+            info,
+            lattice_matrix,
+            num_structures=generate_count,
+            method=method,
+            random_seed=random_seed,
+            return_kept_indices=return_kept_indices,
+            coupled=coupled,
+            independent_assemblies=independent_assemblies,
+            strict_formula=strict_formula,
+            symmetry_audit=symmetry_audit,
+            symmetry_consistent=symmetry_consistent,
+        )
+        if ordered is not None:
+            return ordered
+
+        # Phase 2: Build exclusion graph
+        progress(f"Building conflicts for {len(info.labels)} sites")
+        builder = DisorderGraphBuilder(
+            info, lattice_matrix, coupled=coupled,
+            independent_assemblies=independent_assemblies,
+        )
+        graph = builder.build()
+
+        # Phase 3: Generate ordered structures
+        progress("Selecting disorder alternatives")
+        solver = DisorderSolver(info, graph, lattice_matrix, coupled=coupled)
+        results = solver.solve(
+            num_structures=generate_count,
+            method=method,
+            random_seed=random_seed,
+            return_kept_indices=return_kept_indices,
+            strict_formula=strict_formula,
+            symmetry_audit=symmetry_audit,
+            symmetry_consistent=symmetry_consistent,
         )
 
-    if crystal is not None:
-        # --- in-memory path: reconstruct DisorderInfo from crystal arrays ---
-        info = DisorderInfo.from_crystal(crystal)
-        lattice_matrix = info.lattice_matrix
-    elif filepath is not None:
-        # --- CIF path (backward compatible) ---
-        info = scan_cif_disorder(filepath)
-        lattice_matrix = info.lattice_matrix
-        if lattice_matrix is None:
-            # Fallback: parse lattice via pymatgen (should not happen with
-            # updated scan_cif_disorder, but keeps backward compat).
-            parser = _pymatgen_cif_parser(filepath)
-            structure = parser.parse_structures()[0]
-            lattice_matrix = structure.lattice.matrix
-    else:
-        raise ValueError(
-            "Either 'filepath' (CIF path) or 'crystal' (MolecularCrystal) "
-            "must be provided."
-        )
-
-    # Named in warnings about the returned replicas.
-    info.source_name = str(filepath) if filepath is not None else None
-
-    if method == "random":
-        # Resolve once so that both solver paths record the same seed.
-        random_seed = resolve_random_seed(random_seed)
-
-    # Proton-disordered hydrogen-bond networks (ice rules) have their own
-    # exact solver; None means there is none and nothing below changes.
-    ordered = order_hydrogen_bond_networks(
-        info,
-        lattice_matrix,
-        num_structures=generate_count,
-        method=method,
-        random_seed=random_seed,
-        return_kept_indices=return_kept_indices,
-        coupled=coupled,
-        independent_assemblies=independent_assemblies,
-        strict_formula=strict_formula,
-        symmetry_audit=symmetry_audit,
-        symmetry_consistent=symmetry_consistent,
-    )
-    if ordered is not None:
-        return ordered
-
-    # Phase 2: Build exclusion graph
-    builder = DisorderGraphBuilder(
-        info, lattice_matrix, coupled=coupled,
-        independent_assemblies=independent_assemblies,
-    )
-    graph = builder.build()
-
-    # Phase 3: Generate ordered structures
-    solver = DisorderSolver(info, graph, lattice_matrix, coupled=coupled)
-    results = solver.solve(
-        num_structures=generate_count,
-        method=method,
-        random_seed=random_seed,
-        return_kept_indices=return_kept_indices,
-        strict_formula=strict_formula,
-        symmetry_audit=symmetry_audit,
-        symmetry_consistent=symmetry_consistent,
-    )
-
-    return results
+        return results

@@ -293,7 +293,12 @@ ICE_RULE_CONFIG = {
 }
 
 
+# Minimum time between progress reports, including before the first one.
+PROGRESS_INTERVAL_SECONDS = 10
+
 DISORDER_CONFIG = {
+    "MIN_REPLICA_CONTACT_A": 0.65,  # existing random acceptance floor
+
     "SYMMETRY_SITE_RADIUS": 3.75,  # Maximum distance (in Angstroms) to consider symmetry-generated
     # atoms as competing for the same physical site
     "VALENCE_PRESCREEN_THRESHOLD": 1.95,  # Tightened to exclude salt interactions

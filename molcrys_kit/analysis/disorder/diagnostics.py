@@ -57,10 +57,10 @@ class ReplicaInputWarning(UnresolvedDisorderWarning):
 
 
 class ReplicaGeometryWarning(ReplicaCompositionWarning):
-    """Partly occupied atoms of one molecule are not at the listed distances.
+    """Atoms overlap, or a replica disagrees with the listed geometry.
 
-    Orientations were mixed, or a clean-up distorted the molecule.  Stored as
-    ``disorder_provenance.geometry_findings``, with ``check == "geometry"``.
+    Stored in ``disorder_provenance.geometry_findings``. An overlap can
+    involve two fully occupied sites or a periodic image.
     """
 
 

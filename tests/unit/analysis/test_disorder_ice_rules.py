@@ -330,3 +330,48 @@ def test_validators_reject_rule_breaking_fillings():
     assert not networks[0].is_valid(networks[0].sites)  # every bond twice
     assert not networks[0].is_valid(())  # no donor has its H
     assert _doubly_filled(ICE_IH, range(len(info.labels))) > 0
+
+
+@pytest.mark.parametrize("assembly", [True, False])
+def test_part_only_ice(tmp_path, assembly):
+    path = os.path.join(DATA, "synthetic_ice_part.cif")
+    if not assembly:
+        length, sites = _ice_ic_sites()
+        path = _write_p1(tmp_path / "local.cif", length, [
+            (s + str(i), s, xyz, occ, 1 + i % 2 if s == "H" else 0)
+            for i, (_, s, xyz, occ, _) in enumerate(sites)
+        ])
+    kwargs = dict(method="random", random_seed=42, generate_count=4,
+                  return_kept_indices=True)
+    results = generate(path, **kwargs)
+    assert [k for _, k in results] == [k for _, k in generate(path, **kwargs)]
+    assert len(results) == 4
+    for crystal, kept in results:
+        assert _hydrogens_per_oxygen(crystal) == [2] * 8
+        assert _doubly_filled(path, kept) == 0
+        assert set(range(8)) <= set(kept)
+        assert any("ice rules" in n for n in crystal.disorder_provenance.notes)
+
+
+@pytest.mark.parametrize("kind,reason", [
+    ("heavy", "heavy atoms"), ("coupled", "couples"), ("single", "two positive"),
+    ("fractional", "complementary"),
+])
+def test_part_incompatible_warns(kind, reason):
+    info = scan_cif_disorder(os.path.join(DATA, "synthetic_ice_part.cif"))
+    if kind == "heavy":
+        info.assemblies[0] = "A0"
+        info.disorder_groups[0] = 1
+    elif kind == "coupled":
+        info.assemblies[10:12] = ["A0", "A0"]
+    elif kind == "single":
+        info.disorder_groups[9] = 1
+    else:
+        info.occupancies[9] = 0.1
+    with pytest.warns(UnresolvedDisorderWarning, match=reason):
+        assert ice_rules.order_hydrogen_bond_networks(
+            info, info.lattice_matrix, num_structures=1, method="optimal",
+            random_seed=None, return_kept_indices=False, coupled=False,
+            independent_assemblies=False, strict_formula=False,
+            symmetry_audit=False, symmetry_consistent=False,
+        ) is None

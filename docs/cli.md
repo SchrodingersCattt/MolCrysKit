@@ -226,6 +226,12 @@ mck operate disorder-supercell structure.cif -o supercell.cif \
   --replica-index 0 --replica-index 1 --replica-index 2 --replica-index 3
 ```
 
+Long CIF reads and disorder calculations report their stage and elapsed time
+on stderr every ten seconds. Use `mck --quiet` to suppress progress.
+`mck operate disorder` warns about unresolved overlaps on stderr and includes
+the contact details in `geometry_findings` with `--report`. See
+[disorder integrity](disorder-integrity.md) for the ice and PART rules.
+
 `mck operate disorder` reports replicas that retain partial occupancy.
 Warnings, JSON `replica_index` values, and `_replica{idx}` filenames all use
 the same 0-based index. When using `--report`, read each replica's

@@ -88,6 +88,7 @@ def _strain(centre, sites, fixed, repulsion, k):
                 )
         return total
 
+    term.dependencies = sites if centre is None else [centre, *sites]
     return term
 
 

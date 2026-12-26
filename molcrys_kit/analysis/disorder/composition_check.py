@@ -245,9 +245,7 @@ class CompositionCheck:
         """Ordered non-metal centres with partly occupied covalent neighbours."""
         info = self.info
         occupancy = info.occupancies
-        covalent = [
-            i for i, s in enumerate(info.symbols) if not is_metal_element(s)
-        ]
+        covalent = [i for i, s in enumerate(info.symbols) if not is_metal_element(s)]
         partial = {i for i in covalent if occupancy[i] < _FULL}
         centres = []
         if not partial:
@@ -310,7 +308,9 @@ class CompositionCheck:
                     "check": "molecule",
                     "cause": RESOLVER,
                     "molecule": formula,
-                    "atoms": [] if labels is None else [str(x) for x in labels[:_SHOWN]],
+                    "atoms": []
+                    if labels is None
+                    else [str(x) for x in labels[:_SHOWN]],
                     "count": len(group),
                     "missing": self._missing(group[0]),
                 }
@@ -368,7 +368,9 @@ class CompositionCheck:
                     "check": "hydrogen",
                     "cause": RESOLVER,
                     "molecule": formula,
-                    "atoms": [] if labels is None else [str(x) for x in labels[:_SHOWN]],
+                    "atoms": []
+                    if labels is None
+                    else [str(x) for x in labels[:_SHOWN]],
                     "count": len(group),
                 }
             )
@@ -396,7 +398,9 @@ class CompositionCheck:
                     "check": "element",
                     "cause": RESOLVER,
                     "element": symbol,
-                    "expected": int(np.floor(total) if have < total else np.ceil(total)),
+                    "expected": int(
+                        np.floor(total) if have < total else np.ceil(total)
+                    ),
                     "found": have,
                     "occupancy_sum": round(total, 3),
                 }
@@ -510,8 +514,8 @@ class CompositionCheck:
                 finding["cause"] = INCOMPLETE
                 finding["alone"] = True
 
-    def _lost_full_sites(self, kept) -> list[dict]:
-        """Full non-H sites left out although nothing kept takes their place.
+    def _lost_full_sites(self, kept, *, final=False) -> list[dict]:
+        """Full sites left out without a replacement. Include H on final output.
 
         Sites of one PART and symmetry operation are one image: it is accounted
         for if any of them overlaps a kept site or excludes one of another PART.
@@ -519,6 +523,15 @@ class CompositionCheck:
         info, graph = self.info, self.solver.graph
         heavy = [i for i, s in enumerate(self.symbols) if s != "H"]
         left = [i for i in heavy if i not in kept and info.occupancies[i] >= _FULL]
+        if final:
+            # Group zero makes no alternative claim. Even if a conflicting
+            # neighbour was kept, dropping such a site merits a warning.
+            # Include ordered H, without changing how candidates are ranked.
+            left.extend(
+                i
+                for i, s in enumerate(self.symbols)
+                if s == "H" and i not in kept and info.occupancies[i] >= _FULL
+            )
         if not left:
             return []
         there = [i for i in heavy if i in kept]
@@ -526,16 +539,23 @@ class CompositionCheck:
         images: dict[tuple, list[int]] = {}
         for i in left:
             operation = operations[i] if operations else 0
-            images.setdefault((parts[i], info.assemblies[i], operation), []).append(i)
+            assembly = info.assemblies[i] if info.assemblies else ""
+            images.setdefault((parts[i], assembly, operation), []).append(i)
 
         def replaced(i):
+            if final and not parts[i]:
+                return False
             if graph.has_node(i) and any(
                 j in kept and parts[j] != parts[i] for j in graph.neighbors(i)
             ):
                 return True
-            return bool(there) and (
-                min(self.solver._minimum_image_distances(i, there))
-                < DISORDER_CONFIG["SHORTEST_HEAVY_BOND_A"]
+            return (
+                self.symbols[i] != "H"
+                and bool(there)
+                and (
+                    min(self.solver._minimum_image_distances(i, there))
+                    < DISORDER_CONFIG["SHORTEST_HEAVY_BOND_A"]
+                )
             )
 
         lost = [
@@ -556,11 +576,11 @@ class CompositionCheck:
             }
         ]
 
-    def findings(self, kept) -> list[dict]:
+    def findings(self, kept, *, final=False) -> list[dict]:
         """Count disagreements between one replica and the input, as plain data."""
         info = self.info
         kept = set(kept)
-        found = self._lost_full_sites(kept)
+        found = self._lost_full_sites(kept, final=final)
         if not self.partial:
             return found
 
@@ -685,7 +705,7 @@ _JOINED = {
 
 
 _IMPOSSIBLE = {
-    "overlap": "atoms are closer than any bond",
+    "overlap": "atom overlap, atoms are closer than any bond",
     "narrow_angle": "two ligands of one atom are at an angle no two neighbours make",
 }
 
@@ -706,6 +726,12 @@ def describe(finding: dict) -> str:
             f"resolver mixed or distorted orientations: {finding['count']} pair(s) of partly "
             f"occupied atoms are not at the listed distance, e.g. {first}-{second} "
             f"at {finding['found']} A, listed {finding['expected']} A"
+        )
+    if finding["check"] == "overlap" and "distance" in finding:
+        first, second = finding["atoms"]
+        return (
+            f"unresolved atom overlap: {first}-{second} at {finding['distance']:.4f} A "
+            f"(image {finding['image']}, {finding['count']} short contact(s))"
         )
     if finding["check"] in _IMPOSSIBLE:
         first, second = finding["atoms"]
@@ -810,7 +836,7 @@ def summarise(info, per_replica: list[list[dict]]) -> str:
         for finding in findings:
             where.setdefault(describe(finding), []).append(index)
     parts = []
-    for text, replicas in list(where.items())[:_SHOWN * 2]:
+    for text, replicas in list(where.items())[: _SHOWN * 2]:
         shown = ", ".join(map(str, replicas[:_SHOWN]))
         shown += ", ..." if len(replicas) > _SHOWN else ""
         noun = "replica" if len(replicas) == 1 else "replicas"
