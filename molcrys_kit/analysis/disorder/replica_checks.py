@@ -11,7 +11,8 @@ from collections import defaultdict
 
 import numpy as np
 
-from ...constants.config import DISORDER_GROUPING_CONFIG as CONFIG
+from ...constants.config import DISORDER_CONFIG, DISORDER_GROUPING_CONFIG as CONFIG
+from ...geometry.neighbors import iter_neighbor_images
 from .orientations import _HYDROGEN, _Geometry
 
 # Occupancies further apart than this belong to different alternatives; sites
@@ -22,6 +23,52 @@ _SAME_ATOM_A = 1.1
 _SAME_PLACE_A = 0.3
 # Closer than any bond with an H.
 _H_CONTACT_A = 0.6
+
+
+def final_contacts(info, lattice, kept):
+    """Check the selected coordinates, including full sites and periodic images.
+
+    Independent of candidate ranking. In particular the ice solver combines
+    two selections whose mutual contacts have never been tested.
+    """
+    positions = np.asarray(info.frac_coords)[list(kept)] @ lattice
+    pbc = info.pbc if info.pbc is not None else (True, True, True)
+    cutoff = DISORDER_CONFIG["MIN_REPLICA_CONTACT_A"]
+    geometry = _Geometry(info, lattice, info.frac_coords)
+    # Keep the existing radius criterion for heavy sites. The universal
+    # contact floor also covers hydrogen, metals and exact coincidences.
+    largest = max(
+        (geometry.radius[i] for i in kept if info.symbols[i] not in _HYDROGEN),
+        default=0.0,
+    )
+    reach = max(cutoff, 2 * CONFIG["CLASH_FRACTION"] * largest)
+    closest = None
+    count = 0
+    for pair in iter_neighbor_images(positions, lattice, pbc, reach):
+        i, j = kept[pair.first], kept[pair.second]
+        if pair.distance >= cutoff and (
+            info.symbols[i] in _HYDROGEN
+            or info.symbols[j] in _HYDROGEN
+            or not geometry.overlap(i, j, pair.distance)
+        ):
+            continue
+        count += 1
+        if closest is None or pair.distance < closest.distance:
+            closest = pair
+    if closest is None:
+        return []
+    return [
+        {
+            "check": "overlap",
+            "cause": "resolver",
+            "atoms": [
+                str(info.labels[kept[i]]) for i in (closest.first, closest.second)
+            ],
+            "count": count,
+            "distance": float(closest.distance),
+            "image": list(map(int, closest.shift)),
+        }
+    ]
 
 
 def connectivity_findings(info, lattice, frac, kept) -> list[dict]:
@@ -161,9 +208,7 @@ def _unlisted(info, geometry, partners) -> list[tuple[int, int]]:
             ):
                 continue
             pair = (info.labels[i], info.labels[j])
-            if set(pair) <= covered and not (
-                joined(i, j) or joined(j, i)
-            ):
+            if set(pair) <= covered and not (joined(i, j) or joined(j, i)):
                 wrong.append((i, j))
     return wrong
 

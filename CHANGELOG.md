@@ -9,6 +9,15 @@
   occupancies make them whole; a solid solution is drawn position by position,
   and `optimal` returns a representative cell with a note saying so.
 
+## 0.11.1 - 2026-12-25
+
+### Fixed
+
+- Disorder resolution of high-symmetry cells with thousands of partly occupied sites is 2 to 5 times faster than in 0.11.0, with the same result. `mck io info` and `mck io molecules` are faster on such cells too.
+- Ice rules also apply to H sites with PART numbers, where these only restate the two positions of one proton. Otherwise a warning gives the reason.
+- Returned replicas are checked for overlapping atoms, including periodic images and fully occupied sites, and a warning names the closest pair.
+- Long disorder calculations report their stage on stderr.
+
 ## 0.11.0 - 2026-12-25
 
 ### Changed

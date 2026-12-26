@@ -20,13 +20,10 @@ from itertools import combinations, product
 from types import SimpleNamespace
 from typing import List, Optional, Tuple
 
-logger = logging.getLogger(__name__)
-
 try:
     from ase import Atoms
-    from ase.geometry import get_distances
 except ImportError:  # phone / minimal install
-    from ...compat.atoms import Atoms, get_distances
+    from ...compat.atoms import Atoms
 
 from ...structures.crystal import MolecularCrystal
 from .info import DisorderInfo
@@ -59,7 +56,7 @@ from .composition_check import (
     summarise,
 )
 from .orientations import geometry_findings, listed_geometry
-from .replica_checks import connectivity_findings
+from .replica_checks import connectivity_findings, final_contacts
 from .units import mixed_places
 from . import substitution
 from . import whole_cell
@@ -90,6 +87,9 @@ from ...constants.config import (
 )
 from ...analysis.interactions.bonding import get_bonding_threshold
 from ...analysis.formula_moiety import parse_moiety_string
+
+
+logger = logging.getLogger(__name__)
 
 
 def _symmetry_consistent_failure(statuses: list[bool | None], notes: list[str]) -> str:
@@ -134,6 +134,62 @@ def _is_integral_count(value: float, *, tolerance: float = 1e-9) -> bool:
 
 # Above this many combinations of places a component keeps its own list.
 _MAX_PLACE_CHOICES = 4096
+
+
+def _independent_sets(component):
+    """Iterative Bron–Kerbosch on the implicit compatibility graph.
+
+    Match NetworkX find_cliques pivot ties, set operations and branch order:
+    a capped scan depends on that prefix. Count pivot non-neighbours with
+    bit masks and build compatibility sets only for visited groups. This
+    avoids creating a second, often nearly complete NetworkX graph.
+    """
+    nodes = list(component)
+    if not nodes:
+        return
+    bits = {u: 1 << i for i, u in enumerate(nodes)}
+    blocked = {
+        u: bits[u] | sum(bits[v] for v in component[u])
+        for u in nodes
+    }
+    compatible = {}
+
+    def neighbours(u):
+        if u not in compatible:
+            row = component[u]
+            compatible[u] = {v for v in nodes if v != u and v not in row}
+        return compatible[u]
+
+    def branches(active, candidates):
+        mask = sum(map(bits.__getitem__, candidates))
+        pivot = min(active, key=lambda u: (mask & blocked[u]).bit_count())
+        return candidates - neighbours(pivot)
+
+    candidates = set(iter(nodes))
+    active = candidates.copy()
+    remaining = branches(active, candidates)
+    stack = []
+    chosen = []
+    while True:
+        if not remaining:
+            if not stack:
+                return
+            active, candidates, remaining = stack.pop()
+            chosen.pop()
+            continue
+        u = remaining.pop()
+        candidates.remove(u)
+        row = neighbours(u)
+        child = active & row
+        if not child:
+            yield [*chosen, u]
+        else:
+            pending = candidates & row
+            if pending:
+                stack.append((active, candidates, remaining))
+                chosen.append(u)
+                active, candidates = child, pending
+                remaining = branches(active, candidates)
 
 
 class DisorderSolver:
@@ -293,10 +349,6 @@ class DisorderSolver:
                     # Multiple independent sites with no conflicts: use
                     # asym_id-aware clustering to split by site while keeping
                     # symop copies together.
-                    group_coords = self.info.frac_coords[group_atoms]
-                    cart_coords = np.dot(group_coords, self.lattice)
-                    _pbc = getattr(self.info, "pbc", None)
-                    _pbc = _pbc if _pbc is not None else (True, True, True)
                     temp_graph = nx.Graph()
                     temp_graph.add_nodes_from(range(len(group_atoms)))
                     # Connect same-asym_id atoms (symop copies of same site)
@@ -311,7 +363,7 @@ class DisorderSolver:
                             temp_graph.add_edge(bucket[k], bucket[k + 1])
                     # Connect bonded atoms
                     temp_graph.add_edges_from(
-                        self._bonded_pairs(group_atoms, cart_coords)
+                        self._bonded_pairs(group_atoms)
                     )
                     # Each connected component becomes a rigid body
                     for comp in nx.connected_components(temp_graph):
@@ -321,16 +373,12 @@ class DisorderSolver:
                 # There are internal conflicts: use spatial clustering to split into
                 # sub-groups (connected components), then check each sub-group.
                 # Build a temporary distance graph
-                group_coords = self.info.frac_coords[group_atoms]
-                cart_coords = np.dot(group_coords, self.lattice)
-
-                # Create a temporary graph for clustering
                 temp_graph = nx.Graph()
                 temp_graph.add_nodes_from(range(len(group_atoms)))
 
                 # Connect atoms based on bonding thresholds calculated from atomic radii
                 # This keeps molecules (like ClO4 or Methylammonium) together as rigid bodies
-                temp_graph.add_edges_from(self._bonded_pairs(group_atoms, cart_coords))
+                temp_graph.add_edges_from(self._bonded_pairs(group_atoms))
 
                 # Find connected components (potential "Rigid Bodies")
                 components = list(nx.connected_components(temp_graph))
@@ -379,28 +427,17 @@ class DisorderSolver:
         # Step 3: the alternatives of the site grouping are chosen whole.
         self._keep_units_whole()
 
-    def _bonded_pairs(self, atoms: list, cart_coords: np.ndarray):
-        """``(i, j)``, ``i < j``, of the ``atoms`` within bonding distance.
-
-        A few rows of distances at a time: ASE holds 28 images of every pair
-        of a skewed cell at once, several GB for a group of 2000 sites.
-        """
-        pbc = getattr(self.info, "pbc", None)
-        pbc = pbc if pbc is not None else (True, True, True)
+    def _bonded_pairs(self, atoms: list):
+        """Local indices within bonding distance, using screened exact images."""
         members = np.asarray(atoms, dtype=int)
-        step = max(1, 20_000 // len(atoms))
-        for start in range(0, len(atoms) - 1, step):
-            rows = get_distances(
-                cart_coords[start : start + step],
-                cart_coords[start:],
-                cell=self.lattice,
-                pbc=pbc,
-            )[1]
-            for k, row in enumerate(rows):
-                i = start + k
-                limits = self._bond_limits(atoms[i])[members[i + 1 :]]
-                for j in np.flatnonzero(row[k + 1 :] < limits).tolist():
-                    yield i, i + 1 + j
+        for i, atom in enumerate(atoms[:-1]):
+            tail = members[i + 1 :]
+            coords = self.info.frac_coords
+            distances = self._distances_within(
+                coords[atom] - coords[tail], self._contact_reach(atom)
+            )
+            for j in np.flatnonzero(distances < self._bond_limits(atom)[tail]).tolist():
+                yield i, i + 1 + j
 
     def _add_body(self, atoms: list) -> None:
         """Add bonded atoms as one rigid body.
@@ -1229,12 +1266,20 @@ class DisorderSolver:
         if component.number_of_nodes() == 0:
             return []
 
-        complement = nx.complement(component)
+        atoms_of = {i: data["atoms"] for i, data in component.nodes(data=True)}
+        weights = {i: data["weight"] for i, data in component.nodes(data=True)}
+        # Equal occupancies are common across a symmetry orbit. Reuse the
+        # same left-to-right sum, including its floating-point rounding.
+        cumulative = None
+        if len(set(weights.values())) == 1:
+            cumulative = [0.0]
+            for weight in weights.values():
+                cumulative.append(cumulative[-1] + weight)
         max_collect = max(max_alts * 64, 256)
         max_scan = max(max_collect * 16, 32768)
         top_alternatives = []
 
-        for seen, clique in enumerate(nx.find_cliques(complement), start=1):
+        for seen, clique in enumerate(_independent_sets(component), start=1):
             if seen > max_scan:
                 search["scan_stopped"] = True
                 logger.warning(
@@ -1245,32 +1290,28 @@ class DisorderSolver:
                     max_collect,
                 )
                 break
-            atoms = []
-            weight = 0.0
-            for group_idx in sorted(clique):
-                group_atoms = group_graph.nodes[group_idx]["atoms"]
-                atoms.extend(group_atoms)
-                weight += group_graph.nodes[group_idx]["weight"]
+            if cumulative is not None:
+                weight = cumulative[len(clique)]
+            else:
+                weight = 0.0
+                for group_idx in sorted(clique):
+                    weight += weights[group_idx]
             if weight <= 0.0:
                 continue
-            atoms_tuple = tuple(sorted(set(atoms)))
-            rank_key = (weight, len(atoms_tuple), atoms_tuple)
-            heap_item = (rank_key, list(atoms_tuple), weight)
+            if len(top_alternatives) == max_collect:
+                search["collection_overflow"] = True
+                if weight < top_alternatives[0][0]:
+                    continue
+            atoms = tuple(sorted(set().union(*map(atoms_of.__getitem__, clique))))
+            rank_key = (weight, len(atoms), atoms)
             if len(top_alternatives) < max_collect:
-                heapq.heappush(top_alternatives, heap_item)
-            elif rank_key > top_alternatives[0][0]:
-                search["collection_overflow"] = True
-                heapq.heapreplace(top_alternatives, heap_item)
-            else:
-                search["collection_overflow"] = True
+                heapq.heappush(top_alternatives, rank_key)
+            elif rank_key > top_alternatives[0]:
+                heapq.heapreplace(top_alternatives, rank_key)
 
-        ranked_alternatives = sorted(
-            ((atoms, weight) for _rank_key, atoms, weight in top_alternatives),
-            key=lambda item: (item[1], len(item[0]), tuple(sorted(item[0]))),
-            reverse=True,
-        )
-        search["cut"] = len(ranked_alternatives) > max_alts
-        return ranked_alternatives[:max_alts]
+        search["cut"] = len(top_alternatives) > max_alts
+        ranked = sorted(top_alternatives, reverse=True)[:max_alts]
+        return [(list(atoms), weight) for weight, _, atoms in ranked]
 
     def _build_decision_alternatives(
         self, max_alts_per_component: Optional[int] = None
@@ -2506,6 +2547,10 @@ class DisorderSolver:
 
     def _postprocess_independent_set(self, independent_set: List[int]) -> List[int]:
         """Apply the standard disorder-cleanup pipeline to one candidate set."""
+        if not self.info.has_disorder:
+            # A short contact in an ordered input is not evidence for which
+            # atom to delete. Retain the sites and diagnose the contact.
+            return list(range(len(self.info.labels)))
         repaired_set = self._repair_motifs_in_set(
             self._restore_full_sites(independent_set)
         )
@@ -2566,7 +2611,7 @@ class DisorderSolver:
         return self._molecule_formulas(independent_set).get("H4N", 0)
 
     def _has_too_close_contact(
-        self, independent_set: List[int], threshold: float = 0.65
+        self, independent_set: List[int], threshold: float = DISORDER_CONFIG["MIN_REPLICA_CONTACT_A"]
     ) -> bool:
         atoms = list(independent_set)
         if len(atoms) < 2:
@@ -3135,7 +3180,7 @@ class DisorderSolver:
         )
 
     def _composition_findings(self, check, independent_set, crystal) -> list[dict]:
-        findings = check.findings(independent_set)
+        findings = check.findings(independent_set, final=True)
         findings += check.mixed_findings(independent_set)
         # Where the formula and the occupancies already disagree, molecules
         # that follow the occupancies are not a second fault.
@@ -3273,6 +3318,9 @@ class DisorderSolver:
                 distorted += connectivity_findings(
                     self.info, self.lattice, self.info.frac_coords, independent_set
                 )
+                contacts = final_contacts(self.info, self.lattice, independent_set)
+                if contacts:
+                    distorted = contacts + [f for f in distorted if f["check"] != "overlap"]
                 per_replica.append(findings)
                 geometry.append(distorted)
                 for known, new in zip((loud, quiet), whole_cell.notes(self)):
@@ -3542,9 +3590,6 @@ class DisorderSolver:
                     )
                 else:
                     dists_h_hvy3 = None
-
-                # Map h_atoms2 index → position in hvy_in_surv for "other heavy" check
-                hvy_set = set(hvy_in_surv)
 
                 incomplete_O = set()
                 h_to_remove = set()

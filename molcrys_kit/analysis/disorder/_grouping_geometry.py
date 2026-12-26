@@ -6,6 +6,7 @@ Private helper of :mod:`molcrys_kit.analysis.disorder.grouping`.
 from __future__ import annotations
 
 from dataclasses import replace
+import math
 
 from itertools import product
 
@@ -124,7 +125,7 @@ class Geometry:
             if j == i:
                 continue
             vector = shared.images[hit] - shared.home[i]
-            distance = float(np.linalg.norm(vector))
+            distance = math.sqrt(vector.dot(vector))
             if j not in table or distance < table[j][1]:
                 table[j] = (vector, distance)
         self.near[i] = table
@@ -140,12 +141,12 @@ class Geometry:
     def angle(self, centre: int, i: int, j: int) -> float:
         """Angle i-centre-j, each end at its image nearest the centre."""
         self.neighbours(centre)
-        u = self.near[centre][i][0]
-        v = self.near[centre][j][0]
-        norm = np.linalg.norm(u) * np.linalg.norm(v)
+        u, a = self.near[centre][i]
+        v, b = self.near[centre][j]
+        norm = a * b
         if norm < 1e-9:
             return 0.0
-        return float(np.degrees(np.arccos(np.clip(np.dot(u, v) / norm, -1.0, 1.0))))
+        return math.degrees(math.acos(max(-1.0, min(1.0, u.dot(v) / norm))))
 
     def find_exclusions(self) -> None:
         members = set(self.pool)

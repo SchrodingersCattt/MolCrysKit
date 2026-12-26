@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import numpy as np
+
 from ...constants.config import DISORDER_GROUPING_CONFIG as CONFIG
 from ._grouping_score import Lengths, strain_terms
 
@@ -183,6 +185,35 @@ def _search(sites, geometry, group, inside, k, budget):
         i: {j: geometry.weight(i, j) for j in geometry.bonded[i] if j in inside}
         for i in group
     }
+
+    def clash_free(colours) -> bool:
+        return all(
+            colours[i] != colours[j]
+            for i in colours
+            for j in geometry.clash[i]
+            if j in colours
+        )
+
+    # Seeds: symmetry image, then label suffix. They only win ties or give the
+    # large-component search a start.
+    seeds = []
+    for tokens in (
+        {i: sites[i].sym_op for i in order},
+        {i: sites[i].label[-1:] for i in order},
+    ):
+        names = sorted(set(tokens.values()), key=str)
+        if len(names) == k:
+            seed = {i: names.index(tokens[i]) for i in order}
+            if clash_free(seed):
+                seeds.append(seed)
+    greedy = None
+    if len(order) > CONFIG["EXACT_LIMIT"]:
+        # No exact search for these classes. Don't build the angular and
+        # bond-length tables until there is a colouring to score.
+        greedy = _greedy(geometry, order, bonds, k)
+        if not seeds and not greedy:
+            return None
+
     acute = [
         (i, j, centre if centre in inside else None)
         for i, j, centre in geometry.acute
@@ -243,7 +274,7 @@ def _search(sites, geometry, group, inside, k, budget):
             if i < j and colours[i] == colours[j]
         )
 
-    def evaluate(colours):
+    def evaluate(colours, changed=None, best_bad=None):
         bad = 0
         gain = -sum(
             term(colours) for n in range(len(order)) for term in strain_at.get(n, ())
@@ -258,26 +289,6 @@ def _search(sites, geometry, group, inside, k, budget):
             )
         return (bad, -round(gain, 6), imbalance(colours), round(crowding(colours), 6))
 
-    def clash_free(colours) -> bool:
-        return all(
-            colours[i] != colours[j]
-            for i in colours
-            for j in geometry.clash[i]
-            if j in colours
-        )
-
-    # Seeds: symmetry image, then label suffix. They only win ties or give the
-    # large-component search a start.
-    seeds = []
-    for tokens in (
-        {i: sites[i].sym_op for i in order},
-        {i: sites[i].label[-1:] for i in order},
-    ):
-        names = sorted(set(tokens.values()), key=str)
-        if len(names) == k:
-            seed = {i: names.index(tokens[i]) for i in order}
-            if clash_free(seed):
-                seeds.append(seed)
     best = None
     for seed in seeds:
         score = evaluate(seed)
@@ -303,7 +314,21 @@ def _search(sites, geometry, group, inside, k, budget):
     else:
         complete = False
     if not complete:
-        greedy = _greedy(geometry, order, bonds, k)
+        if len(order) <= CONFIG["EXACT_LIMIT"]:
+            greedy = _greedy(geometry, order, bonds, k)
+        else:
+            evaluate = _local_evaluator(
+                order,
+                position,
+                geometry,
+                bonds,
+                acute,
+                strain_at,
+                lengths,
+                pairs,
+                k,
+                evaluate,
+            )
         for start in seeds + ([greedy] if greedy else []):
             improved = _improve(geometry, order, k, dict(start), evaluate)
             if best is None or improved[0] < best[0]:
@@ -447,9 +472,97 @@ def _improve(geometry, order, k, colours, evaluate):
                 trial = dict(colours)
                 for a in chain:
                     trial[a] = other if colours[a] == mine else mine
-                trial_score = evaluate(trial)
+                trial_score = evaluate(trial, chain, score[0])
                 if trial_score < score:
                     colours, score, changed = trial, trial_score, True
+                    if hasattr(evaluate, "accept"):
+                        evaluate.accept()
         if not changed:
             break
     return score, colours
+
+
+def _local_evaluator(
+    order, position, geometry, bonds, acute, strain_at, lengths, pairs, k, reference
+):
+    """Score a clash-chain swap without rescoring unaffected neighbourhoods.
+
+    Keep per-term contributions of the last accepted colouring. Bond-length
+    scatter is global, so reduce the selected lengths by element pair using
+    the same sum of squared deviations as Lengths.add. Near a rounding
+    boundary use the original accumulation order.
+    """
+    affected = {i: set() for i in order}
+    terms = []
+    for group in strain_at.values():
+        for term in group:
+            for i in term.dependencies:
+                affected[i].add(len(terms))
+            terms.append(term)
+    strain = [0.0] * len(terms)
+    codes = {}
+    elements = np.array([codes.setdefault(geometry.elem[i], len(codes)) for i in order])
+
+    def indices(items):
+        return np.array([position[i] for i in items], dtype=int)
+
+    left = indices(i for i, _, _ in acute)
+    right = indices(j for _, j, _ in acute)
+    centre = indices(i if c is None else c for i, _, c in acute)
+    edges = [
+        (i, j, w)
+        for i in order
+        for j, w in bonds[i].items()
+        if position[j] < position[i]
+    ]
+    first = indices(i for i, _, _ in edges)
+    second = indices(j for _, j, _ in edges)
+    weights = np.array([w for _, _, w in edges])
+    kinds = {}
+    rows = [row for group in lengths.at.values() for row in group]
+    start = indices(i for i, _, _, _ in rows)
+    end = indices(i if j is None else j for i, j, _, _ in rows)
+    kind = np.array(
+        [kinds.setdefault(key, len(kinds)) for _, _, key, _ in rows], dtype=int
+    )
+    distances = np.array([d for _, _, _, d in rows])
+    pending = {}
+
+    def accept():
+        for n, value in pending.items():
+            strain[n] = value
+
+    def evaluate(colours, changed=None, best_bad=None):
+        c = np.fromiter((colours[i] for i in order), dtype=int, count=len(order))
+        bad = int(np.count_nonzero((c[left] == c[right]) & (c[left] == c[centre])))
+        if best_bad is not None and bad > best_bad:
+            # Lexicographically worse regardless of strain, bonds or balance.
+            return (bad,)
+        touched = (
+            range(len(terms))
+            if changed is None
+            else set().union(*(affected[i] for i in changed))
+        )
+        pending.clear()
+        pending.update((n, terms[n](colours)) for n in touched)
+        energy = sum(strain) + sum(v - strain[n] for n, v in pending.items())
+        if changed is None:
+            accept()
+        selected = c[start] == c[end]
+        d, groups = distances[selected], kind[selected]
+        means = np.bincount(groups, weights=d) / np.maximum(1, np.bincount(groups))
+        scatter = np.sum((d - means[groups]) ** 2)
+        gain = float(
+            weights[c[first] == c[second]].sum()
+            - energy
+            - CONFIG["LENGTH_WEIGHT"] * scatter
+        )
+        # Guard the six-decimal tie break against reduction-order roundoff.
+        if abs(gain - round(gain, 6)) >= 0.4999e-6:
+            return reference(colours)
+        counts = np.bincount(elements * k + c, minlength=len(codes) * k).reshape(-1, k)
+        crowd = sum(w for (i, j), w in pairs.items() if colours[i] == colours[j])
+        return bad, -round(gain, 6), int(np.ptp(counts, axis=1).sum()), round(crowd, 6)
+
+    evaluate.accept = accept
+    return evaluate

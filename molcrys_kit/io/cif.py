@@ -17,6 +17,8 @@ import numpy as np
 import networkx as nx
 from dataclasses import dataclass
 
+from ..utils._progress import monitored
+
 try:
     from pymatgen.io.cif import CifParser
     from pymatgen.core.operations import SymmOp
@@ -2871,6 +2873,7 @@ def scan_cif_disorder(
     )
 
 
+@monitored("Reading crystal and identifying molecules")
 @_collapse_disorder_warnings
 def read_mol_crystal(
     filepath: Optional[str] = None,
@@ -3466,6 +3469,7 @@ def read_mol_crystal(
         pbc,
         formula_moiety=formula_moiety,
         metadata=metadata,
+        _take_ownership=True,  # Freshly identified molecules are local to this read.
     )
     if attach_chemistry:
         from ..chemistry import infer_chemistry

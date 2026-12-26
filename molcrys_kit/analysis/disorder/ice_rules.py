@@ -14,11 +14,11 @@ Pauling):
    of the H sites bonded to it (2 for water, 1 for a hydroxyl).
 
 Detection uses element, occupancy and periodic geometry only.  A *site* is a
-partially occupied H without a disorder group whose nearest non-H atom is a
+partially occupied H whose nearest non-H atom is a
 fully occupied O, N or F.  Two sites on different donors at a donor-donor
 hydrogen-bond distance, with a short H...H distance, share one bond.  Sites
 joined by a donor or an exclusion form a network.  A network is ordered here
-only when it has a shared bond, no site carries a disorder group and every
+only when it has a shared bond, PART labels only restate local alternatives and every
 donor has a whole number of H; anything else stays with the general solver.
 
 The solver is an exact constraint search (propagation and backtracking, with
@@ -53,6 +53,7 @@ from ...geometry.neighbors import iter_neighbor_images
 from .composition_check import CompositionCheck
 from .diagnostics import UnresolvedDisorderWarning, check_valence_completeness
 from .graph import DisorderGraphBuilder
+from .replica_checks import final_contacts
 from .info import DisorderInfo
 from .provenance import resolve_random_seed
 from .solver import DisorderSolver, _symmetry_consistent_failure
@@ -98,6 +99,67 @@ class HydrogenBondNetwork:
 # ---------------------------------------------------------------------------
 # Detection
 # ---------------------------------------------------------------------------
+
+
+def _part_conflicts(info, by_donor, bonds):
+    """Identify labels that cannot safely be replaced by local ice rules.
+
+    A written assembly can describe two ASU rows and their symmetry copies.
+    With no assembly, local numbers can recur on independent bonds. Require
+    one opposite alternative per site, either across a shared bond or on a
+    donor whose two sites jointly carry one H.
+    """
+    groups = info.disorder_groups
+    assemblies = info.assemblies or [""] * len(groups)
+    members = {}
+    for i, group in enumerate(groups):
+        if group:
+            members.setdefault(assemblies[i], set()).add(i)
+    mates = {}
+    for a, b in bonds:
+        mates.setdefault(a, set()).add(b)
+        mates.setdefault(b, set()).add(a)
+    donor_pair = {}
+    for sites in by_donor.values():
+        if len(sites) == 2:
+            a, b = sites
+            donor_pair[a], donor_pair[b] = b, a
+
+    def complementary(a, b):
+        return (
+            b is not None
+            and groups[a] != groups[b]
+            and assemblies[a] == assemblies[b]
+            and abs(info.occupancies[a] + info.occupancies[b] - 1)
+            <= ICE_RULE_CONFIG["OCCUPANCY_SUM_TOLERANCE"]
+        )
+
+    problems = {}
+    for name, indices in members.items():
+        parts = {groups[i] for i in indices}
+        rows = {
+            info.asym_id[i] if info.asym_id and info.asym_id[i] >= 0 else i
+            for i in indices
+        }
+        if any(info.symbols[i] not in _HYDROGEN for i in indices):
+            reason = "the PART assembly also contains heavy atoms"
+        elif len(parts) != 2 or min(parts) <= 0:
+            reason = "PART does not identify two positive H alternatives"
+        elif name and len(rows) != 2:
+            reason = "the PART assembly couples multiple H sites"
+        elif not all(
+            (
+                len(mates.get(i, ())) == 1
+                and all(j in indices and complementary(i, j) for j in mates[i])
+            )
+            or (donor_pair.get(i) in indices and complementary(i, donor_pair[i]))
+            for i in indices
+        ):
+            reason = "PART H positions are not complementary local alternatives"
+        else:
+            continue
+        problems.update(dict.fromkeys(indices, reason))
+    return problems
 
 
 def find_hydrogen_bond_networks(
@@ -162,7 +224,6 @@ def find_hydrogen_bond_networks(
             donor_of[h] = donor
             to_donor[h] = offset
 
-    labelled = {h for h in donor_of if info.disorder_groups[h] != 0}
     by_donor: dict[int, list[int]] = {}
     for h in sorted(donor_of):
         by_donor.setdefault(donor_of[h], []).append(h)
@@ -199,18 +260,17 @@ def find_hydrogen_bond_networks(
     for group in by_donor.values():
         graph.add_edges_from(zip(group, group[1:]))
 
+    problems = _part_conflicts(info, by_donor, bonds)
     networks, skipped = [], []
     for component in sorted(nx.connected_components(graph), key=min):
         shared = sorted(p for p in bonds if p[0] in component)
-        if not any(a not in labelled and b not in labelled for a, b in shared):
+        if not shared:
             continue
         sites = tuple(sorted(component))
         donors = tuple(donor_of[h] for h in sites)
-        if labelled & component:
-            skipped.append(
-                "a hydrogen-bond network mixes H sites with and without a "
-                "disorder group"
-            )
+        reasons = sorted({problems[i] for i in sites if i in problems})
+        if reasons:
+            skipped.extend(reasons)
             continue
         counts, fractional = [], 0
         for donor in sorted(set(donors)):
@@ -772,6 +832,7 @@ def order_hydrogen_bond_networks(
     replicas = []
     check = CompositionCheck(solver)
     per_replica = []
+    geometry = []
     for index, (kept, audit) in enumerate(zip(candidates, audits)):
         provenance = solver._build_provenance(
             kept, method, symmetry_audit=symmetry_audit, prepared_audit=audit
@@ -794,7 +855,8 @@ def order_hydrogen_bond_networks(
         crystal = solver._reconstruct_crystal(kept, disorder_provenance=provenance)
         findings = solver._composition_findings(check, kept, crystal)
         per_replica.append(findings)
-        solver._record_findings(crystal, findings)
+        geometry.append(final_contacts(info, lattice, kept))
+        solver._record_findings(crystal, findings, geometry=geometry[-1])
         for issue in check_valence_completeness(crystal, info):
             warnings.warn(
                 f"Valence-completeness check: {issue}",
@@ -802,5 +864,5 @@ def order_hydrogen_bond_networks(
                 stacklevel=3,
             )
         replicas.append((crystal, kept) if return_kept_indices else crystal)
-    solver._warn_unresolved(per_replica, [])
+    solver._warn_unresolved(per_replica, [], geometry=geometry)
     return replicas

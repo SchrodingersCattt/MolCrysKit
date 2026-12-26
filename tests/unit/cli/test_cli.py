@@ -2775,3 +2775,38 @@ def test_operate_pack_refuses_unknown_json_fields_without_writing(tmp_path: Path
     assert result.exit_code != 0
     assert "unexpected fields" in result.output
     assert not output.exists()
+
+
+def test_disorder_reports_full_atom_overlap_on_stderr(tmp_path):
+    source = (DATA / "synthetic_face_crossing_water.cif").read_text()
+    path = tmp_path / "close.cif"
+    path.write_text(source.replace("0.0657000000", "0.0100000000"))
+    report = tmp_path / "report.json"
+    result = CliRunner().invoke(main, [
+        "operate", "disorder", str(path), "-o", str(tmp_path / "out.cif"),
+        "--report", str(report),
+    ])
+    assert result.exit_code == 0, result.output
+    assert "unresolved atom overlap" in result.stderr
+    assert "overlap" not in result.stdout
+    row, = json.loads(report.read_text())
+    assert sorted(row["kept_indices"]) == [0, 1, 2]
+    assert row["geometry_findings"][0]["image"] == [1, 0, 0]
+
+
+def test_inventory_does_not_export_or_infer_chemistry(monkeypatch):
+    from molcrys_kit import chemistry
+    from molcrys_kit.structures.crystal import MolecularCrystal
+
+    def unused(*args, **kwargs):
+        pytest.fail("inventory does not need chemistry or a full ASE export")
+
+    monkeypatch.setattr(chemistry, "infer_chemistry", unused)
+    monkeypatch.setattr(MolecularCrystal, "to_ase", unused)
+    for command in (["info"], ["molecules", "--json"]):
+        result = CliRunner().invoke(main, ["io", *command, str(DATA / "synthetic_ice_part.cif")])
+        assert result.exit_code == 0, result.output
+        if command[0] == "molecules":
+            assert sum(r["atom_count"] for r in json.loads(result.stdout)) == 40
+        else:
+            assert "Atoms with occupancy < 1.0: 32" in result.stdout
