@@ -6,12 +6,25 @@
 
 - An ordered replica writes a chosen site with occupancy 1 wherever the
   occupancies show that its place is always filled, not only where a PART or a
-  special position does. Sites that stay partly occupied are listed with the
-  reason in `disorder_provenance.partial_sites`, in `--report` and on stderr. The
-  chosen atoms are the same as before.
-- `--check` lists every check it made. A failure names the atoms (label,
-  position), the reason, and that running the same command again does not help.
-  A structure without hydrogen in the input no longer fails `--check` for it.
+  special position does. Sites that stay partly occupied (a vacancy, a solvent
+  of 0.75) are listed with the reason in `disorder_provenance.partial_sites`, in
+  `--report` and on stderr, and no longer count as atoms too many.
+- Ice rules no longer depend on PART numbers of the H. They take fully occupied
+  H into account and also apply to long hydrogen bonds. A hydrogen bond left
+  with two H is reported.
+- `--check` lists every check it made. For `disorder` it also compares element
+  counts, molecules, bonds and angles with the input and looks for two H on one
+  hydrogen bond. A failure names the atoms, the numbers and the reason, and says
+  that the same command will not change the result. A structure without hydrogen
+  in the input no longer fails for it.
+
+### Fixed
+
+- Molecules and ions on sites of high symmetry (each orientation down to 1/48)
+  are assembled from one orientation and turned so that neighbours do not
+  collide. Before, they could lack atoms or be put together from several
+  orientations. Molecules across a symmetry element whose listed atoms carry
+  PART numbers only in part are covered as well.
 
 ## 0.11.1 - 2026-12-25
 

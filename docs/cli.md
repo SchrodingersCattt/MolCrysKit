@@ -118,7 +118,9 @@ generation and export counts, original zero-based index, progress, and
 interpolation method. Numbered output files use the export order in their names.
 
 `--check` (`disorder`, `add-h`, `desolvate`, `slab`) reads the written file back
-and compares it with the input: full occupancy, atoms that must not move, whole
+and compares it with the input: full occupancy, atoms that must not move, for
+`disorder` also the element counts of the cell, incomplete molecules, bonds and
+angles against the CIF and hydrogen bonds with two H, whole
 components, the default sanity checks and, for a slab, the plane, the minimum
 thickness and the vacuum. It lists every check with its result, also when all
 pass. It exits 1 when a check fails and keeps the file; the report then names the

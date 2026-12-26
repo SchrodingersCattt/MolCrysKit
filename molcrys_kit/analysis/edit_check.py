@@ -259,6 +259,82 @@ def _check_unmoved(
     report.add(name, not missing and not doubled, message, items=items)
 
 
+# What the resolver's findings are about, by their ``check``.
+_ANGLES = ("geometry", "narrow_angle", "unlisted_bond", "mixed_occupancy")
+
+
+def _check_disorder(report, before, after, crystal, names, findings) -> None:
+    """Cell content, whole molecules, geometry and one H per hydrogen bond."""
+    from molcrys_kit.analysis.disorder.composition_check import describe
+    from molcrys_kit.analysis.disorder.replica_checks import shared_hydrogen_bonds
+
+    wrong, open_ended = [], []
+    for symbol in sorted(set(before[0])):
+        listed = float(before[1][before[0] == symbol].sum())
+        written = float(after[1][after[0] == symbol].sum())
+        if abs(listed - written) >= 1.0 - 1e-6:
+            line = f"{symbol}: {written:.4g} per cell, the occupancies of the input add up to {listed:.4g}"
+            # Solvent of 1.4 molecules per cell comes out as one or as two.
+            whole = abs(listed - round(listed)) <= 0.05
+            (wrong if whole else open_ended).append(line)
+    report.add(
+        "cell_content",
+        not wrong and not open_ended,
+        "element counts differ from the input"
+        if wrong
+        else "the occupancies give no whole number of some elements"
+        if open_ended
+        else "every element adds up to the occupancies of the input",
+        items=wrong + open_ended,
+        warn=not wrong,
+    )
+
+    lone = []
+    start = 0
+    for molecule in crystal.molecules:
+        if len(molecule) == 1 and molecule.get_chemical_symbols()[0] in ("H", "D"):
+            lone.append(f"{names[start]}: an H without a molecule")
+        start += len(molecule)
+    known = findings is not None
+    ours = [f for f in findings or () if f.get("cause") == "resolver"]
+    broken = [
+        describe(f)
+        for f in ours
+        if f["check"] in ("molecule", "hydrogen", "centre", "fragment", "lost")
+    ]
+    if known or lone:
+        report.add(
+            "whole_molecules",
+            not lone and not broken,
+            "incomplete or unexpected molecules" if lone or broken else "no atom is missing or left over",
+            items=lone + broken,
+        )
+    else:
+        report.skip("whole_molecules", "only the command that resolves the disorder can compare with the CIF")
+    if known:
+        bent = [describe(f) for f in ours if f["check"] in _ANGLES]
+        report.add(
+            "bonds_and_angles",
+            not bent,
+            "atoms joined or placed unlike the CIF says" if bent else "as the CIF lists them",
+            items=bent,
+        )
+    else:
+        report.skip("bonds_and_angles", "only the command that resolves the disorder can compare with the CIF")
+
+    atoms = crystal.to_ase()
+    in_order = _sanity_names(crystal)
+    pairs = shared_hydrogen_bonds(
+        atoms.get_positions(), atoms.get_chemical_symbols(), atoms.cell.array, crystal.pbc
+    )
+    report.add(
+        "one_h_per_hydrogen_bond",
+        not pairs,
+        f"{len(pairs)} hydrogen bond(s) hold two H" if pairs else "no O, N, F contact holds two H",
+        items=[f"{in_order[i]} - {in_order[j]}: {d:.2f} A apart" for i, j, d in pairs],
+    )
+
+
 def _slab_extent(crystal, positions) -> tuple[float, float]:
     """Occupied span and empty gap along the normal of the a-b plane."""
     lattice = np.asarray(crystal.lattice, dtype=float)
@@ -303,6 +379,7 @@ def check_edit(
     vacuum: float | None = None,
     min_thickness: float | None = None,
     undecided=(),
+    findings=None,
     repeat: str | None = None,
 ) -> EditReport:
     """Check an edited crystal against the crystal it was made from.
@@ -321,6 +398,9 @@ def check_edit(
     undecided : sequence of dict, optional
         ``disorder_provenance.partial_sites`` of the replica that was written.
         It gives the reason for each occupancy below one.
+    findings : sequence of dict, optional
+        ``composition_findings`` and ``geometry_findings`` of the replica, for
+        what only the resolver can judge (molecules and angles against the CIF).
     repeat : str, optional
         What another run would do, when it is not the same result again.
 
@@ -401,6 +481,11 @@ def check_edit(
             ok, ratio = _same_plane(np.asarray(before.lattice, dtype=float), after.lattice, miller)
             report.measured["in_plane_area_ratio"] = round(ratio, 3)
             report.add("plane", ok, f"a and b {'span' if ok else 'do not fit'} the {tuple(miller)} plane of the input")
+
+    if edit == "disorder":
+        _check_disorder(
+            report, (old_symbols, old_occupancy), (symbols, occupancy), after, names, findings
+        )
 
     # A complaint the ordered input already had is not caused by the edit.
     inherited = set()

@@ -18,6 +18,7 @@ from molcrys_kit.analysis.disorder import (
     generate_ordered_replicas_from_disordered_sites as order,
 )
 from molcrys_kit.analysis.disorder import graph as graph_module
+from molcrys_kit.analysis.disorder import process as process_module
 from molcrys_kit.analysis.disorder import group_disorder
 from molcrys_kit.analysis.disorder import solver as solver_module
 from molcrys_kit.analysis.disorder._grouping_geometry import _CellList
@@ -85,6 +86,8 @@ def test_negative_control_without_units(name, monkeypatch):
     monkeypatch.setitem(graph_module.DISORDER_CONFIG, "OCCUPANCY_SUM_TOLERANCE", 100.0)
     # The count of ligands per centre repairs these two files by itself.
     monkeypatch.setattr(solver_module, "complete_ligands", lambda _solver, kept: kept)
+    # And so does listing whole orientations of an ion on a symmetry element.
+    monkeypatch.setattr(process_module, "find_places", lambda *a: [])
     number, formula, count = COD_CASES[name]
     with pytest.raises(AssertionError):
         _assert_anions(order(_cod(number))[0], formula, count)

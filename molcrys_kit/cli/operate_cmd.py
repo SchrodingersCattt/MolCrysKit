@@ -220,6 +220,13 @@ def disorder(
                 getattr(crystal.disorder_provenance, "partial_sites", ())
                 for crystal in crystals
             ],
+            findings=[
+                [
+                    *getattr(crystal.disorder_provenance, "composition_findings", ()),
+                    *getattr(crystal.disorder_provenance, "geometry_findings", ()),
+                ]
+                for crystal in crystals
+            ],
             repeat=repeat,
         )
 

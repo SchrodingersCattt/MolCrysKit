@@ -94,17 +94,51 @@ of H (within 0.12). Chosen H are written with occupancy 1.
 - Other disorder in the same crystal (PART groups, guests) goes to the general
   solver. The two are chosen independently: an `UnresolvedDisorderWarning` is
   issued when another disordered site lies within 1.5 Å of the network.
-- Two positive PART numbers can label the two positions of a proton across
-  one shared bond, or the two sites of a donor with one H. The occupancies
-  must add to one within 0.12. A named assembly must represent only those
-  two H rows and their symmetry copies. Without assembly names the same
-  numbers may recur on independent pairs.
-- An assembly coupled to heavy atoms or multiple H rows, incompatible PART
-  labels, or a fractional H count on a donor sends the affected network to
-  the general solver. An `UnresolvedDisorderWarning` gives the reason.
-  That solver does not enforce H counts.
+- PART numbers on the H do not matter: all, some or none of the H may carry
+  one, in any scheme. Which positions exclude each other is read from the
+  geometry. Two H also share a bond when both point along a donor-donor line
+  of at most 3.2 Å, however far apart they are.
+- A fully occupied H holds its bond, so a partial H of the other end goes
+  elsewhere. Atoms that only accept (a halide) need no H of their own.
+- The network goes to the general solver, and an `UnresolvedDisorderWarning`
+  gives the reason, where a donor has a fractional number of H, where its H
+  shares a PART with partly occupied non-H atoms of the same molecule, or
+  where full H already hold the bonds that partial ones need. That solver does
+  not enforce H counts. Donors that are themselves partly occupied are not
+  part of a network either.
+- Every replica is checked for hydrogen bonds with two H (`shared_hbond` in
+  `geometry_findings`), whichever way it was made.
 - The experimental decision model (`build_disorder_model`) does not apply ice
   rules.
+
+## Whole molecules on symmetry elements
+
+A small molecule or ion on a site of high symmetry is refined as a few atoms of
+low occupancy, each with up to 48 images. One orientation then holds
+`occupancy x images` of every listed atom, and which images belong together is
+not written down. `molcrys_kit/analysis/disorder/whole_orientations.py` lists
+the complete orientations of such a place and chooses one for each:
+
+1. a place is a point about which every listed atom adds up to a whole number;
+2. one orientation is built from images of the listed fragment, moved as a
+   whole; where several images are needed, those that keep the listed bond
+   lengths and repel each other least are taken;
+3. the site symmetry gives the other orientations; alternatives written as
+   PARTs that together fill the place are listed too;
+4. one orientation per place is taken so that neighbours, and the ordered part
+   of the structure, do not collide.
+
+It is used first where the places hold all the disorder and an orientation
+needs several images of one atom. Otherwise it is tried only when the checks
+find a fault in the usual result, and kept only if they find less in it and the
+element totals are no further off. `random` starts from a draw by occupancy and
+turns only molecules that collide, so it is not a uniform sample; `enumerate`
+returns different arrangements, not all of them. `coupled` has no effect on
+these places, nor is `symmetry_consistent` supported for them.
+
+Not covered: molecules bonded to partly occupied atoms outside the place
+(frameworks), places whose occupancies give no whole number, cells of more than
+6000 sites. Those are resolved as described below.
 
 ## Whole alternatives and counts
 

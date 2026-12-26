@@ -314,13 +314,14 @@ class _View:
         return True
 
 
-def mixed_places(graph, info: DisorderInfo, kept) -> list[str]:
+def mixed_places(graph, info: DisorderInfo, kept, settled=frozenset()) -> list[str]:
     """Labels of places where ``kept`` holds part of an alternative.
 
     Only non-hydrogen sites are compared.  Trusted places hold exactly one
     alternative unless something else removed atoms.  Elsewhere several whole
     ones may be there together (the grouping's place was too wide); what is
-    reported is atoms that belong to no whole alternative present.
+    reported is atoms that belong to no whole alternative present.  Places with
+    ``settled`` sites were chosen by other means and are not looked at.
     """
     kept = {int(i) for i in kept}
     found = []
@@ -329,6 +330,8 @@ def mixed_places(graph, info: DisorderInfo, kept) -> list[str]:
             {i for i in unit if info.symbols[i] not in _HYDROGEN}
             for unit in place.alternatives
         ]
+        if settled and not settled.isdisjoint(set().union(*heavy)):
+            continue
         present = kept & set().union(*heavy)
         # One position of a split site stands for the pair.
         for pair in graph.graph.get("split_sites", ()):

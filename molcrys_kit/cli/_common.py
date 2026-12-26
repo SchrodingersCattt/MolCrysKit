@@ -415,16 +415,18 @@ def check_written_edit(
     bond_scale: float = 1.0,
     as_json: bool = False,
     undecided: Iterable[Any] = (),
+    findings: Iterable[Any] = (),
     **requested: Any,
 ) -> None:
     """Report whether written files are sound edits of ``source``; exit 1 if not.
 
-    ``undecided`` holds the ``partial_sites`` of each written frame, in order.
+    ``undecided`` holds the ``partial_sites`` of each written frame, in order,
+    and ``findings`` what the resolver found on it.
     """
     from molcrys_kit.analysis.edit_check import check_edit
 
     before = load_crystal(source, bond_scale=bond_scale, attach_chemistry=False)
-    undecided = list(undecided)
+    undecided, findings = list(undecided), list(findings)
     reports = []
     for path in written:
         if Path(path).suffix.lower() == ".extxyz":
@@ -439,7 +441,10 @@ def check_written_edit(
         for number, frame in enumerate(frames):
             label = str(path) if len(frames) == 1 else f"{path} frame {number}"
             reasons = undecided[len(reports)] if len(reports) < len(undecided) else ()
-            reports.append((label, check_edit(before, frame, edit, undecided=reasons, **requested)))
+            known = findings[len(reports)] if len(reports) < len(findings) else None
+            reports.append(
+                (label, check_edit(before, frame, edit, undecided=reasons, findings=known, **requested))
+            )
     if as_json:
         click.echo(rows_to_json([{"file": label, **report.to_dict()} for label, report in reports]))
     else:

@@ -226,6 +226,8 @@ class DisorderSolver:
         # Sites whose choice was made outside the graph (ice-rule ordering);
         # they are written with occupancy 1.
         self._resolved_to_one: frozenset[int] = frozenset()
+        # Sites of places filled by a whole orientation (whole_orientations).
+        self._settled: frozenset[int] = frozenset()
         # Selection -> H chosen on a carrier that lists more of them than it
         # holds; kept per selection, so that one draw does not affect another.
         self._sharing_h: dict[frozenset[int], frozenset[int]] = {}
@@ -3094,7 +3096,7 @@ class DisorderSolver:
             )
         # Say where the conflicts themselves rule a row out.  It explains
         # another fault; on its own an occupancy may just round that way.
-        if any(f["cause"] == RESOLVER for f in findings):
+        if not self._settled and any(f["cause"] == RESOLVER for f in findings):
             rows = whole_cell.graph_shortfall(self)
             if rows:
                 label, kept, floor = max(rows, key=lambda r: r[2] - r[1])
@@ -3112,13 +3114,32 @@ class DisorderSolver:
 
     def _unresolved_notes(self, independent_set: List[int]) -> list[str]:
         """Disordered places of one replica that hold part of an alternative."""
-        mixed = mixed_places(self.graph, self.info, independent_set)
+        mixed = mixed_places(self.graph, self.info, independent_set, self._settled)
         if not mixed:
             return []
         return [
             f"The replica holds a part or a mixture of alternatives at "
             f"{len(mixed)} disordered place(s), e.g. near site {mixed[0]}; "
             "molecules there may be incomplete."
+        ]
+
+    def _without_vacancies(self, findings: list[dict], crystal) -> list[dict]:
+        """``findings`` without totals that only count partly occupied sites whole."""
+        spare: dict[str, float] = {}
+        for entry in crystal.disorder_provenance.partial_sites:
+            symbol = "H" if entry["element"] == "D" else entry["element"]
+            spare[symbol] = spare.get(symbol, 0.0) + len(entry["sites"]) * (
+                1.0 - entry["occupancy"]
+            )
+        return [
+            f
+            for f in findings
+            if not (
+                f["check"] not in ("centre", "fragment", "molecule", "hydrogen")
+                and f.get("element") in spare
+                and f["found"] > f["expected"]
+                and f["found"] - spare[f["element"]] - f["expected"] < 1.0
+            )
         ]
 
     def _composition_check(self) -> "CompositionCheck":
@@ -3172,6 +3193,7 @@ class DisorderSolver:
             )
             if report_unresolved:
                 findings = self._composition_findings(check, independent_set, crystal)
+                findings = self._without_vacancies(findings, crystal)
                 distorted = geometry_findings(
                     self.info, self.lattice, listed, base_coords, independent_set
                 )
@@ -3181,6 +3203,21 @@ class DisorderSolver:
                 contacts = final_contacts(self.info, self.lattice, independent_set)
                 if contacts:
                     distorted = contacts + [f for f in distorted if f["check"] != "overlap"]
+                if self._settled:
+                    # Its places hold the best orientation the sites allow.
+                    labels = {str(self.info.labels[i]) for i in self._settled}
+                    listed_so = [
+                        f
+                        for f in distorted
+                        if f["check"] == "narrow_angle" and labels.issuperset(f["atoms"])
+                    ]
+                    distorted = [f for f in distorted if f not in listed_so]
+                    quiet += [
+                        "the positions the CIF lists for "
+                        f"{', '.join(sorted(set(f['atoms'])))} allow no orientation "
+                        "without a narrow angle"
+                        for f in listed_so
+                    ]
                 per_replica.append(findings)
                 geometry.append(distorted)
                 for known, new in zip((loud, quiet), whole_cell.notes(self)):
