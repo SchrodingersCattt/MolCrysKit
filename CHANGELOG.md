@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.11.2 - 2026-12-27
 
 ### Changed
 
@@ -9,6 +9,8 @@
   special position does. Sites that stay partly occupied (a vacancy, a solvent
   of 0.75) are listed with the reason in `disorder_provenance.partial_sites`, in
   `--report` and on stderr, and no longer count as atoms too many.
+  **Compatibility:** scripts relying on a chosen site's old partial occupancy
+  must account for the new full-occupancy value.
 - Ice rules no longer depend on PART numbers of the H. They take fully occupied
   H into account and also apply to long hydrogen bonds. A hydrogen bond left
   with two H is reported.
