@@ -314,19 +314,20 @@ class _View:
         return True
 
 
-def mixed_places(graph, info: DisorderInfo, kept) -> list[str]:
+def mixed_places(graph, info: DisorderInfo, kept, ignore=frozenset()) -> list[str]:
     """Labels of places where ``kept`` holds part of an alternative.
 
     Only non-hydrogen sites are compared.  Trusted places hold exactly one
     alternative unless something else removed atoms.  Elsewhere several whole
     ones may be there together (the grouping's place was too wide); what is
-    reported is atoms that belong to no whole alternative present.
+    reported is atoms that belong to no whole alternative present.  ``ignore``
+    holds sites chosen one by one, whose images need not agree.
     """
     kept = {int(i) for i in kept}
     found = []
     for place, _trusted in graph.graph.get("grouping_places", []):
         heavy = [
-            {i for i in unit if info.symbols[i] not in _HYDROGEN}
+            {i for i in unit if info.symbols[i] not in _HYDROGEN and i not in ignore}
             for unit in place.alternatives
         ]
         present = kept & set().union(*heavy)

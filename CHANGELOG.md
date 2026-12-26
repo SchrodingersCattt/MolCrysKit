@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Substitutional disorder (solid solutions, mixed occupants, linkage isomers) is
+  recognised from the positions and occupancies. Counts are held only where the
+  occupancies make them whole; a solid solution is drawn position by position,
+  and `optimal` returns a representative cell with a note saying so.
+
 ## 0.11.1 - 2026-12-25
 
 ### Fixed

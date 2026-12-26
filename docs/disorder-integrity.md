@@ -180,6 +180,39 @@ labels, or two isomers of the same formulas), it judges no geometry that the CIF
 itself lists, and it says nothing about protonation or charge. Inspect replicas
 before relying on them.
 
+## Substitutional disorder
+
+Sites of different elements on one place (closer than any two non-H atoms are
+bonded, occupancies adding to one) are *occupants of one position*: each
+structure holds exactly one of them. Occupants that are bonded and refined alike
+go together (N inside and O outside in `NO`/`ON`). Two donor atoms of different
+elements on one metal that are closer than 1.0 A, occupancies adding to one, are
+one position too: the two forms of a linkage isomer (M-NO2, M-ONO). H and other
+atoms bonded to an occupant come and go with it.
+
+**What is conserved is decided by the occupancies, element by element.** The
+count of an element is fixed in the smallest entity in which its occupancies add
+to a whole number (within their standard uncertainty where the CIF gives one):
+the occupant group, then the molecule including the other occupants of its
+positions, then the whole complex. An infinite framework fixes nothing.
+
+| Case | Example | `random` | `optimal` |
+| --- | --- | --- | --- |
+| Conserved | one `NO` and five `CN` on every Fe | every structure has these counts | the same |
+| Solid solution | Na 0.21 / N 0.79 | each position is drawn on its own with its occupancy; symmetry images are independent | a representative cell: the whole number nearest each occupancy |
+
+A solid solution has no structure that *is* the refined composition, so the
+result says what it holds, what was refined and how many cells would be needed
+(an `UnresolvedDisorderWarning`, also in `disorder_provenance.notes`).
+`enumerate` lists arrangements of the representative composition only.
+Equal occupancies without a PART can leave open which occupant goes with which;
+the reading with the fewest distinct species is taken and a note says so.
+Where linkage isomers cannot be shared out in whole numbers in one cell,
+`optimal` says that it returns a representative cell. Occupants of different
+formal charge that replace each other in a solid solution are pointed out.
+Sites or H that the CIF leaves out, including a lone N or O standing on a metal
+ion's position, are reported as `incomplete_input`.
+
 ## Whole-cell integer program
 
 The resolver builds a structure step by step and then repairs it. Where that
