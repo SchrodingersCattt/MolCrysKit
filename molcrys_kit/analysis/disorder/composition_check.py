@@ -733,6 +733,13 @@ def describe(finding: dict) -> str:
             f"unresolved atom overlap: {first}-{second} at {finding['distance']:.4f} A "
             f"(image {finding['image']}, {finding['count']} short contact(s))"
         )
+    if finding["check"] == "shared_hbond":
+        first, second = finding["atoms"]
+        blame = "the CIF leaves no other place" if finding.get("forced") else "resolver failed"
+        return (
+            f"{blame}: {finding['count']} hydrogen bond(s) hold two H, e.g. "
+            f"{first} and {second}, {finding['distance']:.2f} A apart"
+        )
     if finding["check"] in _IMPOSSIBLE:
         first, second = finding["atoms"]
         return (

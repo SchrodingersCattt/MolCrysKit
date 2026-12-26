@@ -5,13 +5,24 @@ This module orchestrates the full disorder handling workflow:
 Phase 1 (Data Extraction) -> Phase 2 (Graph Building) -> Phase 3 (Structure Generation)
 """
 
+import warnings
 from typing import List, Optional, Tuple, Union
+
+import networkx as nx
+
+from ...constants.config import PARTIAL_OCCUPANCY_TOLERANCE
 from ...utils._progress import monitored, progress
 from ...structures.crystal import MolecularCrystal
 from .graph import DisorderGraphBuilder
 from .solver import DisorderSolver
 from .provenance import resolve_random_seed
 from .ice_rules import order_hydrogen_bond_networks
+from .whole_orientations import (
+    atoms_off,
+    faults,
+    find_places,
+    whole_orientation_replicas,
+)
 from ...io.cif import _pymatgen_cif_parser, scan_cif_disorder, DisorderInfo
 
 
@@ -173,25 +184,91 @@ def generate_ordered_replicas_from_disordered_sites(
         if ordered is not None:
             return ordered
 
-        # Phase 2: Build exclusion graph
-        progress(f"Building conflicts for {len(info.labels)} sites")
-        builder = DisorderGraphBuilder(
-            info, lattice_matrix, coupled=coupled,
-            independent_assemblies=independent_assemblies,
-        )
-        graph = builder.build()
-
-        # Phase 3: Generate ordered structures
-        progress("Selecting disorder alternatives")
-        solver = DisorderSolver(info, graph, lattice_matrix, coupled=coupled)
-        results = solver.solve(
+        options = dict(
             num_structures=generate_count,
             method=method,
             random_seed=random_seed,
-            return_kept_indices=return_kept_indices,
             strict_formula=strict_formula,
             symmetry_audit=symmetry_audit,
-            symmetry_consistent=symmetry_consistent,
         )
+        places, whole = None, ([], [])
 
-        return results
+        def try_whole(conflicts):
+            progress("Arranging whole orientations")
+            return whole_orientation_replicas(
+                info,
+                lattice_matrix,
+                conflicts,
+                places,
+                coupled=coupled,
+                independent_assemblies=independent_assemblies,
+                **options,
+            )
+
+        # Orientations that need several images of a listed atom cannot be
+        # expressed by the exclusion graph, so they are listed first.
+        possible = method in ("optimal", "random", "enumerate") and not symmetry_consistent
+        if possible:
+            places = find_places(info, lattice_matrix)
+            if any(place.several for place in places):
+                # Where the places hold all the disorder no conflict is left.
+                held = set().union(*(place.sites for place in places))
+                if all(
+                    i in held or (x >= 1.0 - PARTIAL_OCCUPANCY_TOLERANCE and not group)
+                    for i, (x, group) in enumerate(
+                        zip(info.occupancies, info.disorder_groups)
+                    )
+                ):
+                    alone = nx.Graph()
+                    alone.add_nodes_from(range(len(info.labels)))
+                    whole = try_whole(alone)
+        if faults(whole[0]) > 0 or atoms_off(info, whole[0]) >= 1.0:
+            # Phase 2: Build exclusion graph
+            progress(f"Building conflicts for {len(info.labels)} sites")
+            builder = DisorderGraphBuilder(
+                info, lattice_matrix, coupled=coupled,
+                independent_assemblies=independent_assemblies,
+            )
+            graph = builder.build()
+            # Phase 3: Generate ordered structures
+            progress("Selecting disorder alternatives")
+            with warnings.catch_warnings(record=True) as said:
+                warnings.simplefilter("always")
+                solver = DisorderSolver(info, graph, lattice_matrix, coupled=coupled)
+                failure = None
+                try:
+                    results = solver.solve(
+                        symmetry_consistent=symmetry_consistent,
+                        return_kept_indices=True,
+                        **options,
+                    )
+                except ValueError as error:
+                    results, failure = [], error
+            # ``coupled`` makes symmetry copies alike by definition.  One ligand
+            # for another is then no reason to choose the copies apart; atoms
+            # missing altogether are.
+            alike = coupled and all(
+                abs(len(kept) - sum(info.occupancies)) < 0.5 for _crystal, kept in results
+            )
+            found = faults(results, totals=not alike)
+            # Orientations are built to the counts of the file.  Where completing
+            # a molecule showed those to leave atoms out, they do not apply.
+            if any(
+                finding["cause"] == "incomplete_input"
+                for crystal, _kept in results
+                for finding in crystal.disorder_provenance.composition_findings
+            ):
+                places, whole = None, ([], [])
+            if found > 0 and places and not whole[0]:
+                whole = try_whole(graph)
+            if (
+                faults(whole[0]) >= found
+                or atoms_off(info, whole[0]) > atoms_off(info, results) + 0.5
+            ):
+                whole = (results, said)
+                if failure is not None:
+                    raise failure
+        results, said = whole
+        for item in said:
+            warnings.warn_explicit(item.message, item.category, item.filename, item.lineno)
+        return results if return_kept_indices else [crystal for crystal, _ in results]

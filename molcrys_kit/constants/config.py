@@ -286,6 +286,11 @@ ICE_RULE_CONFIG = {
     # The two H sites of one bond are about 0.7-1.1 apart. Two H of one donor
     # can be this close too, but never count as a bond (donor-donor test).
     "SHARED_BOND_H_H": 1.5,
+    # Two H further apart still share a bond if both point along it.
+    "MAX_ALIGNED_H_H": 2.0,
+    "MAX_HBOND_ANGLE_DEG": 35.0,  # H-donor-acceptor angle
+    # Atoms this close to a donor are bonded to it (O-C, N-C, N-N).
+    "MAX_DONOR_NEIGHBOUR": 1.7,
     "CLASH_H_H": 1.2,  # sites of different donors this close never coexist
     "OCCUPANCY_SUM_TOLERANCE": 0.12,  # per-donor sum vs whole number of H
     "MAX_SEARCH_STEPS": 1_000_000,  # decisions per solution before giving up

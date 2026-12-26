@@ -704,12 +704,10 @@ def test_io_info_resolved_overlap_uses_loaded_occupancy_stats() -> None:
         main, ["io", "info", str(path), "--resolve-disorder"]
     )
     assert result.exit_code == 0, result.output
-    assert "Disorder resolution: applied" in result.output
-    assert "Total sites (selected replica): 1" in result.output
-    assert "Partial-occupancy sites: 1" in result.output
-    assert "Occupancy sum (unit cell): 0.65" in result.output
-    assert "Total atoms (ordered" not in result.output
-    assert "Occupancy sum (unit cell): 1" not in result.output
+    assert "Total atoms (ordered unit cell): 1" in result.output
+    # C1 0.65 and C2 0.35 on one point leave one full site.
+    assert "Source refined sites (unit cell): 2" in result.output
+    assert "Partial-occupancy sites" not in result.output
 
 
 def test_io_info_nonperiodic_extxyz_uses_loaded_structure_wording(
@@ -1044,11 +1042,11 @@ def test_analyze_sanity_check_resolve_disorder(tmp_path: Path) -> None:
 
 def test_analyze_sanity_check_warns_when_replica_keeps_partial_sites() -> None:
     result = CliRunner().invoke(
-        main, ["analyze", "sanity-check", str(DAP4), "--resolve-disorder"]
+        main, ["analyze", "sanity-check", str(DATA / "synthetic_rotor_and_vacancies.cif"), "--resolve-disorder"]
     )
     assert result.exit_code == 0, result.output
     assert "1/1 frames passed" in result.output
-    assert "The checked replica still contains 32 partial-occupancy sites" in result.output
+    assert "The checked replica still contains 3 partial-occupancy sites" in result.output
     assert "re-run with --resolve-disorder" not in result.output
 
 
@@ -1487,7 +1485,7 @@ def test_count_partial_occupancies_lives_on_disorder_info() -> None:
 def test_operate_disorder_reports_remaining_partial_occupancies(tmp_path: Path) -> None:
     from molcrys_kit.io import scan_cif_disorder
 
-    source = DATA / "synthetic_methyl_rotor.cif"
+    source = DATA / "synthetic_rotor_and_vacancies.cif"
     output = tmp_path / "selected.cif"
     report = tmp_path / "audit.json"
     result = CliRunner().invoke(
@@ -1498,11 +1496,11 @@ def test_operate_disorder_reports_remaining_partial_occupancies(tmp_path: Path) 
     rows = json.loads(report.read_text(encoding="utf-8"))
     assert rows[0]["replica_index"] == 0
     assert rows[0]["remaining_partial_occupancy_sites"] == 3
-    assert sorted(scan_cif_disorder(str(output)).occupancies) == [0.5, 0.5, 0.5, 1.0, 1.0]
+    assert sorted(scan_cif_disorder(str(output)).occupancies) == [0.5] * 3 + [1.0] * 5
 
 
 def test_operate_disorder_unifies_zero_based_replica_indices(tmp_path: Path) -> None:
-    source = DATA / "synthetic_methyl_rotor.cif"
+    source = DATA / "synthetic_rotor_and_vacancies.cif"
     output = tmp_path / "selected.cif"
     report = tmp_path / "audit.json"
     result = CliRunner().invoke(
@@ -1535,7 +1533,7 @@ def test_operate_disorder_unifies_zero_based_replica_indices(tmp_path: Path) -> 
 
 
 def test_operate_disorder_refuses_lossy_poscar_by_default(tmp_path: Path) -> None:
-    source = DATA / "synthetic_methyl_rotor.cif"
+    source = DATA / "synthetic_rotor_and_vacancies.cif"
     output = tmp_path / "resolved.poscar"
     result = CliRunner().invoke(
         main, ["operate", "disorder", str(source), "-o", str(output)],
@@ -1547,7 +1545,7 @@ def test_operate_disorder_refuses_lossy_poscar_by_default(tmp_path: Path) -> Non
 
 
 def test_operate_disorder_refuses_plain_xyz_by_default(tmp_path: Path) -> None:
-    source = DATA / "synthetic_methyl_rotor.cif"
+    source = DATA / "synthetic_rotor_and_vacancies.cif"
     output = tmp_path / "resolved.xyz"
     result = CliRunner().invoke(
         main, ["operate", "disorder", str(source), "-o", str(output)],
@@ -1561,7 +1559,7 @@ def test_operate_disorder_lossy_poscar_opt_in_drops_occupancy(tmp_path: Path) ->
     from molcrys_kit.constants.config import KEY_OCCUPANCY
     from molcrys_kit.io import read_poscar
 
-    source = DATA / "synthetic_methyl_rotor.cif"
+    source = DATA / "synthetic_rotor_and_vacancies.cif"
     output = tmp_path / "resolved.poscar"
     result = CliRunner().invoke(
         main,
@@ -1586,7 +1584,7 @@ def test_operate_disorder_preserves_occupancy_in_cif_and_extxyz(tmp_path: Path) 
     from molcrys_kit.constants.config import KEY_OCCUPANCY
     from molcrys_kit.io import read_extxyz, scan_cif_disorder
 
-    source = DATA / "synthetic_methyl_rotor.cif"
+    source = DATA / "synthetic_rotor_and_vacancies.cif"
     cif_output = tmp_path / "resolved.cif"
     extxyz_output = tmp_path / "resolved.extxyz"
     cif_result = CliRunner().invoke(
@@ -1597,13 +1595,13 @@ def test_operate_disorder_preserves_occupancy_in_cif_and_extxyz(tmp_path: Path) 
     )
     assert cif_result.exit_code == 0, cif_result.output
     assert extxyz_result.exit_code == 0, extxyz_result.output
-    assert sorted(scan_cif_disorder(str(cif_output)).occupancies) == [0.5, 0.5, 0.5, 1.0, 1.0]
+    assert sorted(scan_cif_disorder(str(cif_output)).occupancies) == [0.5] * 3 + [1.0] * 5
     occupancies = list(read_extxyz(str(extxyz_output)).to_ase().arrays[KEY_OCCUPANCY])
-    assert sorted(occupancies) == [0.5, 0.5, 0.5, 1.0, 1.0]
+    assert sorted(occupancies) == [0.5] * 3 + [1.0] * 5
 
 
 def test_io_convert_refuses_lossy_poscar_by_default(tmp_path: Path) -> None:
-    source = DATA / "synthetic_methyl_rotor.cif"
+    source = DATA / "synthetic_rotor_and_vacancies.cif"
     output = tmp_path / "raw.poscar"
     result = CliRunner().invoke(
         main, ["io", "convert", str(source), "-o", str(output)],
@@ -1651,7 +1649,7 @@ def test_operate_disorder_supercell_reports_remaining_partial_occupancies(
 ) -> None:
     from molcrys_kit.io import scan_cif_disorder
 
-    source = DATA / "synthetic_methyl_rotor.cif"
+    source = DATA / "synthetic_rotor_and_vacancies.cif"
     output = tmp_path / "super.cif"
     result = CliRunner().invoke(
         main,
@@ -1673,11 +1671,11 @@ def test_operate_disorder_supercell_reports_remaining_partial_occupancies(
     )
     assert result.exit_code == 0, result.output
     assert "Warning: The assembled supercell still contains 3 partial-occupancy sites" in result.output
-    assert sorted(scan_cif_disorder(str(output)).occupancies) == [0.5, 0.5, 0.5, 1.0, 1.0]
+    assert sorted(scan_cif_disorder(str(output)).occupancies) == [0.5] * 3 + [1.0] * 5
 
 
 def test_operate_disorder_supercell_refuses_lossy_poscar_by_default(tmp_path: Path) -> None:
-    source = DATA / "synthetic_methyl_rotor.cif"
+    source = DATA / "synthetic_rotor_and_vacancies.cif"
     output = tmp_path / "super.poscar"
     result = CliRunner().invoke(
         main,

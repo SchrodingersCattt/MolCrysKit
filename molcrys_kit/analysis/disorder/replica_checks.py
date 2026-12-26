@@ -11,7 +11,11 @@ from collections import defaultdict
 
 import numpy as np
 
-from ...constants.config import DISORDER_CONFIG, DISORDER_GROUPING_CONFIG as CONFIG
+from ...constants.config import (
+    DISORDER_CONFIG,
+    DISORDER_GROUPING_CONFIG as CONFIG,
+    ICE_RULE_CONFIG,
+)
 from ...geometry.neighbors import iter_neighbor_images
 from .orientations import _HYDROGEN, _Geometry
 
@@ -55,9 +59,27 @@ def final_contacts(info, lattice, kept):
         count += 1
         if closest is None or pair.distance < closest.distance:
             closest = pair
+    shared = shared_hydrogen_bonds(
+        positions, [info.symbols[i] for i in kept], lattice, pbc
+    )
+    # Two full H on one bond are how the file was refined.
+    shared = [
+        pair for pair in shared if min(info.occupancies[kept[k]] for k in pair[:2]) < 0.999
+    ]
+    found = [
+        {
+            "check": "shared_hbond",
+            "cause": "resolver",
+            "atoms": [str(info.labels[kept[k]]) for k in shared[0][:2]],
+            "count": len(shared),
+            "distance": shared[0][2],
+            # A fully occupied H is where the file puts it.
+            "forced": any(info.occupancies[kept[k]] >= 0.999 for k in shared[0][:2]),
+        }
+    ] if shared else []
     if closest is None:
-        return []
-    return [
+        return found
+    return found + [
         {
             "check": "overlap",
             "cause": "resolver",
@@ -69,6 +91,56 @@ def final_contacts(info, lattice, kept):
             "image": list(map(int, closest.shift)),
         }
     ]
+
+
+def shared_hydrogen_bonds(positions, symbols, lattice, pbc) -> list[tuple]:
+    """``(H, H, distance)`` of every hydrogen bond that holds two H.
+
+    Two H on different O, N or F at a hydrogen-bond distance, both on the line
+    between them.
+    """
+    config = ICE_RULE_CONFIG
+    chosen = [
+        i
+        for i, s in enumerate(symbols)
+        if s in _HYDROGEN or s in config["DONOR_ELEMENTS"]
+    ]
+    hydrogen = [symbols[i] in _HYDROGEN for i in chosen]
+    if sum(hydrogen) < 2:
+        return []
+    points = np.asarray(positions, dtype=float)[chosen]
+    owner: dict[int, tuple[float, int, np.ndarray]] = {}
+    pairs = []
+    reach = max(config["MAX_DONOR_H"], config["SHARED_BOND_H_H"])
+    for image in iter_neighbor_images(points, lattice, pbc, reach):
+        a, b = image.first, image.second
+        if hydrogen[a] == hydrogen[b] and not hydrogen[a]:
+            continue
+        step = points[b] + np.asarray(image.shift) @ lattice - points[a]
+        if hydrogen[a] and hydrogen[b]:
+            pairs.append((a, b, image.distance, step))
+            continue
+        h, donor, vector = (a, b, step) if hydrogen[a] else (b, a, -step)
+        if config["MIN_DONOR_H"] <= image.distance <= config["MAX_DONOR_H"] and (
+            h not in owner or image.distance < owner[h][0]
+        ):
+            owner[h] = (image.distance, donor, vector)
+    limit = np.cos(np.radians(config["MAX_HBOND_ANGLE_DEG"]))
+    found = []
+    for a, b, distance, step in pairs:
+        if a not in owner or b not in owner or distance >= config["SHARED_BOND_H_H"]:
+            continue
+        left, right = owner[a][2], owner[b][2]
+        between = step + right - left
+        length = np.linalg.norm(between)
+        if not config["MIN_DONOR_DONOR"] <= length <= config["MAX_DONOR_DONOR"]:
+            continue
+        if (
+            -left @ between >= limit * length * np.linalg.norm(left)
+            and right @ between >= limit * length * np.linalg.norm(right)
+        ):
+            found.append((chosen[a], chosen[b], round(float(distance), 3)))
+    return sorted(found, key=lambda item: (item[2], item[:2]))
 
 
 def connectivity_findings(info, lattice, frac, kept) -> list[dict]:

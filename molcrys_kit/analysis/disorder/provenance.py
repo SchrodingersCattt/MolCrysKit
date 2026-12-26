@@ -78,6 +78,10 @@ class DisorderProvenance:
     # Where partly occupied atoms of one molecule are not at the distances the
     # file lists for it (orientations mixed, or distorted by a clean-up).
     geometry_findings: tuple[dict[str, Any], ...] = ()
+    # Kept sites still written with an occupancy below one, by CIF row: the
+    # file does not tell whether this cell has them.  Each entry holds the
+    # label, element, occupancy, site indices, fractional positions and reason.
+    partial_sites: tuple[dict[str, Any], ...] = ()
     random_seed: Optional[int] = None
     replica_index: Optional[int] = None
     requested_count: Optional[int] = None
@@ -123,6 +127,8 @@ class DisorderProvenance:
             payload["geometry_findings"] = [
                 dict(item) for item in self.geometry_findings
             ]
+        if self.partial_sites:
+            payload["partial_sites"] = [dict(item) for item in self.partial_sites]
         return payload
 
 
