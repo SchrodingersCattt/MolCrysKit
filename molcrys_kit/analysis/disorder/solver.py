@@ -57,6 +57,7 @@ from .composition_check import (
 from .orientations import geometry_findings, listed_geometry
 from .replica_checks import connectivity_findings, final_contacts
 from .units import mixed_places
+from . import output_occupancy
 from . import whole_cell
 from ...io.cif import identify_molecules
 from ...constants import get_atomic_radius, has_atomic_radius, is_metal_element
@@ -225,6 +226,8 @@ class DisorderSolver:
         # Sites whose choice was made outside the graph (ice-rule ordering);
         # they are written with occupancy 1.
         self._resolved_to_one: frozenset[int] = frozenset()
+        # Sites of places filled by a whole orientation (whole_orientations).
+        self._settled: frozenset[int] = frozenset()
         # Selection -> H chosen on a carrier that lists more of them than it
         # holds; kept per selection, so that one draw does not affect another.
         self._sharing_h: dict[frozenset[int], frozenset[int]] = {}
@@ -484,9 +487,9 @@ class DisorderSolver:
             "valence",
         }
     )
-    # Conflict labels that justify promoting a kept site to occupancy 1.0
-    # after a dropped neighbour.  Geometric/valence clashes remove illegal
-    # overlaps but do not declare a crystallographic occupancy sum.
+    # Conflict labels that by themselves say a kept site and a dropped one are
+    # the alternatives of one place.  Other conflicts leave that to the
+    # occupancies (:mod:`~.output_occupancy`).
     _OCCUPANCY_RESOLUTION_CONFLICTS = frozenset(
         {"alternative", "explicit", "implicit_sp"}
     )
@@ -3093,7 +3096,7 @@ class DisorderSolver:
             )
         # Say where the conflicts themselves rule a row out.  It explains
         # another fault; on its own an occupancy may just round that way.
-        if any(f["cause"] == RESOLVER for f in findings):
+        if not self._settled and any(f["cause"] == RESOLVER for f in findings):
             rows = whole_cell.graph_shortfall(self)
             if rows:
                 label, kept, floor = max(rows, key=lambda r: r[2] - r[1])
@@ -3111,13 +3114,32 @@ class DisorderSolver:
 
     def _unresolved_notes(self, independent_set: List[int]) -> list[str]:
         """Disordered places of one replica that hold part of an alternative."""
-        mixed = mixed_places(self.graph, self.info, independent_set)
+        mixed = mixed_places(self.graph, self.info, independent_set, self._settled)
         if not mixed:
             return []
         return [
             f"The replica holds a part or a mixture of alternatives at "
             f"{len(mixed)} disordered place(s), e.g. near site {mixed[0]}; "
             "molecules there may be incomplete."
+        ]
+
+    def _without_vacancies(self, findings: list[dict], crystal) -> list[dict]:
+        """``findings`` without totals that only count partly occupied sites whole."""
+        spare: dict[str, float] = {}
+        for entry in crystal.disorder_provenance.partial_sites:
+            symbol = "H" if entry["element"] == "D" else entry["element"]
+            spare[symbol] = spare.get(symbol, 0.0) + len(entry["sites"]) * (
+                1.0 - entry["occupancy"]
+            )
+        return [
+            f
+            for f in findings
+            if not (
+                f["check"] not in ("centre", "fragment", "molecule", "hydrogen")
+                and f.get("element") in spare
+                and f["found"] > f["expected"]
+                and f["found"] - spare[f["element"]] - f["expected"] < 1.0
+            )
         ]
 
     def _composition_check(self) -> "CompositionCheck":
@@ -3171,6 +3193,7 @@ class DisorderSolver:
             )
             if report_unresolved:
                 findings = self._composition_findings(check, independent_set, crystal)
+                findings = self._without_vacancies(findings, crystal)
                 distorted = geometry_findings(
                     self.info, self.lattice, listed, base_coords, independent_set
                 )
@@ -3180,6 +3203,21 @@ class DisorderSolver:
                 contacts = final_contacts(self.info, self.lattice, independent_set)
                 if contacts:
                     distorted = contacts + [f for f in distorted if f["check"] != "overlap"]
+                if self._settled:
+                    # Its places hold the best orientation the sites allow.
+                    labels = {str(self.info.labels[i]) for i in self._settled}
+                    listed_so = [
+                        f
+                        for f in distorted
+                        if f["check"] == "narrow_angle" and labels.issuperset(f["atoms"])
+                    ]
+                    distorted = [f for f in distorted if f not in listed_so]
+                    quiet += [
+                        "the positions the CIF lists for "
+                        f"{', '.join(sorted(set(f['atoms'])))} allow no orientation "
+                        "without a narrow angle"
+                        for f in listed_so
+                    ]
                 per_replica.append(findings)
                 geometry.append(distorted)
                 for known, new in zip((loud, quiet), whole_cell.notes(self)):
@@ -3603,50 +3641,46 @@ class DisorderSolver:
                 return int(asym_id[kept]) == int(asym_id[dropped])
         return False
 
-    def _resolved_occupancy_for_site(
-        self,
-        source_index: int,
-        *,
-        dropped_indices: Optional[List[int]] = None,
-    ) -> float:
-        """Map a source site to the occupancy stored on an ordered replica.
-
-        Refined occupancies are preserved unless this site survived over a
-        dropped neighbour that was a genuine occupancy alternative (explicit
-        PART/assembly, labelled logical alternative between non-zero groups,
-        implicit special-position clustering, or a symmetry clash between
-        copies of the same asymmetric-unit site).
-        """
-        refined = float(self.info.occupancies[source_index])
-        if source_index in self._resolved_to_one:
-            return 1.0
-        if not dropped_indices:
-            return refined
-        # Only a conflict partner can resolve the site.
-        neighbours = self.graph._adj.get(source_index, {})
-        for other in neighbours.keys() & dropped_indices:
-            if self._pair_resolves_occupancy_to_one(source_index, other):
-                return 1.0
-        return refined
+    def _output_occupancies(self, kept: List[int], molecules) -> tuple[dict, list]:
+        """Occupancy written for each kept site, and the rows left partial."""
+        had = set(kept)
+        full = set(self._resolved_to_one)
+        full.update(self._sharing_h.get(frozenset(kept), ()))
+        for site in kept:
+            if self.info.occupancies[site] < 0.999 and any(
+                self._pair_resolves_occupancy_to_one(site, other)
+                for other in self.graph._adj.get(site, ())
+                if other not in had
+            ):
+                full.add(site)
+        bonds = (
+            (kept[atoms[a]], kept[atoms[b]])
+            for molecule in molecules
+            for atoms in [
+                molecule.info.get("atom_indices", list(range(len(molecule))))
+            ]
+            for a, b in molecule.graph.edges()
+        )
+        return output_occupancy.resolve(
+            self.info,
+            self.graph,
+            kept,
+            bonds,
+            self._minimum_image_distances,
+            full=full,
+        )
 
     def _attach_source_metadata_to_molecules(
-        self,
-        molecules,
-        independent_set: List[int],
-        *,
-        disorder_provenance: Optional[DisorderProvenance] = None,
-    ) -> None:
+        self, molecules, independent_set: List[int]
+    ) -> list[dict]:
         """Attach per-site CIF metadata after molecule identification.
 
         Bonding and component splitting use default full occupancies on the
-        transient ASE object; refined occupancies are restored here so they
-        cannot perturb graph-based molecule boundaries.
+        transient ASE object; occupancies are set here so they cannot perturb
+        graph-based molecule boundaries.  Returns the rows left partly occupied.
         """
         kept = [int(i) for i in independent_set]
-        dropped = (
-            list(disorder_provenance.dropped_indices) if disorder_provenance else None
-        )
-        sharing = self._sharing_h.get(frozenset(kept), frozenset())
+        occupancies, undecided = self._output_occupancies(kept, molecules)
         for molecule in molecules:
             flat_indices = [
                 int(i)
@@ -3658,17 +3692,7 @@ class DisorderSolver:
             frac_coords = np.asarray(self.info.frac_coords, dtype=float)[source_indices]
             molecule.set_array(
                 KEY_OCCUPANCY,
-                np.array(
-                    [
-                        1.0
-                        if i in sharing
-                        else self._resolved_occupancy_for_site(
-                            i, dropped_indices=dropped
-                        )
-                        for i in source_indices
-                    ],
-                    dtype=float,
-                ),
+                np.array([occupancies[i] for i in source_indices], dtype=float),
             )
             molecule.set_array(
                 KEY_DISORDER_GROUP,
@@ -3799,6 +3823,7 @@ class DisorderSolver:
             molecule.set_array(KEY_FRAC_X, frac_coords[:, 0].copy())
             molecule.set_array(KEY_FRAC_Y, frac_coords[:, 1].copy())
             molecule.set_array(KEY_FRAC_Z, frac_coords[:, 2].copy())
+        return undecided
 
     def _periodicity(self):
         pbc = getattr(self.info, "pbc", None)
@@ -3856,11 +3881,13 @@ class DisorderSolver:
         atoms = self._ordered_atoms(independent_set)
         pbc = self._periodicity()
         molecules = identify_molecules(atoms, disorder_policy="as_refined")
-        self._attach_source_metadata_to_molecules(
-            molecules,
-            independent_set,
-            disorder_provenance=disorder_provenance,
+        undecided = self._attach_source_metadata_to_molecules(
+            molecules, independent_set
         )
+        if undecided and disorder_provenance is not None:
+            disorder_provenance = replace(
+                disorder_provenance, partial_sites=tuple(undecided)
+            )
         crystal = MolecularCrystal(
             self.lattice,
             molecules,

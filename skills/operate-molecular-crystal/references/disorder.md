@@ -24,8 +24,9 @@ limits the beam before that filter; `--report` still runs the audit.
 
 Check `remaining_partial_occupancy_sites` in each replica's JSON report.
 Warnings, JSON `replica_index` values, and `_replica{idx}` filenames share
-the same 0-based index. If the count is positive, inspect the deposited
-alternatives before using the structure as a fully occupied model. POSCAR
+the same 0-based index. If the count is positive, `partial_sites` (also on
+stderr) names each site and why the CIF does not tell whether this cell has it.
+Delete that group or set it to 1; running the command again does not decide it. POSCAR
 and plain XYZ cannot express occupancy and are refused unless you pass
 `--allow-lossy-occupancy`. `mck operate disorder-supercell` reports residual
 partial occupancy on the assembled supercell the same way.

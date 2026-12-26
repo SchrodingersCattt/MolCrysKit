@@ -292,22 +292,18 @@ def test_coupled_disorder_warns(tmp_path):
         generate(cif)
 
 
-def test_labelled_network_sites_are_left_to_the_general_solver(tmp_path):
+def test_network_with_one_numbered_h_is_ordered(tmp_path):
+    """Each O of the ring has two H sites of 0.5, numbered or not."""
     length, sites = _ring_sites()
     sites = [
         (label, element, xyz, occupancy, 1 if label == "H0" else 0)
         for label, element, xyz, occupancy, _ in sites
     ]
     cif = _write_p1(tmp_path / "labelled.cif", length, sites)
-    info = scan_cif_disorder(cif)
-    with pytest.warns(UnresolvedDisorderWarning, match="Ice rules not applied"):
-        result = ice_rules.order_hydrogen_bond_networks(
-            info, info.lattice_matrix, num_structures=1, method="optimal",
-            random_seed=None, return_kept_indices=False, coupled=False,
-            independent_assemblies=False, strict_formula=False,
-            symmetry_audit=False, symmetry_consistent=False,
-        )
-    assert result is None
+    replicas = generate(cif, generate_count=0, method="enumerate")
+    assert len(replicas) == 2
+    for crystal in replicas:
+        assert _hydrogens_per_oxygen(crystal) == [1] * 4
 
 
 @pytest.mark.parametrize(
@@ -353,19 +349,48 @@ def test_part_only_ice(tmp_path, assembly):
         assert any("ice rules" in n for n in crystal.disorder_provenance.notes)
 
 
-@pytest.mark.parametrize("kind,reason", [
-    ("heavy", "heavy atoms"), ("coupled", "couples"), ("single", "two positive"),
-    ("fractional", "complementary"),
-])
-def test_part_incompatible_warns(kind, reason):
-    info = scan_cif_disorder(os.path.join(DATA, "synthetic_ice_part.cif"))
-    if kind == "heavy":
+@pytest.mark.parametrize("kind", ["heavy", "coupled", "single", "one_group"])
+def test_numbering_of_the_h_does_not_matter(kind):
+    """Every O of this ice has H sites that add up to two, whatever the PARTs."""
+    path = os.path.join(DATA, "synthetic_ice_part.cif")
+    info = scan_cif_disorder(path)
+    if kind == "heavy":  # a fully occupied O carries a PART
         info.assemblies[0] = "A0"
         info.disorder_groups[0] = 1
     elif kind == "coupled":
         info.assemblies[10:12] = ["A0", "A0"]
     elif kind == "single":
         info.disorder_groups[9] = 1
+    else:
+        info.assemblies = ["A"] * len(info.labels)
+        info.disorder_groups = [int(s == "H") for s in info.symbols]
+    networks, skipped = find_hydrogen_bond_networks(info, info.lattice_matrix)
+    assert not skipped
+    assert sorted(len(n.counts) for n in networks) == [8]
+    [filled] = solve_networks(networks)
+    assert len(filled) == 16
+    assert _doubly_filled(path, filled) == 0
+
+
+@pytest.mark.parametrize("kind,reason", [
+    ("tied", "heavy atoms"), ("fractional", "whole number"),
+])
+def test_network_that_cannot_be_ordered_warns(kind, reason):
+    info = scan_cif_disorder(os.path.join(DATA, "synthetic_ice_part.cif"))
+    if kind == "tied":  # a half C on a donor, in the PART of that donor's H
+        donor = np.asarray(info.frac_coords[0])
+        near = [
+            i for i, s in enumerate(info.symbols)
+            if s == "H" and np.linalg.norm(
+                (lambda d: (d - np.round(d)) @ info.lattice_matrix)(info.frac_coords[i] - donor)
+            ) < 1.2
+        ]
+        extra = donor + np.array([1.4, 0, 0]) @ np.linalg.inv(info.lattice_matrix)
+        info = ice_rules._subset(info, [*range(len(info.labels)), near[0]])
+        info.frac_coords = np.array(info.frac_coords)
+        info.frac_coords[-1] = extra
+        info.symbols[-1] = "C"
+        info.labels[-1] = "C1"
     else:
         info.occupancies[9] = 0.1
     with pytest.warns(UnresolvedDisorderWarning, match=reason):

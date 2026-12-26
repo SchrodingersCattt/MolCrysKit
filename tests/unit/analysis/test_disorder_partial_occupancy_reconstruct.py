@@ -11,8 +11,7 @@ from molcrys_kit.analysis.disorder.process import (
 )
 from molcrys_kit.analysis.structure_summary import summarize_structure
 from molcrys_kit.constants.config import PARTIAL_OCCUPANCY_TOLERANCE
-from molcrys_kit.io.cif import read_mol_crystal, scan_cif_disorder
-from molcrys_kit.analysis.disorder.graph import DisorderGraphBuilder
+from molcrys_kit.io.cif import read_mol_crystal
 from molcrys_kit.operations.disorder_input import disorder_input_stats
 
 CIF_DIR = os.path.normpath(
@@ -64,14 +63,14 @@ def test_lone_nonzero_group_partial_without_competitor_keeps_refined():
     assert na_site.occupancy == pytest.approx(0.5)
 
 
-def test_group_zero_geometric_overlap_keeps_winner_refined_occupancy():
-    """Geometric de-overlap alone does not promote occupancy to 1.0."""
+def test_overlapping_sites_that_add_up_to_one_leave_a_full_site():
+    """C1 0.65 and C2 0.35 on one point: every cell has one of them."""
     resolved = read_mol_crystal(GROUP0_GEOM_OVERLAP_CIF, resolve_disorder=True)
     sites = resolved.get_site_records()
     assert len(sites) == 1
     site = sites[0]
     assert site.disorder_group == 0
-    assert site.occupancy == pytest.approx(0.65)
+    assert site.occupancy == 1.0
 
 
 def test_explicit_disorder_alternatives_resolve_to_full_occupancy():
@@ -92,6 +91,9 @@ def test_bonded_partial_molecule_attachments_preserve_refined_occupancy():
     occs = sorted(r.occupancy for r in hydrogens)
     assert occs == [pytest.approx(0.25), pytest.approx(0.5)]
     assert all(r.occupancy < 1.0 - PARTIAL_OCCUPANCY_TOLERANCE for r in hydrogens)
+    reasons = {e["label"]: e["reason"] for e in resolved.disorder_provenance.partial_sites}
+    assert set(reasons) == {"O1", "H1", "H2"}
+    assert "mixed" not in reasons["O1"] + reasons["H1"]
 
 
 def test_independent_assemblies_explicit_winners_are_full_occupancy():
@@ -106,13 +108,13 @@ def test_independent_assemblies_explicit_winners_are_full_occupancy():
             assert site.disorder_group in {1, 2}
 
 
-def test_group_zero_partial_wins_over_dropped_part_without_occ_promotion():
-    """Group-0 partial vs dropped non-zero PART: geometric clash only."""
+def test_site_without_a_part_over_a_dropped_part_is_full():
+    """O1 0.60 and C1 0.40 (PART 1) at 0.01 of the cell from each other."""
     resolved = read_mol_crystal(GROUP0_VS_PART_CIF, resolve_disorder=True)
     sites = resolved.get_site_records()
     assert len(sites) == 1
     assert sites[0].symbol == "O"
-    assert sites[0].occupancy == pytest.approx(0.6)
+    assert sites[0].occupancy == 1.0
     assert sites[0].disorder_group == 0
 
 
@@ -125,29 +127,16 @@ def test_resolved_replica_with_part_labels_is_still_ordered():
     assert stats["retained_disorder_group_label_count"] > 0
 
 
-def test_dap4_resolved_replica_ordered_with_partial_sites():
+def test_dap4_resolved_replica_is_fully_occupied():
     unresolved = read_mol_crystal(DAP4_CIF, resolve_disorder=False)
     resolved = read_mol_crystal(DAP4_CIF, resolve_disorder=True)
     assert disorder_input_stats(unresolved)["all_atom_ordered"] is False
     stats = disorder_input_stats(resolved)
     assert stats["ordered_replica"] is True
     assert stats["all_atom_ordered"] is True
-    assert stats["nonunit_occupancy_count"] == 32
-    info = scan_cif_disorder(DAP4_CIF)
-    graph = DisorderGraphBuilder(info, info.lattice_matrix).build()
-    kept = resolved.disorder_provenance.kept_indices
-    dropped = set(resolved.disorder_provenance.dropped_indices)
-    partial_kept = [i for i in kept if info.occupancies[i] < 0.999]
-    assert len(partial_kept) == 32
-    for index in partial_kept:
-        for other in dropped:
-            if graph.has_edge(index, other):
-                ct = graph[index][other].get("conflict_type", "")
-                assert ct not in {
-                    "explicit",
-                    "logical_alternative",
-                    "implicit_sp",
-                }
+    # Each H of NH4+ is listed at two places of occupancy 0.5; one is chosen.
+    assert stats["nonunit_occupancy_count"] == 0
+    assert resolved.disorder_provenance.partial_sites == ()
 
 
 def test_crystal_carrier_path_preserves_partial_occupancy():

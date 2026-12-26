@@ -94,17 +94,51 @@ of H (within 0.12). Chosen H are written with occupancy 1.
 - Other disorder in the same crystal (PART groups, guests) goes to the general
   solver. The two are chosen independently: an `UnresolvedDisorderWarning` is
   issued when another disordered site lies within 1.5 Å of the network.
-- Two positive PART numbers can label the two positions of a proton across
-  one shared bond, or the two sites of a donor with one H. The occupancies
-  must add to one within 0.12. A named assembly must represent only those
-  two H rows and their symmetry copies. Without assembly names the same
-  numbers may recur on independent pairs.
-- An assembly coupled to heavy atoms or multiple H rows, incompatible PART
-  labels, or a fractional H count on a donor sends the affected network to
-  the general solver. An `UnresolvedDisorderWarning` gives the reason.
-  That solver does not enforce H counts.
+- PART numbers on the H do not matter: all, some or none of the H may carry
+  one, in any scheme. Which positions exclude each other is read from the
+  geometry. Two H also share a bond when both point along a donor-donor line
+  of at most 3.2 Å, however far apart they are.
+- A fully occupied H holds its bond, so a partial H of the other end goes
+  elsewhere. Atoms that only accept (a halide) need no H of their own.
+- The network goes to the general solver, and an `UnresolvedDisorderWarning`
+  gives the reason, where a donor has a fractional number of H, where its H
+  shares a PART with partly occupied non-H atoms of the same molecule, or
+  where full H already hold the bonds that partial ones need. That solver does
+  not enforce H counts. Donors that are themselves partly occupied are not
+  part of a network either.
+- Every replica is checked for hydrogen bonds with two H (`shared_hbond` in
+  `geometry_findings`), whichever way it was made.
 - The experimental decision model (`build_disorder_model`) does not apply ice
   rules.
+
+## Whole molecules on symmetry elements
+
+A small molecule or ion on a site of high symmetry is refined as a few atoms of
+low occupancy, each with up to 48 images. One orientation then holds
+`occupancy x images` of every listed atom, and which images belong together is
+not written down. `molcrys_kit/analysis/disorder/whole_orientations.py` lists
+the complete orientations of such a place and chooses one for each:
+
+1. a place is a point about which every listed atom adds up to a whole number;
+2. one orientation is built from images of the listed fragment, moved as a
+   whole; where several images are needed, those that keep the listed bond
+   lengths and repel each other least are taken;
+3. the site symmetry gives the other orientations; alternatives written as
+   PARTs that together fill the place are listed too;
+4. one orientation per place is taken so that neighbours, and the ordered part
+   of the structure, do not collide.
+
+It is used first where the places hold all the disorder and an orientation
+needs several images of one atom. Otherwise it is tried only when the checks
+find a fault in the usual result, and kept only if they find less in it and the
+element totals are no further off. `random` starts from a draw by occupancy and
+turns only molecules that collide, so it is not a uniform sample; `enumerate`
+returns different arrangements, not all of them. `coupled` has no effect on
+these places, nor is `symmetry_consistent` supported for them.
+
+Not covered: molecules bonded to partly occupied atoms outside the place
+(frameworks), places whose occupancies give no whole number, cells of more than
+6000 sites. Those are resolved as described below.
 
 ## Whole alternatives and counts
 
@@ -319,16 +353,24 @@ Build or repair the loop before resolving disorder:
   the symmetry copies of those bridges in the asymmetric unit.
 - After disorder resolution, site arrays are copied from the source CIF
   indices that survive in the independent set, once molecule boundaries are
-  fixed. Bonding therefore still runs on default full occupancies; only the
-  exported replica carries refined values. **Occupancy on the replica defaults
-  to the refined CIF value.** It is promoted to 1.0 only when a dropped
-  neighbour was a genuine occupancy alternative: an ``explicit`` assembly/PART
-  conflict between different groups, a ``logical_alternative`` edge between two
-  non-zero groups, an ``implicit_sp`` special-position cluster pick, or a
-  ``symmetry_clash`` between copies of the same asymmetric-unit site. Pure
-  geometric, valence, or valence-geometry clashes that merely remove overlaps
-  do **not** normalize occupancy. Lone partial sites (including lone non-zero
-  disorder groups without a competing component) stay at their refined occupancy.
+  fixed. Bonding therefore still runs on default full occupancies.
+- **A kept site is written with occupancy 1 where the file shows that its place
+  is always filled.** That is so if
+  - it and the alternatives left out, all excluding each other, add up to one
+    (within 0.08), whatever kind of conflict excludes them;
+  - a left-out neighbour has exactly the rest of its occupancy (`x` and `1 - x`);
+  - its symmetry images were chosen from, as many as `occupancy x images` says,
+    or likewise the sites of one element in solvents and ions without an
+    alternative;
+  - it won over another PART, another special-position orientation or its own
+    symmetry image; or
+  - it is bonded to such a site and refined with it (same PART and occupancy).
+- **Otherwise it keeps its refined occupancy**, because the file does not say
+  whether one given cell has it: a solvent of occupancy 0.75 with nothing listed
+  for the other quarter of the cells. `disorder_provenance.partial_sites` (and
+  `partial_sites` with `--report`) lists label, element, occupancy, positions and
+  reason; the CLI prints them. Decide yourself whether to delete such a group or
+  set it to 1.
 - Void carving and nanocluster sidecars set ``input_disorder.all_atom_ordered``
   when the crystal has solver ``disorder_provenance`` (incompatible alternative
   sites were removed). Retained ``disorder_group`` / ``assembly`` labels and
