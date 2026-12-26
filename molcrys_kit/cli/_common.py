@@ -199,6 +199,19 @@ def format_remaining_partial_occupancy_warning(subject: str, partial_count: int)
     )
 
 
+def format_partial_sites(entries: Iterable[dict[str, Any]], limit: int = 5) -> list[str]:
+    """Lines naming the sites left partly occupied and why."""
+    entries = list(entries)
+    lines = [
+        f"  {entry['label']} ({len(entry['sites'])} site(s), occupancy "
+        f"{entry['occupancy']:g}): {entry['reason']}"
+        for entry in entries[:limit]
+    ]
+    if len(entries) > limit:
+        lines.append(f"  ... and {len(entries) - limit} more label(s); --report lists all")
+    return lines
+
+
 def _resolve_allow_lossy_occupancy(allow_lossy_occupancy: bool | None) -> bool:
     if allow_lossy_occupancy is not None:
         return bool(allow_lossy_occupancy)
@@ -401,12 +414,17 @@ def check_written_edit(
     *,
     bond_scale: float = 1.0,
     as_json: bool = False,
+    undecided: Iterable[Any] = (),
     **requested: Any,
 ) -> None:
-    """Report whether written files are sound edits of ``source``; exit 1 if not."""
+    """Report whether written files are sound edits of ``source``; exit 1 if not.
+
+    ``undecided`` holds the ``partial_sites`` of each written frame, in order.
+    """
     from molcrys_kit.analysis.edit_check import check_edit
 
     before = load_crystal(source, bond_scale=bond_scale, attach_chemistry=False)
+    undecided = list(undecided)
     reports = []
     for path in written:
         if Path(path).suffix.lower() == ".extxyz":
@@ -420,7 +438,8 @@ def check_written_edit(
             frames = [load_crystal(path, bond_scale=bond_scale, attach_chemistry=False)]
         for number, frame in enumerate(frames):
             label = str(path) if len(frames) == 1 else f"{path} frame {number}"
-            reports.append((label, check_edit(before, frame, edit, **requested)))
+            reasons = undecided[len(reports)] if len(reports) < len(undecided) else ()
+            reports.append((label, check_edit(before, frame, edit, undecided=reasons, **requested)))
     if as_json:
         click.echo(rows_to_json([{"file": label, **report.to_dict()} for label, report in reports]))
     else:

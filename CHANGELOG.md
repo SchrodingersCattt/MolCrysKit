@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- An ordered replica writes a chosen site with occupancy 1 wherever the
+  occupancies show that its place is always filled, not only where a PART or a
+  special position does. Sites that stay partly occupied are listed with the
+  reason in `disorder_provenance.partial_sites`, in `--report` and on stderr. The
+  chosen atoms are the same as before.
+- `--check` lists every check it made. A failure names the atoms (label,
+  position), the reason, and that running the same command again does not help.
+  A structure without hydrogen in the input no longer fails `--check` for it.
+
 ## 0.11.1 - 2026-12-25
 
 ### Fixed

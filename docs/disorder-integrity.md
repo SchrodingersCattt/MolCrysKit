@@ -319,16 +319,24 @@ Build or repair the loop before resolving disorder:
   the symmetry copies of those bridges in the asymmetric unit.
 - After disorder resolution, site arrays are copied from the source CIF
   indices that survive in the independent set, once molecule boundaries are
-  fixed. Bonding therefore still runs on default full occupancies; only the
-  exported replica carries refined values. **Occupancy on the replica defaults
-  to the refined CIF value.** It is promoted to 1.0 only when a dropped
-  neighbour was a genuine occupancy alternative: an ``explicit`` assembly/PART
-  conflict between different groups, a ``logical_alternative`` edge between two
-  non-zero groups, an ``implicit_sp`` special-position cluster pick, or a
-  ``symmetry_clash`` between copies of the same asymmetric-unit site. Pure
-  geometric, valence, or valence-geometry clashes that merely remove overlaps
-  do **not** normalize occupancy. Lone partial sites (including lone non-zero
-  disorder groups without a competing component) stay at their refined occupancy.
+  fixed. Bonding therefore still runs on default full occupancies.
+- **A kept site is written with occupancy 1 where the file shows that its place
+  is always filled.** That is so if
+  - it and the alternatives left out, all excluding each other, add up to one
+    (within 0.08), whatever kind of conflict excludes them;
+  - a left-out neighbour has exactly the rest of its occupancy (`x` and `1 - x`);
+  - its symmetry images were chosen from, as many as `occupancy x images` says,
+    or likewise the sites of one element in solvents and ions without an
+    alternative;
+  - it won over another PART, another special-position orientation or its own
+    symmetry image; or
+  - it is bonded to such a site and refined with it (same PART and occupancy).
+- **Otherwise it keeps its refined occupancy**, because the file does not say
+  whether one given cell has it: a solvent of occupancy 0.75 with nothing listed
+  for the other quarter of the cells. `disorder_provenance.partial_sites` (and
+  `partial_sites` with `--report`) lists label, element, occupancy, positions and
+  reason; the CLI prints them. Decide yourself whether to delete such a group or
+  set it to 1.
 - Void carving and nanocluster sidecars set ``input_disorder.all_atom_ordered``
   when the crystal has solver ``disorder_provenance`` (incompatible alternative
   sites were removed). Retained ``disorder_group`` / ``assembly`` labels and
