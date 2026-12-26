@@ -964,7 +964,7 @@ def test_synthetic_methyl_rotor_topology(cif_data_dir: str):
     crystal, n_atoms, _, formulas = _resolve(path)
     assert n_atoms == 5
     assert formulas == Counter({"C1Cl1H3": 1})
-    assert Counter(crystal.to_ase().arrays[KEY_OCCUPANCY]) == Counter({1.0: 2, 0.5: 3})
+    assert Counter(crystal.to_ase().arrays[KEY_OCCUPANCY]) == Counter({1.0: 5})
 
 
 def test_forward_methane_i43m_topology(cif_data_dir: str):

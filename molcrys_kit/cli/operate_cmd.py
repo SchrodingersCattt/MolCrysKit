@@ -21,6 +21,7 @@ from ._common import (
     STRICT_FORMULA,
     check_written_edit,
     echo_paths,
+    format_partial_sites,
     format_remaining_partial_occupancy_warning,
     load_crystal,
     rows_to_json,
@@ -173,6 +174,9 @@ def disorder(
                 ),
                 err=True,
             )
+            provenance = crystals[index].disorder_provenance
+            for line in format_partial_sites(getattr(provenance, "partial_sites", ())):
+                click.echo(line, err=True)
     for index, crystal in enumerate(crystals):
         provenance = crystal.disorder_provenance
         for finding in (
@@ -201,7 +205,23 @@ def disorder(
     written = write_crystal_sequence(crystals, output, allow_lossy_occupancy=allow_lossy_occupancy)
     echo_paths(written)
     if check:
-        check_written_edit(input, written, "disorder")
+        repeat = None
+        if method == "random" and seed is None and crystals:
+            drawn = crystals[0].disorder_provenance.random_seed
+            repeat = (
+                f"running again with --seed {drawn} will not change this result; "
+                "without --seed another structure is drawn"
+            )
+        check_written_edit(
+            input,
+            written,
+            "disorder",
+            undecided=[
+                getattr(crystal.disorder_provenance, "partial_sites", ())
+                for crystal in crystals
+            ],
+            repeat=repeat,
+        )
 
 
 def _echo_random_seed(crystals) -> None:

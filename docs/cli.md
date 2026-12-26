@@ -120,9 +120,12 @@ interpolation method. Numbered output files use the export order in their names.
 `--check` (`disorder`, `add-h`, `desolvate`, `slab`) reads the written file back
 and compares it with the input: full occupancy, atoms that must not move, whole
 components, the default sanity checks and, for a slab, the plane, the minimum
-thickness and the vacuum. It exits 1 when a check fails and keeps the file. A
-sanity complaint that an ordered input already had is a warning. The last line
-names what the check does not decide. `mck analyze edit` gives the same report
+thickness and the vacuum. It lists every check with its result, also when all
+pass. It exits 1 when a check fails and keeps the file; the report then names the
+atoms concerned with label and position, the reason, and what another run would
+do (the same command does not change the result). A sanity complaint that an
+ordered input already had, and missing hydrogen that the input does not list
+either, are warnings. The report also names what it does not decide. `mck analyze edit` gives the same report
 for a file made another way.
 
 ### `mck analyze` — Analyze crystals and print reports
@@ -236,7 +239,8 @@ the contact details in `geometry_findings` with `--report`. See
 Warnings, JSON `replica_index` values, and `_replica{idx}` filenames all use
 the same 0-based index. When using `--report`, read each replica's
 `remaining_partial_occupancy_sites` count. A fully occupied result has a
-count of zero. `mck operate disorder-supercell` emits the same residual-
+count of zero; otherwise `partial_sites` says which sites are left and why.
+`mck operate disorder-supercell` emits the same residual-
 occupancy warning for the assembled supercell; an MWIS of non-conflicting
 sites is not a fully occupied ordered structure.
 
