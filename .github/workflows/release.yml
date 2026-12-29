@@ -55,12 +55,25 @@ jobs:
   tests:
     name: Unit tests (${{ matrix.python-version }})
     runs-on: ubuntu-latest
+    # Keep this test configuration aligned with unit-tests.yml (unit-tests job).
+    # The full matrix can reach 99% at 15 minutes on slower hosted runners.
+    # Allow the remaining replica audits to finish and pytest to report any
+    # failures. Each individual test retains its 180-second timeout.
+    timeout-minutes: 30
     needs: release-checks
     if: needs.release-checks.result == 'success'
+    # Bound worker and BLAS parallelism to avoid competing replica audits
+    # on hosted runners. Parallelize across tests only.
+    # loadgroup keeps the tests that share one disorder solve on one worker.
+    env:
+      OPENBLAS_NUM_THREADS: "1"
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
     strategy:
       fail-fast: false
       matrix:
         python-version: ["3.10", "3.11", "3.12"]
+
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -78,8 +91,18 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install -e ".[test,desktop]"
 
+      # Tests marked `performance` assert elapsed time; they run in the separate
+      # report-only `performance` job so that a noisy runner cannot fail a
+      # correctness check (docs/numerical-testing.md, section 6).
+      - name: Run unit tests with coverage
+        if: matrix.python-version == '3.12'
+        env:
+          COVERAGE_CORE: sysmon
+        run: pytest tests/unit -m "not performance" --cov=molcrys_kit --cov-report=term-missing -n 4 --dist loadgroup --timeout=180 --durations=10
+
       - name: Run unit tests
-        run: pytest tests/unit --cov=molcrys_kit --cov-report=term-missing -n auto
+        if: matrix.python-version != '3.12'
+        run: pytest tests/unit -m "not performance" -n 4 --dist loadgroup --timeout=180 --durations=10
 
   build-package:
     name: Build package distributions
