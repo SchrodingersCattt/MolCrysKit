@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- Each contact of the `nonbonded_contacts` sanity check says whether its atoms
+  belong to the same component (`same_component`, periodic images told apart)
+  and whether each component is periodic (`component_periodic`).
+
 ## 0.11.2 - 2026-12-27
 
 ### Changed

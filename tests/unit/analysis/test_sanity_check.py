@@ -407,6 +407,77 @@ class TestCheckNonbondedContacts:
         bonded = Atoms("C", positions=[[1.0, 1.0, 1.0]], cell=[1.54, 8.0, 8.0], pbc=True)
         assert check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(bonded)).passed
 
+    @pytest.mark.parametrize("wrap", [False, True])
+    def test_contact_between_two_molecules_is_not_same_component(self, wrap):
+        crystal = _waters_hh(1.10)
+        if wrap:
+            atoms = crystal.to_ase()
+            atoms.positions += [9.0, 0.0, 0.0]
+            atoms.wrap()
+            crystal = MolecularCrystal.from_ase_atoms(atoms)
+        rows = check_nonbonded_contacts(crystal).details["contacts"]
+        assert rows
+        assert [row["same_component"] for row in rows] == [False] * len(rows)
+        assert all(row["component_periodic"] == [False, False] for row in rows)
+
+    def test_contact_inside_one_molecule_is_same_component(self):
+        # Butane-like C4 folded so that the ends meet, stored across a cell face.
+        atoms = Atoms(
+            "C4",
+            positions=[[0, 0, 0], [0, 1.5, 0], [1.5, 1.5, 0.0], [2.0, 0.1, 0]],
+            cell=[12.0] * 3,
+            pbc=True,
+        )
+        for offset in (4.0, 11.0):
+            moved = atoms.copy()
+            moved.positions += offset
+            moved.wrap()
+            rows = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(moved)).details[
+                "contacts"
+            ]
+            assert [row["pair"] for row in rows] == [[0, 3]]
+            assert rows[0]["same_component"] is True
+            assert rows[0]["component_periodic"] == [False, False]
+
+    def test_finite_molecule_and_its_image_are_different_components(self):
+        # Equal component ids: only the image tells the two molecules apart.
+        atoms = Atoms(
+            "C2", positions=[[1, 4, 4], [2.4, 4, 4]], cell=[3.5, 9.0, 9.0], pbc=True
+        )
+        rows = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(atoms)).details[
+            "contacts"
+        ]
+        assert rows
+        for row in rows:
+            assert row["component_ids"] == [0, 0]
+            assert row["same_component"] is False
+            assert row["component_periodic"] == [False, False]
+
+    def test_chain_contact_along_and_across_the_chain(self):
+        # A two-atom zigzag repeat along a. Its next-but-one neighbours are on
+        # bond paths, and the parallel chain is 2.0 A away along b.
+        atoms = Atoms(
+            "C2",
+            positions=[[0.5, 0.5, 4.0], [1.75, 0.5, 4.8]],
+            cell=[2.5, 2.0, 12.0],
+            pbc=True,
+        )
+        rows = check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(atoms)).details[
+            "contacts"
+        ]
+        across = [row for row in rows if row["image_shift"][1] != 0]
+        assert across and across == rows
+        assert all(row["same_component"] is False for row in rows)
+        assert all(row["component_periodic"] == [True, True] for row in rows)
+
+        # With the heavy scale raised, third neighbours along the chain appear.
+        rows = check_nonbonded_contacts(
+            MolecularCrystal.from_ase_atoms(atoms), heavy_vdw_scale=1.2
+        ).details["contacts"]
+        along = [row for row in rows if row["image_shift"][1:] == [0, 0]]
+        assert along
+        assert all(row["same_component"] is True for row in along)
+
     def test_nonperiodic_singleton_passes(self):
         atoms = Atoms("O", positions=[[0.0, 0.0, 0.0]], cell=[2.0, 2.0, 2.0], pbc=False)
         assert check_nonbonded_contacts(MolecularCrystal.from_ase_atoms(atoms)).passed

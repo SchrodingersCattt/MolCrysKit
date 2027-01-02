@@ -36,6 +36,9 @@ from ase.neighborlist import neighbor_list
 from ..constants import ATOMIC_RADII, VDW_RADII, is_metal_element
 from ..constants.config import BONDING_CONFIG, ELECTRONEGATIVE_ELEMENTS, SANITY_CHECK_CONFIG
 from ..geometry.neighbors import iter_neighbor_images
+from ..periodic._connectivity import cycle_translations, spanning_potentials
+from ..periodic._lattice import add, sub
+from ..periodic._translation import integer_translation_basis
 from ..structures._supercell_periodic import periodic_contacts
 from ..structures.connectivity import classify_bond_role
 from ..structures.records import BOND_ROLE_COVALENT
@@ -575,8 +578,58 @@ def _centred_hydrogen_edges(
     return centred
 
 
+class _ComponentMembership:
+    """Tell whether a contact stays inside one connected component.
+
+    Equal component ids are not enough. A finite molecule and its own
+    periodic image share an id and are different molecules, and so are two
+    parallel chains of one polymer. All recovered bond contacts count as
+    connections, coordination included, as in
+    :meth:`MolecularCrystal.get_connectivity_report`.
+    """
+
+    def __init__(self, rows, components):
+        self._components = components
+        self._edges: dict[int, list] = {}
+        for record, shift, _perceived in rows:
+            left = int(record.left_global_index)
+            right = int(record.right_global_index)
+            self._edges.setdefault(components[left], []).append((left, right, shift))
+        self._covers: dict[int, tuple] = {}
+
+    def _cover(self, component: int):
+        """Node images and translation lattice of one component."""
+        if component not in self._covers:
+            edges = self._edges.get(component, [])
+            nodes = sorted({node for left, right, _ in edges for node in (left, right)})
+            images, _ = spanning_potentials(nodes, edges)
+            basis = integer_translation_basis(
+                shift for _, shift in cycle_translations(nodes, edges)
+            )
+            self._covers[component] = images, basis
+        return self._covers[component]
+
+    def periodic(self, component: int) -> bool:
+        """Whether the component repeats without end along some direction."""
+        return bool(self._cover(component)[1])
+
+    def same(self, first: int, second: int, shift) -> bool:
+        """Whether ``second`` at ``shift`` belongs to the component of ``first``."""
+        component = self._components[first]
+        if component != self._components[second]:
+            return False
+        images, basis = self._cover(component)
+        origin = (0, 0, 0)  # a lone atom has no bond contact
+        closing = sub(
+            add(images.get(first, origin), shift), images.get(second, origin)
+        )
+        # The Hermite basis is unique, so a translation already in the lattice
+        # leaves it unchanged.
+        return integer_translation_basis((*basis, closing)) == basis
+
+
 def _path_edges(
-    crystal,
+    rows,
     symbols,
     trusted_factor: float,
     terminal: frozenset[str],
@@ -592,7 +645,6 @@ def _path_edges(
     bridging hydride's bonds to its heavy neighbours and the two halves of a
     centred hydrogen bond (:func:`_centred_hydrogen_edges`) stay.
     """
-    rows, unresolved = _recovered_bond_contacts(crystal)
     centred = _centred_hydrogen_edges(
         rows, symbols, trusted_factor, min_angle, min_donor_acceptor_A
     )
@@ -625,7 +677,7 @@ def _path_edges(
                     continue
         edges[left].append((right, shift))
         edges[right].append((left, _negated(shift)))
-    return edges, unresolved
+    return edges
 
 
 def _reachable_within(
@@ -783,7 +835,13 @@ def check_nonbonded_contacts(
     CheckResult
         ``details["contacts"]`` lists each violation with element symbols,
         labels, image shift, component ids, distance, floor, and the rule
-        that set the floor.
+        that set the floor. ``same_component`` is True when bond contacts join
+        the two atoms at that image; a finite molecule and its own periodic
+        image share a component id but are not the same component.
+        ``component_periodic`` says for each atom whether its component repeats
+        without end (chain, layer, framework), where "intramolecular" has no
+        useful meaning. Both describe the perceived connectivity, so a short
+        contact that was itself perceived as a bond joins its two molecules.
     """
     heavy_vdw_scale = _finite_override(
         "heavy_vdw_scale",
@@ -856,14 +914,7 @@ def check_nonbonded_contacts(
             details={**details, "reason": "no_vdw_radii"},
         )
 
-    edges, unresolved = _path_edges(
-        mc,
-        symbols,
-        trusted_bond_factor,
-        terminal,
-        min_angle,
-        hbond_min_donor_acceptor_A,
-    )
+    rows, unresolved = _recovered_bond_contacts(mc)
     if unresolved:
         return CheckResult(
             name="nonbonded_contacts",
@@ -876,6 +927,14 @@ def check_nonbonded_contacts(
                 "unresolved_molecules": unresolved,
             },
         )
+    edges = _path_edges(
+        rows,
+        symbols,
+        trusted_bond_factor,
+        terminal,
+        min_angle,
+        hbond_min_donor_acceptor_A,
+    )
     reachable = [_reachable_within(edges, index) for index in range(n)]
     labels = [f"{symbol}{index}" for index, symbol in enumerate(symbols)]
     components = [0] * n
@@ -883,6 +942,7 @@ def check_nonbonded_contacts(
         if 0 <= site.global_index < n:
             labels[site.global_index] = site.label or labels[site.global_index]
             components[site.global_index] = int(site.molecule_index)
+    membership = _ComponentMembership(rows, components)
 
     cutoff = float(max(heavy_vdw_scale, light_vdw_scale) * 2.0 * np.max(vdw))
     contacts = []
@@ -934,6 +994,11 @@ def check_nonbonded_contacts(
                 "labels": [labels[first], labels[second]],
                 "image_shift": [int(component) for component in shift],
                 "component_ids": [components[first], components[second]],
+                "same_component": membership.same(first, second, shift),
+                "component_periodic": [
+                    membership.periodic(components[first]),
+                    membership.periodic(components[second]),
+                ],
                 "distance_A": float(distance),
                 "floor_A": floor,
                 "floor_rule": rule,
