@@ -43,11 +43,12 @@ contact at the covalent distance limit preserves its original classification.
 Fractional symmetry operations move the alternative chemical assignments
 along with the selected components. Open axes keep their absolute coordinates.
 
-The remaining gaps in `KNOWN_GAPS` have two causes.
+The shared position setter moves embedded coordinates with the graph vectors
+and records, so `Embedding` means current coordinates. The remaining gaps in
+`KNOWN_GAPS` have one cause.
 
 | Cause | Operations |
 |---|---|
-| The shared position setter moves records and graph vectors, not embedded coordinates | translations, rotations, perturbations, interpolations |
 | A new `MolecularCrystal` is built without `chemistry` | molecule edits, removals, chemical edit, `interpolate_crystal_vc` |
 
 Reorientation and slab construction warn when they omit attached chemistry.
@@ -86,10 +87,12 @@ generators transform as `g @ M`; contact vectors, embedded coordinates and
 `transform_cell` and `transform_crystal_fractional` already apply this law, each
 through its own helper in `structures/crystal.py`. The entry point should extend
 `_set_positions_carrying_bonds` in `structures/molecule.py`, which eight
-operation modules already call, rather than add a parallel path. It would update the graph, the records and the entity
-together. `crystal.chemistry` should be assembled from the molecule entities by
-the `MolecularCrystal` constructor, so that building a new crystal cannot leave
-it behind.
+operation modules already call, rather than add a parallel path. It already
+updates the graph, the records and the embedding together. `crystal.chemistry`
+should be assembled from the molecule entities by the `MolecularCrystal`
+constructor, so that building a new crystal cannot leave it behind. Moving one
+molecule of a crystal in place updates that molecule's entity only, not the
+copy in `crystal.chemistry`.
 
 Operations that change which atoms a molecule has do not fit this law. They
 either carry the bonds explicitly (hydrogen completion, chemical edit) or drop
@@ -100,7 +103,7 @@ the chemistry and say so in `metadata`.
 Each step is a separate pull request that removes entries from `KNOWN_GAPS`.
 The strict `xfail` marks fail as soon as a gap closes, so the table cannot lag.
 
-1. Move embedded coordinates in the shared position setter.
+1. Move embedded coordinates in the shared position setter. Done.
 2. Assemble `crystal.chemistry` in the constructor.
 3. Extend the setter with `coefficients` and `images`. Use it from
    `transform_cell`, `transform_crystal_fractional` and `reorient_crystal`,
@@ -114,8 +117,8 @@ molecule and derive the other places on demand.
 - `ChemicalBond`, `Embedding` and the entity classes keep their fields. A moved
   molecule gets a new entity object, so code comparing entities with `is` would
   see a change.
-- `Embedding` would mean the current coordinates, not the coordinates at
-  annotation time. This is a behaviour change to note in the changelog.
+- `Embedding` means the current coordinates, not the coordinates at annotation
+  time. The changelog records this behaviour change.
 - Stereochemical descriptors survive rigid motions only. Edits that distort a
   molecule must drop or recompute them rather than move them along.
 - `BondRecord.right_image_shift` stays counted from the source sites and keeps

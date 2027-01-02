@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- `Embedding` on a molecule's chemical entity now holds the current coordinates,
+  not those at annotation time. Translations, rotations, perturbations and rigid
+  interpolations move it with the atoms. **Compatibility:** a moved molecule gets
+  a new entity object, so comparisons with `is` see a change. Stereochemical
+  descriptors are carried unchanged and are not re-verified.
+
 ## 0.11.2 - 2026-12-27
 
 ### Changed
