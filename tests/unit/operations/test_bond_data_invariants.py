@@ -756,53 +756,11 @@ INTENDED = _table(
     ]
 )
 
-_EMBEDDING = {"embedding": "stale"}
-_MOVED = "moves atoms and leaves the embedded coordinates behind"
 _LEFT = "returns a crystal without crystal.chemistry; molecules keep theirs"
 
 # Wrong today. Delete a rule, or a name in it, once the operation is fixed.
 KNOWN_GAPS = _table(
     [
-        (
-            (
-                "translate_atom",
-                "translate_molecule",
-                "gaussian displacement, crystal",
-                "gaussian displacement, molecule",
-                "directional displacement",
-                "interpolate_symmetry_path",
-                "interpolate_crystal",
-                "interpolate_crystal_vc",
-                "interpolate_coframe rigid",
-                "interpolate_coframe variable cell",
-            ),
-            ALL,
-            _EMBEDDING,
-            _MOVED,
-        ),
-        (
-            ("interpolate_coframe conformational",),
-            ("finite", "self"),
-            _EMBEDDING,
-            _MOVED,
-        ),
-        (
-            (
-                "rotate_molecule",
-                "random rotation",
-                "rotate_molecule_at_center",
-                "rotate_molecule_at_com",
-            ),
-            ("finite",) + CHAINS,
-            _EMBEDDING,
-            _MOVED,
-        ),
-        (
-            ("rotate_fragment_about_bond", "rotate_fragment_in_crystal"),
-            ("finite",),
-            _EMBEDDING,
-            _MOVED,
-        ),
         (
             (
                 "translate_atom",

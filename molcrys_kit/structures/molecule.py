@@ -5,9 +5,10 @@ This module defines the CrystalMolecule class which represents a rigid body of a
 """
 
 import copy
+from dataclasses import replace
 
 import numpy as np
-from typing import TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING, Callable, Tuple
 import networkx as nx
 
 try:
@@ -22,7 +23,7 @@ from ..constants import (
     is_metal_element,
     DEFAULT_NEIGHBOR_CUTOFF,
 )
-from ..constants.config import KEY_FRAC_X, KEY_FRAC_Y, KEY_FRAC_Z
+from ..constants.config import KEY_ATOM_ID, KEY_FRAC_X, KEY_FRAC_Y, KEY_FRAC_Z
 
 if TYPE_CHECKING:
     from ..chemistry import FiniteChemicalEntity
@@ -219,18 +220,85 @@ def _refresh_contiguous_bond_geometry(
     molecule.info["bond_records"] = refreshed
 
 
+def _entity_moved_with_atoms(
+    entity,
+    moves: dict,
+    old_cell: np.ndarray,
+    new_cell: np.ndarray | None,
+):
+    """``entity`` with its embedded coordinates moved along with its atoms.
+
+    ``moves`` maps an atom ID to its old and new stored position. An embedded
+    coordinate may sit at a lattice translate of the stored one; it keeps that
+    translate, counted in ``new_cell`` when the lattice changes, so the bond
+    image shifts stay valid. An embedding that cannot be matched is dropped
+    instead of being left stale. The entity itself is never mutated.
+    """
+    components = getattr(entity, "components", None)
+    if components is not None:
+        return replace(
+            entity,
+            components=tuple(
+                (_entity_moved_with_atoms(part, moves, old_cell, new_cell), count)
+                for part, count in components
+            ),
+        )
+    repeat_units = getattr(entity, "repeat_units", None)
+    if repeat_units is not None:
+        return replace(
+            entity,
+            repeat_units=tuple(
+                _entity_moved_with_atoms(part, moves, old_cell, new_cell)
+                for part in repeat_units
+            ),
+        )
+    embedding = getattr(entity, "embedding", None)
+    if embedding is None:
+        return entity
+    if embedding.coordinate_system != "cartesian" or any(
+        atom_id not in moves for atom_id, _ in embedding.coordinates_A
+    ):
+        return replace(entity, embedding=None)
+
+    cell = np.asarray(
+        old_cell if embedding.cell_A is None else embedding.cell_A, dtype=float
+    )
+    target = None if new_cell is None else np.asarray(new_cell, dtype=float)
+    relattice = target is not None and abs(float(np.linalg.det(cell))) > 1e-12
+    coordinates = []
+    for atom_id, point in embedding.coordinates_A:
+        old, new = moves[atom_id]
+        moved = np.asarray(point, dtype=float) + (new - old)
+        if relattice:
+            images = np.rint(np.linalg.solve(cell.T, np.asarray(point) - old))
+            moved = moved + images @ (target - cell)
+        coordinates.append((atom_id, tuple(float(value) for value in moved)))
+
+    changes = {"coordinates_A": tuple(coordinates)}
+    if target is not None:
+        changes["cell_A"] = (
+            tuple(tuple(float(value) for value in row) for row in target)
+            if abs(float(np.linalg.det(target))) > 1e-12
+            else None
+        )
+    return replace(entity, embedding=replace(embedding, **changes))
+
+
 def _set_positions_carrying_bonds(
     molecule: "CrystalMolecule",
     positions: np.ndarray,
     new_cell: np.ndarray | None = None,
-) -> None:
+) -> Callable:
     """Move a molecule's atoms and carry its cached bond geometry with them.
 
     A contact vector is the separation of its endpoints in this molecule plus a
     lattice translation. The separation follows the new positions and the
     translation is kept, so a contact stays on its periodic image whichever
     coordinates its ``right_image_shift`` was counted from. Topology, shifts,
-    and roles are not touched. CIF ``frac_*`` arrays are dropped.
+    and roles are not touched. CIF ``frac_*`` arrays are dropped. The
+    embedding of ``molecule.chemical_entity`` moves with the atoms, as a new
+    entity object. The same motion is returned as a function of an entity, for
+    the other copies a crystal holds.
 
     Pass ``new_cell`` when the coordinates move into a different lattice: the
     translation then keeps its integer coefficients. ``molecule.cell`` must
@@ -241,6 +309,21 @@ def _set_positions_carrying_bonds(
     molecule.set_positions(np.asarray(positions, dtype=float))
     _strip_stale_frac_arrays(molecule)
     new_positions = molecule.get_positions()
+
+    # Atom IDs that are missing or repeated cannot match an embedding.
+    ids = [str(value) for value in molecule.arrays.get(KEY_ATOM_ID, ())]
+    moves = (
+        dict(zip(ids, zip(old_positions, new_positions)))
+        if len(set(ids)) == len(ids)
+        else {}
+    )
+
+    def moved_entity(entity):
+        return _entity_moved_with_atoms(entity, moves, old_cell, new_cell)
+
+    entity = getattr(molecule, "chemical_entity", None)
+    if entity is not None:
+        molecule.chemical_entity = moved_entity(entity)
 
     def carried(vector, left: int, right: int) -> np.ndarray:
         translation = np.asarray(vector, dtype=float) - (
@@ -271,7 +354,7 @@ def _set_positions_carrying_bonds(
 
     records = molecule.info.get("bond_records")
     if not records:
-        return
+        return moved_entity
     global_indices = molecule.info.get("atom_indices")
     if global_indices is None:
         global_indices = range(len(molecule))
@@ -292,6 +375,7 @@ def _set_positions_carrying_bonds(
             pass  # ``get_bond_records`` cannot map these records either.
         carried_records.append(record)
     molecule.info["bond_records"] = carried_records
+    return moved_entity
 
 
 def _move_contiguous_atoms(

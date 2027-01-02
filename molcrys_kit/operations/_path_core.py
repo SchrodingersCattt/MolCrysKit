@@ -17,11 +17,12 @@ from ase.geometry import find_mic
 from ..constants.config import (
     KEY_BOND_CELL_INFO,
     KEY_BOND_RECORDS_INFO,
+    KEY_ATOM_ID,
     KEY_FRAC_X,
     KEY_FRAC_Y,
     KEY_FRAC_Z,
 )
-from ..structures.crystal import MolecularCrystal
+from ..structures.crystal import MolecularCrystal, _adopt_molecule_entities
 from ..structures.molecule import _set_positions_carrying_bonds
 from ..utils.geometry import (
     cart_to_frac,
@@ -138,9 +139,14 @@ def copy_crystal_with_molecule_positions(
 ) -> MolecularCrystal:
     """Copy a crystal frame, preserving payloads and invalidating stale data."""
     frame = crystal.copy()
+    motions = {}
     for index, positions in positions_by_index.items():
         molecule = frame.molecules[int(index)]
-        _set_positions_carrying_bonds(molecule, positions)
+        motion = _set_positions_carrying_bonds(molecule, positions)
+        if KEY_ATOM_ID in molecule.arrays:
+            motions[int(index)] = motion
+    if positions_by_index:
+        _adopt_molecule_entities(frame, motions)
     for key in (KEY_FRAC_X, KEY_FRAC_Y, KEY_FRAC_Z):
         frame.extra_arrays.pop(key, None)
     frame._calc_results = None

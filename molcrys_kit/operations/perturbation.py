@@ -6,6 +6,8 @@ and perturbations to molecular crystals and individual molecules.
 """
 
 import numpy as np
+from ..constants.config import KEY_ATOM_ID
+from ..structures.crystal import _adopt_molecule_entities
 from ..structures.molecule import CrystalMolecule, _set_positions_carrying_bonds
 from .rotation import rotate_molecule_at_center
 
@@ -23,6 +25,11 @@ def apply_gaussian_displacement_molecule(
     sigma : float
         Standard deviation of the Gaussian distribution (in fractional coordinates).
     """
+    _gaussian_displacement(molecule, sigma)
+
+
+def _gaussian_displacement(molecule: CrystalMolecule, sigma: float):
+    """Perturb ``molecule`` and return the motion of its chemical entities."""
     # Get current positions
     positions = molecule.get_positions()
 
@@ -31,7 +38,7 @@ def apply_gaussian_displacement_molecule(
 
     # Apply displacements
     new_positions = positions + displacements
-    _set_positions_carrying_bonds(molecule, new_positions)
+    return _set_positions_carrying_bonds(molecule, new_positions)
 
 
 def apply_gaussian_displacement_crystal(crystal, sigma: float) -> None:
@@ -45,8 +52,12 @@ def apply_gaussian_displacement_crystal(crystal, sigma: float) -> None:
     sigma : float
         Standard deviation of the Gaussian displacement (in Angstroms).
     """
-    for molecule in crystal.molecules:
-        apply_gaussian_displacement_molecule(molecule, sigma)
+    motions = {}
+    for index, molecule in enumerate(crystal.molecules):
+        motion = _gaussian_displacement(molecule, sigma)
+        if KEY_ATOM_ID in molecule.arrays:
+            motions[index] = motion
+    _adopt_molecule_entities(crystal, motions)
 
 
 def apply_directional_displacement(
